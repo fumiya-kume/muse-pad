@@ -1,0 +1,104 @@
+import Foundation
+import XCTest
+@testable import MusePad
+
+final class RoomBehaviorTests: XCTestCase {
+    func testOneStopSwipesIgnoreDiagonalAndReadingMovement() {
+        let longSwipe = RoomMovement(dx: -1500, dy: 5, viewWidth: 1024)
+        XCTAssertEqual(longSwipe.position(from: .widgets), .center)
+        XCTAssertEqual(longSwipe.position(from: .center), .chat)
+        XCTAssertEqual(longSwipe.position(from: .chat), .chat)
+        XCTAssertEqual(RoomMovement(dx: 90, dy: 77, viewWidth: 1200), .none)
+        XCTAssertEqual(RoomMovement(dx: 9, dy: 1, viewWidth: 320), .none)
+        XCTAssertEqual(RoomMovement(dx: -12, dy: -130, viewWidth: 680), .next)
+        XCTAssertEqual(RoomMovement.next.position(from: .chat), .chat)
+        XCTAssertEqual(RoomMovement.previous.page(from: 0, count: 4), 3)
+        XCTAssertEqual(RoomMovement.next.page(from: 3, count: 4), 0)
+        XCTAssertNil(RoomMovement.next.page(from: 0, count: 0))
+    }
+
+    func testPanoramaIsNeverStretchedOrExposed() {
+        for (w,h) in [(1194.0,834.0), (834,1194), (320,700), (640,300), (1366,1024)] {
+            for p in RoomPanel.allCases {
+                let art = PanoramaFrame(width: w, height: h, panel: p)
+                XCTAssertEqual(art.width / art.height, 2, accuracy: 0.0001)
+                XCTAssertGreaterThanOrEqual(art.width + 0.001, w + 2 * abs(art.offsetX))
+                XCTAssertGreaterThanOrEqual(art.height + 0.001, h + 2 * abs(art.offsetY))
+                if p == .center {
+                    XCTAssertEqual(art.offsetX, 0)
+                    XCTAssertEqual(art.offsetY, 0)
+                } else if w >= 750, w > h {
+                    XCTAssertGreaterThan(abs(art.offsetX), w * 0.2)
+                }
+            }
+        }
+    }
+
+    func testTimerKeepsTimeAcrossPersistencePauseResumeAndExpiry() throws {
+        let start = Date(timeIntervalSinceReferenceDate: 1_000_000)
+        var timer = CabinTimer()
+        timer.choose(0)
+        XCTAssertEqual(timer.minutes, 1)
+        timer.start(at: start)
+        timer.choose(9)
+        XCTAssertEqual(timer.minutes, 1)
+        timer.pause(at: start.addingTimeInterval(22.5))
+        timer = try JSONDecoder().decode(CabinTimer.self, from: JSONEncoder().encode(timer))
+        XCTAssertEqual(timer.seconds(at: start.addingTimeInterval(200)), 38)
+        timer.start(at: start.addingTimeInterval(200))
+        XCTAssertFalse(timer.finished(at: start.addingTimeInterval(237.4)))
+        XCTAssertTrue(timer.finished(at: start.addingTimeInterval(237.5)))
+        XCTAssertEqual(timer.seconds(at: start.addingTimeInterval(18_000)), 0)
+        timer.reset()
+        XCTAssertEqual(timer.minutes, 1)
+        XCTAssertFalse(timer.started)
+        timer.cancel()
+        XCTAssertEqual(timer.minutes, 5)
+    }
+
+    func testCenteringDoesNotRestartSleepAndProtectedPanelsStayPut() {
+        let start = Date.now
+        var idle = RoomInactivity(now: start)
+        XCTAssertEqual(idle.event(at: start.addingTimeInterval(59), sleepMinutes: 10, protected: false), .stay)
+        XCTAssertEqual(idle.event(at: start.addingTimeInterval(60), sleepMinutes: 10, protected: false), .recenter)
+        XCTAssertEqual(idle.event(at: start.addingTimeInterval(599), sleepMinutes: 10, protected: false), .stay)
+        XCTAssertEqual(idle.event(at: start.addingTimeInterval(600), sleepMinutes: 10, protected: true), .stay)
+        XCTAssertEqual(idle.event(at: start.addingTimeInterval(600), sleepMinutes: 10, protected: false), .dim)
+        XCTAssertEqual(idle.event(at: start.addingTimeInterval(12_000), sleepMinutes: 0, protected: false), .stay)
+    }
+
+    func testPasscodeAttemptsPersistBlockAndBackOff() throws {
+        var delay = AttemptDelay()
+        var now = Date(timeIntervalSinceReferenceDate: 50_000)
+        for _ in 0..<4 { delay.failed(at: now) }
+        XCTAssertEqual(delay.remaining(at: now), 0)
+        for expected in [30, 60, 120, 240, 480, 900, 900] {
+            delay.failed(at: now)
+            delay = try JSONDecoder().decode(AttemptDelay.self, from: JSONEncoder().encode(delay))
+            delay.failed(at: now)
+            XCTAssertEqual(delay.remaining(at: now), expected)
+            now.addTimeInterval(Double(expected))
+        }
+        XCTAssertFalse(AttemptDelay.validPIN("123"))
+        XCTAssertFalse(AttemptDelay.validPIN("12a4"))
+        XCTAssertFalse(AttemptDelay.validPIN("123456789"))
+        XCTAssertTrue(AttemptDelay.validPIN("0184"))
+    }
+
+    func testLocalLightingChangesAtSixWithoutPersistingPreview() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 9 * 3600)!
+        for (hour,night) in [(0,true),(5,true),(6,false),(17,false),(18,true),(23,true)] {
+            let date = calendar.date(from: DateComponents(year: 2025, month: 1, day: 1, hour: hour))!
+            XCTAssertEqual(CabinLight.automatic.night(at: date, calendar: calendar), night)
+            XCTAssertTrue(CabinLight.night.night(at: date, calendar: calendar))
+            XCTAssertFalse(CabinLight.day.night(at: date, calendar: calendar))
+        }
+    }
+
+    func testRejectsPartialOrPaddedTokenBeforeAnyAction() {
+        XCTAssertNil(EnrollmentInput.token("not a token"))
+        XCTAssertNil(EnrollmentInput.token("mgst_" + String(repeating: "=", count: 43)))
+        XCTAssertNil(EnrollmentInput.token("mgst_" + String(repeating: "A", count: 42) + "!"))
+    }
+}

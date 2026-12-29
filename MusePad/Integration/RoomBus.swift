@@ -12,6 +12,7 @@ struct RoomLinkState: Equatable {
     var owner: String?
     var name = "Muse"
     var avatar: URL?
+    var avatarVideo: URL?
     var tokenSuffix: String?
     var deviceName: String?
     var pairingEnds: Date?
@@ -132,6 +133,7 @@ struct RoomWidget: Identifiable, Equatable {
     }
 
     // Link
+    let linkAudio = LinkAudioPort()
     var saveToken: ((String) async throws -> Void)?
     var tokenDiffers: ((String) -> Bool)?
     var confirmChat: ((String, String) async -> Bool)?
