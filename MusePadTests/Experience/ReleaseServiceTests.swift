@@ -6,15 +6,6 @@ import XCTest
 /// No transport is installed. Every release read and device post is supplied
 /// locally, including clock changes, cancellations and ambiguous delivery.
 final class ReleaseServiceTests: XCTestCase {
-    @MainActor private func pairedBus(_ owner: String = "synthetic-owner") -> RoomBus {
-        let bus = RoomBus()
-        bus.link.owner = owner
-        bus.link.vaultAccess = .ready
-        bus.link.status = .ready
-        bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: owner))
-        return bus
-    }
-
     @MainActor private func expectFailure(_ command: RoomCommand, file: StaticString = #filePath,
                                           line: UInt = #line) async {
         do {
@@ -125,60 +116,113 @@ final class ReleaseServiceTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let record = directory.appending(path: "consent.json")
-        let bus = pairedBus()
-        let online = bus.conditions
-        let first = RoomReleases(current: "1.0", record: record, load: { [] })
+        let suite = "ReleaseServiceTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
         var posts: [(String, UUID)] = []
-        let posted = expectation(description: "Version dispatch")
-        bus.postDevice = { text, thread in
-            posts.append((text, thread))
-            posted.fulfill()
-            throw URLError(.networkConnectionLost)
-        }
-        first.install(in: bus)
-        first.optIn(true)
-        XCTAssertTrue(first.refreshOptIn)
-        let same = RoomReleases(current: "1.0.0", record: record, load: { [] })
-        same.install(in: bus)
-        for _ in 0..<5 { await Task.yield() }
-        XCTAssertTrue(same.refreshOptIn)
-        XCTAssertTrue(posts.isEmpty)
+        let firstPost = expectation(description: "First real version change")
+        let secondPost = expectation(description: "Next real version change")
 
-        let wrongBus = pairedBus("other-owner")
-        wrongBus.postDevice = bus.postDevice
-        let unrelated = RoomReleases(current: "1.1", record: record, load: { [] })
-        unrelated.install(in: wrongBus)
-        XCTAssertFalse(unrelated.refreshOptIn)
-        let changed = RoomReleases(current: "1.1", record: record, load: { [] })
-        changed.install(in: bus)
-        var interrupted = online
-        interrupted.foreground = false
-        bus.update(interrupted)
+        // Each process has its own controller, bus and command registrations.
+        // Only the on-disk consent record survives across these launches.
+        @MainActor func launch(_ version: String, owner: String = "synthetic-owner")
+            -> (room: RoomController, service: RoomReleases) {
+            let service = RoomReleases(current: version, record: record, load: { [] })
+            let room = RoomController(defaults: defaults, installFeatures: { bus, _ in
+                service.install(in: bus)
+                bus.retain(service)
+                bus.postDevice = { text, thread in
+                    posts.append((text, thread))
+                    switch posts.count {
+                    case 1: firstPost.fulfill()
+                    case 2: secondPost.fulfill()
+                    default: XCTFail("Unexpected additional version dispatch")
+                    }
+                    // A lost acknowledgement must not cause an automatic replay.
+                    throw URLError(.networkConnectionLost)
+                }
+            })
+            XCTAssertEqual(room.bus.commands.keys.sorted(), ["muserooms.history", "muserooms.update"])
+            room.phaseChanged(.active, protectedData: true)
+            room.bus.link.owner = owner
+            room.bus.link.vaultAccess = .ready
+            room.bus.link.status = .ready
+            PhonePriority.apply(PhoneArchive(owner: owner), liveProof: false, busy: false, to: room.bus)
+            room.sync()
+            return (room, service)
+        }
+
+        do {
+            let first = launch("1.0")
+            defer { first.room.phaseChanged(.background, protectedData: true) }
+            first.service.optIn(true)
+            XCTAssertTrue(first.service.refreshOptIn)
+            XCTAssertTrue(posts.isEmpty)
+        }
+        do {
+            let same = launch("1.0.0")
+            defer { same.room.phaseChanged(.background, protectedData: true) }
+            for _ in 0..<5 { await Task.yield() }
+            XCTAssertTrue(same.service.refreshOptIn)
+            XCTAssertTrue(posts.isEmpty)
+        }
+        do {
+            let unrelated = launch("1.1", owner: "other-owner")
+            defer { unrelated.room.phaseChanged(.background, protectedData: true) }
+            for _ in 0..<5 { await Task.yield() }
+            XCTAssertFalse(unrelated.service.refreshOptIn)
+            XCTAssertTrue(posts.isEmpty)
+        }
+        do {
+            let changed = launch("1.1")
+            let room = changed.room
+            defer { room.phaseChanged(.background, protectedData: true) }
+            XCTAssertTrue(changed.service.refreshOptIn)
+            // Leave before the queued post can run. Resume this same process,
+            // keeping its original command handlers and honoring both gates.
+            room.phaseChanged(.background, protectedData: true)
+            for _ in 0..<5 { await Task.yield() }
+            XCTAssertTrue(posts.isEmpty)
+            room.bus.phoneBusy = true
+            room.phaseChanged(.active, protectedData: true)
+            for _ in 0..<5 { await Task.yield() }
+            XCTAssertTrue(posts.isEmpty)
+            room.bus.presenceAllowed = false
+            room.bus.phoneBusy = false
+            room.sync()
+            for _ in 0..<5 { await Task.yield() }
+            XCTAssertTrue(posts.isEmpty)
+            room.bus.presenceAllowed = true
+            room.sync()
+            await fulfillment(of: [firstPost], timeout: 2)
+            XCTAssertEqual(posts.map { $0.0 }, ["MusePad 1.1"])
+            room.phaseChanged(.background, protectedData: true)
+            room.phaseChanged(.active, protectedData: true)
+            for _ in 0..<5 { await Task.yield() }
+            XCTAssertEqual(posts.count, 1)
+            XCTAssertEqual(room.bus.commands.keys.sorted(), ["muserooms.history", "muserooms.update"])
+        }
+        do {
+            let reopened = launch("1.1")
+            defer { reopened.room.phaseChanged(.background, protectedData: true) }
+            for _ in 0..<5 { await Task.yield() }
+            XCTAssertTrue(reopened.service.refreshOptIn)
+            XCTAssertEqual(posts.count, 1)
+        }
+        do {
+            let upgraded = launch("1.2")
+            defer { upgraded.room.phaseChanged(.background, protectedData: true) }
+            await fulfillment(of: [secondPost], timeout: 2)
+            XCTAssertEqual(posts.map { $0.0 }, ["MusePad 1.1", "MusePad 1.2"])
+            XCTAssertEqual(Set(posts.map { $0.1 }).count, 1)
+            upgraded.service.optIn(false)
+            XCTAssertFalse(upgraded.service.refreshOptIn)
+        }
+        let afterRevocation = launch("2.0")
+        defer { afterRevocation.room.phaseChanged(.background, protectedData: true) }
+        XCTAssertFalse(afterRevocation.service.refreshOptIn)
         for _ in 0..<5 { await Task.yield() }
-        XCTAssertTrue(posts.isEmpty)
-        var blocked = online
-        blocked.phoneBusy = true
-        bus.update(blocked)
-        blocked.phoneBusy = false
-        blocked.presenceAllowed = false
-        bus.update(blocked)
-        for _ in 0..<5 { await Task.yield() }
-        XCTAssertTrue(posts.isEmpty)
-        bus.update(online)
-        await fulfillment(of: [posted], timeout: 2)
-        XCTAssertEqual(posts.map { $0.0 }, ["MusePad 1.1"])
-        bus.update(interrupted)
-        bus.update(online)
-        let reopened = RoomReleases(current: "1.1", record: record, load: { [] })
-        reopened.install(in: bus)
-        for _ in 0..<5 { await Task.yield() }
-        XCTAssertEqual(posts.count, 1)
-        reopened.optIn(false)
-        let afterRevocation = RoomReleases(current: "2.0", record: record, load: { [] })
-        afterRevocation.install(in: bus)
-        XCTAssertFalse(afterRevocation.refreshOptIn)
-        for _ in 0..<5 { await Task.yield() }
-        XCTAssertEqual(posts.count, 1)
+        XCTAssertEqual(posts.count, 2)
     }
 }
 #endif
