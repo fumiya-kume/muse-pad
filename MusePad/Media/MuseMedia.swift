@@ -165,8 +165,13 @@ import UIKit
         !interrupted && !conditions.phoneBusy && conditions.presenceAllowed &&
         owner != nil && conditions.owner == owner && UIApplication.shared.isProtectedDataAvailable
     }
-    var canCall: Bool { physicalAccess && !conditions.modal && conditions.ready && conditions.linked }
-    var canPractice: Bool { physicalAccess && conditions.authorized && conditions.modal }
+    var canCall: Bool {
+        physicalAccess && conditions.permitsConversation(existing: call != nil)
+    }
+    var canPractice: Bool {
+        physicalAccess && conditions.authorized && conditions.modal && !conditions.pendingDecision &&
+            !conditions.preserveCall && !bus.browserVisible && call == nil
+    }
     var canListen: Bool {
         canCall && choices.enabled && choices.method != .paused && !cleanupPending && !damaged &&
         recognitionFailures < 5 && !permissionWaiting && DeviceAudio.microphoneGranted &&
@@ -204,6 +209,13 @@ import UIKit
             halt()
         } else {
             if !canPractice { cancelPractice() }
+            if state.holdInput, let call {
+                call.pacer.discard()
+                call.firstLevel = 0
+                bus.media.capturing = false
+                bus.media.level = 0
+                bus.media.countdown = nil
+            }
             if !canCall {
                 if call != nil { finishCall(cue: false) }
                 if recordingNote { stopNote(send: false) }

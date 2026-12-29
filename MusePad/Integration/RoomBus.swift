@@ -62,6 +62,10 @@ struct RoomConditions: Equatable {
     var manualRest = false
     var autoRest = false
     var modal = false
+    /// A protected sheet can keep a live session, never start another one.
+    var preserveCall = false
+    var holdInput = false
+    var pendingDecision = false
     var authorized = false
     var phoneBusy = false
     var presenceAllowed = true
@@ -71,6 +75,13 @@ struct RoomConditions: Equatable {
     var inCall = false
     var owner: String?
     var phase = RoomPhase.idle
+
+    func permitsConversation(existing: Bool) -> Bool {
+        guard foreground, !muted, !manualRest, !phoneBusy, presenceAllowed,
+              linked, ready, owner != nil else { return false }
+        if modal { return preserveCall && inCall && existing }
+        return existing || (!pendingDecision && !holdInput)
+    }
 }
 
 struct RoomWidget: Identifiable, Equatable {
@@ -160,7 +171,7 @@ struct RoomWidget: Identifiable, Equatable {
 
     // Media
     var spotlightMusic: ((Int) -> Void)?
-    var spokenPromptID: UUID?
+    @Published var spokenPromptID: UUID?
     var consumeSpokenAnswer: ((String, UUID) -> Bool)?
     var setWake: ((Bool) -> Void)?
     var voiceNote: (() -> AnyView)?
@@ -172,7 +183,7 @@ struct RoomWidget: Identifiable, Equatable {
     var mediaSettings: (() -> AnyView)?
     var shortcutSettings: (() -> AnyView)?
     var musicSettings: (() -> AnyView)?
-    var player: (() -> AnyView)?
+    @Published var player: (() -> AnyView)?
     var videoSurface: (() -> AnyView)?
 
     // Content

@@ -225,7 +225,11 @@ extension MuseMedia {
 
     func microphone(_ frame: [Int16], in run: LiveAudioCall) {
         let instant = now
-        guard run.drainUntil == nil, instant >= run.cueEnds, run.gate.permits(instant) else { return }
+        guard !conditions.holdInput, run.drainUntil == nil,
+              instant >= run.cueEnds, run.gate.permits(instant) else {
+            run.pacer.discard()
+            return
+        }
         if !run.ready {
             if run.preRoll && run.pacer.count < 50 { run.pacer.add(frame, buffered: true) }
             return
@@ -287,7 +291,7 @@ extension MuseMedia {
             if instant - run.start >= 88 { finishCall(cue: false) }
             return
         }
-        let safe = run.gate.permits(instant) && instant >= run.cueEnds
+        let safe = !conditions.holdInput && run.gate.permits(instant) && instant >= run.cueEnds
         if safe {
             if let frame = run.pacer.packet(now: instant) { run.session?.send(frame) }
         } else {
@@ -312,7 +316,9 @@ extension MuseMedia {
             else if run.thinking { state.phase = .think }
             else if !safe || run.pending { state.phase = .wait }
             else { state.phase = .listen }
-            let available = safe && instant >= run.userSpeakingUntil
+            // Block only the idle interval during a private decision. The
+            // ceiling and its reply-only grace period remain in CallClock.
+            let available = safe && !conditions.pendingDecision && instant >= run.userSpeakingUntil
             switch run.clock.check(now: instant, available: available, busy: busy) {
             case .finish: finishCall(cue: true); return
             case .waiting(let tick): state.countdown = tick

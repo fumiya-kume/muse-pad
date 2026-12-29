@@ -17,7 +17,8 @@ struct MusePadApp: App {
 
 private struct CabinSnapshot: Equatable {
     var phase: RoomPhase
-    var deferring, recording, unlocked: Bool
+    var deferring, recording, unlocked, playing, trusted, phonePrompt: Bool
+    var spokenPrompt: UUID?
     var call, invitation, browser, phone, busy, allowed, protected, muted, linked, night: Bool
     var owner: String?
     var status: LinkStatus
@@ -30,7 +31,9 @@ private struct CabinWindow: View {
     @EnvironmentObject var bus: RoomBus
     @Environment(\.scenePhase) private var phase
     private var state: CabinSnapshot {
-        CabinSnapshot(phase: bus.media.phase, deferring: bus.media.deferringCard, recording: bus.media.noteRecording, unlocked: room.unlocked, call: bus.media.inCall,
+        CabinSnapshot(phase: bus.media.phase, deferring: bus.media.deferringCard, recording: bus.media.noteRecording,
+                      unlocked: room.unlocked, playing: bus.media.playing, trusted: bus.trustedDevicePresent,
+                      phonePrompt: bus.phonePromptVisible, spokenPrompt: bus.spokenPromptID, call: bus.media.inCall,
                       invitation: bus.media.invitation != nil, browser: bus.browserVisible,
                       phone: bus.phoneCardVisible, busy: bus.phoneBusy, allowed: bus.presenceAllowed,
                       protected: bus.passcodeSet, muted: room.muted, linked: !room.local,
@@ -41,13 +44,25 @@ private struct CabinWindow: View {
     var body: some View {
         ZStack {
             RoomSurface()
-                .disabled(room.resting != .awake || bus.browserVisible)
-                .accessibilityHidden(room.resting != .awake || bus.browserVisible)
+                .disabled(room.resting != .awake || bus.browserVisible || room.deciding)
+                .accessibilityHidden(room.resting != .awake || bus.browserVisible || room.deciding)
             if room.resting != .awake { sleeping }
             if bus.browserVisible, let browser = bus.browser { browser() }
             if let overlay = bus.contentOverlay { overlay() }
             if let phone = bus.phoneOverlay { phone() }
-            if let notice = room.toast, room.resting == .awake {
+            if bus.media.inCall, room.overlay == nil, bus.phonePromptVisible || bus.spokenPromptID != nil {
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button(action: bus.endCall) { Image(systemName: "phone.down.fill") }
+                            .buttonStyle(CabinPill(warning: true))
+                            .accessibilityLabel(cabinText("End conversation", "会話を終了"))
+                            .accessibilityIdentifier("decision.end")
+                    }
+                    Spacer()
+                }.padding(12)
+            }
+            if let notice = room.toast, room.resting == .awake, !room.deciding, !bus.browserVisible {
                 VStack {
                     Button { room.toast = nil } label: {
                         Text(notice)
@@ -71,15 +86,18 @@ private struct CabinWindow: View {
         .onChange(of: phase, initial: true) { _, current in room.phaseChanged(current) }
         .onChange(of: state) { previous, current in
             room.sync()
-            if (previous.call || previous.invitation || previous.phone) && !room.rightOccupied {
-                room.secondary = nil
-                room.move(to: .center)
+            if (previous.call || previous.invitation || previous.phone) &&
+                !current.call && !current.invitation && !current.phone {
+                room.finishedActivity(deferred: previous.deferring)
             }
             if previous.overlay != nil && current.overlay == nil { room.touch() }
             if previous.browser && !current.browser { room.touch() }
             if previous.recording && !current.recording { room.touch() }
-            if previous.call && !current.call, room.expectedOverlay == .nextChat { room.closeOverlay() }
+            if previous.phonePrompt && !current.phonePrompt { room.touch() }
+            if previous.spokenPrompt != nil && current.spokenPrompt == nil { room.touch() }
         }
+        .onChange(of: bus.widgets) { _, _ in room.reconcileDeck() }
+        .onChange(of: bus.player != nil) { _, _ in room.reconcileDeck() }
         .onChange(of: bus.scheduledWidget) { _, _ in room.scheduleChanged() }
         .onChange(of: bus.memo) { _, _ in room.scheduleChanged() }
         .onChange(of: bus.link.sending) { _, sending in if !sending { room.touch() } }

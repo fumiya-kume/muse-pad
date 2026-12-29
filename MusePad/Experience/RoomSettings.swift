@@ -7,9 +7,8 @@ struct RoomSheet: View {
     @EnvironmentObject var bus: RoomBus
     let route: RoomOverlay
     var destination: RoomOverlay {
-        if route == .unlock && room.unlocked { return room.expectedOverlay }
-        if route == .consent && bus.passcodeSet && !room.unlocked { return .unlock }
-        return route
+        if route != .memo && !room.settingsAllowed { return .unlock }
+        return route == .unlock ? room.expectedOverlay : route
     }
     var body: some View {
         NavigationStack {
@@ -52,6 +51,7 @@ struct RoomSheet: View {
                 }
             }
         }
+        .id(destination == .unlock)
     }
 }
 
