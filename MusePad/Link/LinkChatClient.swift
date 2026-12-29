@@ -9,11 +9,11 @@ import Foundation
         let initial: Data
     }
 
-    func subscribe(_ destination: LinkDestination) async throws -> Subscription {
+    func subscribe(_ destination: LinkDestination, authorized: (() -> Bool)? = nil) async throws -> Subscription {
         var object = LinkObject()
         object["session_id"] = destination.thread
         let request = try LinkRequest.post("/chat/subscribe", json: object, headers: [("Accept", "application/x-ndjson")])
-        let stream = try await mux.open(request, timeout: 60, capacity: 524_288)
+        let stream = try await mux.open(request, timeout: 60, capacity: 524_288, authorized: authorized)
         do {
             let reply = try await stream.headers()
             guard reply.success else { throw LinkFailure.http(reply.status, nil) }
@@ -27,21 +27,25 @@ import Foundation
 
     /// Responses may precede their receipt. The stream retains up to 512 KiB in
     /// order, without dispatching any events before the matching IDs are known.
-    func post(_ post: LinkPost, creating: Bool) async throws -> (LinkReceipt, Subscription?) {
+    func post(_ post: LinkPost, creating: Bool,
+              authorized: (() -> Bool)? = nil) async throws -> (LinkReceipt, Subscription?) {
+        guard authorized?() != false else { throw LinkFailure.refused }
         let request = try post.request(node: node)
         var subscription: Subscription?
-        do { subscription = try await subscribe(post.destination) }
+        do { subscription = try await subscribe(post.destination, authorized: authorized) }
         catch LinkFailure.http(404, _) where creating && post.destination.id != nil {
             subscription = nil
         }
         do {
             try Task.checkCancellation()
-            let reply = try await mux.request(request, timeout: 60)
+            guard authorized?() != false else { throw LinkFailure.refused }
+            let reply = try await mux.request(request, timeout: 60, authorized: authorized)
+            guard authorized?() != false else { throw LinkFailure.uncertain }
             let receipt = try LinkReceipt(reply.checked(), destination: post.destination)
             if subscription == nil {
                 // The post is already acknowledged. A missing reply stream must
                 // not induce a duplicate send or discard the accepted thread.
-                subscription = try? await subscribe(post.destination)
+                subscription = try? await subscribe(post.destination, authorized: authorized)
             }
             try Task.checkCancellation()
             return (receipt, subscription)
@@ -109,6 +113,8 @@ import Foundation
     private var stored: URL?
     private var scope: String?
     private var generation = UUID()
+    private var selectionRevision = UUID()
+    private var sendingTraining: UUID?
     private var speechEpoch = UUID()
     private var creating = false
     private var busy = Set<String>()
@@ -123,6 +129,20 @@ import Foundation
     func install(_ owner: MuseLink, bus: RoomBus) {
         self.owner = owner
         bus.link.greeting = greeting
+        bus.linkAudio.training = LinkTrainingService(target: { [weak self] in
+            guard let self else { throw LinkFailure.closed }
+            return try self.trainingTarget()
+        }, begin: { [weak self] target in
+            guard let self, let bus = self.bus, !bus.link.sending,
+                  self.busy.insert(target.chat.thread ?? "Main").inserted else { throw LinkFailure.busy }
+            self.sendingTraining = target.revision
+            bus.link.sending = true
+        }, finish: { [weak self] target in
+            guard let self, self.sendingTraining == target.revision else { return }
+            self.sendingTraining = nil
+            self.busy.remove(target.chat.thread ?? "Main")
+            self.bus?.link.sending = false
+        })
         bus.switchChat = { [weak self] name in
             guard let self else { throw LinkFailure.closed }
             try self.select(name)
@@ -146,6 +166,9 @@ import Foundation
         }
         bus.onReset { [weak self] in self?.reset() }
         bus.onChange { [weak self] value in
+            if !value.foreground || !value.presenceAllowed || value.phoneBusy || !value.ready {
+                self?.bus?.linkAudio.training?.invalidate()
+            }
             if value.muted || !value.foreground || value.phoneBusy || value.inCall { self?.stopSpeech() }
         }
         let label = RoomCommand.Field(.string, "Local chat name")
@@ -214,6 +237,15 @@ import Foundation
         return LinkChatClient(mux: mux, node: node)
     }
 
+    private func trainingTarget() throws -> LinkTrainingTarget {
+        guard let bus, let scope, bus.conditions.foreground, bus.conditions.presenceAllowed,
+              !bus.conditions.phoneBusy, !bus.conditions.manualRest, bus.conditions.ready,
+              bus.conditions.owner == scope, bus.link.owner == scope else { throw LinkFailure.closed }
+        let chat = try destination()
+        guard bus.link.selection == chat.name else { throw LinkFailure.closed }
+        return LinkTrainingTarget(scope: scope, chat: chat, revision: selectionRevision, client: try client())
+    }
+
     private func publish() {
         bus?.link.greeting = greeting
         bus?.link.chatNames = book.all.map(\.name)
@@ -223,6 +255,10 @@ import Foundation
     private func persist(_ next: LinkChatBook) throws {
         guard let stored, scope != nil, scope == owner?.scope else { throw LinkFailure.closed }
         try JSONEncoder().encode(next).write(to: stored, options: [.atomic, .completeFileProtection])
+        if (try? book.active()) != (try? next.active()) {
+            selectionRevision = UUID()
+            bus?.linkAudio.training?.invalidate()
+        }
         book = next
         publish()
     }
@@ -243,6 +279,9 @@ import Foundation
 
     func disconnected() {
         generation = UUID()
+        selectionRevision = UUID()
+        sendingTraining = nil
+        bus?.linkAudio.training?.invalidate()
         busy.removeAll()
         creating = false
         bus?.link.sending = false

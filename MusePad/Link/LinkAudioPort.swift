@@ -34,6 +34,20 @@ import SwiftUI
     var reserveVideo: (@escaping Events) throws -> LinkVideoTicket = { _ in throw LinkFailure.unavailable }
     var speechItemBegan: ((String) -> Void)?
     var sendNote: ((Data, Bool) async throws -> Void)?
+    var training: LinkTrainingService?
+
+    func trainingRoute(_ label: WakeLabel, _ preflight: TrainerPreflight,
+                       manualHandoffApproved: Bool = false) throws -> LinkTrainingRoute {
+        guard let training else { throw LinkFailure.unavailable }
+        return try training.route(label, preflight, manualHandoffApproved: manualHandoffApproved)
+    }
+
+    func prepareTraining(_ route: LinkTrainingRoute, _ preflight: TrainerPreflight,
+                         _ recordings: [Data]) async throws -> LinkTrainingTicket {
+        guard let training else { throw LinkFailure.unavailable }
+        return try await training.prepare(route, preflight, recordings)
+    }
+
     var resumeWake: () -> Void = {}
     /// Owned by Media. Each spokenReply suspends until that message has finished.
     var spokenReply: ((Data?, String) async -> Void)?

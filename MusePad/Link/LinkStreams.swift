@@ -64,11 +64,12 @@ import Foundation
         completeIfNeeded()
     }
 
-    func write(_ data: Data, end: Bool = false, valid: (() -> Bool)? = nil) async throws {
+    func write(_ data: Data, end: Bool = false, valid: (() -> Bool)? = nil,
+               authorized: (() -> Bool)? = nil) async throws {
         guard failure == nil, !writeEnd, let owner else { throw failure ?? LinkFailure.closed }
         try Task.checkCancellation()
         if end { writeEnd = true }
-        try await owner.send(self, kind: 4, payload: LinkFrame.chunk(data, end: end), valid: valid)
+        try await owner.send(self, kind: 4, payload: LinkFrame.chunk(data, end: end), valid: valid, authorized: authorized)
         completeIfNeeded()
     }
 
@@ -152,6 +153,7 @@ import Foundation
         let envelope: Data
         let reset: Bool
         let valid: (() -> Bool)?
+        let authorized: (() -> Bool)?
         var done: CheckedContinuation<Void, Error>?
     }
     private let sink: Sink
@@ -175,7 +177,11 @@ import Foundation
     private func drain() async {
         defer { sender = nil }
         while !closed, let pending = outgoing.first {
-            if pending.valid?() == false {
+            // A stale audio frame can be discarded. Revoked file or chat
+            // authorization must instead fail the operation before encryption.
+            if pending.authorized?() == false {
+                pending.done?.resume(throwing: LinkFailure.refused)
+            } else if pending.valid?() == false {
                 pending.done?.resume()
             } else if streams[pending.stream] == nil && !pending.reset {
                 pending.done?.resume(throwing: LinkFailure.closed)
@@ -223,13 +229,15 @@ import Foundation
             let bytes = LinkFrame.wrap(service: stream.service, stream: stream.id, kind: 5,
                                        data: LinkProto.number(1, reset))
             guard outgoing.count < 1024 else { close(LinkFailure.tooLarge); return }
-            outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: true, valid: nil, done: nil))
+            outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: true, valid: nil, authorized: nil, done: nil))
             queuedBytes += bytes.count
             schedule()
         }
     }
 
-    func send(_ stream: LinkStream, kind: Int, payload: Data, valid: (() -> Bool)? = nil) async throws {
+    func send(_ stream: LinkStream, kind: Int, payload: Data, valid: (() -> Bool)? = nil,
+              authorized: (() -> Bool)? = nil) async throws {
+        guard authorized?() != false else { throw LinkFailure.refused }
         guard streams[stream.id] === stream, !closed else { throw LinkFailure.closed }
         let bytes = LinkFrame.wrap(service: stream.service, stream: stream.id, kind: kind, data: payload)
         guard outgoing.count < 1024, queuedBytes + bytes.count <= 8 * 1024 * 1024 else {
@@ -237,7 +245,7 @@ import Foundation
         }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { result in
-                outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: false, valid: valid, done: result))
+                outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: false, valid: valid, authorized: authorized, done: result))
                 queuedBytes += bytes.count
                 schedule()
             }
@@ -248,8 +256,9 @@ import Foundation
     }
 
     func open(_ request: LinkRequest, duplex: Bool = false, timeout: Double? = 30,
-              capacity: Int = 1_048_576) async throws -> LinkStream {
+              capacity: Int = 1_048_576, authorized: (() -> Bool)? = nil) async throws -> LinkStream {
         try Task.checkCancellation()
+        guard authorized?() != false else { throw LinkFailure.refused }
         guard !closed, counter < UInt64(Int64.max) else { throw LinkFailure.closed }
         guard streams.count < 64 else { throw LinkFailure.busy }
         counter += 1
@@ -262,12 +271,13 @@ import Foundation
             if chunked { prepared.body = Data() }
             let complete = !duplex && !chunked
             if complete { stream.uploadFinished() }
-            try await send(stream, kind: 2, payload: prepared.payload(complete: complete))
+            try await send(stream, kind: 2, payload: prepared.payload(complete: complete), authorized: authorized)
             if chunked {
                 var offset = request.body.startIndex
                 while offset < request.body.endIndex {
                     let end = min(offset + 16_384, request.body.endIndex)
-                    try await stream.write(request.body[offset..<end], end: !duplex && end == request.body.endIndex)
+                    try await stream.write(request.body[offset..<end], end: !duplex && end == request.body.endIndex,
+                                           authorized: authorized)
                     offset = end
                 }
             }
@@ -275,8 +285,9 @@ import Foundation
         } catch { stream.cancel(); throw error }
     }
 
-    func request(_ request: LinkRequest, timeout: Double = 30, cap: Int = 1_048_576) async throws -> LinkReply {
-        let stream = try await open(request, timeout: timeout, capacity: cap)
+    func request(_ request: LinkRequest, timeout: Double = 30, cap: Int = 1_048_576,
+                 authorized: (() -> Bool)? = nil) async throws -> LinkReply {
+        let stream = try await open(request, timeout: timeout, capacity: cap, authorized: authorized)
         defer { stream.cancel() }
         var reply = try await stream.headers()
         guard reply.body.count <= cap else { throw LinkFailure.tooLarge }
