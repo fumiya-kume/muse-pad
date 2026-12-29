@@ -40,9 +40,9 @@ import Foundation
             for line in try lines.read(data ?? Data(), final: data == nil) {
                 guard !closed else { return }
                 let object = try LinkWire.object(line)
-                let old = state.waitingFor
+                let old = state.pendingTurn
                 let events = try state.receive(object)
-                if state.waitingFor != old { armAcceptance() }
+                if state.pendingTurn != old { armAcceptance() }
                 for event in events {
                     guard !closed else { return }
                     switch event {
@@ -71,13 +71,14 @@ import Foundation
 
     private func armAcceptance() {
         acceptanceTimer?.cancel()
-        guard let id = state.waitingFor else { return }
+        guard let expected = state.pendingTurn else { return }
         acceptanceTimer = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            guard let self, !self.closed, self.state.waitingFor == id else { return }
-            _ = self.state.interrupt()
-            self.onEvent(.pending(false))
-            self.onEvent(.thinking(false))
+            do { try await Task.sleep(until: expected.deadline, clock: .continuous) } catch { return }
+            guard let self, !Task.isCancelled, !self.closed, self.state.pendingTurn == expected else { return }
+            for event in self.state.expirePending(at: ContinuousClock().now) {
+                guard !self.closed else { return }
+                self.onEvent(event)
+            }
         }
     }
 
