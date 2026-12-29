@@ -124,11 +124,25 @@ struct LocalPractice {
 
     init(label: WakeLabel) { self.label = label }
 
-    mutating func submit(_ shape: SoundShape) {
+    /// Exercise the same streaming trigger used in standby, including early
+    /// false matches on a partial word. No event can leave practice mode.
+    mutating func submitRecording(_ samples: [Int16], sensitivity: WakeSensitivity) {
+        let shape = SoundShape(pcm: samples)
+        guard stage.isTrial, let candidate else { submit(shape); return }
+        var detector = OfflineListener(profile: candidate, sensitivity: sensitivity)
+        var matched = false
+        for i in stride(from: 0, to: samples.count, by: 480) where i + 480 <= samples.count {
+            if detector.feed(Array(samples[i..<(i + 480)])) { matched = true; break }
+        }
+        if !matched { matched = detector.feed(Array(repeating: 0, count: 480)) }
+        submit(shape, streamingMatch: matched)
+    }
+
+    mutating func submit(_ shape: SoundShape, streamingMatch: Bool? = nil) {
         guard !finished, shape.valid else { return }
         if stage.isTrial {
             guard let profile = candidate else { return }
-            let matched = profile.detects(shape, sensitivity: .normal)
+            let matched = streamingMatch ?? profile.detects(shape, sensitivity: .normal)
             score.count(matched, at: stage)
             lastCorrect = matched == stage.isPositive
         } else if stage.isPositive {

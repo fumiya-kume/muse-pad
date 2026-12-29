@@ -1,0 +1,330 @@
+#if os(iOS)
+import SwiftUI
+import WebKit
+import UIKit.UIGestureRecognizerSubclass
+
+struct BrowserDecision: Identifiable {
+    let id = UUID()
+    let title: String
+    let explanation: String
+    let detail: String
+    let action: String
+    let expires = Date().addingTimeInterval(35)
+}
+
+@MainActor final class MuseBrowser: NSObject, ObservableObject {
+    weak var bus: RoomBus?
+    let stores: BrowserStores
+    init(stores: BrowserStores? = nil) {
+        self.stores = stores ?? BrowserStores()
+        super.init()
+    }
+    @Published private(set) var web: WKWebView?
+    @Published private(set) var access = BrowserAccess()
+    @Published private(set) var decision: BrowserDecision?
+    @Published var editing = false
+    @Published var draft = ""
+    @Published var location: URL?
+    @Published var message: String?
+    @Published var loading = false
+    @Published var progress = 0.0
+    private(set) var owner: String?
+    private var heartbeat: Task<Void, Never>?
+    private var decisionTimer: Task<Void, Never>?
+    private var pending: CheckedContinuation<Bool, Never>?
+    private var observations: [NSKeyValueObservation] = []
+    var operation: UUID?
+    var latest: BrowserTargets?
+    var document = UUID()
+    var requested: URL?
+
+    var controlled: Bool { access.controller == .muse }
+    var visible: Bool {
+        guard let bus, bus.browserVisible, let web, let window = web.window,
+              !window.isHidden, window.windowScene?.activationState == .foregroundActive,
+              !web.isHidden, web.bounds.width > 0, web.bounds.height > 0 else { return false }
+        return bus.conditions.foreground && UIApplication.shared.isProtectedDataAvailable &&
+            bus.link.owner == owner && !bus.phoneBusy && !bus.phoneCardVisible
+    }
+
+    var canShare: Bool {
+        guard let bus else { return false }
+        return bus.conditions.foreground && bus.conditions.ready && bus.link.status == .ready &&
+            bus.conditions.presenceAllowed && bus.presenceAllowed && bus.link.owner != nil &&
+            bus.conditions.owner == bus.link.owner && !bus.phoneBusy && !bus.phoneCardVisible &&
+            !bus.conditions.manualRest && !bus.conditions.autoRest && bus.media.invitation == nil &&
+            UIApplication.shared.isProtectedDataAvailable
+    }
+
+    func install(in bus: RoomBus) {
+        self.bus = bus
+        bus.retain(self)
+        bus.browser = { [weak self] in
+            guard let self else { return AnyView(EmptyView()) }
+            return AnyView(BrowserSurface(browser: self))
+        }
+        bus.browserSettings = { [weak self] in
+            guard let self else { return AnyView(EmptyView()) }
+            return AnyView(BrowserSettings(browser: self))
+        }
+        bus.openBrowser = { [weak self] in self?.openLocally() }
+        bus.closeBrowser = { [weak self] in self?.close() }
+        bus.onChange { [weak self] next in self?.changed(next) }
+        bus.onReset { [weak self] in _ = self?.forgetSites() }
+        installCommands(in: bus)
+    }
+
+    private func changed(_ next: RoomConditions) {
+        if next.foreground { stores.resumeCleanup() }
+        guard web != nil else { return }
+        if owner != next.owner || next.phoneBusy || bus?.phoneCardVisible == true || next.manualRest || next.autoRest {
+            close()
+        } else if !next.foreground || !canShare {
+            if access.sharing || decision != nil || operation != nil { takeBack(stop: true) }
+            if !next.foreground {
+                endEditing()
+                web?.pauseAllMediaPlayback(completionHandler: nil)
+            }
+        }
+    }
+
+    private func openLocally() {
+        guard let bus, !bus.conditions.modal else { return }
+        do {
+            try present()
+            navigate(BrowserAddress.home)
+        } catch {
+            bus.notify(cabinText("The browser is unavailable. Unlock your iPad and try again.",
+                                 "ブラウザを使用できません。iPadのロックを解除してからお試しください。"))
+        }
+    }
+
+    func present() throws {
+        guard let bus, bus.conditions.foreground, !bus.phoneBusy, !bus.phoneCardVisible,
+              !bus.conditions.manualRest, !bus.conditions.autoRest, bus.media.invitation == nil,
+              !bus.conditions.modal, bus.link.owner != nil || bus.link.status == .unpaired,
+              UIApplication.shared.isProtectedDataAvailable, web == nil else {
+            throw RoomFailure("Browser unavailable")
+        }
+        owner = bus.link.owner
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = try stores.open(for: owner)
+        configuration.userContentController = WKUserContentController()
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        configuration.allowsInlineMediaPlayback = true
+        configuration.allowsPictureInPictureMediaPlayback = false
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        let view = WKWebView(frame: .zero, configuration: configuration)
+        view.uiDelegate = self
+        view.navigationDelegate = self
+        view.allowsBackForwardNavigationGestures = false
+        view.allowsLinkPreview = false
+        view.accessibilityIdentifier = "browser.web"
+        let activity = BrowserTouch(target: nil, action: nil)
+        activity.onTouch = { [weak self] in self?.activity() }
+        activity.cancelsTouchesInView = false
+        activity.delaysTouchesBegan = false
+        view.addGestureRecognizer(activity)
+        web = view
+        observe(view)
+        access = BrowserAccess()
+        bus.browserVisible = true
+        bus.activity()
+        heartbeat = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                self?.expire()
+            }
+        }
+    }
+
+    private func observe(_ view: WKWebView) {
+        observations = [
+            view.observe(\.estimatedProgress, options: [.new]) { [weak self] web, _ in
+                Task { @MainActor [weak self, weak web] in
+                    guard let self, let web, self.web === web else { return }
+                    self.progress = web.estimatedProgress
+                }
+            },
+            view.observe(\.url, options: [.new]) { [weak self] web, _ in
+                Task { @MainActor [weak self, weak web] in
+                    guard let self, let web, self.web === web, self.location != web.url else { return }
+                    self.pageChanged()
+                    self.location = web.url
+                }
+            }
+        ]
+    }
+
+    func pageChanged() {
+        latest = nil
+        document = UUID()
+        decline()
+    }
+
+    func close() {
+        heartbeat?.cancel()
+        heartbeat = nil
+        takeBack(stop: true)
+        endEditing()
+        observations.removeAll()
+        web?.uiDelegate = nil
+        web?.navigationDelegate = nil
+        web?.stopLoading()
+        web?.closeAllMediaPresentations(completionHandler: nil)
+        web?.removeFromSuperview()
+        web = nil
+        location = nil
+        owner = nil
+        requested = nil
+        loading = false
+        progress = 0
+        message = nil
+        pageChanged()
+        bus?.browserVisible = false
+    }
+
+    @discardableResult func forgetSites() -> Bool {
+        close()
+        do { try stores.erase(); return true } catch { return false }
+    }
+
+    func activity(muse: Bool = false) { access.activity(muse: muse) }
+
+    func expire() {
+        switch access.expiration(deciding: decision != nil) {
+        case .none: break
+        case .close: close()
+        case .takeBack:
+            takeBack()
+            message = cabinText("Control returned to you after 45 seconds.", "45秒間操作がなかったため、操作をあなたに戻しました。")
+        }
+    }
+
+    func grant(control: Bool) {
+        guard visible, canShare, decision == nil, !editing else { return }
+        web?.endEditing(true)
+        latest = nil
+        access.share(control: control)
+        updateInput()
+    }
+
+    func takeBack(stop: Bool = false) {
+        let wasControlled = controlled
+        decline()
+        latest = nil
+        operation = nil
+        access.takeBack(stopSharing: stop)
+        updateInput()
+        if wasControlled, web?.isLoading == true { web?.stopLoading() }
+    }
+
+    private func updateInput() {
+        let locked = controlled || decision != nil
+        web?.isUserInteractionEnabled = !locked
+        web?.accessibilityElementsHidden = locked
+        web?.scrollView.isScrollEnabled = !locked
+    }
+
+    func edit() {
+        guard !controlled, decision == nil else { return }
+        activity()
+        draft = location?.absoluteString.removingPercentEncoding ?? location?.absoluteString ?? ""
+        web?.endEditing(true)
+        editing = true
+    }
+
+    func endEditing() {
+        editing = false
+        draft = ""
+        web?.endEditing(true)
+    }
+
+    func submitAddress() {
+        guard editing, !controlled, decision == nil else { return }
+        guard let url = BrowserAddress.destination(draft) else {
+            message = cabinText("Check the address. Only web pages can open here.",
+                                "アドレスを確認してください。ここで開けるのはウェブページだけです。")
+            return
+        }
+        if access.sharing { takeBack(stop: true) }
+        endEditing()
+        navigate(url)
+    }
+
+    func navigate(_ url: URL) {
+        guard BrowserAddress.permits(url), let web else { return }
+        activity()
+        message = nil
+        pageChanged()
+        requested = url
+        loading = true
+        web.load(URLRequest(url: url, timeoutInterval: 45))
+    }
+
+    func back() {
+        activity()
+        if controlled || decision != nil {
+            takeBack()
+            return
+        }
+        if editing { endEditing(); return }
+        func focused(_ view: UIView) -> Bool {
+            view.isFirstResponder || view.subviews.contains(where: focused)
+        }
+        if let web, focused(web) { web.endEditing(true); return }
+        if let web, web.fullscreenState.rawValue != 0 {
+            web.closeAllMediaPresentations(completionHandler: nil)
+        } else if web?.canGoBack == true {
+            if access.sharing { takeBack(stop: true) }
+            web?.goBack()
+        } else { close() }
+    }
+
+    func ask(_ prompt: BrowserDecision) async -> Bool {
+        guard !Task.isCancelled, decision == nil, canShare, visible else { return false }
+        web?.endEditing(true)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { response in
+                pending = response
+                decision = prompt
+                updateInput()
+                decisionTimer = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(35)) } catch { return }
+                    self?.respond(false, id: prompt.id)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.respond(false, id: prompt.id) }
+        }
+    }
+
+    func respond(_ allowed: Bool, id: UUID) {
+        guard let current = decision, id == current.id else { return }
+        let accepted = allowed && current.expires > Date() && visible && canShare &&
+            access.expiration(deciding: true) == .none
+        decisionTimer?.cancel()
+        decisionTimer = nil
+        let completion = pending
+        pending = nil
+        decision = nil
+        updateInput()
+        activity()
+        completion?.resume(returning: accepted)
+    }
+
+    func decline() {
+        if let decision { respond(false, id: decision.id) }
+    }
+}
+
+/// Observe touches without ever recognizing a competing gesture or intercepting
+/// the owner's links, forms, pinch zoom, selection or scroll gestures.
+private final class BrowserTouch: UIGestureRecognizer {
+    var onTouch: (() -> Void)?
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        onTouch?()
+        state = .failed
+    }
+}
+#endif

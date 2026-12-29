@@ -1,0 +1,206 @@
+import Foundation
+import CoreFoundation
+
+/// Address entry and every subsequent WebKit navigation use the same boundary.
+/// A WebKit request is never turned back into a search, or handed to another app.
+enum BrowserAddress {
+    static let home = URL(string: "https://muse.ai/")!
+
+    static func destination(_ input: String?) -> URL? {
+        guard let input else { return home }
+        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return home }
+        guard acceptable(value) else { return nil }
+        let lower = value.lowercased()
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://") {
+            return parse(value)
+        }
+        if value.hasPrefix("/") {
+            guard !value.hasPrefix("//") else { return nil }
+            return parse("https://muse.ai" + value)
+        }
+        let first = value.prefix { !"/?#".contains($0) }
+        let host = first.prefix { $0 != ":" }
+        if host.contains("."), first.rangeOfCharacter(from: .whitespacesAndNewlines) == nil {
+            return parse("https://" + value)
+        }
+        guard !value.contains("://"),
+              value.range(of: #"^[a-zA-Z][a-zA-Z0-9+.\-]*\s*:"#, options: .regularExpression) == nil,
+              !value.contains("@"), !value.hasPrefix(".") else { return nil }
+        var search = URLComponents(string: "https://www.google.com/search")
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "+&=#?")
+        guard let query = value.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        search?.percentEncodedQuery = "q=" + query
+        return search?.url
+    }
+
+    static func permits(_ url: URL?, from source: URL? = nil) -> Bool {
+        guard let url, acceptable(url.absoluteString),
+              let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              !(source?.scheme?.lowercased() == "https" && scheme == "http"),
+              url.user == nil, url.password == nil, url.baseURL == nil,
+              let host = url.host?.lowercased(), validHost(host),
+              url.port.map({ (1...65535).contains($0) }) ?? true,
+              let decoded = url.absoluteString.removingPercentEncoding,
+              acceptable(decoded) else { return false }
+        return true
+    }
+
+    private static func acceptable(_ value: String) -> Bool {
+        value.utf8.count <= 8192 && !value.contains("\\") &&
+        value.rangeOfCharacter(from: .controlCharacters) == nil &&
+        value.range(of: #"[\u202a-\u202e\u2066-\u2069]"#, options: .regularExpression) == nil
+    }
+
+    private static func parse(_ value: String) -> URL? {
+        guard let start = value.range(of: "://")?.upperBound else { return nil }
+        let authority = value[start...].prefix { !"/?#".contains($0) }
+        guard !authority.isEmpty, !authority.contains("@"), !authority.contains("%"),
+              !authority.hasSuffix(":"), authority.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              !value.contains("%") || value.removingPercentEncoding != nil,
+              let url = URL(string: value), permits(url) else { return nil }
+        return url
+    }
+
+    private static func validHost(_ host: String) -> Bool {
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard host.utf8.count <= 253, labels.count >= 2, let suffix = labels.last,
+              !["local", "localhost", "internal", "lan", "home", "arpa", "onion"].contains(String(suffix)),
+              suffix.utf8.contains(where: { (97...122).contains($0) }),
+              !suffix.hasPrefix("0x") else { return false }
+        return labels.allSatisfy { label in
+            (1...63).contains(label.utf8.count) && !label.hasPrefix("-") && !label.hasSuffix("-") &&
+            label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+        }
+    }
+}
+
+/// A second, native pass over the already filtered, isolated-world output.
+/// Never copy an arbitrary page dictionary into a command response.
+enum BrowserPrivacy {
+    private static let privateMarker = try! NSRegularExpression(pattern:
+        #"(?i)(?:pass[\s_-]*(?:word|code|key)|\bpwd\b|secret|access[\s_-]*key|api[\s_-]*key|token|bearer|auth(?:orization|entication)?\b|cookies?|\bsession\b|log[\s_-]*in|sign[\s_-]*in|verif(?:y|ication)|one[\s_-]*time|\b(?:otp|pin|cvv|cvc|ssn|2fa|mfa|totp)\b|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|personal[\s_-]*(?:details|data)|birth[\s_-]*date|address\s*[:=]|\bcode\s*[:=]|パス(?:ワード|コード|キー)|暗証|認証|確認コード|ワンタイム|ログイン|サインイン|秘密|トークン|口座|クレジット|カード番号|セキュリティコード|生年月日|電話番号|住所|氏名|メールアドレス|@[\p{L}\d.\-]+|[\p{Nd}][\p{Nd} ().+\-]{2,}[\p{Nd}]|[A-Za-z0-9_\-]{24,}|(?:https?://|www\.)\S+)"#)
+    private static let spaces = try! NSRegularExpression(pattern: #"\s+"#)
+
+    static func sensitive(_ input: String) -> Bool {
+        let normalized = input.precomposedStringWithCompatibilityMapping
+        return privateMarker.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)) != nil
+    }
+
+    static func line(_ input: String) -> String {
+        guard !sensitive(input) else { return "" }
+        let cleaned = spaces.stringByReplacingMatches(in: input,
+            range: NSRange(input.startIndex..., in: input), withTemplate: " ")
+        return cleaned.components(separatedBy: .controlCharacters).joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Keep public routes readable, dropping query strings, fragments, opaque
+    /// path components and all path detail on account or authentication routes.
+    static func address(_ url: URL?) -> String {
+        guard let url, BrowserAddress.permits(url), let host = url.host, !sensitive(host.hasPrefix("www.") ? String(host.dropFirst(4)) : host),
+              let scheme = url.scheme else { return "" }
+        let origin = scheme.lowercased() + "://" + host.lowercased() + (url.port.map { ":\($0)" } ?? "")
+        let path = url.path
+        guard !sensitive(path), path.count <= 120,
+              path.range(of: #"(?i)(?:account|profile|callback|reset|confirm|invite|user|billing|private|mail|order|checkout|credential|key|verify|code|%|@|=|\d)"#, options: .regularExpression) == nil,
+              path.split(separator: "/").allSatisfy({ $0.count <= 22 }) else { return origin + "/" }
+        return origin + (path.isEmpty ? "/" : path)
+    }
+
+    static func items(_ input: [[String: Any]]) -> [[String: Any]] {
+        var result = [[String: Any]]()
+        for (offset, raw) in input.prefix(80).enumerated() {
+            guard let tag = raw["tag"] as? String, ["a", "button", "input", "textarea"].contains(tag),
+                  let label = raw["label"] as? String, let onScreen = raw["on_screen"] as? Bool else { return [] }
+            let name = line(label)
+            guard !name.isEmpty else { return [] }
+            var row: [String: Any] = ["id": offset + 1, "tag": tag, "label": String(name.prefix(80)), "on_screen": onScreen]
+            if let type = raw["type"] as? String, ["text", "search", "submit", "button"].contains(type) {
+                row["type"] = type
+            }
+            if tag == "a", let href = raw["href"] as? String {
+                let path = address(URL(string: href))
+                if !path.isEmpty { row["href"] = String(path.prefix(160)) }
+            }
+            // Even innocuous-looking inputs can hold autofill or owner data.
+            result.append(row)
+        }
+        return result
+    }
+}
+
+struct BrowserExcerpt: Equatable {
+    let start, limit: Int
+
+    init(_ parameters: [String: Any], compact: Bool = false) throws {
+        let requested = try Self.integer(parameters["from"], fallback: 0)
+        let length = try Self.integer(parameters["max_chars"], fallback: 3000)
+        guard requested >= 0 else { throw RoomFailure("Invalid excerpt offset") }
+        start = requested
+        limit = compact ? 1200 : min(8000, max(200, length))
+    }
+
+    private static func integer(_ item: Any?, fallback: Int) throws -> Int {
+        guard let item else { return fallback }
+        guard let n = item as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              let value = Int(n.stringValue) else { throw RoomFailure("Integer required") }
+        return value
+    }
+
+    static func target(_ item: Any?) throws -> Int {
+        let id = try integer(item, fallback: 0)
+        guard (1...80).contains(id) else { throw RoomFailure("Unknown item") }
+        return id
+    }
+
+    func fields(_ lines: [String]) -> [String: Any] {
+        let text = lines.map(BrowserPrivacy.line).filter { !$0.isEmpty }.joined(separator: "\n")
+        let count = text.count
+        let from = min(count, start)
+        return ["text": String(text.dropFirst(from).prefix(limit)), "text_length": count, "text_from": from]
+    }
+}
+
+/// Long-lived owner and controller lifetimes are independent of any one page.
+/// A lease invalidates every pending decision on takeover, teardown or re-grant.
+struct BrowserAccess {
+    enum Controller: String { case person, muse }
+    enum Expiry: Equatable { case none, takeBack, close }
+    typealias Time = ContinuousClock.Instant
+    private(set) var controller = Controller.person
+    private(set) var sharing = false
+    private(set) var lease = UUID()
+    private var lastUse: Time
+    private var lastMuse: Time?
+
+    init(now: Time = .now) { lastUse = now }
+
+    mutating func share(control: Bool, now: Time = .now) {
+        lease = UUID()
+        sharing = true
+        controller = control ? .muse : .person
+        lastUse = now
+        lastMuse = control ? now : nil
+    }
+
+    mutating func takeBack(stopSharing: Bool, now: Time = .now) {
+        lease = UUID()
+        controller = .person
+        if stopSharing { sharing = false }
+        lastMuse = nil
+        lastUse = now
+    }
+
+    mutating func activity(muse: Bool = false, now: Time = .now) {
+        lastUse = now
+        if muse && controller == .muse { lastMuse = now }
+    }
+
+    func expiration(now: Time = .now, deciding: Bool) -> Expiry {
+        if let lastMuse, now >= lastMuse.advanced(by: .seconds(45)) { return .takeBack }
+        if !deciding, now >= lastUse.advanced(by: .seconds(900)) { return .close }
+        return .none
+    }
+}

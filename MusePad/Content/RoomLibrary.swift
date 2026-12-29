@@ -1,0 +1,297 @@
+import Foundation
+
+struct RoomAsset: Codable, Equatable, Identifiable {
+    enum Kind: String, Codable { case image, video, html, zip }
+    let id: UUID
+    let kind: Kind
+    let bytes: Int
+    let pixels: SpacePixels?
+    let duration: Double?
+    let files: Int
+
+    init(_ kind: Kind, bytes: Int, pixels: SpacePixels? = nil, duration: Double? = nil,
+         files: Int = 1, id: UUID = UUID()) {
+        self.id = id
+        self.kind = kind
+        self.bytes = bytes
+        self.pixels = pixels
+        self.duration = duration
+        self.files = files
+    }
+}
+
+struct SavedPanel: Codable, Equatable, Identifiable {
+    var id: String { name }
+    let name: String
+    var asset: RoomAsset
+    let layout: CardLayout
+    let window: RoomSpan?
+    var words: [String]
+    var access: WidgetAccess
+
+    var entry: RoomCommand.Object {
+        var result: RoomCommand.Object = ["name": name, "kind": asset.kind.rawValue,
+            "size": layout.size, "side": layout.side, "hosts": access.report, "words": words]
+        result["from"] = window?.from.description as Any? ?? NSNull()
+        result["to"] = window?.to.description as Any? ?? NSNull()
+        return result
+    }
+
+    func receipt(inCall: Bool) -> RoomCommand.Object {
+        var result: RoomCommand.Object = [
+            "saved": name, "bytes": asset.bytes, "side": layout.side, "size": layout.canvas,
+            "window": window?.description ?? "manual", "shown_in_call": inCall, "hosts": access.report
+        ]
+        if asset.kind == .zip {
+            result["kind"] = "zip"
+            result["files"] = asset.files
+        }
+        if let pixels = asset.pixels {
+            result["width"] = pixels.width
+            result["height"] = pixels.height
+            if pixels.crops(in: layout) { result["note"] = "The center will fill the panel. Edges will be cropped." }
+        }
+        return result
+    }
+}
+
+struct RoomLibrary: Codable, Equatable {
+    var memo = ""
+    var day: RoomAsset?
+    var night: RoomAsset?
+    var actions: [String: RoomAsset] = [:]
+    // Oldest to newest full save. A data-only refresh leaves the order intact.
+    var panels: [SavedPanel] = []
+    var notices: [PanelNotice] = []
+    var deviceChat: UUID?
+    var attempted: [String: Int] = [:]
+
+    var assets: [RoomAsset] {
+        [day, night].compactMap { $0 } + Array(actions.values) + panels.map(\.asset)
+    }
+
+    func background(dark: Bool) -> RoomAsset? { dark ? night ?? day : day ?? night }
+
+    mutating func setBackground(_ asset: RoomAsset, nightOnly: Bool) {
+        if nightOnly { night = asset }
+        else {
+            day = asset
+            night = nil
+        }
+    }
+
+    mutating func clearBackground(_ target: String) {
+        if target == "day" || target == "all" { day = nil }
+        if target == "night" || target == "all" { night = nil }
+    }
+
+    mutating func migrateNames() {
+        for old in actions.keys.sorted() {
+            guard let canonical = try? SpaceInput.action(old), old != canonical else { continue }
+            let legacy = actions.removeValue(forKey: old)
+            if actions[canonical] == nil { actions[canonical] = legacy }
+        }
+    }
+
+    func checkAction(_ name: String) throws {
+        guard actions[name] != nil || actions.count < 16 else { throw RoomFailure("16 actions already saved") }
+    }
+
+    mutating func putAction(_ asset: RoomAsset, as name: String) throws {
+        try checkAction(name)
+        guard asset.kind == .video else { throw RoomFailure("An action requires a movie") }
+        actions[name] = asset
+    }
+
+    func action(named key: String, dark: Bool) -> RoomAsset? {
+        if dark && !key.hasSuffix("-night"), let variant = actions[key + "-night"] { return variant }
+        return actions[key]
+    }
+
+    func loop(phase: RoomPhase, dark: Bool) -> RoomAsset? {
+        guard let base = background(dark: dark) else { return nil }
+        let name: String
+        switch phase {
+        case .idle: return base
+        case .wait: name = "listen"
+        default: name = phase.rawValue
+        }
+        return action(named: name, dark: dark) ?? base
+    }
+
+    func panel(_ name: String) -> SavedPanel? { panels.first { $0.name == name } }
+
+    func checkPanel(_ name: String) throws {
+        guard panel(name) != nil || panels.count < 12 else { throw RoomFailure("12 widgets already saved") }
+    }
+
+    mutating func put(_ panel: SavedPanel) throws {
+        try checkPanel(panel.name)
+        panels.removeAll { $0.name == panel.name }
+        panels.append(panel)
+    }
+
+    /// Reject any edit aimed at a retired full save.
+    mutating func edit(_ name: String, revision: UUID? = nil,
+                       _ edit: (inout SavedPanel) throws -> Void) throws {
+        guard let index = panels.firstIndex(where: { $0.name == name }),
+              revision == nil || revision == panels[index].access.revision else {
+            throw RoomFailure("Widget is missing or changed")
+        }
+        try edit(&panels[index])
+    }
+
+    func scheduled(at time: RoomMinute) -> String? {
+        panels.filter { $0.window?.contains(time) == true }.map(\.name).min()
+    }
+
+    mutating func put(_ notice: PanelNotice) throws {
+        let existing = notices.firstIndex { $0.name == notice.name }
+        guard existing != nil || notices.count < 8 else { throw RoomFailure("Eight notices already scheduled") }
+        if let existing { notices[existing] = notice }
+        else { notices.append(notice) }
+    }
+
+    mutating func removeNotice(_ name: String) throws {
+        guard let i = notices.firstIndex(where: { $0.name == name }) else { throw RoomFailure("Notice not found") }
+        notices.remove(at: i)
+        attempted[name] = nil
+    }
+
+    mutating func claim(_ notice: PanelNotice, at now: Date, zone: TimeZone = .autoupdatingCurrent) -> Bool {
+        guard notices.contains(notice),
+              let event = notice.due(at: now, after: attempted[notice.name], zone: zone) else { return false }
+        attempted[notice.name] = event.day
+        return true
+    }
+}
+
+/// A storage root contains one immutable payload per revision and one atomic index.
+/// The index is the only point at which a revision becomes visible. No incoming name
+/// participates in a filesystem lookup.
+final class RoomArchive {
+    struct Envelope: Codable {
+        let scope: String?
+        let library: RoomLibrary
+    }
+
+    private let root: URL
+    private let index: URL
+    private let manager = FileManager.default
+    private let scope: String?
+    private var staging = Set<UUID>()
+    private static let storage = RoomFailure("Private storage unavailable")
+
+    init(root: URL, scope: String?) {
+        self.root = root
+        self.index = root.appendingPathComponent("Library.plist")
+        self.scope = scope
+    }
+
+    private func prepare() throws {
+        do {
+            #if os(iOS)
+            try manager.createDirectory(at: root, withIntermediateDirectories: true,
+                                        attributes: [.protectionKey: FileProtectionType.complete])
+            var folder = root
+            var settings = URLResourceValues()
+            settings.isExcludedFromBackup = true
+            try folder.setResourceValues(settings)
+            #else
+            try manager.createDirectory(at: root, withIntermediateDirectories: true)
+            #endif
+        } catch { throw Self.storage }
+    }
+
+    func load() throws -> RoomLibrary {
+        try prepare()
+        guard manager.fileExists(atPath: index.path) else {
+            prune(keeping: [])
+            return RoomLibrary()
+        }
+        let envelope: Envelope
+        do {
+            envelope = try PropertyListDecoder().decode(Envelope.self, from: Data(contentsOf: index))
+        } catch { throw Self.storage }
+        guard envelope.scope == scope else {
+            try erase()
+            try prepare()
+            return RoomLibrary()
+        }
+        var saved = envelope.library
+        saved.migrateNames()
+        saved.panels.removeAll { !exists($0.asset) }
+        saved.actions = saved.actions.filter { exists($0.value) }
+        if let day = saved.day, !exists(day) { saved.day = nil }
+        if let night = saved.night, !exists(night) { saved.night = nil }
+        if saved != envelope.library { try publish(saved) }
+        else { prune(keeping: saved.assets) }
+        return saved
+    }
+
+    func file(_ id: UUID, movie: Bool = false) -> URL {
+        root.appendingPathComponent(id.uuidString + (movie ? ".mp4" : ".room"))
+    }
+    func file(_ asset: RoomAsset) -> URL { file(asset.id, movie: asset.kind == .video) }
+
+    private func exists(_ asset: RoomAsset) -> Bool { manager.fileExists(atPath: file(asset).path) }
+
+    func checkRoom(for length: Int) throws {
+        guard (0...32 * SpaceInput.mib).contains(length) else { throw SpaceInput.tooLarge }
+        #if os(iOS)
+        guard let capacity = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage,
+              capacity >= Int64(length + 32 * SpaceInput.mib) else { throw RoomFailure("Insufficient storage") }
+        #endif
+    }
+
+    private func write(_ bytes: Data, to url: URL) throws {
+        do {
+            #if os(iOS)
+            try bytes.write(to: url, options: [.atomic, .completeFileProtection])
+            #else
+            try bytes.write(to: url, options: [.atomic])
+            #endif
+        } catch { throw Self.storage }
+    }
+
+    func stage(_ data: Data, as id: UUID, movie: Bool = false) throws -> URL {
+        try checkRoom(for: data.count)
+        let url = file(id, movie: movie)
+        guard !data.isEmpty, !manager.fileExists(atPath: url.path) else { throw Self.storage }
+        try write(data, to: url)
+        staging.insert(id)
+        return url
+    }
+
+    func publish(_ library: RoomLibrary) throws {
+        guard library.assets.allSatisfy(exists) else { throw RoomFailure("An asset is missing") }
+        guard let bytes = try? PropertyListEncoder().encode(Envelope(scope: scope, library: library)) else {
+            throw Self.storage
+        }
+        try write(bytes, to: index)
+        staging.subtract(library.assets.map(\.id))
+        prune(keeping: library.assets)
+    }
+
+    func discard(_ id: UUID) {
+        guard staging.remove(id) != nil else { return }
+        try? manager.removeItem(at: file(id))
+        try? manager.removeItem(at: file(id, movie: true))
+    }
+
+    private func prune(keeping assets: [RoomAsset]) {
+        let used = Set(assets.map(\.id)).union(staging)
+        let listing = (try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        for url in listing where ["room", "mp4"].contains(url.pathExtension) {
+            if let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent), used.contains(id) { continue }
+            try? manager.removeItem(at: url)
+        }
+    }
+
+    func erase() throws {
+        staging.removeAll()
+        guard manager.fileExists(atPath: root.path) else { return }
+        do { try manager.removeItem(at: root) } catch { throw Self.storage }
+    }
+}

@@ -1,0 +1,277 @@
+#if os(iOS)
+import SwiftUI
+import WebKit
+
+struct WidgetCanvas: View {
+    let panel: SavedPanel
+    let url: URL
+    let network: WidgetNetwork
+    let current: @MainActor () -> Bool
+    @State private var page: WidgetPage?
+    @State private var image: CGImage?
+    @State private var failed = false
+
+    var body: some View {
+        GeometryReader { box in
+            let width = CGFloat(CardLayout.width)
+            let height = CGFloat(panel.layout.height)
+            let scale = max(0, min(box.size.width / width, box.size.height / height))
+            ZStack {
+                if failed {
+                    Label(cabinText("Widget unavailable", "表示できません"), systemImage: "exclamationmark.circle")
+                } else if let image {
+                    Image(decorative: image, scale: 1).resizable().scaledToFill()
+                        .frame(width: width, height: height)
+                        .clipped()
+                } else if let page {
+                    PanelWebView(page: page, panel: panel, network: network, current: current) {
+                        failed = true
+                    }
+                } else {
+                    ProgressView().tint(.white)
+                }
+            }
+            .frame(width: width, height: height)
+            .scaleEffect(scale)
+            .position(x: box.size.width / 2, y: box.size.height / 2)
+            .clipped()
+        }
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(panel.name)
+        .task(id: panel.asset.id) {
+            if panel.asset.kind == .image {
+                let result = await RoomPictures.image(url, maximum: 1536)
+                guard !Task.isCancelled, current() else { return }
+                image = result
+                failed = result == nil
+            } else {
+                let result = await Self.load(url)
+                guard !Task.isCancelled, current() else { return }
+                if let result { page = WidgetPage(result, layout: panel.layout) }
+                else { failed = true }
+            }
+        }
+    }
+
+    private nonisolated static func load(_ url: URL) async -> WidgetSite? { try? WidgetSite.open(at: url) }
+}
+
+private struct PanelWebView: UIViewRepresentable {
+    let page: WidgetPage
+    let panel: SavedPanel
+    let network: WidgetNetwork
+    let current: @MainActor () -> Bool
+    let failure: () -> Void
+
+    func makeCoordinator() -> WidgetSandbox {
+        WidgetSandbox(page: page, panel: panel, network: network, current: current, failure: failure)
+    }
+
+    func makeUIView(context: Context) -> WKWebView { context.coordinator.open() }
+    func updateUIView(_ uiView: WKWebView, context: Context) { }
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: WidgetSandbox) { coordinator.stop() }
+}
+
+@MainActor final class WidgetSandbox: NSObject, WKNavigationDelegate, WKUIDelegate, WKURLSchemeHandler,
+                                      WKScriptMessageHandlerWithReply {
+    private let page: WidgetPage
+    private let panel: SavedPanel
+    private let network: WidgetNetwork
+    private let current: @MainActor () -> Bool
+    private let failure: () -> Void
+    private let id = UUID()
+    private weak var renderer: WKWebView?
+    private var stopped = false
+    private var navigating = false
+    private var mainDelivered = false
+    private var recent: [Date] = []
+
+    init(page: WidgetPage, panel: SavedPanel, network: WidgetNetwork,
+         current: @escaping @MainActor () -> Bool, failure: @escaping () -> Void) {
+        self.page = page
+        self.panel = panel
+        self.network = network
+        self.current = current
+        self.failure = failure
+    }
+
+    func open() -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.preferences.isTextInteractionEnabled = false
+        config.allowsAirPlayForMediaPlayback = false
+        config.allowsInlineMediaPlayback = false
+        config.allowsPictureInPictureMediaPlayback = false
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        config.dataDetectorTypes = []
+        config.setURLSchemeHandler(self, forURLScheme: WidgetPage.scheme)
+        let controller = WKUserContentController()
+        controller.addScriptMessageHandler(self, contentWorld: .page, name: "museRead")
+        controller.addUserScript(WKUserScript(source: WidgetPage.bootstrap, injectionTime: .atDocumentStart,
+                                             forMainFrameOnly: false, in: .page))
+        config.userContentController = controller
+        let view = WKWebView(frame: .zero, configuration: config)
+        renderer = view
+        view.navigationDelegate = self
+        view.uiDelegate = self
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.underPageBackgroundColor = .clear
+        view.scrollView.backgroundColor = .clear
+        view.scrollView.contentInsetAdjustmentBehavior = .never
+        view.scrollView.isScrollEnabled = false
+        view.scrollView.bounces = false
+        view.allowsBackForwardNavigationGestures = false
+        view.allowsLinkPreview = false
+        view.isUserInteractionEnabled = false
+        view.accessibilityElementsHidden = true
+        // Fail closed before loading a single byte of author content.
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "MusePad.Widgets.Offline.v1", encodedContentRuleList: WidgetPage.rules
+        ) { [weak self, weak view] list, error in
+            Task { @MainActor in
+                guard let self, let view, !self.stopped, self.current() else { return }
+                guard error == nil, let list else { self.fail(); return }
+                view.configuration.userContentController.add(list)
+                view.load(URLRequest(url: self.page.home, cachePolicy: .reloadIgnoringLocalCacheData))
+            }
+        }
+        return view
+    }
+
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        network.revoke(page: id)
+        renderer?.stopLoading()
+        renderer?.configuration.userContentController.removeScriptMessageHandler(forName: "museRead", contentWorld: .page)
+        renderer?.navigationDelegate = nil
+        renderer?.uiDelegate = nil
+        renderer = nil
+    }
+
+    private func fail() {
+        guard !stopped else { return }
+        stop()
+        failure()
+    }
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        let request = urlSchemeTask.request
+        guard !stopped, current(), renderer === webView, let url = request.url,
+              request.httpMethod == "GET", request.httpBody == nil,
+              let (data, type) = page.resource(url, main: !mainDelivered) else {
+            urlSchemeTask.didFailWithError(URLError(.noPermissionsToReadFile))
+            return
+        }
+        var headers = ["Content-Type": type, "Content-Length": String(data.count),
+                       "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                       "X-DNS-Prefetch-Control": "off", "X-Content-Type-Options": "nosniff",
+                       "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()"]
+        if !mainDelivered {
+            headers["Content-Type"] = "text/html; charset=utf-8"
+            headers["Content-Security-Policy"] = WidgetPage.policy + "; sandbox allow-scripts; frame-ancestors 'none'"
+            mainDelivered = true
+        } else {
+            // Each configuration serves only the exact page origin. A sandboxed
+            // document's origin is opaque for CORS, including local font requests.
+            headers["Access-Control-Allow-Origin"] = "*"
+            headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+        }
+        guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)
+        else { urlSchemeTask.didFailWithError(URLError(.badServerResponse)); return }
+        urlSchemeTask.didReceive(response)
+        urlSchemeTask.didReceive(data)
+        urlSchemeTask.didFinish()
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        // Local scheme tasks are served synchronously. Network reads are separate.
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        guard !stopped, current(), message.webView === renderer, message.frameInfo.isMainFrame,
+              message.frameInfo.request.url == page.home, message.name == "museRead",
+              let text = message.body as? String, text.utf8.count <= 4096, let url = URL(string: text) else {
+            replyHandler(nil, "Unavailable")
+            return
+        }
+        if url.scheme == WidgetPage.scheme {
+            guard let (data, type) = page.resource(url, main: false) else {
+                replyHandler(nil, "Unknown resource")
+                return
+            }
+            replyHandler(["body": data.base64EncodedString(), "type": type], nil)
+            return
+        }
+        recent.removeAll { $0.timeIntervalSinceNow < -60 }
+        guard url.scheme == "https", recent.count < 30, renderer?.window != nil else {
+            replyHandler(nil, "Unavailable")
+            return
+        }
+        recent.append(Date())
+        network.request(text, panel: panel, page: id) { [weak self] response in
+            guard let self, !self.stopped, self.current(), let response else {
+                replyHandler(nil, "Unavailable")
+                return
+            }
+            replyHandler(["body": response.bytes.base64EncodedString(), "type": response.mime], nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard !stopped, current(), !navigating, action.targetFrame?.isMainFrame == true,
+              action.request.url == page.home, action.request.httpMethod == "GET",
+              action.navigationType == .other, !action.shouldPerformDownload else {
+            decisionHandler(.cancel)
+            return
+        }
+        navigating = true
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let accepted = !stopped && current() && response.isForMainFrame && response.canShowMIMEType &&
+            response.response.url == page.home && response.response.mimeType == "text/html"
+        decisionHandler(accepted ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { fail() }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) { fail() }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { fail() }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
+
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) { decisionHandler(.deny) }
+
+    func webView(_ webView: WKWebView, requestDeviceOrientationAndMotionPermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        decisionHandler(.deny)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) { completionHandler() }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(false)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        completionHandler(nil)
+    }
+}
+#endif

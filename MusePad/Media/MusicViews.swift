@@ -1,0 +1,231 @@
+#if os(iOS)
+import MediaPlayer
+import SwiftUI
+
+struct MusicSettings: View {
+    @ObservedObject var media: MuseMedia
+    @ObservedObject var deck: MusicDeck
+    @State private var picker = false
+    @State private var selection: MPMediaItemCollection?
+    @State private var replacing = false
+    @State private var scope = UUID()
+    @Environment(\.openURL) private var openURL
+    var body: some View {
+        Form {
+            Section {
+                Text(cabinText("Connect the Music app on this iPad to see the current track and control playback here. Choose separately what Muse can read and change.",
+                               "このiPadのミュージックと接続し、再生中の曲の表示や操作ができます。Museに許可する情報と操作は別々に選べます。"))
+                if media.choices.musicConnected {
+                    Toggle(cabinText("Share song and queue details with Muse", "曲と再生リストの情報をMuseに共有"),
+                           isOn: Binding(get: { media.choices.shareMusic }, set: { value in media.edit { $0.shareMusic = value } }))
+                    Toggle(cabinText("Allow Muse and voice shortcuts to control playback", "Museと音声ショートカットによる再生操作を許可"),
+                           isOn: Binding(get: { media.choices.controlMusic }, set: { value in media.edit { $0.controlMusic = value } }))
+                    Button(cabinText("Choose tracks on this iPad", "このiPadの曲を選択")) {
+                        scope = media.generation
+                        picker = true
+                    }
+                    .disabled(!deck.libraryPermitted)
+                    Button(cabinText("Disconnect Music", "ミュージックの接続を解除"), role: .destructive) { deck.disconnect() }
+                } else {
+                    Button(cabinText("Connect Music", "ミュージックに接続")) { deck.connect() }
+                        .disabled(deck.ownerBusy || media.owner == nil)
+                    if media.owner == nil { Text(cabinText("Pair Muse first.", "先にMuseを接続してください。")) }
+                }
+                if let message = deck.accessProblem {
+                    Text(message).foregroundStyle(.secondary)
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        Button(cabinText("Open iPad Settings", "iPadの設定を開く")) { openURL(url) }
+                    }
+                }
+            } header: {
+                Label(cabinText("Music on iPad", "iPadのミュージック"), systemImage: "music.note")
+            } footer: {
+                Text(cabinText("Connecting does not start music. MusePad can show the current song and a queue you choose here. It cannot inspect other apps’ queues or receive a phone’s Bluetooth audio. Disconnecting leaves Music playing.",
+                               "接続しても再生は始まりません。現在の曲と、ここで選択した曲順を表示できます。他のアプリの再生リストの取得やスマートフォンからのBluetooth受信はできません。接続を解除しても再生は続きます。"))
+            }
+        }
+        .navigationTitle(cabinText("Music", "ミュージック"))
+        .sheet(isPresented: $picker, onDismiss: { replacing = selection != nil && media.generation == scope }) {
+            LibraryPicker { picked in
+                if media.generation == scope { selection = picked }
+                picker = false
+            }
+        }
+        .alert(cabinText("Replace the Music queue?", "再生リストを置き換えますか？"),
+               isPresented: $replacing) {
+            Button(cabinText("Replace and play", "置き換えて再生")) {
+                if let selection { deck.replace(with: selection, owner: scope) }
+                selection = nil
+            }
+            Button(cabinText("Cancel", "キャンセル"), role: .cancel) { selection = nil }
+        } message: {
+            Text(cabinText("Play the \(selection?.count ?? 0) selected songs in the Music app.",
+                           "選択した\(selection?.count ?? 0)曲をミュージックで再生します。"))
+        }
+        .onChange(of: media.owner) { _, _ in selection = nil; replacing = false; picker = false }
+    }
+}
+
+private struct LibraryPicker: UIViewControllerRepresentable {
+    let finish: (MPMediaItemCollection?) -> Void
+    func makeCoordinator() -> Delegate { Delegate(finish) }
+    func makeUIViewController(context: Context) -> MPMediaPickerController {
+        let picker = MPMediaPickerController(mediaTypes: .music)
+        picker.allowsPickingMultipleItems = true
+        picker.showsCloudItems = false
+        picker.delegate = context.coordinator
+        picker.prompt = cabinText("Choose music available on this iPad", "このiPadにある曲を選んでください")
+        return picker
+    }
+    func updateUIViewController(_ controller: MPMediaPickerController, context: Context) {}
+    final class Delegate: NSObject, MPMediaPickerControllerDelegate {
+        private let finish: (MPMediaItemCollection?) -> Void
+        init(_ finish: @escaping (MPMediaItemCollection?) -> Void) { self.finish = finish }
+        func mediaPicker(_ mediaPicker: MPMediaPickerController, didPickMediaItems collection: MPMediaItemCollection) {
+            finish(collection)
+        }
+        func mediaPickerDidCancel(_ mediaPicker: MPMediaPickerController) { finish(nil) }
+    }
+}
+
+struct MusicCard: View {
+    @ObservedObject var deck: MusicDeck
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        VStack(spacing: 14) {
+            HStack {
+                Label("iPad Music", systemImage: "music.note").foregroundStyle(.secondary)
+                Spacer()
+                if deck.canList {
+                    Button { deck.toggleQueue() } label: {
+                        Image(systemName: deck.showingQueue ? "rectangle.stack" : "list.bullet")
+                            .frame(width: 44, height: 44)
+                    }.accessibilityLabel(deck.showingQueue ? cabinText("Show song", "曲を表示") :
+                                                cabinText("Show queue", "再生リストを表示"))
+                }
+            }.font(.subheadline.weight(.semibold))
+            if deck.showingQueue, deck.canList { queue.transition(.opacity) }
+            else { details.transition(.opacity) }
+            HStack(spacing: 24) {
+                control("backward.fill", cabinText("Previous song", "前の曲"), "media.previous")
+                Button { deck.touch(deck.playing ? "media.pause" : "media.play") } label: {
+                    Image(systemName: deck.playing ? "pause.fill" : "play.fill")
+                        .font(.title2.bold()).foregroundStyle(.black.opacity(0.82)).frame(width: 54, height: 54)
+                        .background(.white, in: Circle())
+                }
+                .accessibilityLabel(deck.playing ? cabinText("Pause", "一時停止") : cabinText("Play", "再生"))
+                control("forward.fill", cabinText("Next song", "次の曲"), "media.next")
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: deck.showingQueue)
+        .foregroundStyle(.white).padding(20)
+        .buttonStyle(.plain)
+        .simultaneousGesture(TapGesture().onEnded { deck.spotlight(touch: true) })
+    }
+    private func control(_ icon: String, _ caption: String, _ command: String) -> some View {
+        Button { deck.touch(command) } label: {
+            Image(systemName: icon).font(.title3).frame(width: 44, height: 44)
+        }.accessibilityLabel(caption)
+    }
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let artwork = deck.artwork {
+                Image(uiImage: artwork).resizable().scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 205).clipShape(RoundedRectangle(cornerRadius: 14))
+                    .accessibilityHidden(true)
+            }
+            ScrollingSongText(text: deck.title ?? cabinText("Song information unavailable", "曲名を取得できません"))
+                .font(.title2.bold())
+            if let artist = deck.artist, !artist.isEmpty {
+                ScrollingSongText(text: artist).font(.body).foregroundStyle(.secondary)
+            }
+            if let duration = deck.duration, let position = deck.position {
+                ProgressView(value: min(1, max(0, position / duration))).tint(.white)
+                    .accessibilityLabel(cabinText("Playback", "再生位置"))
+                HStack {
+                    Text(clock(position))
+                    Spacer()
+                    Text(clock(duration))
+                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }
+    }
+    private func clock(_ value: Double) -> String {
+        let seconds = Int(min(3_600_000, max(0, value)))
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+    private var queue: some View {
+        ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(spacing: 3) {
+                    ForEach(deck.selection.indices, id: \.self) { index in
+                        let song = deck.selection[index]
+                        Button { deck.touch("media.play_item", index: index + 1) } label: {
+                            HStack(spacing: 10) {
+                                if deck.current == index + 1 { Image(systemName: "speaker.wave.2.fill") }
+                                else { Text("\(index + 1)").font(.caption.monospacedDigit()) }
+                                VStack(alignment: .leading) {
+                                    Text(song.title ?? cabinText("Unknown title", "曲名なし")).lineLimit(1)
+                                    if let artist = song.artist {
+                                        Text(artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                            }
+                            .frame(minHeight: 46).padding(.horizontal, 10)
+                            .background(.white.opacity(deck.current == index + 1 ? 0.18 : 0), in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .accessibilityAddTraits(deck.current == index + 1 ? .isSelected : [])
+                        .id(index)
+                    }
+                }
+            }
+            .frame(minHeight: 124, idealHeight: 270, maxHeight: 375)
+            .onChange(of: deck.current, initial: true) { _, value in
+                if let value { reader.scrollTo(value - 1, anchor: .top) }
+            }
+            .simultaneousGesture(DragGesture(minimumDistance: 8).onEnded { _ in deck.spotlight(touch: true) })
+        }
+    }
+}
+
+private struct ScrollingSongText: View {
+    let text: String
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @State private var width = 0.0
+    @State private var travel = false
+    @State private var faded = false
+    var body: some View {
+        Text(text).lineLimit(1).hidden().frame(maxWidth: .infinity, alignment: .leading)
+            .overlay {
+                GeometryReader { box in
+                    let excess = max(0, width - box.size.width)
+                    Text(text).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                        .background(GeometryReader { measure in
+                            Color.clear.onChange(of: measure.size.width, initial: true) { _, w in width = w }
+                        })
+                        .offset(x: travel && !reduce ? -excess : 0)
+                        .opacity(faded ? 0 : 1)
+                        .task(id: "\(text)-\(excess)-\(reduce)") {
+                            travel = false
+                            faded = false
+                            guard excess > 2, !reduce else { return }
+                            do {
+                                while !Task.isCancelled {
+                                    try await Task.sleep(for: .seconds(3))
+                                    let duration = min(14.0, max(2.0, Double(excess) / 34))
+                                    withAnimation(.linear(duration: duration)) { travel = true }
+                                    try await Task.sleep(for: .seconds(duration + 1.4))
+                                    withAnimation(.easeOut(duration: 0.35)) { faded = true }
+                                    try await Task.sleep(for: .milliseconds(400))
+                                    travel = false
+                                    withAnimation(.easeIn(duration: 0.35)) { faded = false }
+                                }
+                            } catch { return }
+                        }
+                }.clipped()
+            }
+            .accessibilityElement(children: .ignore).accessibilityLabel(text)
+    }
+}
+#endif

@@ -200,14 +200,7 @@ struct RoomSurface: View {
                     }
                     .padding(.bottom, short ? 2 : 9)
                 }
-                if room.timer.started, room.resting == .awake, !room.rightOccupied,
-                   !(bus.panel == .widgets && room.chosen == NativeCard.timer) {
-                    VStack {
-                        Spacer()
-                        TimerStrip()
-                            .padding(.bottom, bus.panel == .center ? 115 : 60)
-                    }
-                }
+                liveExtras(size: size, compact: compact, short: short, inset: inset)
             }
             .frame(width: size.width, height: size.height)
             .background(CabinArt())
@@ -220,6 +213,71 @@ struct RoomSurface: View {
             .simultaneousGesture(TapGesture().onEnded { room.touch() })
             .foregroundStyle(.white)
             .tint(CabinPaint.honey)
+        }
+    }
+
+    @ViewBuilder private func liveExtras(size: CGSize, compact: Bool, short: Bool, inset: CGFloat) -> some View {
+        if !room.rightOccupied {
+            VStack(alignment: .trailing, spacing: 7) {
+                if room.showRestore {
+                    Button(action: room.restoreBrightness) {
+                        Label(cabinText("Restore", "元に戻す"), systemImage: "sun.max.fill")
+                            .padding(.horizontal, 14).frame(minHeight: 44)
+                            .cabinGlass(radius: 23)
+                    }.buttonStyle(.plain)
+                }
+                if room.timer.started && !(bus.panel == .widgets && room.chosen == NativeCard.timer) {
+                    TimerStrip()
+                }
+                if let title = bus.media.playerTitle, bus.media.playing,
+                   bus.player != nil, !(bus.panel == .widgets && room.chosen == NativeCard.player) {
+                    Button { bus.openPlayer?() } label: {
+                        Label(title, systemImage: "music.note")
+                            .lineLimit(1).padding(.horizontal, 14).frame(minHeight: 44)
+                            .cabinGlass(radius: 23)
+                    }
+                    .buttonStyle(.plain).frame(maxWidth: min(size.width * 0.36, 290), alignment: .trailing)
+                    .accessibilityLabel(cabinText("Open player", "プレーヤーを開く") + " " + title)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .padding(.trailing, inset)
+            .padding(.top, short ? 64 : min(size.height * 0.044, 45) + 62)
+        }
+        if bus.media.inCall && bus.media.deferringCard {
+            Button(action: bus.endCall) {
+                Label(bus.media.phase.title, systemImage: "phone.down.fill")
+            }
+            .buttonStyle(CabinPill(warning: true))
+            .accessibilityLabel(cabinText("End conversation", "会話を終了"))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .padding(inset)
+        }
+        if room.rightOccupied, !bus.phoneCardVisible, let item = room.secondary {
+            if compact {
+                VStack(spacing: 6) {
+                    if room.compactSecondary {
+                        WidgetPane(item: item)
+                            .frame(height: max(150, size.height * 0.34))
+                            .cabinGlass()
+                            .environment(\.colorScheme, .dark)
+                    } else {
+                        Button { room.compactSecondary = true } label: {
+                            Label(cabinText("Show widget", "ウィジェットを表示"), systemImage: "rectangle.stack")
+                        }.buttonStyle(CabinPill())
+                    }
+                    Spacer(minLength: 0)
+                }.padding(inset)
+            } else {
+                let width = min(538, size.width * 0.447)
+                WidgetPane(item: item)
+                    .frame(width: width, height: min(475, size.height * 0.56))
+                    .cabinGlass()
+                    .environment(\.colorScheme, .dark)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .padding(.horizontal, inset)
+                    .padding(.bottom, short ? 10 : max(18, size.height * 0.033))
+            }
         }
     }
 
@@ -277,6 +335,7 @@ struct RoomSurface: View {
                     CabinClock(date: room.now, size: size, narrow: compact)
                 }
                 Spacer(minLength: 0)
+                UpdateBadge(releases: room.releases)
                 Button { room.present(.settings) } label: {
                     Image(systemName: "gearshape.fill")
                 }.buttonStyle(CabinOrb(size: compact ? 48 : 54))
@@ -301,6 +360,14 @@ struct RoomSurface: View {
                 Image(systemName: "mic.slash.fill")
                     .font(.system(size: 11, weight: .bold)).padding(5)
                     .background(Circle().fill(CabinPaint.pine))
+            } else if bus.link.status == .reconnecting || bus.link.status == .enrolling {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 11, weight: .bold)).padding(5)
+                    .background(Circle().fill(Color(white: 0.26)))
+            } else if bus.link.status == .damaged || bus.link.status == .offline || bus.link.status == .unavailable {
+                Image(systemName: bus.link.status == .offline ? "wifi.slash" : "exclamationmark")
+                    .font(.system(size: 11, weight: .bold)).padding(5)
+                    .background(Circle().fill(Color(white: 0.23)))
             } else {
                 Circle().fill(ready ? Color.mint : Color(white: 0.83))
                     .frame(width: 12, height: 12)
@@ -331,14 +398,19 @@ struct RoomSurface: View {
                 .accessibilityIdentifier("room.tour")
             }
             .padding(.horizontal, 12)
-        } else {
+        } else if !bus.media.inCall {
             HStack(spacing: 12) {
                 Button(action: room.tapMuse) {
                     Label(room.muted ? cabinText("Mic locked", "ロック中") : cabinText("Talk", "話しかける"),
                           systemImage: room.muted ? "mic.slash.fill" : "waveform")
                 }.buttonStyle(CabinPill())
-                Button {} label: { Image(systemName: "moon.fill") }
-                    .buttonStyle(CabinOrb())
+                Image(systemName: "moon.fill")
+                    .font(.title3)
+                    .frame(width: 50, height: 50)
+                    .background(Circle().fill(.black.opacity(0.35)))
+                    .overlay(Circle().strokeBorder(.white.opacity(0.3)))
+                    .contentShape(Circle())
+                    .accessibilityAddTraits(.isButton)
                     .simultaneousGesture(LongPressGesture(minimumDuration: 0.8).exclusively(before: TapGesture()).onEnded {
                         switch $0 {
                         case .first: room.toggleMute()
@@ -380,8 +452,10 @@ struct RoomSurface: View {
         let reserved: CGFloat = room.rightOccupied || short ? 0 : 53
         let roomHeight = size.height - reserved
         let ratio: CGFloat = compact ? (tall ? 0.55 : 0.48) : (tall ? 0.78 : 0.56)
-        let height = max(100, min(roomHeight - (short ? 20 : 90),
-                                 max(310, min(size.height * ratio, tall ? 760 : 475))))
+        let controlClearance: CGFloat = room.rightOccupied ? 28 : 90
+        let usable = roomHeight - (short ? 20 : controlClearance)
+        let desired = max(310, min(size.height * ratio, tall ? 760 : 475))
+        let height = max(100, min(usable, desired))
         return HStack(alignment: .bottom) {
             if chat && !compact { Spacer(minLength: 0) }
             Group {
@@ -401,6 +475,19 @@ struct RoomSurface: View {
         .padding(.horizontal, inset)
         .padding(.bottom, reserved + (short ? 10 : max(18, size.height * 0.033)))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    }
+}
+
+private struct UpdateBadge: View {
+    @ObservedObject var releases: RoomReleases
+    @EnvironmentObject var room: RoomController
+    var body: some View {
+        if releases.state == .newer {
+            Button { room.present(.updates) } label: {
+                Image(systemName: "arrow.down.circle")
+            }.buttonStyle(CabinOrb(size: 46))
+            .accessibilityLabel(cabinText("New MusePad version", "MusePadの新しいバージョン"))
+        }
     }
 }
 

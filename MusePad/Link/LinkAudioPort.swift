@@ -1,10 +1,8 @@
-#if os(iOS)
 import Foundation
-import SwiftUI
 
 /// One call's callbacks, delivered on MainActor and only up to .ended.
 /// PCM is signed 16-bit mono LE at 24 kHz. .ready authorizes the first transmitted frame.
-enum LinkVoiceEvent {
+enum LinkVoiceEvent: Equatable {
     case ready
     case audio(Data)
     case hold(Bool)
@@ -18,6 +16,9 @@ enum LinkVoiceEvent {
     case ended(String?)
 }
 
+#if os(iOS)
+import SwiftUI
+
 @MainActor protocol LinkVoiceSession: AnyObject {
     /// A frame is 1...960 samples. Callers control half-duplex and capture pacing.
     func send(_ frame: Data)
@@ -30,6 +31,8 @@ enum LinkVoiceEvent {
     typealias Events = (LinkVoiceEvent) -> Void
     /// Owned by Link. False = user speaks first. Throws before any resources were allocated.
     var openVoice: ((Bool, @escaping Events) throws -> any LinkVoiceSession)?
+    var reserveVideo: (@escaping Events) throws -> LinkVideoTicket = { _ in throw LinkFailure.unavailable }
+    var speechItemBegan: ((String) -> Void)?
     var sendNote: ((Data, Bool) async throws -> Void)?
     var resumeWake: () -> Void = {}
     /// Owned by Media. Each spokenReply suspends until that message has finished.

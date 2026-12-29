@@ -88,6 +88,8 @@ struct RoomWidget: Identifiable, Equatable {
     @Published var media = RoomMediaState()
     @Published var conditions = RoomConditions()
     @Published var presenceAllowed = true
+    /// An audio route, unlocked screen or disabled call gate never proves companion identity.
+    @Published var trustedDevicePresent = false
     @Published var phoneBusy = false
     @Published var phoneCardVisible = false
     @Published var browserVisible = false
@@ -122,6 +124,8 @@ struct RoomWidget: Identifiable, Equatable {
         endCall()
         lines = []
         media = RoomMediaState()
+        trustedDevicePresent = false
+        spokenPromptID = nil
         browserVisible = false
         phoneCardVisible = false
         widgets = []
@@ -148,12 +152,14 @@ struct RoomWidget: Identifiable, Equatable {
     var switchChat: ((String) async throws -> Void)?
     var createChat: ((String, Bool) async throws -> Void)?
     var download: ((String, Int) async throws -> Data)?
+    var fileTransfer: (() -> AnyView)?
     /// Post a device-only message to the given dedicated session ID.
     var postDevice: ((String, UUID) async throws -> Void)?
 
     // Media
     var spotlightMusic: ((Int) -> Void)?
-    var consumeSpokenAnswer: ((String) -> Bool)?
+    var spokenPromptID: UUID?
+    var consumeSpokenAnswer: ((String, UUID) -> Bool)?
     var setWake: ((Bool) -> Void)?
     var voiceNote: (() -> AnyView)?
     var remoteAction: (String) -> Void = { _ in }

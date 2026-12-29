@@ -18,6 +18,7 @@ struct RoomSheet: View {
                 case .settings: RoomSettings()
                 case .memo: MemoEditor()
                 case .nextChat: ChatSelection()
+                case .updates: VersionPage(releases: room.releases)
                 case .setup: PairingSteps()
                 case .unlock: AccessGate()
                 case .consent:
@@ -79,6 +80,7 @@ struct RoomSettings: View {
                     }.accessibilityIdentifier("settings.pair")
                 } else {
                     Button(cabinText("Reconnect", "再接続"), action: bus.reconnect)
+                    if let upload = bus.fileTransfer { upload() }
                     NavigationLink { PairingSteps() } label: {
                         Label(cabinText("Manage pairing", "ペアリングを管理"), systemImage: "link")
                     }

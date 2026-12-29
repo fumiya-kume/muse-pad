@@ -1,0 +1,341 @@
+#if os(iOS)
+import AVFoundation
+import Foundation
+import SwiftUI
+import UIKit
+
+@MainActor final class MuseMedia: ObservableObject {
+    unowned let bus: RoomBus
+    let device = DeviceAudio()
+    let speech = AppleListener()
+    let synthesizer = AVSpeechSynthesizer()
+    let storage = MediaStorage()
+    let music = MusicDeck()
+    var now: Double { ProcessInfo.processInfo.systemUptime }
+    var conditions: RoomConditions { bus.conditions }
+
+    @Published var choices = MediaChoices()
+    @Published var sensitivity = WakeSensitivity(saved: UserDefaults.standard.string(forKey: "voice.sensitivity")) {
+        didSet { UserDefaults.standard.set(sensitivity.rawValue, forKey: "voice.sensitivity") }
+    }
+    @Published var wait = AnswerWait(rawValue: UserDefaults.standard.string(forKey: "voice.wait") ?? "") ?? .standard {
+        didSet { UserDefaults.standard.set(wait.rawValue, forKey: "voice.wait") }
+    }
+    @Published var volume = min(100, max(0, UserDefaults.standard.object(forKey: "voice.gain") as? Int ?? 85))
+    @Published var warning: String?
+    @Published var damaged = false
+    @Published var cleanupPending = false
+    @Published var owner: String?
+    @Published var practice: LocalPractice?
+    @Published var practiceHint = ""
+    @Published var practicing = false
+    @Published var testing = false
+    @Published var recordingNote = false
+    @Published var noteSeconds = 0
+    @Published var localRead = false
+    @Published var permissionWaiting = false
+
+    var generation = UUID()
+    var permissionID = UUID()
+    var interrupted = false
+    var blockedUntil = 0.0
+    var listeningStarted = 0.0
+    var recognitionFailures = 0
+    var practiceSample = VoiceSample()
+    var practiceDeadline = 0.0
+    var sampleStarts = 0.0
+    var testDeadline = 0.0
+    var scanner: OfflineListener?
+    var bridge: WakeBridge?
+    var call: LiveAudioCall?
+    var sound: SoundOperation?
+    var note = VoiceNoteBuffer()
+    var noteChat: String?
+    var noteTask: Task<Void, Never>?
+    var speechID: UUID?
+    var activeTask: Task<Void, Never>?
+    var pendingAction: Task<Void, Never>?
+    var localMusicUntil = 0.0
+    var closingCueUntil = 0.0
+    var observers = [NSObjectProtocol]()
+    // An authorized receive-only video session. Install on LinkAudioPort before
+    // MuseMedia. The adapter owns RT5–7, including actual Opus/H.264 capability
+    // checks, conversion to the 48 kHz codec clock and normal RT4 teardown.
+    // Both PCM directions on this boundary are mono 24 kHz signed Int16 LE.
+    // Send .ready only when admission and consent checks pass. Publish no
+    // synthesized captions. A frame stall alone is independent of audio liveness.
+    var installedVideo: (any MediaVideoAdapter)? { bus.linkAudio.video }
+    @Published var prefersVideo = UserDefaults.standard.bool(forKey: "voice.video") {
+        didSet { UserDefaults.standard.set(prefersVideo, forKey: "voice.video") }
+    }
+
+    init(bus: RoomBus) {
+        self.bus = bus
+        device.gain = Float(volume) / 100
+        synthesizer.usesApplicationAudioSession = true
+    }
+
+    static func install(in bus: RoomBus) {
+        let unit = MuseMedia(bus: bus)
+        bus.retain(unit)
+        unit.bind()
+        unit.registerCommands()
+        unit.observeAudioSession()
+    }
+
+    func bind() {
+        bus.onChange { [weak self] state in self?.reconcile(state) }
+        bus.onReset { [weak self] in self?.discardOwner() }
+        bus.startCall = { [weak self] in self?.tap() }
+        bus.endCall = { [weak self] in self?.endTapped() }
+        bus.interrupt = { [weak self] in self?.interruptReply() }
+        bus.answer = { [weak self] yes in self?.answerByTouch(yes) }
+        bus.setWake = { [weak self] on in self?.setWake(on) }
+        bus.mediaSettings = { [unowned self] in AnyView(VoiceSettings(media: self)) }
+        bus.shortcutSettings = { [unowned self] in AnyView(QuickSettings(media: self)) }
+        bus.musicSettings = { [unowned self] in AnyView(MusicSettings(media: self, deck: music)) }
+        bus.voiceNote = { [unowned self] in AnyView(NoteButtons(media: self)) }
+        bus.remoteAction = { [weak self] action in self?.remoteAction(action) }
+        bus.linkAudio.speechItemBegan = { [weak self] id in self?.call?.incomingSpeechID = id }
+        bus.linkAudio.cancelSpeech = { [weak self] in self?.stopReply() }
+        bus.linkAudio.spokenReply = { [weak self] data, text in await self?.playReply(data, text: text) }
+        bus.linkAudio.wakePaused = { [weak self] pending in
+            guard let self else { return }
+            self.cleanupPending = pending
+            if pending {
+                self.stopStandby()
+                self.bus.notify(cabinText("Call end unconfirmed. Review listening in Settings.",
+                                          "通話終了を確認できません。設定で待ち受けを確認してください。"))
+            }
+            self.refreshStandby()
+        }
+        music.attach(self)
+    }
+
+    private func observeAudioSession() {
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil,
+                                            queue: .main) { [weak self] notification in
+            let type = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
+            Task { @MainActor in
+                guard let self else { return }
+                self.interrupted = type != AVAudioSession.InterruptionType.ended.rawValue
+                if self.interrupted { self.halt() }
+                else { self.blockedUntil = self.now + 1; self.refreshStandby() }
+            }
+        })
+        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
+                                            queue: .main) { [weak self] notification in
+            let reason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
+            guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue ||
+                  reason == AVAudioSession.RouteChangeReason.noSuitableRouteForCategory.rawValue ||
+                  reason == AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue else { return }
+            Task { @MainActor in self?.audioRouteChanged() }
+        })
+        for event in [AVAudioSession.mediaServicesWereResetNotification,
+                      AVAudioSession.mediaServicesWereLostNotification,
+                      UIApplication.protectedDataWillBecomeUnavailableNotification,
+                      UIApplication.didEnterBackgroundNotification] {
+            observers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.invalidate() }
+            })
+        }
+    }
+
+    func audioRouteChanged() {
+        let wasRecording = call != nil || practice != nil || recordingNote
+        halt()
+        blockedUntil = now + 1
+        if wasRecording {
+            bus.notify(cabinText("Audio route changed. Start again when ready.",
+                                 "音声の接続先が変わりました。準備ができたら再開してください。"))
+        }
+    }
+
+    func invalidate() {
+        permissionID = UUID()
+        permissionWaiting = false
+        generation = UUID()
+        halt()
+        blockedUntil = now + 1
+    }
+
+    var physicalAccess: Bool {
+        conditions.foreground && !conditions.muted && !conditions.manualRest &&
+        !interrupted && !conditions.phoneBusy && conditions.presenceAllowed &&
+        owner != nil && conditions.owner == owner && UIApplication.shared.isProtectedDataAvailable
+    }
+    var canCall: Bool { physicalAccess && !conditions.modal && conditions.ready && conditions.linked }
+    var canPractice: Bool { physicalAccess && conditions.authorized && conditions.modal }
+    var canListen: Bool {
+        canCall && choices.enabled && choices.method != .paused && !cleanupPending && !damaged &&
+        recognitionFailures < 5 && !permissionWaiting && DeviceAudio.microphoneGranted &&
+        now >= blockedUntil && now >= closingCueUntil && call == nil && speechID == nil &&
+        practice == nil && !testing && sound == nil && !recordingNote && pendingAction == nil &&
+        !bus.link.sending && noteTask == nil
+    }
+
+    func reconcile(_ state: RoomConditions) {
+        if let active = state.owner, active != owner {
+            invalidate()
+            owner = active
+            recognitionFailures = 0
+            damaged = false
+            warning = nil
+            do { choices = try storage.read(owner: active) }
+            catch {
+                choices = MediaChoices()
+                choices.method = .paused
+                damaged = true
+                warning = cabinText("Listening data is damaged. Choose a recovery option.",
+                                    "呼びかけの設定を読み込めません。復旧方法を選んでください。")
+            }
+            bus.media.wakeEnabled = choices.enabled
+        }
+        if state.owner == nil && owner != nil {
+            invalidate()
+            owner = nil
+            choices = MediaChoices()
+            music.clear()
+            bus.media.wakeEnabled = false
+        }
+        if !state.foreground { bus.trustedDevicePresent = false }
+        if !physicalAccess {
+            halt()
+        } else {
+            if !canPractice { cancelPractice() }
+            if !canCall {
+                if call != nil { finishCall(cue: false) }
+                if recordingNote { stopNote(send: false) }
+                if sound != nil { cancelSound() }
+                if speechID != nil { stopReply() }
+                stopStandby()
+            }
+            if !DeviceAudio.microphoneGranted && device.capturing { halt() }
+        }
+        if state.foreground {
+            music.updateAccess()
+            startClock()
+            refreshStandby()
+        } else {
+            activeTask?.cancel()
+            activeTask = nil
+        }
+    }
+
+    func discardOwner() {
+        invalidate()
+        music.clear()
+        choices = MediaChoices()
+        owner = nil
+        localMusicUntil = 0
+        cleanupPending = false
+        damaged = false
+        warning = nil
+        practiceHint = ""
+        do { try storage.erase() }
+        catch { bus.notify(cabinText("Device storage unavailable. Retry after unlock.", "端末をロック解除してから再試行してください。")) }
+        bus.media = RoomMediaState()
+    }
+
+    func halt() {
+        blockedUntil = now + 0.5
+        bridge = nil
+        stopStandby()
+        if sound != nil { cancelSound() }
+        if call != nil { finishCall(cue: false) }
+        cancelPractice()
+        stopNote(send: false)
+        noteTask?.cancel()
+        noteTask = nil
+        pendingAction?.cancel()
+        pendingAction = nil
+        stopReply()
+        device.stop()
+        closingCueUntil = 0
+        bus.media.capturing = false
+        bus.media.level = 0
+    }
+
+    @discardableResult
+    func save(_ updated: MediaChoices, recover: Bool = false) -> Bool {
+        guard let owner, owner == conditions.owner, !damaged || recover else { return false }
+        do {
+            try storage.save(updated, owner: owner)
+            choices = updated
+            damaged = false
+            bus.media.wakeEnabled = updated.enabled
+            return true
+        } catch {
+            warning = cabinText("Unable to save audio settings on this iPad.", "このiPadに音声の設定を保存できません。")
+            return false
+        }
+    }
+
+    func edit(_ change: (inout MediaChoices) -> Void) {
+        var copy = choices
+        change(&copy)
+        _ = save(copy)
+    }
+
+    func startClock() {
+        guard activeTask == nil else { return }
+        activeTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let delay = self?.tick() else { break }
+                do { try await Task.sleep(nanoseconds: delay) } catch { break }
+            }
+        }
+    }
+
+    func tick() -> UInt64 {
+        let time = now
+        if closingCueUntil > 0 && time >= closingCueUntil {
+            closingCueUntil = 0
+            if call == nil && sound == nil && speechID == nil && !device.capturing { device.stop() }
+        }
+        if practice != nil && time >= practiceDeadline {
+            cancelPractice()
+            practiceHint = cabinText("Practice expired. Partial examples were erased.",
+                                     "練習時間が終了し、途中の記録を消去しました。")
+        }
+        if testing && time >= testDeadline {
+            endTest(matched: false)
+        }
+        if device.installed && (!device.capturing || time - device.lastInput > 3) {
+            warning = cabinText("Check the microphone route.", "マイクの接続先を確認してください。")
+            recognitionFailures += 1
+            audioRouteChanged()
+        }
+        if let call { advance(call, now: time) }
+        if let sound { advance(sound, now: time) }
+        music.refreshIfDue(now: time)
+        if call == nil && sound == nil && !bus.media.wakeListening && bridge == nil { refreshStandby() }
+        return call == nil && sound == nil ? 65_000_000 : 5_000_000
+    }
+
+    func capture(duck: Bool) throws {
+        try device.capture(duck: duck) { [weak self] samples in self?.receive(samples) }
+    }
+
+    func receive(_ block: [Int16]) {
+        guard physicalAccess else { halt(); return }
+        if practicing { processPractice(block); return }
+        if testing {
+            if scanner?.feed(block) == true { endTest(matched: true) }
+            return
+        }
+        if recordingNote { record(block); return }
+        if let call { microphone(block, in: call); return }
+        guard canListen else { return }
+        if bridge != nil {
+            bridge?.add(block)
+            admitWakeIfDecided()
+        } else if choices.method == .practice {
+            if scanner?.feed(block) == true { detected(WakeBridge()) }
+        } else {
+            speech.append(block)
+        }
+    }
+}
+#endif

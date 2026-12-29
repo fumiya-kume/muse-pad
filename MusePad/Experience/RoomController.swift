@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 enum RoomOverlay: String, Identifiable {
-    case settings, setup, memo, unlock, consent, nextChat
+    case settings, setup, memo, unlock, consent, nextChat, updates
     var id: String { rawValue }
 }
 

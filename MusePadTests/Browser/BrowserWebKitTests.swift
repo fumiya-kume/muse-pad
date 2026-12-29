@@ -1,0 +1,492 @@
+#if os(iOS)
+import XCTest
+import WebKit
+@testable import MusePad
+
+/// All page bytes are local. CSP disables network, forms, scripts and media.
+/// The example origin is only a base for resolving the inert test link.
+final class BrowserWebKitTests: XCTestCase {
+    private static let sample = """
+    <!doctype html><html lang="en"><head>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'">
+    <title>Garden book</title>
+    <style>body{font:18px sans-serif}button,input,a{display:block;margin:8px;min-height:44px}</style>
+    </head><body>
+    <p>花の庭  Garden</p>
+    <p hidden>HIDDEN_ONE</p>
+    <p style="display:none">HIDDEN_TWO</p>
+    <p style="opacity:0">HIDDEN_THREE</p>
+    <p style="visibility:hidden">HIDDEN_FOUR</p>
+    <p aria-hidden="true">HIDDEN_FIVE</p>
+    <p>認証コード HIDDEN_SIX</p>
+    <input type="hidden" value="HIDDEN_SEVEN">
+    <form><input type="password" placeholder="HIDDEN_EIGHT">
+    <input type="text" autocomplete="one-time-code" placeholder="HIDDEN_NINE"></form>
+    <button type="button" id="erase">Delete garden note</button>
+    <input type="search" placeholder="Find a flower" id="lookup" value="HIDDEN_TEN">
+    <a href="/plants?section=HIDDEN_ELEVEN#HIDDEN_TWELVE">Plants</a>
+    <div style="height:3500px"></div>
+    <button type="button" id="more">Next</button>
+    </body></html>
+    """
+
+    private struct Failure: LocalizedError, CustomStringConvertible {
+        let description: String
+        var errorDescription: String? { description }
+    }
+
+    @MainActor private final class Fixture {
+        let bus: RoomBus
+        let service: MuseBrowser
+        let window: UIWindow
+        private weak var previousKey: UIWindow?
+        let web: WKWebView
+        private var observed = "not probed"
+        private var invocation: Task<RoomCommand.Object, Error>?
+        private var completed: String?
+        private var action = "initialization"
+        private let target = URL(string: "https://reading.example/notes")!
+
+        init() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+            var foreground: UIWindowScene?
+            repeat {
+                let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                foreground = scenes.first(where: { $0.activationState == .foregroundActive })
+                if foreground != nil && UIApplication.shared.isProtectedDataAvailable { break }
+                try await Task.sleep(for: .milliseconds(50))
+            } while ContinuousClock.now < deadline
+            guard let scene = foreground, UIApplication.shared.isProtectedDataAvailable else {
+                throw Failure(description: "D13 setup timed out waiting for a foreground, unlocked scene")
+            }
+            previousKey = scene.keyWindow
+            window = UIWindow(windowScene: scene)
+            let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+            let bus = RoomBus()
+            self.bus = bus
+            let service = MuseBrowser(stores: BrowserStores(directory: directory))
+            self.service = service
+            service.install(in: bus)
+            bus.link.owner = "fixture"
+            bus.link.status = .ready
+            var conditions = RoomConditions()
+            conditions.foreground = true
+            conditions.ready = true
+            conditions.owner = bus.link.owner
+            bus.update(conditions)
+            try service.present()
+            let web = try XCTUnwrap(service.web)
+            self.web = web
+            let host = UIViewController()
+            window.rootViewController = host
+            web.frame = host.view.bounds
+            web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            host.view.addSubview(web)
+            window.makeKeyAndVisible()
+            window.layoutIfNeeded()
+            host.view.layoutIfNeeded()
+        }
+
+        private func failure(_ stage: String) -> Failure {
+            // Restrict diagnostics to fixture state. Never include a URL, page
+            // contents, an owner identifier, or an arbitrary WebKit error.
+            Failure(description: """
+            D13 \(stage) [\(action)] key=\(window.isKeyWindow) attached=\(web.window === window) \
+            visible=\(service.visible) eligible=\(service.canShare) sharing=\(service.access.sharing) \
+            controller=\(service.access.controller.rawValue) local=\(web.url == target) \
+            loading=\(web.isLoading)/\(service.loading) progress=\(web.estimatedProgress) \
+            decision=\(service.decision != nil) operation=\(service.operation != nil) \
+            alert=\(service.message != nil) document=\(observed) result=\(completed ?? "pending")
+            """)
+        }
+
+        private func pause(until deadline: ContinuousClock.Instant, stage: String) async throws {
+            guard ContinuousClock.now < deadline else { throw failure("Timed out during " + stage) }
+            do { try await Task.sleep(for: .milliseconds(50)) }
+            catch { throw failure("Canceled during " + stage) }
+        }
+
+        private var attached: Bool {
+            web.window === window && window.isKeyWindow && service.visible && service.canShare
+        }
+
+        private var navigationComplete: Bool {
+            attached && web.url == target && service.location == target &&
+            !service.loading && !web.isLoading && web.estimatedProgress >= 1
+        }
+
+        /// Native loading and document visibility can transition on different
+        /// run loops. Probe in the reader's own content world before each use.
+        private func ready(_ stage: String, seconds: Int = 12) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+            while true {
+                if navigationComplete {
+                    let revision = service.document
+                    let state: Any?
+                    do {
+                        state = try await web.callAsyncJavaScript("""
+                            if (document.readyState !== "complete") return "loading";
+                            if (document.visibilityState !== "visible") return "hidden";
+                            if (!document.body || document.title !== "Garden book") return "different document";
+                            if (!innerWidth || !innerHeight) return "empty viewport";
+                            for (const id of ["erase", "lookup", "more"]) {
+                                const element = document.getElementById(id);
+                                if (!element) return "missing control";
+                                const rect = element.getBoundingClientRect();
+                                if (!rect.width || !rect.height) return "empty layout";
+                            }
+                            return "ready";
+                        """, arguments: [:], in: nil, contentWorld: BrowserPage.world)
+                    } catch {
+                        throw failure("Reader probe failed during " + stage)
+                    }
+                    observed = state as? String ?? "unknown"
+                    if observed == "ready", revision == service.document, navigationComplete { return }
+                }
+                try await pause(until: deadline, stage: stage)
+            }
+        }
+
+        func loaded() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+            while !attached { try await pause(until: deadline, stage: "window presentation") }
+            guard web.loadHTMLString(BrowserWebKitTests.sample, baseURL: target) != nil else {
+                throw failure("Local navigation did not start")
+            }
+            try await ready("first local navigation", seconds: 30)
+            let installed = try await web.evaluateJavaScript("""
+                window.presses = 0; window.edits = 0; window.changes = 0; window.enters = 0;
+                document.getElementById('erase').addEventListener('click', () => window.presses++);
+                const field = document.getElementById('lookup');
+                field.addEventListener('input', () => window.edits++);
+                field.addEventListener('change', () => window.changes++);
+                field.addEventListener('keydown', e => { if (e.key === 'Enter') window.enters++ });
+                true;
+            """)
+            XCTAssertEqual(installed as? Bool, true)
+            try await ready("event instrumentation")
+        }
+
+        func command(_ name: String, _ args: RoomCommand.Object = [:]) async throws -> RoomCommand.Object {
+            // Closed-session rejection is intentionally tested without a view.
+            if service.web === web && bus.browserVisible {
+                try await ready("before " + name)
+            }
+            let descriptor = try XCTUnwrap(bus.commands[name])
+            return try await descriptor.run(args)
+        }
+
+        func begin(_ name: String, _ args: RoomCommand.Object = [:]) throws {
+            guard invocation == nil, service.decision == nil else { throw failure("Overlapping test action") }
+            completed = nil
+            action = name
+            invocation = Task { @MainActor in
+                do {
+                    let response = try await self.command(name, args)
+                    self.completed = "returned"
+                    return response
+                } catch {
+                    if let refusal = error as? RoomFailure {
+                        self.completed = "refused " + refusal.reason
+                    } else if let probe = error as? Failure {
+                        self.completed = probe.description
+                    } else {
+                        self.completed = "failed " + String(describing: type(of: error))
+                    }
+                    throw error
+                }
+            }
+        }
+
+        func prompt(_ stage: String) async throws -> BrowserDecision {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+            while service.decision == nil {
+                // A request that already returned or failed can never prompt.
+                if completed != nil { throw failure("Command ended before " + stage) }
+                try await pause(until: deadline, stage: stage)
+            }
+            let request = try XCTUnwrap(service.decision)
+            XCTAssertFalse(request.detail.contains("HIDDEN"))
+            XCTAssertTrue(service.visible)
+            return request
+        }
+
+        func approve(_ stage: String) async throws {
+            let current = try await prompt(stage)
+            service.respond(true, id: current.id)
+            XCTAssertNil(service.decision)
+        }
+
+        func result() async throws -> RoomCommand.Object {
+            let pending = try XCTUnwrap(invocation)
+            defer { invocation = nil }
+            return try await pending.value
+        }
+
+        func expectRejection(_ stage: String) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+            while completed == nil && service.decision == nil {
+                try await pause(until: deadline, stage: stage)
+            }
+            // An invalid target must fail before another prompt. Waiting for
+            // an accidental prompt to expire could falsely pass this test.
+            guard service.decision == nil else { throw failure("Unexpected approval during " + stage) }
+            do {
+                _ = try await result()
+                XCTFail("Invalid browser action succeeded during " + stage)
+            } catch {
+                XCTAssertTrue(error is RoomFailure, "Expected a browser refusal during " + stage)
+            }
+        }
+
+        func read() async throws -> RoomCommand.Object {
+            try begin("browser.read")
+            try await approve("read review")
+            return try await result()
+        }
+
+        func finish() async {
+            invocation?.cancel()
+            service.decline()
+            _ = service.forgetSites()
+            if let pending = invocation { _ = await pending.result }
+            invocation = nil
+            let restore = window.isKeyWindow
+            window.isHidden = true
+            window.rootViewController = nil
+            if restore, let previousKey, !previousKey.isHidden { previousKey.makeKey() }
+            XCTAssertNil(service.decision)
+            XCTAssertNil(service.web)
+            XCTAssertNil(web.window)
+            XCTAssertFalse(bus.browserVisible)
+            XCTAssertFalse(service.access.sharing)
+        }
+    }
+
+    @MainActor private func readyFixture() async throws -> Fixture {
+        let fixture = try await Fixture()
+        addTeardownBlock { await fixture.finish() }
+        try await fixture.loaded()
+        return fixture
+    }
+
+    @MainActor func testVisiblePageRedactionOwnerTakeoverAndClose() async throws {
+        let f = try await readyFixture()
+        XCTAssertFalse(f.service.access.sharing)
+        do { _ = try await f.command("browser.read"); XCTFail("Private page was readable") }
+        catch { XCTAssertTrue(error is RoomFailure) }
+        f.service.grant(control: true)
+        XCTAssertFalse(f.web.isUserInteractionEnabled)
+        XCTAssertTrue(f.web.accessibilityElementsHidden)
+        let summary = try await f.read()
+        let bytes = try JSONSerialization.data(withJSONObject: summary)
+        XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("HIDDEN"))
+        XCTAssertEqual(summary["title"] as? String, "Garden book")
+        XCTAssertTrue((summary["text"] as? String)?.contains("花の庭 Garden") == true)
+        let items = try XCTUnwrap(summary["items"] as? [RoomCommand.Object])
+        XCTAssertEqual(items.compactMap { $0["id"] as? Int }, [1, 2, 3, 4])
+        XCTAssertEqual(items.first?["on_screen"] as? Bool, true)
+        XCTAssertEqual(items.last?["on_screen"] as? Bool, false)
+        XCTAssertFalse(items.contains { $0["value"] != nil })
+        try f.begin("browser.click", ["id": 1])
+        let firstPrompt = try await f.prompt("takeover during click approval")
+        XCTAssertTrue(firstPrompt.detail.contains("Delete garden note"))
+        let before = try await f.web.evaluateJavaScript("window.presses")
+        XCTAssertEqual(before as? Int, 0)
+        f.service.back()
+        f.service.respond(true, id: firstPrompt.id)
+        do { _ = try await f.result(); XCTFail("An obsolete confirmation fired") }
+        catch { XCTAssertTrue(error is RoomFailure) }
+        XCTAssertTrue(f.web.isUserInteractionEnabled)
+        XCTAssertFalse(f.web.accessibilityElementsHidden)
+        XCTAssertEqual(f.service.access.controller, .person)
+        let reviewed = try await f.read()
+        XCTAssertEqual(reviewed["control"] as? String, "person")
+        for change in ["browser.scroll", "browser.back", "browser.click", "browser.type", "display.close_browser"] {
+            let inputs: RoomCommand.Object
+            switch change {
+            case "browser.scroll": inputs = ["direction": "bottom"]
+            case "browser.click": inputs = ["id": 1]
+            case "browser.type": inputs = ["id": 2, "text": "Rose"]
+            default: inputs = [:]
+            }
+            do { _ = try await f.command(change, inputs); XCTFail("Takeover failed for \(change)") }
+            catch { XCTAssertTrue(error is RoomFailure) }
+        }
+        let after = try await f.web.evaluateJavaScript("window.presses")
+        XCTAssertEqual(after as? Int, 0)
+        f.service.close()
+        XCTAssertFalse(f.bus.browserVisible)
+        XCTAssertFalse(f.service.access.sharing)
+        do { _ = try await f.command("browser.read"); XCTFail("Closed page was readable") }
+        catch { XCTAssertTrue(error is RoomFailure) }
+    }
+
+    @MainActor func testStaleReplacementSingleApprovedActionTypingAndScrolling() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        _ = try await f.read()
+        _ = try await f.web.evaluateJavaScript("document.getElementById('erase').textContent = 'Delete flower note'")
+        try f.begin("browser.click", ["id": 1])
+        try await f.expectRejection("stale target before approval")
+        XCTAssertNil(f.service.decision)
+        _ = try await f.read()
+        try f.begin("browser.click", ["id": 1])
+        try await f.approve("click approval")
+        try await f.approve("post-click review")
+        let clicked = try await f.result()
+        XCTAssertEqual(clicked["clicked"] as? Bool, true)
+        XCTAssertNotNil(clicked["page"] as? RoomCommand.Object)
+        let presses = try await f.web.evaluateJavaScript("window.presses")
+        XCTAssertEqual(presses as? Int, 1)
+        try f.begin("browser.type", ["id": 2, "text": "白い花", "submit": true])
+        try await f.approve("typing approval")
+        try await f.approve("post-submit review")
+        let typed = try await f.result()
+        XCTAssertEqual(typed["typed"] as? Bool, true)
+        let counts = try await f.web.evaluateJavaScript("[window.edits, window.changes, window.enters]")
+        XCTAssertEqual(counts as? [Int], [1, 1, 1])
+        let scroll = try await f.command("browser.scroll", ["direction": "down"])
+        XCTAssertGreaterThan(try XCTUnwrap(scroll["y"] as? Int), 0)
+        let top = try await f.command("browser.scroll", ["direction": "top"])
+        XCTAssertEqual(top["y"] as? Int, 0)
+        let close = try await f.command("display.close_browser")
+        XCTAssertEqual(close["closed"] as? Bool, true)
+        XCTAssertNil(f.service.web)
+    }
+
+    @MainActor func testOnlyReviewedTextLeavesThePageAsClockAndContentChange() async throws {
+        let f = try await readyFixture()
+        _ = try await f.web.evaluateJavaScript("""
+            const clock = document.createElement("time");
+            clock.id = "clock";
+            clock.dateTime = "10:21";
+            clock.textContent = "10:21";
+            document.body.prepend(clock);
+            true;
+        """)
+        f.service.grant(control: true)
+        try f.begin("browser.read")
+        let initial = try await f.prompt("review before clock change")
+        XCTAssertTrue(initial.detail.contains("10:21"))
+        _ = try await f.web.evaluateJavaScript("""
+            document.getElementById("clock").dateTime = "10:22";
+            document.getElementById("clock").textContent = "10:22";
+            true;
+        """)
+        f.service.respond(true, id: initial.id)
+        let read = try await f.result()
+        let text = try XCTUnwrap(read["text"] as? String)
+        XCTAssertTrue(text.contains("10:21"))
+        XCTAssertFalse(text.contains("10:22"))
+
+        // A separate noninteractive clock does not retarget the button.
+        try f.begin("browser.click", ["id": 1])
+        let click = try await f.prompt("click beside independent clock")
+        _ = try await f.web.evaluateJavaScript("document.getElementById('clock').firstChild.data = '10:23'")
+        f.service.respond(true, id: click.id)
+        let after = try await f.prompt("review after clock change")
+        XCTAssertTrue(after.detail.contains("10:23"))
+        _ = try await f.web.evaluateJavaScript("""
+            document.querySelector("p").textContent = "Unreviewed bulletin";
+            document.querySelector("p").setAttribute("data-edition", "new");
+            true;
+        """)
+        f.service.respond(true, id: after.id)
+        let changed = try await f.result()
+        let reviewedPage = try XCTUnwrap(changed["page"] as? RoomCommand.Object)
+        let reviewedText = try XCTUnwrap(reviewedPage["text"] as? String)
+        XCTAssertTrue(reviewedText.contains("10:23"))
+        XCTAssertTrue(reviewedText.contains("花の庭 Garden"))
+        XCTAssertFalse(reviewedText.contains("Unreviewed bulletin"))
+
+        // The approved copy is readable, while a new action on a changed
+        // document must be rejected until there is another reviewed read.
+        try f.begin("browser.click", ["id": 1])
+        try await f.expectRejection("outdated action context")
+        let count = try await f.web.evaluateJavaScript("window.presses")
+        XCTAssertEqual(count as? Int, 1)
+    }
+
+    @MainActor func testApprovalCannotFollowAReplacedElementOrAChangedQuery() async throws {
+        let f = try await readyFixture()
+        _ = try await f.web.evaluateJavaScript("""
+            window.followed = 0;
+            document.querySelector("a").addEventListener("click", event => {
+                event.preventDefault();
+                window.followed++;
+            });
+            true;
+        """)
+        f.service.grant(control: true)
+        _ = try await f.read()
+        try f.begin("browser.click", ["id": 1])
+        let original = try await f.prompt("approval before replacement")
+        _ = try await f.web.evaluateJavaScript("""
+            const oldButton = document.getElementById("erase");
+            const replacement = oldButton.cloneNode(true);
+            replacement.addEventListener("click", () => window.presses++);
+            oldButton.replaceWith(replacement);
+            true;
+        """)
+        f.service.respond(true, id: original.id)
+        try await f.expectRejection("same-label replacement")
+        let presses = try await f.web.evaluateJavaScript("window.presses")
+        XCTAssertEqual(presses as? Int, 0)
+
+        _ = try await f.read()
+        try f.begin("browser.click", ["id": 3])
+        let link = try await f.prompt("approval before link change")
+        XCTAssertTrue(link.detail.contains("/plants"))
+        XCTAssertFalse(link.detail.contains("section="))
+        _ = try await f.web.evaluateJavaScript("document.querySelector('a').href = '/plants?section=other'")
+        f.service.respond(true, id: link.id)
+        try await f.expectRejection("changed query behind the same public path")
+        let followed = try await f.web.evaluateJavaScript("window.followed")
+        XCTAssertEqual(followed as? Int, 0)
+    }
+
+    @MainActor func testInputHandlerCannotRedirectAnApprovedFormSubmission() async throws {
+        let f = try await readyFixture()
+        _ = try await f.web.evaluateJavaScript("""
+            window.submitted = 0;
+            const searchForm = document.createElement("form");
+            searchForm.action = "/search?edition=first";
+            const lookup = document.getElementById("lookup");
+            lookup.before(searchForm);
+            searchForm.append(lookup);
+            searchForm.addEventListener("submit", event => {
+                event.preventDefault();
+                window.submitted++;
+            });
+            lookup.addEventListener("input", () => { searchForm.action = "/search?edition=second"; });
+            true;
+        """)
+        f.service.grant(control: true)
+        _ = try await f.read()
+        try f.begin("browser.type", ["id": 2, "text": "青い花", "submit": true])
+        try await f.approve("approved text and original submission")
+        try await f.expectRejection("form retargeted by input handler")
+        let counts = try await f.web.evaluateJavaScript("[window.edits, window.submitted, window.enters]")
+        XCTAssertEqual(counts as? [Int], [1, 0, 0])
+    }
+
+    @MainActor func testForegroundLossAndOwnerResetCancelTheVisibleDecision() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        try f.begin("browser.read")
+        _ = try await f.prompt("foreground-loss review")
+        var state = f.bus.conditions
+        state.foreground = false
+        f.bus.update(state)
+        XCTAssertNil(f.service.decision)
+        XCTAssertFalse(f.service.access.sharing)
+        do { _ = try await f.result(); XCTFail("Background sharing succeeded") }
+        catch { XCTAssertTrue(error is RoomFailure) }
+        f.bus.discardOwner()
+        XCTAssertNil(f.service.web)
+        XCTAssertFalse(f.bus.browserVisible)
+    }
+}
+#endif

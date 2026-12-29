@@ -9,10 +9,12 @@ import UIKit
     private(set) weak var bus: RoomBus?
     private let vault = LinkVault()
     let chats = LinkChats()
+    private let calls = LinkCalls()
     private var identity: LinkIdentity?
     private var sdk: String?
     private(set) var authority: LinkAuthority?
     private var pairing: LinkPairing?
+    private var permissionDeadline: Date?
     private var monitor: NWPathMonitor?
     private var online: Bool?
     private var active = false
@@ -39,6 +41,8 @@ import UIKit
         self.bus = bus
         bus.retain(self)
         chats.install(self, bus: bus)
+        calls.install(self, bus: bus)
+        installTransfer(bus)
         bus.saveToken = { [weak self] raw in
             guard let self else { throw LinkFailure.closed }
             try self.save(raw)
@@ -51,7 +55,10 @@ import UIKit
             guard let self else { throw LinkFailure.closed }
             try self.startPairing()
         }
-        bus.stopPairing = { [weak self] in self?.pairing?.stop() }
+        bus.stopPairing = { [weak self] in
+            self?.permissionDeadline = nil
+            self?.pairing?.stop()
+        }
         bus.unpair = { [weak self] in
             guard let self else { throw LinkFailure.closed }
             try self.remove(repair: false)
@@ -75,10 +82,17 @@ import UIKit
             if active {
                 watchNetwork()
                 restore()
+                // An OS permission sheet may transiently deactivate the app.
+                // Actual background entry calls stopPairing and clears this intent.
+                if let deadline = permissionDeadline, deadline > Date(), bus?.link.status == .unpaired {
+                    try? startPairing()
+                }
+                permissionDeadline = nil
             } else {
                 monitor?.cancel()
                 monitor = nil
                 online = nil
+                permissionDeadline = pairing?.permissionDeadline
                 pairing?.stop(cabinText("Pairing stopped when MusePad left the foreground.",
                                        "MusePadが非アクティブになったためペアリングを停止しました。"))
                 disconnect()
@@ -195,6 +209,7 @@ import UIKit
         authority.revoked = { [weak self] in self?.revoke(repair: true) }
         bus.link.owner = owner
         chats.load(scope: owner)
+        calls.load(scope: owner)
         bus.link.status = online == false ? .offline : .reconnecting
         avatar = try? LinkAvatar(bus: bus, scope: owner)
         launch(first: vm)
@@ -202,6 +217,7 @@ import UIKit
 
     private func completeErase(_ marker: URL, repair: Bool) throws {
         guard let bus else { throw LinkFailure.closed }
+        permissionDeadline = nil
         pairing?.stop()
         disconnect()
         authority?.invalidate()
@@ -255,6 +271,7 @@ import UIKit
     }
 
     private func stopServices() {
+        calls.disconnected()
         rotation?.cancel()
         rotation = nil
         identityFetch?.cancel()
@@ -344,6 +361,7 @@ import UIKit
     }
 
     private func ready(_ mux: LinkMultiplexer, authority: LinkAuthority) {
+        calls.authorized(mux)
         avatar?.connect(mux)
         identityFetch = Task { [weak self] in
             guard let reply = try? await mux.request(LinkRequest("/api/gadget/me", service: .gadget)),

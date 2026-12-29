@@ -159,7 +159,9 @@ struct FramePacer {
     mutating func packet(now: Double, silence: Bool = false) -> Data? {
         guard now >= next else { return nil }
         if frames.count <= 2 { catchUp = false }
-        next = now + (catchUp ? 0.04 / 3.0 : 0.04)
+        // Absorb small scheduling jitter without building drift. Never burst
+        // faster than the permitted 3× catch-up rate after a delayed tick.
+        next = catchUp ? now + 0.04 / 3.0 : max(now + 0.04 / 3.0, max(next, now - 0.01) + 0.04)
         if silence || frames.isEmpty {
             discard()
             return Data(repeating: 0, count: 1_920)

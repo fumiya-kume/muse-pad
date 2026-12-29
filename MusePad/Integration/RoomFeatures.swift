@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor enum RoomFeatures {
     static func install(in bus: RoomBus) {
         MuseLink().install(in: bus)
+        MuseMedia.install(in: bus)
     }
 }
 #endif
