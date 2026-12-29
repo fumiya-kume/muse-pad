@@ -49,6 +49,81 @@ final class RoomJourney: XCTestCase {
               "hittable", button.isHittable, "selected", button.isSelected)
     }
 
+    private func describeTour() {
+        let window = app.windows.firstMatch
+        if window.exists { print("MusePad tour window", window.frame) }
+        // Inspect other element types only on failure, never as tap targets.
+        for name in ["room.tour", "room.pair", "sheet.close", "position.0", "position.-1",
+                     "chat.close", "widgets.close", "widgets.today", "widgets.sample"] {
+            let matches = app.descendants(matching: .any).matching(identifier: name).allElementsBoundByIndex
+            print("MusePad tour", name, "count", matches.count)
+            for (index, element) in matches.enumerated() where element.exists {
+                print("MusePad tour", name, index, "type", element.elementType.rawValue,
+                      "frame", element.frame, "enabled", element.isEnabled,
+                      "hittable", element.isHittable, "selected", element.isSelected)
+            }
+        }
+    }
+
+    private func actionableFrame(_ buttons: XCUIElementQuery, in bounds: CGRect) -> CGRect? {
+        guard buttons.count == 1 else { return nil }
+        let button = buttons.firstMatch
+        guard button.exists, button.isEnabled, button.isHittable else { return nil }
+        let frame = button.frame
+        return !frame.isEmpty && bounds.contains(frame) ? frame : nil
+    }
+
+    private func enterSample(portrait: Bool) -> Bool {
+        let window = app.windows.firstMatch
+        let tour = app.buttons.matching(identifier: "room.tour")
+        let pair = app.buttons.matching(identifier: "room.pair")
+        let sheet = app.buttons["sheet.close"]
+        let close = app.buttons["widgets.close"]
+        let today = app.buttons["widgets.today"]
+        let sample = app.buttons.matching(identifier: "widgets.sample")
+
+        // The window can settle before the adaptive welcome buttons do.
+        // Require consecutive valid observations of the same tap target.
+        var previous: CGRect?
+        guard eventually(6, {
+            let last = previous
+            previous = nil
+            guard window.exists, !sheet.exists, !close.exists else { return false }
+            let bounds = window.frame
+            guard self.matches(bounds.size, portrait: portrait),
+                  let neighbor = self.actionableFrame(pair, in: bounds),
+                  let target = self.actionableFrame(tour, in: bounds),
+                  !target.intersects(neighbor) else { return false }
+            previous = target
+            return last == target
+        }) else {
+            describeTour()
+            XCTFail("Expected one stable, tappable room.tour clear of room.pair")
+            return false
+        }
+        tour.firstMatch.tap()
+
+        guard eventually(4, {
+            window.exists && close.exists && close.isHittable && !sheet.exists &&
+                !tour.firstMatch.exists && !pair.firstMatch.exists && today.exists && today.isSelected &&
+                self.actionableFrame(sample, in: window.frame) != nil
+        }) else {
+            describeTour()
+            XCTFail("One tour tap must open Today with one tappable widgets.sample")
+            return false
+        }
+        capture("widgets", portrait: portrait)
+        guard eventually(6, {
+            window.exists && self.actionableFrame(sample, in: window.frame) != nil
+        }) else {
+            describeTour()
+            XCTFail("Expected one tappable widgets.sample after capture")
+            return false
+        }
+        sample.firstMatch.tap()
+        return true
+    }
+
     private func swipeToWidgets() {
         let target = app.buttons["room.widgets"]
         let close = app.buttons["widgets.close"]
@@ -266,10 +341,7 @@ final class RoomJourney: XCTestCase {
             XCUIDevice.shared.orientation = portrait ? .portrait : .landscapeRight
         }
         capture("room", portrait: portrait)
-        tap("room.tour")
-        XCTAssertTrue(app.buttons["widgets.sample"].waitForExistence(timeout: 4))
-        capture("widgets", portrait: portrait)
-        tap("widgets.sample")
+        guard enterSample(portrait: portrait) else { return }
         tap("sample.choice.0")
         XCTAssertTrue(app.staticTexts["sample.answer"].waitForExistence(timeout: 4))
         capture("sample", portrait: portrait)
