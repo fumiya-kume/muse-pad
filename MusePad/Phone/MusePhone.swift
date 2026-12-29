@@ -55,6 +55,7 @@ private struct PhoneRecipient: Equatable {
     unowned let bus: RoomBus
     let radio = PhoneRadio()
     let device: PhoneDevice
+    private let archiveStore: PhoneArchiveStore
     private var registration: PhoneRegistration
     private var registrationObserver: AnyCancellable?
     private var registrationRevision = UUID()
@@ -111,6 +112,7 @@ private struct PhoneRecipient: Equatable {
     init(_ bus: RoomBus, device: PhoneDevice) {
         self.bus = bus
         self.device = device
+        archiveStore = PhoneArchiveStore(device)
         registration = PhoneRegistration(bus.link)
         // Hold admission until the encrypted owner preferences have loaded.
         bus.presenceAllowed = false
@@ -131,7 +133,7 @@ private struct PhoneRecipient: Equatable {
             }
             self.ownerErase = .pending
             guard self.device.protectedData() else { throw LinkFailure.storage }
-            try self.device.erase()
+            try self.archiveStore.erase()
             self.ownerErase = .cleared
         }
         bus.onChange { [weak self] state in self?.reconcile(state) }
@@ -292,6 +294,7 @@ private struct PhoneRecipient: Equatable {
                 return
             }
             if active {
+                archiveStore.recordIfNeeded()
                 active = false
                 invalidate()
                 endSession(saveProof: device.protectedData() && registration == .verified(archive.owner))
@@ -337,12 +340,9 @@ private struct PhoneRecipient: Equatable {
     private func restore(for owner: String?) {
         guard active, registrationAvailable, registration == .verified(owner) else { return }
         do {
-            var saved = try device.load()
-            if let prior = saved, prior.owner != owner {
-                try device.erase()
-                saved = nil
-            }
-            archive = saved ?? PhoneArchive(owner: owner)
+            let restored = try archiveStore.load(owner: owner)
+            if restored.clearedCalls { excludeCurrentCalls = true }
+            archive = restored.archive
             guard archive.trust == nil || archive.trust?.identity.key.count == 32 else {
                 throw NearbyWire.Problem.storage
             }
@@ -398,7 +398,7 @@ private struct PhoneRecipient: Equatable {
         next.history.purge(at: .now)
         guard next != archive else { return true }
         do {
-            try device.save(next)
+            try archiveStore.save(next, replacing: archive)
             archive = next
             planPurge()
             return true
@@ -408,9 +408,20 @@ private struct PhoneRecipient: Equatable {
         }
     }
 
+    var restrictionRecovery: String? {
+        guard archiveStore.needsRetry else { return nil }
+        if archiveStore.recorded {
+            return cabinText("A privacy change is pending. Phone sharing and iPhone verification are paused. Unlock this iPad, make space if needed and retry in Phone settings.",
+                             "プライバシー設定の変更が保留中です。電話データの共有とiPhoneの確認を停止しました。iPadのロックを解除し、必要なら空き容量を増やして「スマートフォン」で再試行してください。")
+        }
+        return cabinText("This iPad could not save the change. Phone sharing and iPhone verification are paused. Keep MusePad open, free up space and retry now in Phone settings.",
+                         "変更を保存できません。電話データの共有とiPhoneの確認を停止しました。MusePadを開いたまま空き容量を増やし、すぐに「スマートフォン」で再試行してください。")
+    }
+
     private func storageFailure() {
         damaged = true
         loaded = false
+        publishAccess()
         sessionRevision = UUID()
         stopObserving()
         archive = PhoneArchive(owner: bus.link.owner)
@@ -420,8 +431,13 @@ private struct PhoneRecipient: Equatable {
         banners.clear()
         publishAccess()
         updateGuide()
-        feedback = cabinText("Phone data is unavailable. Recent changes may not have been saved. Unlock the iPad, retry and check your settings, or reset Phone.",
-                             "電話データにアクセスできません。変更が保存されていない可能性があります。iPadのロックを解除して再試行し、設定を確認するか、電話データをリセットしてください。")
+        if let message = restrictionRecovery {
+            feedback = nil
+            if !settingsVisible { bus.notify(message) }
+        } else {
+            feedback = cabinText("Phone data is unavailable. Recent changes may not have been saved. Unlock the iPad, retry and check your settings, or reset Phone.",
+                                 "電話データにアクセスできません。変更が保存されていない可能性があります。iPadのロックを解除して再試行し、設定を確認するか、電話データをリセットしてください。")
+        }
     }
 
     func recover(erase: Bool) {
@@ -432,8 +448,13 @@ private struct PhoneRecipient: Equatable {
             return
         }
         if erase && !reset() { return }
+        let retrying = archiveStore.needsRetry
         feedback = nil
         restore(for: bus.link.owner)
+        if usable && retrying {
+            feedback = cabinText("Privacy changes saved.", "プライバシー設定の変更を保存しました。")
+            refreshDirectory()
+        }
     }
 
     private func endSession(saveProof: Bool) {
@@ -441,7 +462,7 @@ private struct PhoneRecipient: Equatable {
         if saveProof, radio.verified, let seen = radio.lastSeen, loaded, !damaged {
             var finalState = archive
             finalState.trust?.lastProof = seen
-            try? device.save(finalState)
+            try? archiveStore.save(finalState, replacing: archive)
         }
         stopObserving()
         radio.stop(forget: true)
@@ -481,7 +502,7 @@ private struct PhoneRecipient: Equatable {
     private func reset() -> Bool {
         clearSession()
         do {
-            try device.erase()
+            try archiveStore.erase()
             return true
         } catch {
             storageFailure()
@@ -628,18 +649,7 @@ extension MusePhone {
         invalidate()
         reconnect?.cancel()
         resumePermission = nil
-        if commit({ state in
-            state.trust = nil
-            state.preferences.autoConnect = false
-            state.preferences.allowOwnerAccess = false
-            state.preferences.receivesNotes = false
-            state.preferences.knownSources.removeAll()
-            state.preferences.mutedSources.removeAll()
-            state.history.eraseNotices()
-            for scope in PhoneScope.allCases where state.preferences.reads[scope] == .ongoing {
-                state.preferences.reads[scope] = .ask
-            }
-        }) {
+        if commit({ $0.forgetPhone() }) {
             radio.stop(forget: true)
             banners.clear()
             publishAccess()

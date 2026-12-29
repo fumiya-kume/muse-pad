@@ -170,6 +170,9 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
     let load: @MainActor () throws -> PhoneArchive?
     let save: @MainActor (PhoneArchive) throws -> Void
     let erase: @MainActor () throws -> Void
+    let readRestriction: @MainActor () throws -> PhoneRestriction?
+    let recordRestriction: @MainActor (PhoneRestriction) throws -> Void
+    let clearRestriction: @MainActor () throws -> Void
     let protectedData: @MainActor () -> Bool
     let foreground: @MainActor () -> Bool
     let canDial: @MainActor (URL) -> Bool
@@ -181,6 +184,13 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
         let storage = NearbyStorage(scope: .iPadOwner)
         return PhoneDevice(calls: PhoneObserver(), load: { try storage.load(PhoneArchive.self) },
                            save: { try storage.save($0) }, erase: { try storage.erase() },
+                           readRestriction: { try storage.readRestriction(PhoneRestriction.self) },
+                           recordRestriction: { change in
+                               try storage.recordRestriction(change) {
+                                   try storage.save(PhoneArchive(owner: change.owner))
+                               }
+                           },
+                           clearRestriction: { try storage.clearRestriction() },
                            protectedData: { UIApplication.shared.isProtectedDataAvailable },
                            foreground: { UIApplication.shared.applicationState == .active },
                            canDial: { UIApplication.shared.canOpenURL($0) },

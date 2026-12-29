@@ -148,9 +148,15 @@ struct PhoneSettings: View {
 
     private var recovery: some View {
         Section {
-            Text(cabinText("Saved phone settings could not be verified. Conversations stay paused until the settings are available.",
-                           "保存した電話設定を確認できません。設定を確認するまで会話を停止します。"))
-            Button(cabinText("Retry after unlocking", "ロック解除後に再試行")) { phone.recover(erase: false) }
+            if let message = phone.restrictionRecovery {
+                Text(message)
+                Button(cabinText("Retry saving changes", "変更の保存を再試行")) { phone.recover(erase: false) }
+                    .accessibilityIdentifier("phone.retrySaving")
+            } else {
+                Text(cabinText("Saved phone settings could not be verified. Conversations stay paused until the settings are available.",
+                               "保存した電話設定を確認できません。設定を確認するまで会話を停止します。"))
+                Button(cabinText("Retry after unlocking", "ロック解除後に再試行")) { phone.recover(erase: false) }
+            }
             if phone.damaged {
                 Button(cabinText("Reset phone data", "電話データをリセット"), role: .destructive) { decision = .reset }
             }

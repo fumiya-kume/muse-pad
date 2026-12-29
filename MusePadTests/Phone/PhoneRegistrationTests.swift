@@ -5,7 +5,7 @@ import XCTest
 @testable import MusePad
 
 /// No actual storage, Contacts, CallKit, microphone, speech or network calls.
-@MainActor private final class RegistrationFixture: PhoneCallSource {
+@MainActor final class RegistrationFixture: PhoneCallSource {
     var record: PhoneArchive?
     var current = [PhoneObservation]()
     var changed: ((PhoneObservation) -> Void)?
@@ -18,7 +18,13 @@ import XCTest
     var fetches = 0
     var protectedData = true
     var failLoad = false
+    var failSave = false
+    var dropSave = false
     var failErase = false
+    var restriction: Data?
+    var failRestrictionRead = false
+    var failRestrictionWrite = false
+    var failRestrictionClear = false
     var delayFetch = false
     var canDial = true
     var handoffs = [URL]()
@@ -53,11 +59,25 @@ import XCTest
             self.loads += 1
             if self.failLoad { throw RoomFailure("Test read failure") }
             return self.record
-        }, save: { self.saves += 1; self.record = $0 },
-           erase: {
+        }, save: { value in
+            self.saves += 1
+            if self.failSave { throw RoomFailure("Test write failure") }
+            if !self.dropSave { self.record = value }
+        }, erase: {
             self.erases += 1
             if self.failErase { throw RoomFailure("Simulated phone removal failure") }
             self.record = nil
+            self.restriction = nil
+        }, readRestriction: {
+            if self.failRestrictionRead { throw RoomFailure("Test pending change unreadable") }
+            guard let bytes = self.restriction else { return nil }
+            return try JSONDecoder().decode(PhoneRestriction.self, from: bytes)
+        }, recordRestriction: { change in
+            if self.failRestrictionWrite { throw RoomFailure("Test pending change write failure") }
+            self.restriction = try JSONEncoder().encode(change)
+        }, clearRestriction: {
+            if self.failRestrictionClear { throw RoomFailure("Test pending change cleanup failure") }
+            self.restriction = nil
         },
            protectedData: { self.protectedData }, foreground: { true },
            canDial: { _ in self.canDial }, handoff: { self.handoffs.append($0); return true },

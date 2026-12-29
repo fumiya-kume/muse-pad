@@ -99,6 +99,66 @@ struct NearbyStorage {
         try sealed.write(to: snapshot, options: [.atomic, .completeFileProtection])
     }
 
+    // iPad only. Both the device-only receipt and its encrypted fallback
+    // share the existing owner eraser. The companion never uses this account.
+    private var restriction: URL { root.appending(path: "restriction") }
+
+    private func restrictionItem(_ installation: UUID) -> [String: Any] {
+        var query = service
+        query[kSecAttrAccount as String] = "restriction." + installation.uuidString
+        return query
+    }
+
+    func recordRestriction<T: Codable & Equatable>(_ value: T, initialize: () throws -> Void) throws {
+        guard scope == .iPadOwner else { throw NearbyWire.Problem.storage }
+        if try exists(root) == false { try initialize() }
+        let id = try installedID()
+        let bytes = try JSONEncoder().encode(value)
+        var attributes = restrictionItem(id)
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        attributes[kSecValueData as String] = bytes
+        let status = SecItemAdd(attributes as CFDictionary, nil)
+        if status != errSecSuccess && status != errSecDuplicateItem {
+            // Keychain writes and protected file writes can fail independently.
+            let box = try AES.GCM.seal(bytes, using: readKey(id), authenticating: Data("restriction".utf8))
+            guard let sealed = box.combined else { throw NearbyWire.Problem.storage }
+            try sealed.write(to: restriction, options: [.atomic, .completeFileProtection])
+        }
+        guard try readRestriction(T.self) == value else { throw NearbyWire.Problem.storage }
+    }
+
+    func readRestriction<T: Decodable & Equatable>(_ type: T.Type) throws -> T? {
+        guard scope == .iPadOwner else { throw NearbyWire.Problem.storage }
+        guard try exists(root) else { return nil }
+        let id = try installedID()
+        var query = restrictionItem(id)
+        query[kSecReturnData as String] = true
+        var raw: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &raw)
+        var record: T?
+        if status == errSecSuccess, let data = raw as? Data {
+            record = try JSONDecoder().decode(type, from: data)
+        } else if status != errSecItemNotFound { throw NearbyWire.Problem.storage }
+        if try exists(restriction) {
+            let bytes = try Data(contentsOf: restriction)
+            let box = try AES.GCM.SealedBox(combined: bytes)
+            let plain = try AES.GCM.open(box, using: readKey(id), authenticating: Data("restriction".utf8))
+            let file = try JSONDecoder().decode(type, from: plain)
+            guard record == nil || record == file else { throw NearbyWire.Problem.storage }
+            record = file
+        }
+        return record
+    }
+
+    func clearRestriction() throws {
+        guard scope == .iPadOwner else { throw NearbyWire.Problem.storage }
+        guard try exists(root) else { return }
+        let id = try installedID()
+        let status = SecItemDelete(restrictionItem(id) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw NearbyWire.Problem.storage }
+        if try exists(restriction) { try manager.removeItem(at: restriction) }
+    }
+
     /// The display can have a damaged installation file, or an orphaned
     /// device-only key after an interrupted removal. Use only this app's
     /// dedicated nearby service. No installation, secret or snapshot read
