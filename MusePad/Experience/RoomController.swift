@@ -91,7 +91,7 @@ enum NativeCard {
         foreground && (unlocked || (bus.trustedDevicePresent && bus.presenceAllowed))
     }
     var settingsAllowed: Bool { !bus.passcodeSet || verifiedOwner }
-    var deciding: Bool { approval != nil || bus.phonePromptVisible || bus.spokenPromptID != nil }
+    var deciding: Bool { approval != nil || bus.phonePromptVisible || bus.spokenPromptID != nil || bus.trainingVisible }
     var nextChatVisible: Bool { overlay == .nextChat || (overlay == .unlock && expectedOverlay == .nextChat) }
     var inConversation: Bool { bus.media.inCall || bus.media.invitation != nil }
     var rightOccupied: Bool {
@@ -136,6 +136,22 @@ enum NativeCard {
                     forPhone: self.bus.phonePromptVisible)
             }
             return await self.protection.deviceOwner()
+        }
+        bus.leaveTrainingSettings = { [weak self] in
+            guard let self, self.foreground, self.settingsAllowed, self.overlay == .settings,
+                  !self.deciding, !self.bus.browserVisible, !self.bus.phoneBusy else { return false }
+            self.closeOverlay()
+            self.sync()
+            return true
+        }
+        bus.reviewTraining = { [weak self] in
+            guard let self, self.bus.trainingVisible, self.foreground else { return false }
+            if self.settingsAllowed { return true }
+            return await self.requestApproval(
+                title: cabinText("Review wake training", "呼びかけ学習を確認"),
+                message: cabinText("Unlock to review this step. You will decide separately before any action.",
+                                   "ロックを解除して内容を確認します。操作ごとに別の確認があります。"),
+                action: cabinText("Review", "確認する"), forTraining: true)
         }
         bus.confirmChat = { [weak self] name, greeting in
             guard let self else { return false }
@@ -197,10 +213,11 @@ enum NativeCard {
         showRestore = false
     }
 
-    private func requestApproval(title: String, message: String, action: String, forPhone: Bool = false) async -> Bool {
+    private func requestApproval(title: String, message: String, action: String, forPhone: Bool = false,
+                                 forTraining: Bool = false) async -> Bool {
         guard let owner = bus.link.owner, foreground, bus.link.status == .ready, overlay == nil,
               !bus.browserVisible, !bus.phoneBusy, approval == nil, bus.media.invitation == nil,
-              bus.phonePromptVisible == forPhone, bus.spokenPromptID == nil,
+              bus.phonePromptVisible == forPhone, bus.spokenPromptID == nil, bus.trainingVisible == forTraining,
               resting == .awake, !Task.isCancelled else { return false }
         let request = ApprovalRequest(owner: owner, title: title, message: message,
                                       deadline: Date().addingTimeInterval(40), action: action, phonePrompt: forPhone)
@@ -303,7 +320,7 @@ enum NativeCard {
             cancelSpotlight()
         }
         bus.update(currentConditions())
-        UIApplication.shared.isIdleTimerDisabled = foreground && (inConversation ||
+        UIApplication.shared.isIdleTimerDisabled = foreground && (inConversation || bus.trainingVisible ||
             (keepAwake && overlay == nil && !bus.browserVisible))
         if rightOccupied {
             if tour != .off { tour = .off }
@@ -335,7 +352,7 @@ enum NativeCard {
         let privateSheet = nextChatVisible || overlay == .consent
         let blockRoom = overlay != nil || bus.browserVisible || bus.phonePromptVisible
         let preserve = bus.media.inCall && (privateSheet || bus.browserVisible || bus.phonePromptVisible)
-        let hold = privateSheet || bus.phonePromptVisible
+        let hold = privateSheet || bus.phonePromptVisible || bus.trainingVisible
         return RoomConditions(
             foreground: foreground, muted: muted, manualRest: resting == .manual,
             autoRest: resting == .automatic, modal: blockRoom, preserveCall: preserve,

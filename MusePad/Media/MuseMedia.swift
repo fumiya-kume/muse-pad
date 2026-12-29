@@ -9,7 +9,7 @@ import UIKit
     let device = DeviceAudio()
     let speech = AppleListener()
     let synthesizer = AVSpeechSynthesizer()
-    let storage = MediaStorage()
+    let storage: MediaStorage
     let music = MusicDeck()
     var now: Double { ProcessInfo.processInfo.systemUptime }
     var conditions: RoomConditions { bus.conditions }
@@ -26,6 +26,11 @@ import UIKit
     @Published var damaged = false
     @Published var cleanupPending = false
     @Published var owner: String?
+    @Published var training: TrainingFlow?
+    @Published var approvedTrainer: ApprovedTrainer?
+    @Published var trainingNotice: String?
+    var trainedListener: TrainedWakeListener?
+    var trainedInterval = TrainedWakeInterval()
     @Published var practice: LocalPractice?
     @Published var practiceHint = ""
     @Published var practicing = false
@@ -69,8 +74,9 @@ import UIKit
         didSet { UserDefaults.standard.set(prefersVideo, forKey: "voice.video") }
     }
 
-    init(bus: RoomBus) {
+    init(bus: RoomBus, storage: MediaStorage = MediaStorage()) {
         self.bus = bus
+        self.storage = storage
         device.gain = Float(volume) / 100
         synthesizer.usesApplicationAudioSession = true
     }
@@ -98,6 +104,7 @@ import UIKit
         bus.interrupt = { [weak self] in self?.interruptReply() }
         bus.answer = { [weak self] yes in self?.answerByTouch(yes) }
         bus.setWake = { [weak self] on in self?.setWake(on) }
+        bus.trainingOverlay = { [unowned self] in AnyView(TrainingOverlay(media: self)) }
         bus.mediaSettings = { [unowned self] in AnyView(VoiceSettings(media: self)) }
         bus.shortcutSettings = { [unowned self] in AnyView(QuickSettings(media: self)) }
         bus.musicSettings = { [unowned self] in AnyView(MusicSettings(media: self, deck: music)) }
@@ -163,6 +170,8 @@ import UIKit
         permissionID = UUID()
         permissionWaiting = false
         generation = UUID()
+        approvedTrainer = nil
+        trainingNotice = nil
         music.cancelResume()
         halt()
         blockedUntil = now + 1
@@ -175,10 +184,11 @@ import UIKit
         owner != nil && conditions.owner == owner && UIApplication.shared.isProtectedDataAvailable
     }
     var canCall: Bool {
-        physicalAccess && conditions.permitsConversation(existing: call != nil)
+        physicalAccess && (training == nil || call != nil) &&
+            conditions.permitsConversation(existing: call != nil)
     }
     var canPractice: Bool {
-        physicalAccess && conditions.authorized && conditions.modal && !conditions.pendingDecision &&
+        physicalAccess && training == nil && conditions.authorized && conditions.modal && !conditions.pendingDecision &&
             !conditions.preserveCall && !bus.browserVisible && call == nil
     }
     var canListen: Bool {
@@ -213,13 +223,14 @@ import UIKit
             music.clear()
             bus.media.wakeEnabled = false
         }
+        if let current = training, !trainingAllowed(current) { cancelTraining(current, error: .changed) }
         if !state.foreground { bus.trustedDevicePresent = false; music.cancelResume() }
         music.phonePriority(state.phoneBusy || bus.phoneBusy)
         if !physicalAccess {
             halt()
         } else {
             if !canPractice { cancelPractice() }
-            if let call { synchronizePrivacy(call, held: state.holdInput) }
+            if let call { synchronizePrivacy(call, held: state.holdInput || bus.trainingVisible) }
             if !canCall {
                 if call != nil { finishCall(cue: false) }
                 if recordingNote { stopNote(send: false) }
@@ -255,6 +266,7 @@ import UIKit
     }
 
     func halt() {
+        if let current = training { cancelTraining(current, error: .interrupted) }
         blockedUntil = now + 0.5
         bridge = nil
         stopStandby()
@@ -323,6 +335,7 @@ import UIKit
             recognitionFailures += 1
             audioRouteChanged()
         }
+        if let current = training { updateTraining(current, now: time) }
         if let call { advance(call, now: time) }
         if let sound { advance(sound, now: time) }
         music.refreshIfDue(now: time)
@@ -336,6 +349,10 @@ import UIKit
 
     func receive(_ block: [Int16]) {
         guard physicalAccess else { halt(); return }
+        if let current = training, current.stage == .recording {
+            trainingInput(block, flow: current)
+            return
+        }
         if practicing { processPractice(block); return }
         if testing {
             if scanner?.feed(block) == true { endTest(matched: true) }
@@ -347,6 +364,9 @@ import UIKit
         if bridge != nil {
             bridge?.add(block)
             admitWakeIfDecided()
+        } else if choices.method == .trained {
+            trainedInterval.observe(block)
+            if trainedListener?.feed(block) == true { detected(trainedInterval.matched()) }
         } else if choices.method == .practice {
             if scanner?.feed(block) == true { detected(WakeBridge()) }
         } else {

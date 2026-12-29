@@ -3,7 +3,7 @@ import Foundation
 import CryptoKit
 
 enum WakeMethod: String, Codable {
-    case standard, text, practice, paused
+    case standard, text, practice, trained, paused
 }
 
 struct MediaChoices: Codable, Equatable {
@@ -12,6 +12,11 @@ struct MediaChoices: Codable, Equatable {
     var method = WakeMethod.standard
     var personalText = ""
     var profile: LocalWakeProfile?
+    // Only a completed transferable set and an explicitly installed detector
+    // survive relaunch. Activation and recording deletion share one atomic write.
+    var enrollment: WakeEnrollment?
+    var declinedTransfer: Bool?
+    var trained: ApprovedWake?
     var shortcuts = QuickBook()
     var musicConnected = false
     var shareMusic = false
@@ -24,6 +29,9 @@ struct MediaChoices: Codable, Equatable {
         if method == .text && (personalText.isEmpty || personalText.count > 20) { return false }
         if method == .practice && profile == nil { return false }
         if let profile, !profile.valid { return false }
+        if method == .trained && trained == nil { return false }
+        if let trained, !trained.valid { return false }
+        if let enrollment, !enrollment.valid { return false }
         return shortcuts.saved.count <= 100 && shortcuts.saved.allSatisfy { (1...5).contains($0.steps.count) }
     }
 }
@@ -47,7 +55,9 @@ struct MediaStorage {
 
     func save(_ choices: MediaChoices, owner: String) throws {
         guard !owner.isEmpty, choices.valid else { throw RoomFailure("Review the listening choices.") }
-        let data = try JSONEncoder().encode(choices)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let data = try encoder.encode(choices)
         let scope = digest(Data(owner.utf8))
         let record = Record(version: 1, scope: scope, payload: data, checksum: digest(scope + data))
         var directory = root
@@ -56,13 +66,15 @@ struct MediaStorage {
         var policy = URLResourceValues()
         policy.isExcludedFromBackup = true
         try directory.setResourceValues(policy)
-        try JSONEncoder().encode(record).write(to: file, options: [.atomic, .completeFileProtection])
+        let bytes = try encoder.encode(record)
+        guard bytes.count <= 12 * 1024 * 1024 else { throw RoomFailure("Audio preferences exceed storage budget.") }
+        try bytes.write(to: file, options: [.atomic, .completeFileProtection])
     }
 
     func read(owner: String) throws -> MediaChoices {
         guard FileManager.default.fileExists(atPath: file.path) else { return MediaChoices() }
         let info = try file.resourceValues(forKeys: [.fileSizeKey])
-        guard let bytes = info.fileSize, bytes < 2_000_000 else { throw RoomFailure("Unreadable audio preferences.") }
+        guard let bytes = info.fileSize, bytes <= 12 * 1024 * 1024 else { throw RoomFailure("Unreadable audio preferences.") }
         let record = try JSONDecoder().decode(Record.self, from: Data(contentsOf: file))
         guard record.version == 1, record.checksum == digest(record.scope + record.payload) else {
             throw RoomFailure("Damaged audio preferences.")

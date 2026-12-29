@@ -14,6 +14,7 @@ final class AssemblyTests: XCTestCase {
         let required: Set<String> = [
             "device.guide", "muserooms.guide", "muserooms.health", "display.set_brightness",
             "muserooms.history", "muserooms.update", "chat.current", "chat.switch", "chat.list", "chat.create",
+            "wakeword.record", "wakeword.send", "wakeword.add", "wakeword.delete_recordings",
             "wakeword.status", "audio.set_volume", "quick.add", "quick.list", "quick.remove",
             "muserooms.call", "sound.play", "sound.speak", "media.now_playing", "media.play", "media.pause",
             "media.next", "media.previous", "media.restart", "media.queue", "media.play_item", "media.show_queue",
@@ -45,6 +46,10 @@ final class AssemblyTests: XCTestCase {
         XCTAssertNotNil(bus.shortcutSettings)
         XCTAssertNotNil(bus.musicSettings)
         XCTAssertNotNil(bus.voiceNote)
+        XCTAssertNotNil(bus.trainingOverlay)
+        XCTAssertNotNil(bus.reviewTraining)
+        XCTAssertNotNil(bus.linkAudio.training)
+        XCTAssertFalse(bus.trainingVisible)
         XCTAssertNotNil(bus.saveMemo)
         XCTAssertNotNil(bus.scene)
         XCTAssertNotNil(bus.widget)

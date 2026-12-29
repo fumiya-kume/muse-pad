@@ -312,7 +312,7 @@ extension MuseMedia {
             if instant - run.start >= 88 { finishCall(cue: false) }
             return
         }
-        synchronizePrivacy(run, held: conditions.holdInput)
+        synchronizePrivacy(run, held: conditions.holdInput || bus.trainingVisible)
         let safe = !run.privacyHeld && run.gate.permits(instant) && instant >= run.cueEnds
         if safe {
             if let frame = run.pacer.packet(now: instant) { run.session?.send(frame) }
@@ -366,6 +366,11 @@ extension MuseMedia {
             let waiting = run.bufferedAnswer
             run.bufferedAnswer.removeAll()
             for event in waiting { self.event(event, for: run) }
+            return
+        }
+        if bus.trainingVisible || run.privacyHeld {
+            run.allowShortcuts = false
+            run.intentUntil = nil
             return
         }
         if run.spokenPromptAtStart != nil || bus.spokenPromptID != nil {

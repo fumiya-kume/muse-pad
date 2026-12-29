@@ -95,6 +95,9 @@ struct RoomWidget: Identifiable, Equatable {
 /// transition, keep mutable service state private, and publish display snapshots.
 @MainActor final class RoomBus: ObservableObject {
     @Published var link = RoomLinkState()
+    /// Name of the owner-scoped chat whose messages or call captions are on screen.
+    /// A selection made during a call applies to the next conversation.
+    var lineDestination: String?
     @Published var lines: [RoomLine] = []
     @Published var media = RoomMediaState()
     @Published var conditions = RoomConditions()
@@ -135,6 +138,7 @@ struct RoomWidget: Identifiable, Equatable {
     /// Link calls synchronously before admitting any different owner and on revocation.
     func discardOwner() {
         endCall()
+        lineDestination = nil
         lines = []
         media = RoomMediaState()
         trustedDevicePresent = false
@@ -184,6 +188,8 @@ struct RoomWidget: Identifiable, Equatable {
     var answer: ((Bool) -> Void)?
     var enforcePhonePriority: () -> Void = {}
     var trainingOverlay: (() -> AnyView)?
+    var reviewTraining: (() async -> Bool)?
+    var leaveTrainingSettings: () -> Bool = { false }
     var mediaSettings: (() -> AnyView)?
     var shortcutSettings: (() -> AnyView)?
     var musicSettings: (() -> AnyView)?

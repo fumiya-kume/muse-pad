@@ -5,30 +5,7 @@ extension MuseMedia {
     func registerCommands() {
         registerSounds()
         music.registerCommands()
-        bus.guides["wakeword"] = """
-        MusePad listens only after opt-in and microphone permission, in the foreground. Tap to talk is independent.
-        Hey Muse and custom text matching require available on-device Speech. They do not recognize a person.
-        For offline practice, the owner chooses a 4–12 beat Japanese phrase in Conversation settings.
-        Record five examples nearby and five at normal distance, then five ordinary phrases including a similar one.
-        A separate silent trial must pass before the owner presses Use. Practice never leaves the iPad.
-        Listening can be disabled or the profile deleted. Speech during a live conversation goes to the paired service.
-        No authorized external trainer and matching feature model are installed. Do not collect or request training files.
-        External enrollment would need verified equipment, separate consent to record 25 samples, send and change.
-        """
-        bus.register(RoomCommand("wakeword.status", "Describe the selected method without disclosing private local practice.") {
-            [weak self] _ in
-            guard let self else { throw RoomFailure("Listening settings unavailable.") }
-            try self.authorizedCommand()
-            let label: String
-            switch self.choices.method {
-            case .standard: label = "Hey Muse"
-            case .text: label = self.choices.personalText
-            case .practice: label = "Local practice"
-            case .paused: label = "Unavailable"
-            }
-            return ["wake_word": label, "owners_voice_only": false, "learned": NSNull(),
-                    "setup": "none", "setup_phrase": NSNull(), "recordings": 0]
-        })
+        registerTrainingCommands()
         bus.register(RoomCommand("audio.set_volume", "Change MusePad output only, with owner permission.",
                                  required: ["percent": .init(.integer, "0 to 100")]) { [weak self] inputs in
             guard let self else { throw RoomFailure("Output unavailable.") }
@@ -187,7 +164,7 @@ extension MuseMedia {
     }
 
     func remoteAction(_ command: String) {
-        guard let run = call, run.origin == .wake && !run.video && !run.voiced,
+        guard !bus.trainingVisible, let run = call, run.origin == .wake && !run.video && !run.voiced,
               choices.shortcuts.enabled, run.speechStarts <= 1 && run.transcriptIDs.count <= 1,
               SpokenAction(rawValue: command) != nil || command == "media.play_item" else { return }
         run.remoteSuccess.insert(command)

@@ -49,6 +49,39 @@ final class VoicePolicyTests: XCTestCase {
         gate.held = true
         XCTAssertFalse(gate.permits(10))
     }
+    func testFinalTrainedIntervalProtectsContinuousConsonantsAndIsNeverSharedAfterPause() {
+        let old = [Int16](repeating: 1_234, count: 480)
+        let soft = [Int16](repeating: 60, count: 480)
+        let speech = [Int16](repeating: 180, count: 480)
+        let quiet = [Int16](repeating: 0, count: 480)
+        var detector = TrainedWakeInterval()
+        for _ in 0..<30 { detector.observe(old) }
+        for _ in 0..<4 { detector.observe(soft) }
+        var immediate = detector.matched()
+        for _ in 0..<19 { immediate.add(speech) }
+        XCTAssertEqual(immediate.decision, .waiting)
+        immediate.add(speech)
+        let heard = immediate.take()
+        XCTAssertEqual(heard.count, 24)
+        XCTAssertEqual(Array(heard.prefix(4)), Array(repeating: soft, count: 4))
+        XCTAssertFalse(heard.contains(old))
+        var separated = detector.matched()
+        for _ in 0..<6 { separated.add(quiet) }
+        for _ in 0..<4 { separated.add(speech) }
+        XCTAssertEqual(separated.decision, .speech)
+        XCTAssertFalse(separated.take().contains(soft))
+        for _ in 0..<4 { detector.observe(old) }
+        var paused = detector.matched()
+        for _ in 0..<6 { paused.add(quiet) }
+        for _ in 0..<4 { paused.add(speech) }
+        XCTAssertFalse(paused.take().contains(old))
+        detector.observe(old)
+        var alone = detector.matched()
+        for _ in 0..<35 { alone.add(quiet) }
+        XCTAssertEqual(alone.decision, .cue)
+        XCTAssertTrue(alone.take().isEmpty)
+    }
+
     func testPostWakeCarryAndSilence() {
         let whisper = [Int16](repeating: 50, count: 480)
         let speech = [Int16](repeating: 200, count: 480)

@@ -62,10 +62,15 @@ extension MuseMedia {
             warning = cabinText("Choose a working wake method first.", "呼びかけ方法を選択してください。")
             return
         }
-        let local = choices.method == .practice
+        let local = choices.method == .practice || choices.method == .trained
         requestAccess(microphone: true, transcription: !local) { [weak self] in
             guard let self else { return }
-            if local {
+            if self.choices.method == .trained {
+                guard let approved = self.choices.trained, (try? approved.restore()) != nil else {
+                    self.trainedUnavailable()
+                    return
+                }
+            } else if local {
                 guard self.choices.profile?.valid == true else { self.damaged = true; return }
             } else {
                 let custom = self.choices.method == .text ? self.choices.personalText : nil
@@ -127,6 +132,12 @@ extension MuseMedia {
         do {
             switch choices.method {
             case .paused: return
+            case .trained:
+                guard let approved = choices.trained, let profile = try? approved.restore() else {
+                    trainedUnavailable()
+                    return
+                }
+                trainedListener = TrainedWakeListener(profile: profile, sensitivity: sensitivity)
             case .practice:
                 guard let profile = choices.profile, profile.valid else { damaged = true; return }
                 scanner = OfflineListener(profile: profile, sensitivity: sensitivity)
@@ -147,6 +158,7 @@ extension MuseMedia {
             speech.stop()
             device.stop()
             scanner = nil
+            trainedListener = nil
             recognitionFailed()
         }
     }
@@ -157,6 +169,8 @@ extension MuseMedia {
         bridge = nil
         speech.stop()
         if !testing { scanner = nil }
+        trainedListener = nil
+        trainedInterval = TrainedWakeInterval()
         if owned && !keepDevice { device.stop() }
         if bus.media.wakeListening { bus.media.wakeListening = false }
     }

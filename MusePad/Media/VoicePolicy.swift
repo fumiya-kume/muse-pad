@@ -99,6 +99,23 @@ struct PlaybackGate {
     }
 }
 
+/// The trainer emits one score per four 20 ms blocks. Only this final analysis
+/// interval can overlap the first word in uninterrupted speech. Never retain
+/// previous score intervals, or release the interval on silence or a pause.
+struct TrainedWakeInterval {
+    private var recent = [[Int16]]()
+
+    mutating func observe(_ frame: [Int16]) {
+        guard frame.count == 480 else { recent.removeAll(); return }
+        if recent.count == 4 { recent.removeFirst() }
+        recent.append(frame)
+    }
+    mutating func matched() -> WakeBridge {
+        defer { recent.removeAll() }
+        return WakeBridge(lastInterval: recent)
+    }
+}
+
 /// Armed only after a match. Never reaches into arbitrary pre-match samples.
 /// Retain some lead around a detected pause to protect quiet initial consonants.
 struct WakeBridge {
@@ -109,6 +126,12 @@ struct WakeBridge {
     private var pause = false
     private var age = 0
     private(set) var decision = Decision.waiting
+    private var interval = [[Int16]]()
+    init() {}
+    fileprivate init(lastInterval: [[Int16]]) {
+        interval = lastInterval
+        quiet = interval.reversed().prefix(while: { VoicePCM.rms($0) < 120 }).count
+    }
 
     mutating func add(_ block: [Int16]) {
         guard block.count == 480 && decision != .cue else { return }
@@ -118,18 +141,28 @@ struct WakeBridge {
         if VoicePCM.rms(block) >= 120 {
             active += 1
             quiet = 0
-            if active >= (pause ? 4 : 20) { decision = .speech }
+            if active >= (pause ? 4 : 20) {
+                if !pause && age <= 25 && !interval.isEmpty {
+                    // Include the overlapping interval only after at least
+                    // 400 ms of continuous request audio confirms a handoff.
+                    buffered = Array((interval + buffered).prefix(50))
+                }
+                interval.removeAll()
+                decision = .speech
+            }
         } else {
             active = 0
             quiet += 1
             if quiet >= 6 {
                 pause = true
+                interval.removeAll()
                 if buffered.count > 7 { buffered.removeFirst(buffered.count - 7) }
             }
             if quiet >= 35 { decision = .cue; buffered.removeAll() }
         }
         if decision == .waiting && age >= 50 {
             // A noisy or softly spoken onset should never get a cue over it.
+            interval.removeAll()
             decision = .speech
         }
     }

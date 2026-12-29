@@ -17,7 +17,7 @@ struct MusePadApp: App {
 
 private struct CabinSnapshot: Equatable {
     var phase: RoomPhase
-    var deferring, recording, unlocked, playing, trusted, phonePrompt: Bool
+    var deferring, recording, unlocked, playing, trusted, phonePrompt, training: Bool
     var spokenPrompt: UUID?
     var call, invitation, browser, phone, busy, allowed, protected, muted, linked, night: Bool
     var owner: String?
@@ -33,7 +33,8 @@ private struct CabinWindow: View {
     private var state: CabinSnapshot {
         CabinSnapshot(phase: bus.media.phase, deferring: bus.media.deferringCard, recording: bus.media.noteRecording,
                       unlocked: room.unlocked, playing: bus.media.playing, trusted: bus.trustedDevicePresent,
-                      phonePrompt: bus.phonePromptVisible, spokenPrompt: bus.spokenPromptID, call: bus.media.inCall,
+                      phonePrompt: bus.phonePromptVisible, training: bus.trainingVisible,
+                      spokenPrompt: bus.spokenPromptID, call: bus.media.inCall,
                       invitation: bus.media.invitation != nil, browser: bus.browserVisible,
                       phone: bus.phoneCardVisible, busy: bus.phoneBusy, allowed: bus.presenceAllowed,
                       protected: bus.passcodeSet, muted: room.muted, linked: !room.local,
@@ -48,9 +49,13 @@ private struct CabinWindow: View {
                 .accessibilityHidden(room.resting != .awake || bus.browserVisible || room.deciding)
             if room.resting != .awake { sleeping }
             if bus.browserVisible, let browser = bus.browser { browser() }
+            if let training = bus.trainingOverlay, !bus.browserVisible, !bus.phoneBusy,
+               !bus.phonePromptVisible, bus.spokenPromptID == nil, !bus.phoneCardVisible {
+                training()
+            }
             if let overlay = bus.contentOverlay { overlay() }
             if let phone = bus.phoneOverlay { phone() }
-            if bus.media.inCall, room.overlay == nil, bus.phonePromptVisible || bus.spokenPromptID != nil {
+            if bus.media.inCall, room.overlay == nil, bus.phonePromptVisible || bus.spokenPromptID != nil || bus.trainingVisible {
                 VStack {
                     HStack {
                         Spacer()
@@ -94,6 +99,7 @@ private struct CabinWindow: View {
             if previous.browser && !current.browser { room.touch() }
             if previous.recording && !current.recording { room.touch() }
             if previous.phonePrompt && !current.phonePrompt { room.touch() }
+            if previous.training && !current.training { room.touch() }
             if previous.spokenPrompt != nil && current.spokenPrompt == nil { room.touch() }
         }
         .onChange(of: bus.widgets) { _, _ in room.reconcileDeck() }
