@@ -163,30 +163,12 @@ enum NativeCard {
         }
         bus.onReset { [weak self] in self?.clearOwner() }
         installModules()
-        if bus.saveMemo == nil { installLocalMemo() }
     }
 
     private func installModules() {
         DisplayCommands.install(in: bus)
         releases.install(in: bus)
         RoomFeatures.install(in: bus)
-    }
-
-    private func installLocalMemo() {
-        let base = URL.applicationSupportDirectory.appending(path: "Cabin", directoryHint: .isDirectory)
-        let file = base.appending(path: "Memo.txt")
-        if let value = try? String(contentsOf: file, encoding: .utf8) { bus.memo = String(value.prefix(200)) }
-        bus.saveMemo = { [weak bus] input in
-            let text = String(input.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
-            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-            var flags = URLResourceValues()
-            flags.isExcludedFromBackup = true
-            var privateBase = base
-            try privateBase.setResourceValues(flags)
-            try Data(text.utf8).write(to: file, options: [.atomic, .completeFileProtection])
-            bus?.memo = text
-        }
-        bus.onReset { try? FileManager.default.removeItem(at: file) }
     }
 
     func restoreBrightness() {

@@ -125,7 +125,13 @@ private struct CabinArt: View {
                         .resizable().scaledToFit().foregroundStyle(CabinPaint.cream)
                 }
             }
-            .frame(width: edge, height: edge).clipShape(Circle())
+            .frame(width: edge, height: edge)
+            .overlay {
+                if let clip = bus.link.avatarVideo {
+                    ContentAvatarClip(url: clip, active: room.foreground && !bus.browserVisible && !reduced)
+                        .id(bus.link.owner)
+                }
+            }.clipShape(Circle())
             .overlay(Circle().stroke(.white.opacity(0.3), lineWidth: 1.5))
             if bus.panel == .center {
                 Text(cabinText("Ask Muse to design your room", "Museに部屋のデザインを頼んでみましょう"))
