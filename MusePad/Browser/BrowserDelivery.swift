@@ -14,7 +14,7 @@ struct BrowserRecipient: Equatable {
 
     init(_ link: RoomLinkState) {
         owner = link.owner
-        ready = link.status == .ready && link.chatStorage == .ready
+        ready = link.vaultAccess == .ready && link.status == .ready && link.chatStorage == .ready
         destination = LinkDestination(name: link.selection, id: link.selectionID)
         activeChat = link.activeChat
         chatGeneration = link.chatGeneration
@@ -84,7 +84,8 @@ struct BrowserRecipient: Equatable {
         guard valid, !Task.isCancelled, ContinuousClock.now < deadline,
               let browser, let bus = browser.bus, let web, let window,
               browser.delivery == request, browser.web === web, web.window === window,
-              browser.visible, browser.canShare, !browser.editing, browser.decision == nil,
+              browser.visible, browser.canShare, !browser.editing,
+              browser.decision == nil, !bus.browserDecisionVisible,
               browser.access.sharing, browser.access.lease == lease,
               browser.access.expiration(deciding: false) == .none,
               !requiresControl || browser.controlled, browser.document == document,

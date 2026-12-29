@@ -71,6 +71,9 @@ struct RoomConditions: Equatable {
     var preserveCall = false
     var holdInput = false
     var pendingDecision = false
+    /// A browser approval may complete while the media service is still
+    /// holding input. Other simultaneous decisions always take precedence.
+    var browserDecisionOnly = false
     var authorized = false
     var phoneBusy = false
     var presenceAllowed = true
@@ -151,8 +154,25 @@ struct RoomWidget: Identifiable, Equatable {
         didSet { if trainingVisible { phoneVoiceInput?.cancel() } }
     }
     var browserVideoFailure: (() -> Void)?
+    var refreshBrowserDecision: (() -> Void)?
+    @Published var browserDecisionVisible = false {
+        didSet {
+            guard oldValue != browserDecisionVisible else { return }
+            if browserDecisionVisible {
+                // Close the live input gate before the first decision frame.
+                refreshBrowserDecision?()
+            } else {
+                // Dismissal can occur inside another conditions transition.
+                // Recompute all holds after that transition has finished.
+                Task { @MainActor [weak self] in self?.refreshBrowserDecision?() }
+            }
+        }
+    }
     @Published var browserVisible = false {
-        didSet { if browserVisible { phoneVoiceInput?.cancel() } }
+        didSet {
+            if browserVisible { phoneVoiceInput?.cancel() }
+            else if browserDecisionVisible { browserDecisionVisible = false }
+        }
     }
     @Published var widgets: [RoomWidget] = []
     @Published var memo = ""

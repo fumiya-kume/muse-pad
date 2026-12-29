@@ -5,7 +5,6 @@ import WebKit
 struct BrowserSurface: View {
     @EnvironmentObject private var bus: RoomBus
     @ObservedObject var browser: MuseBrowser
-    @State private var offeringControl = false
     private let mint = Color(red: 0.53, green: 0.94, blue: 0.80)
     private var backLabel: String {
         if browser.controlled { return cabinText("Take back control", "操作を取り戻す") }
@@ -22,20 +21,15 @@ struct BrowserSurface: View {
                     address
                     icon("xmark", cabinText("Close browser", "ブラウザを閉じる"), id: "close", action: browser.close)
                         .keyboardShortcut("w", modifiers: .command)
+                        .accessibilityHint(bus.media.inCall
+                            ? cabinText("Return to the conversation without ending it.", "通話を続けたまま会話画面に戻ります。")
+                            : cabinText("Return to the room.", "部屋に戻ります。"))
                 }
-                HStack(spacing: 6) {
-                    controller
-                    Spacer(minLength: 0)
-                    if bus.media.inCall {
-                        icon("phone.down.fill", cabinText("End conversation", "会話を終了"), id: "endCall",
-                             action: bus.endCall)
-                            .background(.red, in: Circle())
-                    }
-                    if browser.access.sharing {
-                        Button { browser.takeBack(stop: true) } label: {
-                            adaptiveLabel(cabinText("Stop sharing", "共有を停止"), symbol: "eye.slash.fill")
-                        }
-                        .accessibilityIdentifier("browser.stopSharing")
+                management
+                if browser.videoRecovery {
+                    BrowserVideoRecovery {
+                        browser.videoRecovery = false
+                        browser.activity()
                     }
                 }
                 if let message = browser.message {
@@ -83,15 +77,53 @@ struct BrowserSurface: View {
         .tint(mint)
         .environment(\.colorScheme, .dark)
         .accessibilityAction(.escape, browser.back)
-        .confirmationDialog(cabinText("Give Muse control?", "操作をMuseに任せますか？"), isPresented: $offeringControl,
-                            titleVisibility: .visible) {
-            Button(cabinText("Give control", "操作を任せる")) { browser.grant(control: true) }
-            Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
-        } message: {
-            Text(cabinText("Muse can scroll and request actions. Review every click, text entry and excerpt. Back immediately returns control to you.",
-                           "Museはスクロールや操作の依頼ができます。クリック、入力、共有内容は毎回確認します。戻るボタンでいつでも操作を取り戻せます。"))
-        }
         .onDisappear { if bus.browserVisible { browser.takeBack(stop: true) } }
+    }
+
+    @ViewBuilder private var management: some View {
+        if let call = BrowserCallStatus(bus.media, held: bus.browserDecisionVisible || bus.conditions.holdInput) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    controller
+                    stopSharing
+                    Spacer(minLength: 8)
+                    BrowserCallReadout(status: call, compact: false)
+                    endCall
+                }
+                VStack(spacing: 2) {
+                    HStack(spacing: 6) {
+                        controller
+                        Spacer(minLength: 0)
+                        stopSharing
+                        endCall
+                    }
+                    BrowserCallReadout(status: call, compact: true)
+                }
+            }
+        } else {
+            HStack(spacing: 6) {
+                controller
+                Spacer(minLength: 0)
+                stopSharing
+            }
+        }
+    }
+
+    @ViewBuilder private var stopSharing: some View {
+        if browser.access.sharing {
+            Button { browser.takeBack(stop: true) } label: {
+                adaptiveLabel(cabinText("Stop sharing", "共有を停止"), symbol: "eye.slash.fill")
+            }
+            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .accessibilityIdentifier("browser.stopSharing")
+        }
+    }
+
+    private var endCall: some View {
+        icon("phone.down.fill", cabinText("End conversation", "会話を終了"), id: "endCall", action: bus.endCall)
+            .background(Color(red: 0.77, green: 0.12, blue: 0.18), in: Circle())
+            .keyboardShortcut("e", modifiers: [.command, .shift])
+            .layoutPriority(2)
     }
 
     private func icon(_ name: String, _ title: String, id: String, action: @escaping () -> Void) -> some View {
@@ -165,7 +197,7 @@ struct BrowserSurface: View {
                     if !browser.access.sharing {
                         Button(cabinText("Allow reviewed reads", "確認後の読み取りを許可")) { browser.grant(control: false) }
                     }
-                    Button(cabinText("Give Muse control…", "操作をMuseに任せる…")) { offeringControl = true }
+                    Button(cabinText("Give Muse control…", "操作をMuseに任せる…")) { browser.offerControl() }
                 } else {
                     Text(cabinText("Connect to Muse to share.", "共有するにはMuseと接続してください。"))
                 }
@@ -183,43 +215,65 @@ private struct BrowserApproval: View {
     let request: BrowserDecision
     let answer: (Bool) -> Void
     @AccessibilityFocusState private var focused: Bool
+    @ScaledMetric(relativeTo: .body) private var pinnedHeight: CGFloat = 250
+
     var body: some View {
         ZStack {
             Color.black.opacity(0.72)
-            VStack(spacing: 8) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Label(request.title, systemImage: "hand.raised")
-                            .font(.title3.bold()).accessibilityAddTraits(.isHeader).accessibilityFocused($focused)
-                        Text(verbatim: request.explanation).font(.body)
-                        Text(verbatim: request.detail)
-                            .font(.callout)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
-                            .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+            GeometryReader { space in
+                Group {
+                    if space.size.height < pinnedHeight {
+                        ScrollView {
+                            VStack(spacing: 8) {
+                                details
+                                actions
+                            }
+                        }
+                    } else {
+                        VStack(spacing: 8) {
+                            ScrollView { details }
+                            actions
+                        }
                     }
-                    .padding(8)
                 }
-                HStack {
-                    Button(cabinText("Decline", "拒否")) { answer(false) }
-                        .frame(minWidth: 44, minHeight: 44).accessibilityIdentifier("browser.deny")
-                    Spacer()
-                    Text(timerInterval: Date.now...max(Date.now, request.expires), countsDown: true)
-                        .monospacedDigit().font(.caption).fixedSize()
-                        .accessibilityLabel(cabinText("Time remaining", "残り時間"))
-                }
-                Button { answer(true) } label: {
-                    Text(verbatim: request.action).font(.headline).multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
-                        .background(.white, in: RoundedRectangle(cornerRadius: 14)).foregroundStyle(.black)
-                }.accessibilityIdentifier("browser.approve")
+                .padding(16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
             }
-            .padding(16)
             .frame(maxWidth: 540, maxHeight: 560)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
             .padding(10)
         }
         .onAppear { focused = true }
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(request.title, systemImage: "hand.raised")
+                .font(.title3.bold()).accessibilityAddTraits(.isHeader).accessibilityFocused($focused)
+            Text(verbatim: request.explanation).font(.body)
+            Text(verbatim: request.detail)
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+        }
+        .padding(8)
+    }
+
+    @ViewBuilder private var actions: some View {
+        HStack {
+            Button(cabinText("Decline", "拒否")) { answer(false) }
+                .frame(minWidth: 44, minHeight: 44).accessibilityIdentifier("browser.deny")
+            Spacer()
+            Text(timerInterval: Date.now...max(Date.now, request.expires), countsDown: true)
+                .monospacedDigit().font(.caption).fixedSize()
+                .accessibilityLabel(cabinText("Time remaining", "残り時間"))
+        }
+        Button { answer(true) } label: {
+            Text(verbatim: request.action).font(.headline).multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                .background(.white, in: RoundedRectangle(cornerRadius: 14)).foregroundStyle(.black)
+        }.accessibilityIdentifier("browser.approve")
     }
 }
 

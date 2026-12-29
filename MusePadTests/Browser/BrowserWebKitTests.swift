@@ -70,6 +70,7 @@ final class BrowserWebKitTests: XCTestCase {
             self.service = service
             service.install(in: bus)
             bus.link.owner = "fixture"
+            bus.link.vaultAccess = .ready
             bus.link.status = .ready
             var conditions = RoomConditions()
             conditions.foreground = true
@@ -336,6 +337,7 @@ final class BrowserWebKitTests: XCTestCase {
             window.rootViewController = nil
             if restore, let previousKey, !previousKey.isHidden { previousKey.makeKey() }
             XCTAssertNil(service.decision)
+            XCTAssertFalse(bus.browserDecisionVisible)
             XCTAssertNil(service.web)
             XCTAssertNil(web.window)
             XCTAssertFalse(bus.browserVisible)
@@ -585,6 +587,14 @@ final class BrowserWebKitTests: XCTestCase {
             f.bus.link.selectionID = nil
         }
         f.service.grant(control: true)
+        let locked = try await f.prepare("browser.read", approvals: 1)
+        _ = try await f.transfer(locked, allowed: false) {
+            f.bus.link.vaultAccess = .locked
+            XCTAssertFalse(f.service.canShare)
+            f.bus.link.vaultAccess = .ready
+            XCTAssertFalse(f.service.access.sharing)
+        }
+        f.service.grant(control: true)
         let replaced = try await f.prepare("browser.read", approvals: 1)
         _ = try await f.transfer(replaced, allowed: false) {
             _ = try await f.web.evaluateJavaScript("document.body.replaceWith(document.body.cloneNode(true)); true;")
@@ -624,15 +634,115 @@ final class BrowserWebKitTests: XCTestCase {
         XCTAssertFalse(f.service.access.sharing)
     }
 
+    @MainActor func testBrowserApprovalDuringACallSurvivesItsOwnPendingFlagAndDelayedRelease() async throws {
+        let f = try await readyFixture()
+        f.bus.media.phase = .listen
+        f.bus.media.capturing = true
+        f.bus.media.countdown = 5
+        var browsing = f.bus.conditions
+        browsing.linked = true
+        browsing.inCall = true
+        browsing.modal = true
+        browsing.preserveCall = true
+        browsing.phase = .listen
+        f.bus.update(browsing)
+        // Hold synchronously as the app does, but delay clearing the snapshot
+        // until *after* approval and delivery. No physical media is opened.
+        f.bus.refreshBrowserDecision = { [weak bus = f.bus] in
+            guard let bus, bus.browserDecisionVisible else { return }
+            var reviewing = bus.conditions
+            reviewing.holdInput = true
+            reviewing.pendingDecision = true
+            reviewing.browserDecisionOnly = true
+            bus.update(reviewing)
+        }
+        f.service.edit()
+        XCTAssertTrue(f.service.editing)
+        XCTAssertTrue(f.bus.conditions.permitsConversation(existing: true))
+        XCTAssertFalse(f.bus.conditions.holdInput)
+        f.service.back()
+
+        f.service.offerControl()
+        let canceled = try XCTUnwrap(f.service.decision)
+        XCTAssertTrue(f.bus.browserDecisionVisible && f.bus.conditions.holdInput)
+        XCTAssertFalse(f.web.isUserInteractionEnabled)
+        f.service.back()
+        f.service.respond(true, id: canceled.id)
+        XCTAssertFalse(f.service.controlled || f.bus.browserDecisionVisible)
+        XCTAssertTrue(f.web.isUserInteractionEnabled)
+        f.bus.update(browsing)
+        f.service.offerControl()
+        let offer = try XCTUnwrap(f.service.decision)
+        XCTAssertNotEqual(offer.id, canceled.id)
+        f.service.respond(true, id: offer.id)
+        XCTAssertTrue(f.service.controlled)
+        XCTAssertFalse(f.bus.browserDecisionVisible)
+        f.bus.update(browsing)
+
+        try f.begin("browser.read")
+        let request = try await f.prompt("review during a call")
+        XCTAssertTrue(f.bus.browserDecisionVisible && f.bus.conditions.holdInput)
+        XCTAssertTrue(f.bus.conditions.pendingDecision && f.bus.conditions.browserDecisionOnly)
+        XCTAssertTrue(f.bus.conditions.permitsConversation(existing: true))
+        XCTAssertFalse(f.bus.conditions.permitsConversation(existing: false))
+        XCTAssertTrue(f.service.canShare)
+        f.service.respond(true, id: request.id)
+        XCTAssertFalse(f.bus.browserDecisionVisible)
+        XCTAssertTrue(f.bus.conditions.pendingDecision)
+        let approved = try await f.result()
+        XCTAssertEqual(approved["title"] as? String, "Garden book")
+        XCTAssertTrue(f.bus.conditions.holdInput)
+        f.bus.update(browsing)
+        XCTAssertFalse(f.bus.conditions.holdInput)
+        XCTAssertTrue(f.service.controlled && f.bus.media.inCall)
+
+        try f.begin("browser.read")
+        let interrupted = try await f.prompt("second decision takes priority")
+        var other = f.bus.conditions
+        other.browserDecisionOnly = false
+        f.bus.update(other)
+        f.service.respond(true, id: interrupted.id)
+        try await f.expectRejection("another decision overlapped the browser")
+        XCTAssertFalse(f.bus.browserDecisionVisible || f.service.access.sharing || f.service.canShare)
+        XCTAssertTrue(f.bus.conditions.holdInput)
+        f.bus.update(browsing)
+        f.service.grant(control: false)
+        try f.begin("browser.read")
+        _ = try await f.prompt("closing during a call")
+        f.service.close()
+        try await f.expectRejection("close during a browser approval")
+        XCTAssertFalse(f.bus.browserDecisionVisible || f.bus.browserVisible)
+        XCTAssertTrue(f.bus.media.inCall)
+    }
+
+    @MainActor func testVideoFailureGuidanceStaysAfterTheCallEndsOnlyUntilBrowserClosure() async throws {
+        let f = try await readyFixture()
+        f.bus.media.phase = .connect
+        f.bus.media.video = true
+        XCTAssertFalse(f.service.videoRecovery)
+        let failure = try XCTUnwrap(f.bus.browserVideoFailure)
+        failure()
+        f.bus.media = RoomMediaState()
+        XCTAssertTrue(f.service.videoRecovery)
+        XCTAssertFalse(f.bus.media.inCall)
+        XCTAssertTrue(f.bus.browserVisible && f.web.isUserInteractionEnabled)
+        f.service.close()
+        XCTAssertFalse(f.service.videoRecovery)
+        failure()
+        XCTAssertFalse(f.service.videoRecovery)
+    }
+
     @MainActor func testForegroundLossAndOwnerResetCancelTheVisibleDecision() async throws {
         let f = try await readyFixture()
         f.service.grant(control: true)
         try f.begin("browser.read")
         _ = try await f.prompt("foreground-loss review")
+        XCTAssertTrue(f.bus.browserDecisionVisible)
         var state = f.bus.conditions
         state.foreground = false
         f.bus.update(state)
         XCTAssertNil(f.service.decision)
+        XCTAssertFalse(f.bus.browserDecisionVisible)
         XCTAssertFalse(f.service.access.sharing)
         do { _ = try await f.result(); XCTFail("Background sharing succeeded") }
         catch { XCTAssertTrue(error is RoomFailure) }
