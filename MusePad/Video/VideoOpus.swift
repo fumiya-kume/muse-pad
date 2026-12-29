@@ -1,5 +1,27 @@
-#if canImport(AVFAudio)
 import Foundation
+
+/// Apple may withhold leading samples during Opus startup, even with
+/// primeMethod set to none. Retain only samples the decoder produced.
+/// Assemble at 48 kHz before filtering to keep the decimation phase stable
+/// across odd-length fragments. At rest this holds less than one packet.
+struct VideoOpusPlayout {
+    private var samples = [Float]()
+    private var down = VideoSpeechRate()
+    var pending: Int { samples.count }
+
+    mutating func append(_ block: [Float]) throws -> Data? {
+        guard block.count <= 960 else { throw VideoError.sample }
+        samples.append(contentsOf: block)
+        guard samples.count >= 960 else { return nil }
+        let frame = Array(samples.prefix(960))
+        samples.removeFirst(960)
+        return VoicePCM.bytes(down.downsample(frame))
+    }
+
+    mutating func reset() { self = VideoOpusPlayout() }
+}
+
+#if canImport(AVFAudio)
 import AVFAudio
 import AudioToolbox
 
@@ -11,7 +33,7 @@ final class VideoOpus {
     private let encoder: AVAudioConverter
     private let decoder: AVAudioConverter
     private var up = VideoSpeechRate()
-    private var down = VideoSpeechRate()
+    private var playout = VideoOpusPlayout()
     private var silent = true
 
     init() throws {
@@ -82,7 +104,7 @@ final class VideoOpus {
 
     func resetOutput() {
         decoder.reset()
-        down = VideoSpeechRate()
+        playout.reset()
     }
 
     func decode(_ packet: Data) throws -> Data? {
@@ -102,14 +124,17 @@ final class VideoOpus {
             disposition.pointee = .haveData
             return input
         }
-        guard status != .error, error == nil else {
+        guard status != .error, error == nil, given, output.frameLength <= output.frameCapacity else {
             resetOutput()
             throw VideoError.sample
         }
         guard output.frameLength > 0 else { return nil }
-        guard output.frameLength == 960, let data = output.floatChannelData?[0] else { throw VideoError.sample }
-        let samples = Array(UnsafeBufferPointer(start: data, count: 960))
-        return VoicePCM.bytes(down.downsample(samples))
+        guard let data = output.floatChannelData?[0] else {
+            resetOutput()
+            throw VideoError.sample
+        }
+        let samples = Array(UnsafeBufferPointer(start: data, count: Int(output.frameLength)))
+        return try playout.append(samples)
     }
 }
 #endif

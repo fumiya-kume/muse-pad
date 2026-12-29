@@ -2,7 +2,7 @@ import XCTest
 @testable import MusePad
 
 final class VideoSpeechTests: XCTestCase {
-    private func testSignal(_ start: Int, count: Int = 480) -> [Int16] {
+    private func speechSignal(_ start: Int, count: Int = 480) -> [Int16] {
         (start..<(start + count)).map { index in
             let phase = Double(index) * 2 * .pi / 24_000
             return Int16(4_000 * sin(730 * phase) + 1_900 * sin(1_470 * phase))
@@ -10,7 +10,7 @@ final class VideoSpeechTests: XCTestCase {
     }
 
     func testRateConversionPreservesSpeedAndBoundaries() {
-        let mono = testSignal(0, count: 960)
+        let mono = speechSignal(0, count: 960)
         var sender = VideoSpeechRate(), receiver = VideoSpeechRate()
         let first = sender.upsample(Array(mono.prefix(480)))
         let second = sender.upsample(Array(mono.suffix(480)))
@@ -36,7 +36,7 @@ final class VideoSpeechTests: XCTestCase {
 
     func testSilenceReplacesPendingMicAndCatchupIsBounded() {
         var pacer = VideoVoiceQueue()
-        let voice = VoicePCM.bytes(testSignal(0))
+        let voice = VoicePCM.bytes(speechSignal(0))
         pacer.add(voice + voice)
         XCTAssertEqual(pacer.take(now: 0), voice)
         XCTAssertNil(pacer.take(now: 0.01))
@@ -72,6 +72,45 @@ final class VideoSpeechTests: XCTestCase {
         }
     }
 
+    func testPartialOpusPlayoutPreservesEverySampleAndClockPhase() throws {
+        var input = VideoSpeechRate(), reference = VideoSpeechRate()
+        let samples = input.upsample(speechSignal(0, count: 480 * 12))
+        let expected = VoicePCM.bytes(reference.downsample(samples))
+        var playout = VideoOpusPlayout()
+        var rendered = Data()
+        var cursor = 0
+        let lengths = [647, 960, 0, 31, 959, 960, 1, 833]
+        var part = 0
+        while cursor < samples.count {
+            let length = min(lengths[part % lengths.count], samples.count - cursor)
+            let slice = Array(samples[cursor..<(cursor + length)])
+            if let wave = try playout.append(slice) {
+                XCTAssertEqual(wave.count, 960)
+                rendered.append(wave)
+            }
+            cursor += length
+            part += 1
+            XCTAssertEqual(playout.pending, cursor % 960)
+            XCTAssertEqual(rendered.count, cursor / 960 * 960)
+        }
+        XCTAssertTrue(rendered == expected)
+    }
+
+    func testResetDropsOpusRemainderAndFilterHistory() throws {
+        var playout = VideoOpusPlayout()
+        let loud = [Float](repeating: 0.5, count: 960)
+        XCTAssertNotNil(try playout.append(loud))
+        XCTAssertNil(try playout.append(Array(loud.prefix(647))))
+        XCTAssertEqual(playout.pending, 647)
+        playout.reset()
+        XCTAssertEqual(playout.pending, 0)
+        XCTAssertNil(try playout.append([Float](repeating: 0, count: 313)))
+        let quiet = try playout.append([Float](repeating: 0, count: 647))
+        XCTAssertEqual(quiet, Data(count: 960))
+        XCTAssertThrowsError(try playout.append(loud + [1]))
+        XCTAssertEqual(playout.pending, 0)
+    }
+
     #if canImport(AVFAudio)
     func testNativeOpusRoundTrip() throws {
         XCTAssertTrue(VideoOpus.available())
@@ -79,7 +118,7 @@ final class VideoSpeechTests: XCTestCase {
         var emitted = 0
         var decoded = [Int16]()
         for index in 0..<20 {
-            let voice = VoicePCM.bytes(testSignal(index * 480))
+            let voice = VoicePCM.bytes(speechSignal(index * 480))
             guard let packet = try send.encode(voice) else { continue }
             XCTAssertTrue(VideoOpusFrame.valid(packet))
             emitted += 1
@@ -91,6 +130,19 @@ final class VideoSpeechTests: XCTestCase {
         XCTAssertGreaterThan(emitted, 15)
         XCTAssertGreaterThan(decoded.count, 14 * 480)
         XCTAssertGreaterThan(VoicePCM.rms(decoded), 200)
+        // A single priming delay is acceptable. It must not accrue again
+        // with every packet or the call will gradually lose speech.
+        let initialLag = emitted - decoded.count / 480
+        for index in 20..<120 {
+            guard let packet = try send.encode(VoicePCM.bytes(speechSignal(index * 480))) else { continue }
+            emitted += 1
+            if let wave = try receive.decode(packet) {
+                XCTAssertEqual(wave.count, 960)
+                decoded += VoicePCM.samples(wave)
+            }
+        }
+        XCTAssertGreaterThan(emitted, 110)
+        XCTAssertEqual(emitted - decoded.count / 480, initialLag)
         receive.resetOutput()
         var quiet = [Int16]()
         for _ in 0..<6 {
