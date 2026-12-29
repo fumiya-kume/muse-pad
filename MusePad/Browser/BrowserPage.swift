@@ -26,6 +26,12 @@ import WebKit
     const body = document.body;
     if (!body || document.visibilityState !== "visible") return denied;
     const state = globalThis.musePadPage;
+    const sameDocument = () => state && state.document === document && state.body === body &&
+        state.page === location.href && state.ticket === job.ticket && document.body === body &&
+        document.visibilityState === "visible";
+    // This check releases the exact text already reviewed. It does not confer
+    // permission to activate any target or return newly rendered content.
+    if (job.kind === "review") return {ok:!!sameDocument() && !state.consumed};
     const plain = s => String(s || "").normalize("NFKC").replace(/\s+/gu, " ").trim();
     const sensitive = s => /pass[\s_-]*(word|code|key)|\bpwd\b|secret|auth|token|bearer|cookie|session|log[\s_-]*in|sign[\s_-]*in|verification|verify|one[\s_-]*time|otp|\b(pin|cvv|cvc|ssn|2fa|mfa|totp)\b|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|birth[\s_-]*date|password|パス(ワード|キー|コード)|暗証|認証|確認コード|ワンタイム|ログイン|サインイン|秘密|トークン|口座|クレジット|カード番号|セキュリティコード|生年月日|電話番号|住所|氏名|メールアドレス|@|\d[\d ().+\-]{2,}\d|[A-Za-z0-9_\-]{24,}|(https?:\/\/|www\.)\S+/iu.test(plain(s));
     const hints = el => ["name","id","placeholder","aria-label","autocomplete","title"].map(k => el.getAttribute(k) || "").join(" ");
@@ -137,13 +143,58 @@ import WebKit
         if (input || tag === "button") info.type = el.type;
         return info;
     };
-    const valid = () => {
-        if (!state || state.document !== document || state.page !== location.href ||
-            state.ticket !== job.ticket || state.dirty) return false;
-        if (state.observer.takeRecords().length) state.dirty = true;
-        return !state.dirty;
+    // Retain exact navigation semantics only in the isolated content world.
+    // Redacted hrefs are for display and cannot prove two destinations equal.
+    const binding = el => {
+        const form = el.form || null;
+        const fields = [document.baseURI, el.href, el.target, el.formAction, el.formMethod,
+            el.formTarget, el.formEnctype, form?.action, form?.method, form?.target, form?.enctype];
+        if (fields.some(x => x != null && typeof x !== "string")) return null;
+        if ([el.href,el.formAction,form?.action].some(url => url && !publicLink(url))) return null;
+        return {form, destination:JSON.stringify(fields)};
     };
-    if (job.kind === "check") return {ok:!!valid()};
+    // An isolated, noninteractive clock can tick without revising a button.
+    // Unknown mutations, any changed action context, and any new element fail
+    // closed. Timer text is never added to an already reviewed response.
+    const watch = next => {
+        const roots = new Set();
+        for (const {el} of next.targets) {
+            roots.add(el);
+            if (el.form) roots.add(el.form);
+            for (const label of el.labels || []) roots.add(label);
+            const context = el.closest("form,fieldset,dialog,section,article,li,tr,details,[role=group],[role=dialog]");
+            if (context) roots.add(context);
+            if (el.parentElement && el.parentElement !== body) roots.add(el.parentElement);
+            for (const attr of ["aria-labelledby","aria-describedby","aria-controls"]) {
+                for (const name of (el.getAttribute(attr) || "").split(/\s+/u)) {
+                    const external = name && document.getElementById(name);
+                    if (external) roots.add(external);
+                }
+            }
+        }
+        const clockOnly = change => {
+            const node = change.target.nodeType === Node.TEXT_NODE ? change.target.parentElement : change.target;
+            if (!node?.isConnected || node.nodeType !== Node.ELEMENT_NODE) return false;
+            const clock = node.closest("time,[role=timer]");
+            if (!clock || clock.closest("a,button,form,label,fieldset,summary,[contenteditable],[tabindex]") ||
+                clock.querySelector("a,button,input,select,textarea,[tabindex],[contenteditable]")) return false;
+            for (const root of roots) if (root.contains(clock) || clock.contains(root)) return false;
+            if (change.type === "attributes") {
+                return ["datetime","aria-valuenow","aria-valuetext"].includes(change.attributeName);
+            }
+            if (change.type === "characterData") return true;
+            return change.type === "childList" &&
+                [...change.addedNodes,...change.removedNodes].every(n => n.nodeType === Node.TEXT_NODE);
+        };
+        next.inspect = changes => {
+            if (changes.some(change => !clockOnly(change))) {
+                next.dirty = true;
+                next.observer.disconnect();
+            }
+        };
+        next.observer = new MutationObserver(next.inspect);
+        next.observer.observe(document,{subtree:true,childList:true,characterData:true,attributes:true});
+    };
     if (job.kind === "read") {
         if (state) state.observer.disconnect();
         const rows = [], lines = [];
@@ -172,47 +223,60 @@ import WebKit
             if (info) rows.push({el, info});
         }
         const targets = rows.sort((a,b) => Number(b.info.on_screen)-Number(a.info.on_screen)).slice(0,80);
-        const next = {document,page:location.href,ticket:job.ticket,targets,dirty:false};
-        next.observer = new MutationObserver(() => { next.dirty = true; next.observer.disconnect(); });
-        next.observer.observe(document,{subtree:true,childList:true,characterData:true,attributes:true});
+        for (const row of targets) row.binding = binding(row.el);
+        const next = {document,body,page:location.href,ticket:job.ticket,targets,dirty:false,consumed:false};
+        watch(next);
         globalThis.musePadPage = next;
         return {ok:true, lines, title:sensitive(document.title) ? "" : document.title,
             items:targets.map(row => row.info), scroll:dimensions()};
     }
-    if (!valid() || !Number.isInteger(job.id)) return denied;
+    if (!sameDocument() || state.consumed || !Number.isInteger(job.id)) return denied;
     const target = state.targets[job.id - 1];
-    if (!target || !target.el.isConnected || target.el.ownerDocument !== document) return denied;
-    const el = target.el, info = describe(el);
-    if (!info || JSON.stringify(info) !== JSON.stringify(target.info) || !valid()) return denied;
-    state.dirty = true;
-    state.observer.disconnect();
-    if (job.kind === "click") {
-        if (el.form && /^(submit|image)$/.test(el.type) &&
-            Array.from(el.form.elements).some(x => x.type !== "hidden" && privateInput(x))) return denied;
-        el.click();
-        return {ok:true};
-    }
-    if (job.kind !== "type" || !["text","search","textarea"].includes(el.type) ||
-        !["input","textarea"].includes(el.localName) || typeof job.text !== "string" ||
-        sensitive(job.text) || privateInput(el)) return denied;
-    const form = el.form;
-    const maySend = () => !form || !Array.from(form.elements).some(x =>
-        x.type !== "hidden" && !["button","submit"].includes(x.type) && (x !== el || privateInput(x)));
-    if (job.submit && !maySend()) return denied;
-    el.value = job.text;
-    el.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertReplacementText"}));
-    el.dispatchEvent(new Event("change",{bubbles:true}));
-    if (job.submit) {
-        if (!el.isConnected || el.form !== form || privateInput(el) || !maySend()) return denied;
-        // Use one implicit submission path. Never synthesize Enter AND submit a form.
-        if (form) HTMLFormElement.prototype.requestSubmit.call(form);
-        else {
-            const enter = {key:"Enter", code:"Enter", bubbles:true, cancelable:true};
-            el.dispatchEvent(new KeyboardEvent("keydown", enter));
-            el.dispatchEvent(new KeyboardEvent("keyup", enter));
+    if (!target?.binding) return denied;
+    const el = target.el;
+    const unchanged = () => {
+        state.inspect(state.observer.takeRecords());
+        if (state.dirty || !sameDocument() || !el.isConnected || el.ownerDocument !== document) return false;
+        const info = describe(el), actual = binding(el);
+        return !!info && !!actual && JSON.stringify(info) === JSON.stringify(target.info) &&
+            actual.form === target.binding.form && actual.destination === target.binding.destination;
+    };
+    if (!unchanged()) return denied;
+    if (job.kind === "check") return {ok:true};
+    state.consumed = true;
+    try {
+        if (job.kind === "click") {
+            if (el.form && /^(submit|image)$/.test(el.type) &&
+                Array.from(el.form.elements).some(x => x.type !== "hidden" && privateInput(x))) return denied;
+            el.click();
+            return {ok:true};
         }
+        if (job.kind !== "type" || !["text","search","textarea"].includes(el.type) ||
+            !["input","textarea"].includes(el.localName) || typeof job.text !== "string" ||
+            sensitive(job.text) || privateInput(el)) return denied;
+        const form = el.form;
+        const maySend = () => !form || !Array.from(form.elements).some(x =>
+            x.type !== "hidden" && !["button","submit"].includes(x.type) && (x !== el || privateInput(x)));
+        if (job.submit && !maySend()) return denied;
+        el.value = job.text;
+        el.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertReplacementText"}));
+        if (!unchanged()) return {ok:true,interrupted:true};
+        el.dispatchEvent(new Event("change",{bubbles:true}));
+        if (job.submit) {
+            // Input handlers can replace a field or redirect its form before
+            // the change event returns. Never send to the revised destination.
+            if (!unchanged() || !maySend()) return {ok:true,interrupted:true};
+            if (form) HTMLFormElement.prototype.requestSubmit.call(form);
+            else {
+                const enter = {key:"Enter", code:"Enter", bubbles:true, cancelable:true};
+                el.dispatchEvent(new KeyboardEvent("keydown", enter));
+                if (unchanged()) el.dispatchEvent(new KeyboardEvent("keyup", enter));
+            }
+        }
+        return {ok:true};
+    } finally {
+        state.observer.disconnect();
     }
-    return {ok:true};
     """#
 }
 #endif

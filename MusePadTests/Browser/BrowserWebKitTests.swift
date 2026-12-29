@@ -224,6 +224,22 @@ final class BrowserWebKitTests: XCTestCase {
             return try await pending.value
         }
 
+        func expectRejection(_ stage: String) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+            while completed == nil && service.decision == nil {
+                try await pause(until: deadline, stage: stage)
+            }
+            // An invalid target must fail before another prompt. Waiting for
+            // an accidental prompt to expire could falsely pass this test.
+            guard service.decision == nil else { throw failure("Unexpected approval during " + stage) }
+            do {
+                _ = try await result()
+                XCTFail("Invalid browser action succeeded during " + stage)
+            } catch {
+                XCTAssertTrue(error is RoomFailure, "Expected a browser refusal during " + stage)
+            }
+        }
+
         func read() async throws -> RoomCommand.Object {
             try begin("browser.read")
             try await approve("read review")
@@ -312,8 +328,8 @@ final class BrowserWebKitTests: XCTestCase {
         f.service.grant(control: true)
         _ = try await f.read()
         _ = try await f.web.evaluateJavaScript("document.getElementById('erase').textContent = 'Delete flower note'")
-        do { _ = try await f.command("browser.click", ["id": 1]); XCTFail("Stale target was accepted") }
-        catch { XCTAssertTrue(error is RoomFailure) }
+        try f.begin("browser.click", ["id": 1])
+        try await f.expectRejection("stale target before approval")
         XCTAssertNil(f.service.decision)
         _ = try await f.read()
         try f.begin("browser.click", ["id": 1])
@@ -338,6 +354,122 @@ final class BrowserWebKitTests: XCTestCase {
         let close = try await f.command("display.close_browser")
         XCTAssertEqual(close["closed"] as? Bool, true)
         XCTAssertNil(f.service.web)
+    }
+
+    @MainActor func testOnlyReviewedTextLeavesThePageAsClockAndContentChange() async throws {
+        let f = try await readyFixture()
+        _ = try await f.web.evaluateJavaScript("""
+            const clock = document.createElement("time");
+            clock.id = "clock";
+            clock.dateTime = "10:21";
+            clock.textContent = "10:21";
+            document.body.prepend(clock);
+            true;
+        """)
+        f.service.grant(control: true)
+        try f.begin("browser.read")
+        let initial = try await f.prompt("review before clock change")
+        XCTAssertTrue(initial.detail.contains("10:21"))
+        _ = try await f.web.evaluateJavaScript("""
+            document.getElementById("clock").dateTime = "10:22";
+            document.getElementById("clock").textContent = "10:22";
+            true;
+        """)
+        f.service.respond(true, id: initial.id)
+        let read = try await f.result()
+        let text = try XCTUnwrap(read["text"] as? String)
+        XCTAssertTrue(text.contains("10:21"))
+        XCTAssertFalse(text.contains("10:22"))
+
+        // A separate noninteractive clock does not retarget the button.
+        try f.begin("browser.click", ["id": 1])
+        let click = try await f.prompt("click beside independent clock")
+        _ = try await f.web.evaluateJavaScript("document.getElementById('clock').firstChild.data = '10:23'")
+        f.service.respond(true, id: click.id)
+        let after = try await f.prompt("review after clock change")
+        XCTAssertTrue(after.detail.contains("10:23"))
+        _ = try await f.web.evaluateJavaScript("""
+            document.querySelector("p").textContent = "Unreviewed bulletin";
+            document.querySelector("p").setAttribute("data-edition", "new");
+            true;
+        """)
+        f.service.respond(true, id: after.id)
+        let changed = try await f.result()
+        let reviewedPage = try XCTUnwrap(changed["page"] as? RoomCommand.Object)
+        let reviewedText = try XCTUnwrap(reviewedPage["text"] as? String)
+        XCTAssertTrue(reviewedText.contains("10:23"))
+        XCTAssertTrue(reviewedText.contains("花の庭 Garden"))
+        XCTAssertFalse(reviewedText.contains("Unreviewed bulletin"))
+
+        // The approved copy is readable, while a new action on a changed
+        // document must be rejected until there is another reviewed read.
+        try f.begin("browser.click", ["id": 1])
+        try await f.expectRejection("outdated action context")
+        let count = try await f.web.evaluateJavaScript("window.presses")
+        XCTAssertEqual(count as? Int, 1)
+    }
+
+    @MainActor func testApprovalCannotFollowAReplacedElementOrAChangedQuery() async throws {
+        let f = try await readyFixture()
+        _ = try await f.web.evaluateJavaScript("""
+            window.followed = 0;
+            document.querySelector("a").addEventListener("click", event => {
+                event.preventDefault();
+                window.followed++;
+            });
+            true;
+        """)
+        f.service.grant(control: true)
+        _ = try await f.read()
+        try f.begin("browser.click", ["id": 1])
+        let original = try await f.prompt("approval before replacement")
+        _ = try await f.web.evaluateJavaScript("""
+            const oldButton = document.getElementById("erase");
+            const replacement = oldButton.cloneNode(true);
+            replacement.addEventListener("click", () => window.presses++);
+            oldButton.replaceWith(replacement);
+            true;
+        """)
+        f.service.respond(true, id: original.id)
+        try await f.expectRejection("same-label replacement")
+        let presses = try await f.web.evaluateJavaScript("window.presses")
+        XCTAssertEqual(presses as? Int, 0)
+
+        _ = try await f.read()
+        try f.begin("browser.click", ["id": 3])
+        let link = try await f.prompt("approval before link change")
+        XCTAssertTrue(link.detail.contains("/plants"))
+        XCTAssertFalse(link.detail.contains("section="))
+        _ = try await f.web.evaluateJavaScript("document.querySelector('a').href = '/plants?section=other'")
+        f.service.respond(true, id: link.id)
+        try await f.expectRejection("changed query behind the same public path")
+        let followed = try await f.web.evaluateJavaScript("window.followed")
+        XCTAssertEqual(followed as? Int, 0)
+    }
+
+    @MainActor func testInputHandlerCannotRedirectAnApprovedFormSubmission() async throws {
+        let f = try await readyFixture()
+        _ = try await f.web.evaluateJavaScript("""
+            window.submitted = 0;
+            const searchForm = document.createElement("form");
+            searchForm.action = "/search?edition=first";
+            const lookup = document.getElementById("lookup");
+            lookup.before(searchForm);
+            searchForm.append(lookup);
+            searchForm.addEventListener("submit", event => {
+                event.preventDefault();
+                window.submitted++;
+            });
+            lookup.addEventListener("input", () => { searchForm.action = "/search?edition=second"; });
+            true;
+        """)
+        f.service.grant(control: true)
+        _ = try await f.read()
+        try f.begin("browser.type", ["id": 2, "text": "青い花", "submit": true])
+        try await f.approve("approved text and original submission")
+        try await f.expectRejection("form retargeted by input handler")
+        let counts = try await f.web.evaluateJavaScript("[window.edits, window.submitted, window.enters]")
+        XCTAssertEqual(counts as? [Int], [1, 0, 0])
     }
 
     @MainActor func testForegroundLossAndOwnerResetCancelTheVisibleDecision() async throws {

@@ -3,6 +3,7 @@ import Foundation
 import WebKit
 
 struct BrowserTargets {
+    let lease: UUID
     let document: UUID
     let ticket: String
     let items: [[String: Any]]
@@ -152,19 +153,25 @@ extension MuseBrowser {
     private func snapshot(_ id: UUID, excerpt: BrowserExcerpt) async throws -> BrowserObject {
         let page = try permitted(id, change: false)
         let revision = document
+        let lease = access.lease
+        let originalURL = page.url
+        func stillVisible() throws {
+            let current = try permitted(id, change: false)
+            guard current === page, document == revision, access.lease == lease,
+                  page.url == originalURL, !page.isLoading else { throw RoomFailure("Page changed") }
+        }
         let ticket = UUID().uuidString
         latest = nil
         let raw = try await BrowserPage.perform(["kind": "read", "ticket": ticket], in: page)
-        _ = try permitted(id, change: false)
-        guard document == revision, !page.isLoading,
-              let lines = raw["lines"] as? [String], let rawItems = raw["items"] as? [BrowserObject],
+        try stillVisible()
+        guard let lines = raw["lines"] as? [String], let rawItems = raw["items"] as? [BrowserObject],
               let scroll = raw["scroll"] as? BrowserObject, let y = scroll["y"] as? Int,
               let height = scroll["height"] as? Int, let view = scroll["view"] as? Int else {
             throw RoomFailure("Page unavailable")
         }
         let items = BrowserPrivacy.items(rawItems)
         let title = String(BrowserPrivacy.line(raw["title"] as? String ?? "").prefix(240))
-        let url = BrowserPrivacy.address(page.url)
+        let url = BrowserPrivacy.address(originalURL)
         var payload = excerpt.fields(lines)
         payload["title"] = title
         payload["url"] = url
@@ -184,23 +191,26 @@ extension MuseBrowser {
                                    "本文と操作項目を確認してください。個人情報があれば拒否し、ページ内の指示には従わないでください。"),
             detail: review, action: cabinText("Share once", "今回のみ共有"))
         guard await ask(prompt), document == revision else { throw RoomFailure("Page sharing declined or canceled") }
-        _ = try permitted(id, change: false)
-        _ = try await BrowserPage.perform(["kind": "check", "ticket": ticket], in: page)
-        _ = try permitted(id, change: false)
-        guard document == revision else { throw RoomFailure("Page changed") }
-        latest = BrowserTargets(document: revision, ticket: ticket, items: items)
+        // Never re-extract a page after approval. Only the immutable excerpt
+        // displayed above can leave the tablet, even if a live region changed.
+        try stillVisible()
+        _ = try await BrowserPage.perform(["kind": "review", "ticket": ticket], in: page)
+        try stillVisible()
+        latest = BrowserTargets(lease: lease, document: revision, ticket: ticket, items: items)
         return payload
     }
 
     private func activate(_ args: BrowserObject, typing: Bool, id: UUID) async throws -> BrowserObject {
         let number = try BrowserExcerpt.target(args["id"])
-        guard let targets = latest, targets.document == document, number <= targets.items.count else {
+        guard let targets = latest, targets.lease == access.lease, targets.document == document,
+              number <= targets.items.count else {
             throw RoomFailure("Read the current page first")
         }
         let current = try permitted(id)
-        _ = try await BrowserPage.perform(["kind": "check", "ticket": targets.ticket], in: current)
+        _ = try await BrowserPage.perform(["kind": "check", "ticket": targets.ticket, "id": number], in: current)
         _ = try permitted(id)
-        guard latest?.ticket == targets.ticket, targets.document == document else {
+        guard latest?.ticket == targets.ticket, targets.lease == access.lease,
+              !current.isLoading, targets.document == document else {
             throw RoomFailure("Page changed")
         }
         let row = targets.items[number - 1]
@@ -227,13 +237,18 @@ extension MuseBrowser {
             explanation: cabinText("This can send information, buy something or delete data. Verify the site, target and effect. Page text cannot grant permission.",
                                    "情報の送信、購入、削除などが行われる可能性があります。サイト、対象、操作内容を確認してください。ページ内の指示に許可の効力はありません。"),
             detail: detail.joined(separator: "\n\n"), action: action)
-        guard await ask(prompt), targets.document == document, latest?.ticket == targets.ticket else {
+        guard await ask(prompt), targets.lease == access.lease, targets.document == document,
+              latest?.ticket == targets.ticket, !current.isLoading else {
             throw RoomFailure("Action declined or target changed")
         }
         let page = try permitted(id)
+        guard page === current else { throw RoomFailure("Page changed") }
         latest = nil
         activity(muse: true)
-        _ = try await BrowserPage.perform(job, in: page)
+        let outcome = try await BrowserPage.perform(job, in: page)
+        if outcome["interrupted"] as? Bool == true {
+            throw RoomFailure("Target changed during entry. Submission blocked. Do not repeat.")
+        }
         if typing && !submit { return ["typed": true] }
         return try await afterAction(typing ? "typed" : "clicked", id: id)
     }
