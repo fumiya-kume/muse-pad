@@ -22,7 +22,9 @@ final class AssemblyTests: XCTestCase {
             "scene.brief", "display.set_scene", "display.clear_scene", "scene.add_action", "scene.action",
             "scene.list", "scene.remove_action", "display.card", "widget.save", "widget.save_data",
             "widget.show", "widget.hide", "widget.list", "widget.words", "widget.remove",
-            "notice.schedule", "notice.list", "notice.remove"
+            "notice.schedule", "notice.list", "notice.remove",
+            "phone.auto_record", "phone.call", "phone.calls", "phone.contacts",
+            "phone.delete_recording", "phone.hang_up", "phone.notifications", "phone.recording"
         ]
         XCTAssertEqual(Set(registered.keys), required)
         XCTAssertNotNil(bus.saveToken)
@@ -52,7 +54,10 @@ final class AssemblyTests: XCTestCase {
         XCTAssertNotNil(bus.browser)
         XCTAssertNotNil(bus.openBrowser)
         XCTAssertNotNil(bus.browserSettings)
-        for topic in ["scene", "widgets", "notices", "wakeword", "browser"] {
+        XCTAssertNotNil(bus.phoneSettings)
+        XCTAssertNotNil(bus.phoneCard)
+        XCTAssertNotNil(bus.phoneOverlay)
+        for topic in ["scene", "widgets", "notices", "wakeword", "browser", "phone"] {
             let guide = try XCTUnwrap(bus.guides[topic], topic)
             XCTAssertFalse(guide.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }

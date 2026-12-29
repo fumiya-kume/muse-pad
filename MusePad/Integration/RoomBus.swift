@@ -104,6 +104,7 @@ struct RoomWidget: Identifiable, Equatable {
     @Published var phoneBusy = false
     @Published var phoneCardVisible = false
     @Published var phonePromptVisible = false
+    @Published var trainingVisible = false
     @Published var browserVisible = false
     @Published var widgets: [RoomWidget] = []
     @Published var memo = ""
@@ -141,6 +142,7 @@ struct RoomWidget: Identifiable, Equatable {
         browserVisible = false
         phoneCardVisible = false
         phonePromptVisible = false
+        trainingVisible = false
         widgets = []
         memo = ""
         scheduledWidget = nil
@@ -180,6 +182,7 @@ struct RoomWidget: Identifiable, Equatable {
     var endCall: () -> Void = {}
     var interrupt: () -> Void = {}
     var answer: ((Bool) -> Void)?
+    var trainingOverlay: (() -> AnyView)?
     var mediaSettings: (() -> AnyView)?
     var shortcutSettings: (() -> AnyView)?
     var musicSettings: (() -> AnyView)?

@@ -10,6 +10,7 @@ import SwiftUI
         MuseMedia.install(in: bus)
         MuseContent().install(in: bus)
         MuseBrowser().install(in: bus)
+        MusePhone.install(in: bus)
     }
 }
 #endif
