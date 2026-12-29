@@ -1,5 +1,11 @@
 import Foundation
 
+/// Records a terminal HTTP refusal as soon as the authenticated reply arrives.
+/// It survives loss of the response body. It cannot establish success.
+@MainActor final class LinkRejection {
+    fileprivate(set) var status: Int?
+}
+
 /// Protocol consumers read headers and body independently. A finished upload does
 /// not end the download side and a remote finish does not close a pending upload.
 @MainActor final class LinkStream {
@@ -10,6 +16,7 @@ import Foundation
     private var buffered = 0
     private let capacity: Int
     private var receivedHeaders = false
+    private let rejection: LinkRejection?
     private var readEnd = false
     private var writeEnd = false
     private var queue: [LinkFrame] = []
@@ -25,7 +32,9 @@ import Foundation
         receiving && suspended != nil && queue.isEmpty && owner?.onlyStream(self) == true
     }
 
-    init(id: UInt64, service: LinkService, owner: LinkMultiplexer, capacity: Int) {
+    init(id: UInt64, service: LinkService, owner: LinkMultiplexer, capacity: Int,
+         rejection: LinkRejection? = nil) {
+        self.rejection = rejection
         self.id = id
         self.service = service
         self.owner = owner
@@ -100,7 +109,8 @@ import Foundation
         }
         guard !readEnd else { return }
         switch frame {
-        case .reply(_, let end) where !receivedHeaders:
+        case .reply(let reply, let end) where !receivedHeaders:
+            if (400..<500).contains(reply.status) { rejection?.status = reply.status }
             receivedHeaders = true
             readEnd = end
         case .chunk(_, let end) where receivedHeaders:
@@ -281,13 +291,15 @@ import Foundation
     }
 
     func open(_ request: LinkRequest, duplex: Bool = false, timeout: Double? = 30,
-              capacity: Int = 1_048_576, authorized: (() -> Bool)? = nil) async throws -> LinkStream {
+              capacity: Int = 1_048_576, rejection: LinkRejection? = nil,
+              authorized: (() -> Bool)? = nil) async throws -> LinkStream {
         try Task.checkCancellation()
         guard authorized?() != false else { throw LinkFailure.refused }
         guard !closed, counter < UInt64(Int64.max) else { throw LinkFailure.closed }
         guard streams.count < 64 else { throw LinkFailure.busy }
         counter += 1
-        let stream = LinkStream(id: counter, service: request.service, owner: self, capacity: capacity)
+        let stream = LinkStream(id: counter, service: request.service, owner: self, capacity: capacity,
+                                rejection: rejection)
         streams[counter] = stream
         stream.limit(timeout)
         do {
@@ -311,8 +323,8 @@ import Foundation
     }
 
     func request(_ request: LinkRequest, timeout: Double = 30, cap: Int = 1_048_576,
-                 authorized: (() -> Bool)? = nil) async throws -> LinkReply {
-        let stream = try await open(request, timeout: timeout, capacity: cap, authorized: authorized)
+                 rejection: LinkRejection? = nil, authorized: (() -> Bool)? = nil) async throws -> LinkReply {
+        let stream = try await open(request, timeout: timeout, capacity: cap, rejection: rejection, authorized: authorized)
         defer { stream.cancel() }
         var reply = try await stream.headers()
         guard reply.body.count <= cap else { throw LinkFailure.tooLarge }

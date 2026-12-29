@@ -7,6 +7,7 @@ import Foundation
     typealias Sleep = @MainActor (ContinuousClock.Instant) async throws -> Void
     private struct Retry {
         let notice: LinkEndNotice
+        let rejection: LinkRejection
         let work: Task<Void, Never>
     }
 
@@ -70,18 +71,22 @@ import Foundation
         notice.scope == scope && initial[notice.token] == notice
     }
 
-    func finish(_ notice: LinkEndNotice, reply: LinkReply?) {
+    func finish(_ notice: LinkEndNotice, reply: LinkReply?, rejection: LinkRejection? = nil) {
         guard inProgress(notice) else { return }
         initial.removeValue(forKey: notice.token)
         if !closing {
             holdUntil = nil
             releaseAll()
         }
-        record(notice, reply: reply)
+        record(notice, reply: reply, rejection: rejection)
     }
 
-    private func record(_ notice: LinkEndNotice, reply: LinkReply?) {
-        if let reply, LinkEndNotice.confirmed(reply) {
+    /// Keep a rejection separate from the complete response. A known 4xx
+    /// terminates retries even when the reply parser lost its buffered bytes.
+    private func record(_ notice: LinkEndNotice, reply: LinkReply?, rejection: LinkRejection?) {
+        if let status = rejection?.status {
+            queue.failed(notice, status: status)
+        } else if let reply, LinkEndNotice.confirmed(reply) {
             queue.confirmed(notice)
         } else {
             queue.failed(notice, status: reply?.status)
@@ -151,7 +156,7 @@ import Foundation
         retries.removeAll()
         for attempt in old {
             attempt.work.cancel()
-            queue.failed(attempt.notice, status: nil)
+            queue.failed(attempt.notice, status: attempt.rejection.status)
         }
         if !old.isEmpty { onChange() }
     }
@@ -170,15 +175,16 @@ import Foundation
                     self.queue.pending.contains(item) && self.now().timeIntervalSince(item.end) < 600 &&
                     authorized()
             }
+            let rejection = LinkRejection()
             let task = Task { @MainActor [weak self] in
                 let reply = try? await mux.request(item.request, timeout: 9, cap: 65_536,
-                                                   authorized: permitted)
+                                                   rejection: rejection, authorized: permitted)
                 guard let self, !Task.isCancelled, self.retries[id]?.notice == item else { return }
                 let valid = permitted()
                 self.retries.removeValue(forKey: id)
-                self.record(item, reply: valid ? reply : nil)
+                self.record(item, reply: valid ? reply : nil, rejection: rejection)
             }
-            retries[id] = Retry(notice: item, work: task)
+            retries[id] = Retry(notice: item, rejection: rejection, work: task)
         }
     }
 }

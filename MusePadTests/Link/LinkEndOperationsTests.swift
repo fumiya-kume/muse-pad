@@ -175,4 +175,110 @@ final class LinkEndOperationsTests: XCTestCase {
         XCTAssertTrue(ends.queue.pending.isEmpty)
         XCTAssertFalse(ends.paused)
     }
+
+    @MainActor func testInitialClientErrorHeadPreventsReplayAfterLostBodyOrTimeout() async throws {
+        enum Cut: CaseIterable { case reset, connection, timeout, overflow }
+        for cut in Cut.allCases {
+            let ends = LinkEndOperations(now: { self.wall })
+            let source = LinkTestService(), restored = LinkTestService()
+            defer { ends.reset(); source.mux.close(); restored.mux.close() }
+            let original = try notice()
+            ends.load(original.scope, restorePause: false)
+            XCTAssertTrue(ends.begin(original))
+            let rejection = LinkRejection()
+            let status = cut == .reset ? 400 : cut == .connection ? 403 : cut == .timeout ? 429 : 499
+            source.handle = { [weak source] request in
+                guard let source, request.kind == 2 else { return }
+                XCTAssertEqual(request.body, original.body)
+                try source.send(request.stream, status: status, body: Data([123]))
+                try source.send(request.stream, body: Data([34]))
+                switch cut {
+                case .connection: source.mux.close()
+                case .reset:
+                    let frame = LinkProto.number(1, request.stream) + LinkProto.bytes(5, LinkProto.number(1, 1))
+                    try source.mux.receive(LinkProto.bytes(1, frame))
+                case .timeout: break
+                case .overflow: try source.send(request.stream, body: Data(count: 80))
+                }
+            }
+            let reply = try? await source.mux.request(original.request, timeout: 0.04, cap: 64, rejection: rejection)
+            XCTAssertNil(reply)
+            XCTAssertEqual(rejection.status, status)
+            ends.finish(original, reply: reply, rejection: rejection)
+            XCTAssertTrue(ends.paused)
+            XCTAssertFalse(ends.closing)
+            XCTAssertTrue(ends.queue.pending.isEmpty)
+            try await ends.prepare(restored.mux, scope: original.scope) { true }
+            XCTAssertTrue(restored.seen.isEmpty)
+            XCTAssertEqual(ends.retryCount, 0)
+            XCTAssertTrue(ends.paused)
+        }
+    }
+
+    @MainActor func testDisconnectImmediatelyAfterRejectionOnRetryCannotLoseTheHeader() async throws {
+        let ends = LinkEndOperations(now: { self.wall })
+        let source = LinkTestService(), restored = LinkTestService()
+        defer { ends.reset(); source.mux.close(); restored.mux.close() }
+        let original = try notice()
+        ends.load(original.scope, restorePause: false)
+        XCTAssertTrue(ends.begin(original))
+        ends.finish(original, reply: nil)
+        let handled = expectation(description: "disconnect without resuming the response parser")
+        source.handle = { [weak source] request in
+            guard let source, request.kind == 2 else { return }
+            try source.send(request.stream, status: 409, body: Data([123]))
+            source.mux.close()
+            ends.disconnectRetries()
+            handled.fulfill()
+        }
+        ends.retry(source.mux, scope: original.scope) { true }
+        await fulfillment(of: [handled], timeout: 2)
+        XCTAssertEqual(ends.retryCount, 0)
+        XCTAssertTrue(ends.queue.pending.isEmpty)
+        try await ends.prepare(restored.mux, scope: original.scope) { true }
+        XCTAssertTrue(ends.paused)
+        XCTAssertTrue(restored.seen.isEmpty)
+        ends.explicitResume()
+        XCTAssertFalse(ends.paused)
+    }
+
+    @MainActor func testIncompleteSuccessAndServerErrorStillNeedOriginalRetryBody() async throws {
+        for status in [200, 500, 503] {
+            let ends = LinkEndOperations(now: { self.wall })
+            let source = LinkTestService(), restored = LinkTestService()
+            defer { ends.reset(); source.mux.close(); restored.mux.close() }
+            let original = try notice()
+            ends.load(original.scope, restorePause: false)
+            XCTAssertTrue(ends.begin(original))
+            let rejection = LinkRejection()
+            let body = try success().body
+            source.handle = { [weak source] request in
+                guard let source, request.kind == 2 else { return }
+                try source.send(request.stream, status: status, body: body)
+                // Even a parseable success cannot authorize wake until the
+                // response has ended cleanly.
+                source.mux.close()
+            }
+            let reply = try? await source.mux.request(original.request, timeout: 1, rejection: rejection)
+            XCTAssertNil(reply)
+            XCTAssertNil(rejection.status)
+            ends.finish(original, reply: reply, rejection: rejection)
+            XCTAssertTrue(ends.paused)
+            XCTAssertEqual(ends.queue.pending, [original])
+            let complete = expectation(description: "successful acknowledgement of original notice")
+            ends.onChange = { [weak ends] in
+                if ends?.paused == false { complete.fulfill() }
+            }
+            restored.handle = { [weak restored] request in
+                guard request.kind == 2 else { return }
+                XCTAssertEqual(request.body, original.body)
+                try restored?.send(request.stream, status: 200, body: body, end: true)
+            }
+            ends.retry(restored.mux, scope: original.scope) { true }
+            await fulfillment(of: [complete], timeout: 2)
+            XCTAssertFalse(ends.paused)
+            XCTAssertTrue(ends.queue.pending.isEmpty)
+            XCTAssertEqual(restored.seen.filter { $0.kind == 2 }.count, 1)
+        }
+    }
 }

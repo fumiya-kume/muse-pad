@@ -163,15 +163,16 @@ import UIKit
             }
             let channel = media.mux.closed ? fallback : media.mux
             let reply: LinkReply?
+            let rejection = LinkRejection()
             if let channel {
                 reply = try? await channel.request(notice.request, timeout: 9, cap: 65_536,
-                                                   authorized: { [weak self] in
+                                                   rejection: rejection, authorized: { [weak self] in
                     self?.endings.inProgress(notice) == true && self?.link?.scope == call.scope
                 })
             } else { reply = nil }
             guard let self, !Task.isCancelled, self.link?.scope == call.scope,
                   self.endings.inProgress(notice) else { return }
-            self.endings.finish(notice, reply: reply)
+            self.endings.finish(notice, reply: reply, rejection: rejection)
             if !media.mux.closed, let stream {
                 let bound = Task {
                     do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
