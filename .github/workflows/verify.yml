@@ -5,12 +5,20 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      ipad_model:
+        description: 'iPad simulator (auto, iPad mini, or 13-inch iPad Pro)'
+        type: choice
+        options: [auto, mini, pro13]
+        default: auto
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ipad-${{ github.workflow }}-${{ github.ref }}
+  # Keep the existing push and PR groups. Each manual run is independent.
+  group: ipad-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-manual-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -57,7 +65,9 @@ jobs:
           fi
       - name: Run native tests on an available iPad
         if: always()
-        run: bash Build/simulator.sh
+        env:
+          MUSEPAD_IPAD_MODEL: ${{ inputs.ipad_model || 'auto' }}
+        run: bash Build/simulator.sh "$MUSEPAD_IPAD_MODEL"
       - name: Export the offline sample screens
         if: always()
         run: |
@@ -72,9 +82,16 @@ jobs:
             build-artifacts/screens/MusePad-portrait-room.png
             build-artifacts/screens/MusePad-portrait-widgets.png
             build-artifacts/screens/MusePad-portrait-sample.png
+          if-no-files-found: error
+          retention-days: 5
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: MusePad-iPad-portrait-settings
+          path: |
             build-artifacts/screens/MusePad-portrait-settings.png
             build-artifacts/screens/MusePad-portrait-setup.png
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 5
       - uses: actions/upload-artifact@v6
         if: always()
@@ -84,9 +101,16 @@ jobs:
             build-artifacts/screens/MusePad-landscape-room.png
             build-artifacts/screens/MusePad-landscape-widgets.png
             build-artifacts/screens/MusePad-landscape-sample.png
+          if-no-files-found: error
+          retention-days: 5
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: MusePad-iPad-landscape-settings
+          path: |
             build-artifacts/screens/MusePad-landscape-settings.png
             build-artifacts/screens/MusePad-landscape-setup.png
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 5
       - name: Compile unsigned device app
         if: always()
