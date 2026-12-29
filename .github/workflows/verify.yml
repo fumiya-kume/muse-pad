@@ -24,7 +24,7 @@ jobs:
       - name: Test platform-independent behavior
         run: swift test --jobs 4
   apple-package:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
@@ -33,7 +33,7 @@ jobs:
       - name: Run Swift package with Apple frameworks
         run: swift test --jobs 4
   ipad:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v6
