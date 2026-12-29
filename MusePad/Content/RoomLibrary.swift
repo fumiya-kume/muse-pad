@@ -179,7 +179,7 @@ final class RoomArchive {
     private let index: URL
     private let manager = FileManager.default
     private let scope: String?
-    private var staging = Set<UUID>()
+    private var staging = [UUID: URL]()
     private static let storage = RoomFailure("Private storage unavailable")
 
     init(root: URL, scope: String?) {
@@ -258,9 +258,10 @@ final class RoomArchive {
     func stage(_ data: Data, as id: UUID, movie: Bool = false) throws -> URL {
         try checkRoom(for: data.count)
         let url = file(id, movie: movie)
-        guard !data.isEmpty, !manager.fileExists(atPath: url.path) else { throw Self.storage }
+        guard !data.isEmpty, staging[id] == nil, !manager.fileExists(atPath: url.path),
+              !manager.fileExists(atPath: file(id, movie: !movie).path) else { throw Self.storage }
         try write(data, to: url)
-        staging.insert(id)
+        staging[id] = url
         return url
     }
 
@@ -270,21 +271,23 @@ final class RoomArchive {
             throw Self.storage
         }
         try write(bytes, to: index)
-        staging.subtract(library.assets.map(\.id))
+        for asset in library.assets where staging[asset.id] == file(asset) { staging[asset.id] = nil }
         prune(keeping: library.assets)
     }
 
     func discard(_ id: UUID) {
-        guard staging.remove(id) != nil else { return }
-        try? manager.removeItem(at: file(id))
-        try? manager.removeItem(at: file(id, movie: true))
+        // A failed validation owns just one staged file. Never infer a second
+        // filename or touch the original import, even when cleanup runs twice.
+        guard let url = staging.removeValue(forKey: id), manager.fileExists(atPath: url.path) else { return }
+        try? manager.removeItem(at: url)
     }
 
     private func prune(keeping assets: [RoomAsset]) {
-        let used = Set(assets.map(\.id)).union(staging)
+        let used = Set(assets.map { file($0).lastPathComponent }).union(staging.values.map(\.lastPathComponent))
         let listing = (try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         for url in listing where ["room", "mp4"].contains(url.pathExtension) {
-            if let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent), used.contains(id) { continue }
+            guard UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil,
+                  !used.contains(url.lastPathComponent) else { continue }
             try? manager.removeItem(at: url)
         }
     }

@@ -86,6 +86,30 @@ final class RoomLibraryTests: XCTestCase {
         XCTAssertTrue(JSONSerialization.isValidJSONObject(try card("gold").entry))
     }
 
+    func testDiscardTargetsOnlyTheUnpublishedRevision() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let archive = RoomArchive(root: root, scope: "one")
+        defer { try? archive.erase() }
+        var library = try archive.load()
+        let image = RoomAsset(.image, bytes: 3)
+        let prior = Data([3, 8, 9])
+        let saved = try archive.stage(prior, as: image.id)
+        library.setBackground(image, nightOnly: false)
+        try archive.publish(library)
+        XCTAssertThrowsError(try archive.stage(Data([1]), as: image.id, movie: true))
+        archive.discard(image.id)
+        let id = UUID()
+        let rejected = try archive.stage(Data([7]), as: id, movie: true)
+        XCTAssertThrowsError(try archive.stage(Data([1]), as: id))
+        try archive.publish(library)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rejected.path))
+        archive.discard(id)
+        archive.discard(id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rejected.path))
+        XCTAssertEqual(try Data(contentsOf: saved), prior)
+        XCTAssertEqual(try RoomArchive(root: root, scope: "one").load(), library)
+    }
+
     func testAtomicIndexRestartAndReplacementOwner() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let archive = RoomArchive(root: root, scope: "first")

@@ -6,6 +6,20 @@ import XCTest
 @testable import MusePad
 
 final class RoomPicturesTests: XCTestCase {
+    /// The encoder owns files under a per-test inbox. Keep both source clips
+    /// through all asynchronous AV reads, then tear down the directory once.
+    private func inbox() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        addTeardownBlock {
+            if FileManager.default.fileExists(atPath: folder.path) {
+                try FileManager.default.removeItem(at: folder)
+            }
+        }
+        return folder
+    }
+
     private func png() throws -> Data {
         let bytes = NSMutableData()
         let canvas = try XCTUnwrap(CGContext(data: nil, width: 320, height: 160, bitsPerComponent: 8,
@@ -27,8 +41,7 @@ final class RoomPicturesTests: XCTestCase {
             _ = try await RoomPictures.inspectImage(data, ext: "jpeg", panorama: false)
             XCTFail("Rejected input should retain its type")
         } catch is RoomFailure { }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
-        defer { try? FileManager.default.removeItem(at: url) }
+        let url = try inbox().appendingPathComponent("disguised.mp4")
         try data.write(to: url)
         do {
             _ = try await RoomPictures.inspectVideo(url, bytes: data, id: UUID())
@@ -36,8 +49,10 @@ final class RoomPicturesTests: XCTestCase {
         } catch is RoomFailure { }
     }
 
-    private func writeMovie(at url: URL, moving: Bool) async throws {
+    private func writeMovie(at url: URL, moving: Bool) async throws -> Data {
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        defer { if writer.status == .writing { writer.cancelWriting() } }
         let settings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 160]
         let lane = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         let buffers = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: lane,
@@ -67,21 +82,26 @@ final class RoomPicturesTests: XCTestCase {
                 }
             }
             CVPixelBufferUnlockBaseAddress(buffer, [])
-            XCTAssertTrue(buffers.append(buffer, withPresentationTime: CMTime(value: Int64(index), timescale: 15)))
+            guard buffers.append(buffer, withPresentationTime: CMTime(value: Int64(index), timescale: 15)) else {
+                throw RoomFailure("Test H.264 writer rejected a frame")
+            }
         }
+        writer.endSession(atSourceTime: CMTime(value: 15, timescale: 15))
         lane.markAsFinished()
         await writer.finishWriting()
-        XCTAssertEqual(writer.status, .completed)
+        guard writer.status == .completed, FileManager.default.fileExists(atPath: url.path) else {
+            throw RoomFailure("Test H.264 writer did not finalize its output")
+        }
+        let bytes = try Data(contentsOf: url)
+        XCTAssertTrue(bytes.dropFirst(4).prefix(4).elementsEqual("ftyp".utf8))
+        return bytes
     }
 
     @MainActor
     func testSceneCommandsWithInstalledPictureAndMovie() async throws {
         let fixture = RoomFixture()
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
-        defer {
-            fixture.close()
-            try? FileManager.default.removeItem(at: url)
-        }
+        defer { fixture.close() }
+        let url = try inbox().appendingPathComponent("gesture.mp4")
         fixture.source["interior.png"] = try png()
         let background: RoomCommand.Object = ["path": "interior.png"]
         let night = try await fixture.command(.background, ["path": "interior.png", "time": "night"])
@@ -98,8 +118,8 @@ final class RoomPicturesTests: XCTestCase {
             XCTFail("Rejected media must never become the background")
         } catch is RoomFailure {}
         XCTAssertEqual(fixture.model.library.day, saved)
-        try await writeMovie(at: url, moving: true)
-        fixture.source["gesture.mp4"] = try Data(contentsOf: url)
+        let gesture = try await writeMovie(at: url, moving: true)
+        fixture.source["gesture.mp4"] = gesture
         let add = try await fixture.command(.add, ["name": "working", "path": "gesture.mp4"])
         XCTAssertEqual(add["saved"] as? String, "think")
         let inventory = try await fixture.command(.inventory)
@@ -130,24 +150,47 @@ final class RoomPicturesTests: XCTestCase {
         XCTAssertTrue(fixture.model.library.actions.isEmpty)
     }
 
+    @MainActor
     func testRealMotionAndFrozenMovie() async throws {
-        for moving in [true, false] {
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
-            defer { try? FileManager.default.removeItem(at: url) }
-            try await writeMovie(at: url, moving: moving)
-            let data = try Data(contentsOf: url)
-            do {
-                let movie = try await RoomPictures.inspectVideo(url, bytes: data, id: UUID())
-                XCTAssertTrue(moving)
-                XCTAssertEqual(movie.pixels?.height, 160)
-                let silent = try await RoomPictures.silentTrack(url)
-                let audio = try await silent.loadTracks(withMediaType: .audio)
-                XCTAssertTrue(audio.isEmpty)
-            } catch let error as RoomFailure {
-                XCTAssertFalse(moving)
-                XCTAssertEqual(error.reason, "Movie has no visible motion")
-            }
+        let folder = try inbox()
+        let moving = folder.appendingPathComponent("moving.mp4")
+        let frozen = folder.appendingPathComponent("frozen.mp4")
+        let motionBytes = try await writeMovie(at: moving, moving: true)
+        let frozenBytes = try await writeMovie(at: frozen, moving: false)
+        XCTAssertNotEqual(motionBytes, frozenBytes)
+
+        // Exercise the same bounded copy and inspection as a Files import. AV
+        // validation and playback only see the archive's own private copies.
+        let fixture = RoomFixture(local: true)
+        defer { fixture.close() }
+        let archive = try XCTUnwrap(fixture.model.archive)
+        let accepted = try await fixture.model.receive(.day, source: .picker(moving))
+        XCTAssertEqual(accepted.kind, .video)
+        XCTAssertEqual(accepted.pixels?.width, 320)
+        XCTAssertEqual(accepted.pixels?.height, 160)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(accepted.duration), 0.5)
+        let installed = archive.file(accepted)
+        XCTAssertNotEqual(installed, moving)
+        XCTAssertEqual(try Data(contentsOf: installed), motionBytes)
+
+        do {
+            _ = try await fixture.model.receive(.day, source: .picker(frozen))
+            XCTFail("A stationary video must not replace the installed room")
+        } catch let error as RoomFailure {
+            XCTAssertEqual(error.reason, "Movie has no visible motion")
         }
+        XCTAssertEqual(fixture.model.library.day, accepted)
+        XCTAssertEqual(try Data(contentsOf: moving), motionBytes)
+        XCTAssertEqual(try Data(contentsOf: frozen), frozenBytes)
+        XCTAssertEqual(try Data(contentsOf: installed), motionBytes)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: fixture.root.path)
+        XCTAssertEqual(remaining.filter { $0.hasSuffix(".mp4") }, [installed.lastPathComponent])
+
+        let silent = try await RoomPictures.silentTrack(installed)
+        let video = try await silent.loadTracks(withMediaType: .video)
+        let audio = try await silent.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(video.count, 1)
+        XCTAssertTrue(audio.isEmpty)
     }
 }
 #endif
