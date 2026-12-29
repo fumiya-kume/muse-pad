@@ -21,6 +21,9 @@ import XCTest
     var loads = 0
     var discards = 0
     var removeFiles: (() throws -> Void)?
+    var eraseModules: (() throws -> Void)?
+    var renewedIdentity: (() throws -> LinkIdentity)?
+    var moduleAttempts = 0
 
     private func perform(_ action: Operation) throws {
         log.append(action)
@@ -64,8 +67,13 @@ import XCTest
                 try self.removeFiles?()
                 self.files.removeAll()
             },
+            eraseOwnerData: {
+                self.moduleAttempts += 1
+                try self.eraseModules?()
+            },
             finish: { action in
                 try self.perform(.finish)
+                if let renew = self.renewedIdentity { self.device = try renew() }
                 self.repair = action == .revoked
                 return self.device
             }))
@@ -341,7 +349,134 @@ final class LinkEraseJournalTests: XCTestCase {
         }
     }
 
+    @MainActor func testIndependentModulesAreRetriedEvenWhenTheVaultAndOwnerFolderFail() async throws {
+        let store = EraseFixture()
+        let first = store.boot()
+        store.unavailable = [.eraseRegistration, .eraseOwner]
+        store.eraseModules = { throw LinkFailure.storage }
+        XCTAssertThrowsError(try store.complete(first))
+        XCTAssertEqual(store.moduleAttempts, 0)
+        try first.commitLocal(.remove)
+        XCTAssertThrowsError(try store.complete(first))
+        XCTAssertEqual(store.moduleAttempts, 1)
+        XCTAssertTrue(store.credential)
+        XCTAssertFalse(store.files.isEmpty)
+        store.unavailable = []
+        XCTAssertThrowsError(try store.complete(first))
+        XCTAssertEqual(store.moduleAttempts, 2)
+        XCTAssertFalse(store.credential)
+        XCTAssertTrue(store.files.isEmpty)
+        XCTAssertFalse(store.log.contains(.finish))
+        XCTAssertNil(try store.read(first))
+        XCTAssertEqual(store.discards, 1)
+        let resumed = store.boot()
+        XCTAssertNil(try store.read(resumed))
+        XCTAssertThrowsError(try store.complete(resumed))
+        XCTAssertEqual(store.file, .remove)
+        XCTAssertEqual(store.moduleAttempts, 3)
+        XCTAssertEqual(store.loads, 0)
+        store.eraseModules = {}
+        try store.complete(resumed)
+        XCTAssertEqual(store.moduleAttempts, 4)
+        XCTAssertEqual(store.discards, 2)
+        XCTAssertNil(store.file)
+        XCTAssertEqual(try store.read(store.boot()), false)
+    }
+
     #if os(iOS)
+    @MainActor func testEveryRegisteredAreaRunsEvenAfterFailureOrMissingRegistration() async throws {
+        typealias Area = RoomBus.OwnerDataArea
+        for unavailable in Area.allCases {
+            let store = EraseFixture()
+            let bus = RoomBus()
+            var resets = 0
+            var calls = [Area: Int]()
+            var failing = true
+            bus.onReset { resets += 1 }
+            for area in Area.allCases where area != unavailable {
+                bus.onOwnerErase(area) {
+                    XCTAssertEqual(resets, 1)
+                    calls[area, default: 0] += 1
+                    if failing { throw LinkFailure.storage }
+                }
+            }
+            store.eraseModules = { try bus.eraseOwnerData() }
+            let journal = store.boot()
+            journal.confirmRemote(repair: true, installation: store.device.installation)
+            XCTAssertThrowsError(try journal.complete { bus.discardOwner() })
+            XCTAssertEqual(calls.count, Area.allCases.count - 1)
+            XCTAssertTrue(calls.values.allSatisfy { $0 == 1 })
+            failing = false
+            // A missing module cannot silently acknowledge the deletion.
+            XCTAssertThrowsError(try journal.complete { bus.discardOwner() })
+            XCTAssertTrue(calls.values.allSatisfy { $0 == 2 })
+            bus.onOwnerErase(unavailable) {
+                calls[unavailable, default: 0] += 1
+                if calls[unavailable] == 1 { throw LinkFailure.storage }
+            }
+            XCTAssertThrowsError(try journal.complete { bus.discardOwner() })
+            XCTAssertNil(try store.read(journal))
+            XCTAssertEqual(store.file, .revoked)
+            XCTAssertFalse(store.repair)
+            _ = try journal.complete { bus.discardOwner() }
+            XCTAssertEqual(resets, 1)
+            for area in Area.allCases {
+                XCTAssertEqual(calls[area], area == unavailable ? 2 : 4)
+            }
+            XCTAssertNil(store.file)
+            XCTAssertTrue(store.repair)
+        }
+    }
+
+    @MainActor func testOnlyCompletedRemovalCanReplaceDamagedInstallationAfterRelaunch() async throws {
+        for action in [LinkReset.remove, .revoked, .recover] {
+            let store = EraseFixture()
+            let original = store.device
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let file = folder.appendingPathComponent("identity")
+            try JSONEncoder().encode(original).write(to: file)
+            XCTAssertEqual(try LinkVault.identity(at: file, afterRemoval: true), original)
+            let first = store.boot()
+            if action == .revoked {
+                store.unavailable = [.eraseRegistration]
+                first.confirmRemote(repair: true, installation: original.installation)
+                XCTAssertThrowsError(try store.complete(first))
+                store.unavailable = []
+            } else {
+                try first.commitLocal(action)
+            }
+            XCTAssertEqual(store.file, action)
+            let damage = Data([0x7B])
+            try damage.write(to: file)
+            XCTAssertThrowsError(try LinkVault.identity(at: file)) {
+                XCTAssertTrue($0 is LinkVaultIssue)
+            }
+            store.renewedIdentity = { try LinkVault.identity(at: file, afterRemoval: true) }
+            store.eraseModules = { throw LinkFailure.storage }
+            let restarted = store.boot()
+            XCTAssertNil(try store.read(restarted))
+            XCTAssertThrowsError(try store.complete(restarted))
+            XCTAssertEqual(try Data(contentsOf: file), damage)
+            XCTAssertEqual(store.file, action)
+            store.eraseModules = {}
+            let renewed = try store.complete(restarted)
+            XCTAssertNotEqual(renewed.installation, original.installation)
+            XCTAssertEqual(try LinkVault.identity(at: file), renewed)
+            XCTAssertTrue(store.files.isEmpty)
+            XCTAssertFalse(store.credential)
+            XCTAssertNil(store.file)
+            XCTAssertEqual(store.repair, action == .revoked)
+            let token = "mgst_" + LinkWire.url64(LinkWire.randomBytes(32))
+            let stale = try JSONEncoder().encode(LinkVault.Entry(installation: original.installation, sdk: token))
+            XCTAssertThrowsError(try LinkVault.checkedEntry(stale, for: renewed))
+            let binding = LinkRegistrationGate.Binding.local(renewed.installation, sdk: nil, renew: store.repair)
+            XCTAssertEqual(try LinkRegistrationGate.effect(.token(token), binding: binding),
+                           action == .revoked ? .renew : .firstToken)
+        }
+    }
+
     @MainActor func testOnlyTheCurrentAuthorizedSettingsRetryCanContinueAConfirmedRemoval() async throws {
         let bus = RoomBus()
         let store = EraseFixture()

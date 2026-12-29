@@ -35,6 +35,7 @@ struct LinkRemovalRecord: Codable {
         let clearBackup: () throws -> Void
         let eraseRegistration: () throws -> Void
         let eraseOwner: () throws -> Void
+        let eraseOwnerData: () throws -> Void
         let finish: (LinkReset) throws -> LinkIdentity
     }
 
@@ -107,11 +108,12 @@ struct LinkRemovalRecord: Codable {
             discard()
         }
         do {
-            // Either store may be unavailable independently. Failure to delete
-            // one must not leave the other completely untouched.
+            // Each area can fail independently. Always attempt all of them
+            // and keep the marker until all agree that removal is complete.
             var failure: Error?
             do { try storage.eraseRegistration() } catch { failure = error }
             do { try storage.eraseOwner() } catch { if failure == nil { failure = error } }
+            do { try storage.eraseOwnerData() } catch { if failure == nil { failure = error } }
             if let failure { throw failure }
             let device = try storage.finish(action)
             // Even an ambiguous initial write can have installed its marker.

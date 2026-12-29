@@ -60,14 +60,19 @@ import Security
         return entry
     }
 
-    func identity(recovering: Bool = false) throws -> LinkIdentity {
+    private func identity(afterRemoval: Bool = false) throws -> LinkIdentity {
         let url = try Self.folder("LinkInstall").appendingPathComponent("identity")
+        return try Self.identity(at: url, afterRemoval: afterRemoval)
+    }
+
+    static func identity(at url: URL, afterRemoval: Bool = false) throws -> LinkIdentity {
         do {
             return try Self.checkedIdentity(Data(contentsOf: url))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             // First use. A surviving keychain item is still checked below.
-        } catch LinkVaultIssue.corrupt where recovering {
-            // Replace malformed identity bytes only after a reviewed reset.
+        } catch LinkVaultIssue.corrupt where afterRemoval {
+            // A valid removal record commits the deletion. No prior owner
+            // data or credential remains by the time this is reached.
         } catch LinkVaultIssue.corrupt { throw LinkVaultIssue.corrupt }
         catch { throw LinkFailure.locked }
         let fresh = LinkIdentity()
@@ -145,7 +150,7 @@ import Security
         catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {}
     }
 
-    func eraseStorage() -> LinkEraseJournal.Storage {
+    func eraseStorage(eraseOwnerData: @escaping () throws -> Void) -> LinkEraseJournal.Storage {
         // Reading and removing must not require creating a directory first.
         let marker = URL.applicationSupportDirectory.appendingPathComponent("LinkInstall", isDirectory: true)
             .appendingPathComponent("reset")
@@ -167,8 +172,9 @@ import Security
             clearBackup: { try self.erase(matching: self.removalQuery) },
             eraseRegistration: { try self.erase() },
             eraseOwner: { try LinkOwnerStore.clear() },
+            eraseOwnerData: eraseOwnerData,
             finish: { action in
-                let device = try self.identity(recovering: action == .recover)
+                let device = try self.identity(afterRemoval: true)
                 if action == .revoked {
                     try self.save(.init(installation: device.installation, repair: true))
                 }
@@ -212,18 +218,7 @@ final class LinkRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable
     }
 
     static func failure(_ response: HTTPURLResponse) -> LinkFailure {
-        var retry: TimeInterval?
-        if let raw = response.value(forHTTPHeaderField: "Retry-After") {
-            retry = TimeInterval(raw)
-            if retry == nil {
-                let date = DateFormatter()
-                date.locale = Locale(identifier: "en_US_POSIX")
-                date.timeZone = TimeZone(secondsFromGMT: 0)
-                date.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss z"
-                retry = date.date(from: raw)?.timeIntervalSinceNow
-            }
-        }
-        return .http(response.statusCode, retry)
+        .http(response.statusCode, LinkRetryAfter.parse(response.value(forHTTPHeaderField: "Retry-After")))
     }
 }
 

@@ -8,7 +8,10 @@ import UIKit
 @MainActor final class MuseLink {
     private(set) weak var bus: RoomBus?
     private let vault = LinkVault()
-    private lazy var erasure = LinkEraseJournal(vault.eraseStorage())
+    private lazy var erasure = LinkEraseJournal(vault.eraseStorage { [weak self] in
+        guard let bus = self?.bus else { throw LinkFailure.closed }
+        try bus.eraseOwnerData()
+    })
     private let registration = LinkRegistrationGate()
     let chats = LinkChats()
     private let calls = LinkCalls()
@@ -509,6 +512,14 @@ import UIKit
                         completed(response)
                     }
                 }
+                channel.onCooldown = { [weak self, weak channel] interval in
+                    // An immediate background transition can cancel the run
+                    // task before the catch below. Record the deadline now.
+                    guard let self, self.epoch == id, self.authority === authority,
+                          let channel, self.control === channel else { return }
+                    let deadline = Date().addingTimeInterval(min(3600, max(30, interval)))
+                    self.retryDate = max(self.retryDate, deadline)
+                }
                 channel.onRemoval = { [weak self, weak channel] in
                     guard let self, self.epoch == id, self.authority === authority,
                           let channel, self.control === channel else { return }
@@ -533,7 +544,7 @@ import UIKit
                     retryDate = Date().addingTimeInterval(wait)
                 }
                 bus.link.status = next
-                if let vm = reconnect.takeWake(status: status, vm: selected) {
+                if let vm = reconnect.takeWake(status: status, vm: selected, retry: delay) {
                     await authority.wakeIfNeeded(vm)
                     guard active, epoch == id, !Task.isCancelled, self.authority === authority else { return }
                 }
