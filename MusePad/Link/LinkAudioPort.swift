@@ -39,7 +39,7 @@ extension LinkVoiceSession {
     var openVoice: ((Bool, @escaping Events) throws -> any LinkVoiceSession)?
     var reserveVideo: (@escaping Events) throws -> LinkVideoTicket = { _ in throw LinkFailure.unavailable }
     var speechItemBegan: ((String) -> Void)?
-    var sendNote: ((Data, Bool) async throws -> Void)?
+    var sendNote: ((Data, Bool, @escaping @MainActor () -> Bool) async throws -> Void)?
     var training: LinkTrainingService?
 
     func trainingRoute(_ label: WakeLabel, _ preflight: TrainerPreflight,

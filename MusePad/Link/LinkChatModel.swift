@@ -305,7 +305,8 @@ struct LinkChatRow: Equatable {
 struct LinkTurn {
     let room: LinkDestination
     let receipt: LinkReceipt
-    private let retired: Set<String>
+    enum Reference: Hashable { case message(String), task(String) }
+    private var retired: Set<Reference>
     private var matchesUser: Bool?
     private var visibility = LinkChatVisibility()
     private var foreignMessages = Set<String>()
@@ -318,9 +319,16 @@ struct LinkTurn {
     private(set) var changed = Date()
     private(set) var ownerText: String?
     private(set) var rows = [LinkChatRow]()
-    private(set) var used = Set<String>()
+    private(set) var used: [Reference] = []
+    private var tracked = Set<Reference>()
 
-    init(room: LinkDestination, receipt: LinkReceipt, retired: Set<String> = []) {
+    private mutating func track(_ reference: Reference) throws {
+        guard tracked.insert(reference).inserted else { return }
+        guard used.count < 512 else { throw LinkFailure.tooLarge }
+        used.append(reference)
+    }
+
+    init(room: LinkDestination, receipt: LinkReceipt, retired: Set<Reference> = []) {
         self.room = room
         self.receipt = receipt
         self.retired = retired
@@ -332,8 +340,18 @@ struct LinkTurn {
         let id = event.message.map(LinkCaption.canonical)
         let body = event.payload
         if event.name != "message.user" {
-            if let id, retired.contains(id) { return }
-            if let task = event.task, retired.contains(task) { return }
+            if let id, retired.contains(.message(id)) { return }
+            if let task = event.task, retired.contains(.task(task)) {
+                // Later fragments often omit the task. Bind its replayed
+                // message alias now, even when this packet has no text.
+                if event.assistant, let id {
+                    retired.insert(.message(id))
+                    try track(.message(id))
+                    live[id] = nil
+                    rows.removeAll { $0.key == id }
+                }
+                return
+            }
         }
         // A late visibility or ancestry marker still applies to later
         // fragments. Sequence numbers order the actual text and status.
@@ -374,10 +392,9 @@ struct LinkTurn {
         }
         guard attributable else { return }
         if let seq = event.seq, sequences.count < 24 { sequences[lane] = seq }
-        guard used.count < 512 else { throw LinkFailure.tooLarge }
         if event.name == "task.status" || event.name == "agent.status" {
             let key = event.task ?? event.name
-            if event.task != nil { known.insert(key); used.insert(key) }
+            if event.task != nil { known.insert(key); try track(.task(key)) }
             let values = ["status", "activity_code", "activity_text"].compactMap { body[$0] as? String }
                 .map { $0.lowercased() }
             let failed = ["failed", "errored", "cancelled", "canceled"]
@@ -396,7 +413,8 @@ struct LinkTurn {
         }
         guard let id, !id.isEmpty, let server = event.message, event.assistant else { return }
         known.insert(id)
-        used.insert(id)
+        try track(.message(id))
+        if let task = event.task { try track(.task(task)) }
         if hidden {
             if event.final { silentCompletion = true; changed = now }
             return

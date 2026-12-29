@@ -131,7 +131,10 @@ final class ReleaseServiceTests: XCTestCase {
             let room = RoomController(defaults: defaults, installFeatures: { bus, _ in
                 service.install(in: bus)
                 bus.retain(service)
-                bus.postDevice = { text, thread in
+                bus.postUpdate = { text, thread, authorized, markSubmitted in
+                    XCTAssertTrue(authorized())
+                    try markSubmitted()
+                    XCTAssertTrue(authorized())
                     posts.append((text, thread))
                     switch posts.count {
                     case 1: firstPost.fulfill()

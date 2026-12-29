@@ -130,6 +130,48 @@ import Foundation
         return true
     }
 
+    /// Preview the 404 exception without claiming it while the subscription
+    /// is pending. An update never creates a user-facing chat.
+    private func updateNeedsCreation(_ id: UUID) throws -> Bool {
+        guard !creating else { throw LinkFailure.busy }
+        var next = try checked()
+        let first = try next.claimDeviceChat(id)
+        guard !first || writable() else { throw LinkFailure.storage }
+        return first
+    }
+
+    func postUpdate(_ message: String, thread: UUID, client: LinkChatClient,
+                    authorized: @escaping @MainActor () -> Bool,
+                    beforePost: @MainActor () throws -> Void) async throws {
+        guard authorized() else { throw LinkFailure.refused }
+        let first = try updateNeedsCreation(thread)
+        let permitted = { [weak self] in
+            guard let self, authorized(), !self.creating else { return false }
+            return (try? self.active()) != nil
+        }
+        let post = LinkPost(destination: LinkDestination(name: "", id: thread), text: message)
+        let (_, subscription) = try await client.post(post, creating: first, authorized: permitted, beforePost: {
+            guard permitted(), try self.updateNeedsCreation(thread) == first else { throw LinkFailure.closed }
+            let previous = try self.checked()
+            if first {
+                guard try self.claimDeviceChat(thread) else { throw LinkFailure.closed }
+            }
+            let reserved = self.snapshot
+            do {
+                guard permitted() else { throw LinkFailure.refused }
+                try beforePost()
+            } catch {
+                // No POST can have started. Restore only this reservation
+                // while its exact file snapshot still belongs to this update.
+                if first, !self.creating, self.snapshot == reserved, (try? self.checked()) != nil {
+                    try self.commit(previous)
+                }
+                throw error
+            }
+        })
+        subscription?.stream.cancel()
+    }
+
     func beginCreation(_ name: String) throws -> Creation {
         guard !creating, writable() else { throw LinkFailure.busy }
         let next = Creation(room: try checked().proposed(name))

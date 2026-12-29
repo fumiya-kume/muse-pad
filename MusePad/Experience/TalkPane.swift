@@ -251,6 +251,14 @@ private struct BottomPreference: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
+enum ConversationInput: Equatable {
+    case idle, editing, recording
+
+    init(focused: Bool, recording: Bool) {
+        self = recording ? .recording : (focused ? .editing : .idle)
+    }
+}
+
 private struct TextTurn: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
@@ -261,43 +269,55 @@ private struct TextTurn: View {
     private var draft: String { room.draft(for: destination)?.text ?? "" }
 
     var body: some View {
+        let input = ConversationInput(focused: focus, recording: bus.media.noteRecording)
         HStack(spacing: 10) {
-            if !focus {
+            if input == .idle {
                 Button(action: room.tapMuse) { Image(systemName: "mic.fill") }
                     .buttonStyle(CabinOrb(size: 44))
                     .accessibilityLabel(cabinText("Talk", "話しかける"))
-                if let note = bus.voiceNote { note() }
             }
-            if focus {
-                Button { focus = false } label: { Image(systemName: "keyboard.chevron.compact.down") }
-                    .buttonStyle(CabinOrb(size: 44))
-                    .accessibilityLabel(cabinText("Finish editing", "入力を終了"))
-                    .keyboardShortcut(.cancelAction)
-            }
-            TextField(cabinText("Message", "メッセージ"), text: Binding(
-                get: { draft },
-                set: { room.editDraft($0, for: destination) }
-            ), axis: .vertical)
-                .lineLimit(1...3).padding(.horizontal, 13).frame(minHeight: 44)
-                .background(.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 17))
-                .focused($focus)
-                .accessibilityIdentifier("chat.input")
-            Button(action: send) {
-                Image(systemName: "arrow.up.circle.fill").font(.title).frame(width: 44, height: 44)
-            }
-            .disabled(waiting || !bus.chatAllowed || bus.link.chatCreating || bus.media.noteRecording ||
-                      bus.link.sending || bus.link.status != .ready ||
-                      draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .accessibilityLabel(cabinText("Send", "送信"))
-            .accessibilityIdentifier("chat.send")
+            // Preserve the same controls across permission and recording.
+            // An in-flight focus change must never hide Discard or Send.
+            if let note = bus.voiceNote, input != .editing { note() }
+            if input != .recording { textInput }
         }
         .onChange(of: focus, initial: true) { _, active in
-            room.editorChanged(editor, destination: destination, active: active)
+            if active && bus.media.noteRecording { focus = false }
+            room.editorChanged(editor, destination: destination, active: active && !bus.media.noteRecording)
+        }
+        .onChange(of: bus.media.noteRecording) { _, active in
+            if active { focus = false }
         }
         .onDisappear { room.editorChanged(editor, destination: destination, active: false) }
     }
+
+    @ViewBuilder private var textInput: some View {
+        if focus {
+            Button { focus = false } label: { Image(systemName: "keyboard.chevron.compact.down") }
+                .buttonStyle(CabinOrb(size: 44))
+                .accessibilityLabel(cabinText("Finish editing", "入力を終了"))
+                .keyboardShortcut(.cancelAction)
+        }
+        TextField(cabinText("Message", "メッセージ"), text: Binding(
+            get: { draft },
+            set: { if !bus.media.noteRecording { room.editDraft($0, for: destination) } }
+        ), axis: .vertical)
+            .lineLimit(1...3).padding(.horizontal, 13).frame(minHeight: 44)
+            .background(.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 17))
+            .focused($focus)
+            .accessibilityIdentifier("chat.input")
+        Button(action: send) {
+            Image(systemName: "arrow.up.circle.fill").font(.title).frame(width: 44, height: 44)
+        }
+        .disabled(waiting || !bus.chatAllowed || bus.link.chatCreating || bus.media.noteRecording ||
+                  bus.link.sending || bus.link.status != .ready ||
+                  draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .accessibilityLabel(cabinText("Send", "送信"))
+        .accessibilityIdentifier("chat.send")
+    }
+
     private func send() {
-        guard !waiting, let permission = try? bus.chatPermission(),
+        guard !waiting, !bus.media.noteRecording, let permission = try? bus.chatPermission(),
               let send = bus.sendText, let message = room.draft(for: destination) else { return }
         waiting = true
         focus = false

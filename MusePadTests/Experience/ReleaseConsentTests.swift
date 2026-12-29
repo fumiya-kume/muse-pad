@@ -35,7 +35,13 @@ import XCTest
         XCTAssertEqual(bus.ownerEraseAreas, [.updates])
         for area in RoomBus.OwnerDataArea.allCases where area != .updates { bus.onOwnerErase(area) {} }
         bus.retain(releases)
-        bus.postDevice = { [weak self] _, id in self?.posts.append(id) }
+        bus.postDevice = { _, _ in XCTFail("Updates must use the checked posting path") }
+        bus.postUpdate = { [weak self] _, id, allowed, markSubmitted in
+            XCTAssertTrue(allowed())
+            try markSubmitted()
+            XCTAssertTrue(allowed())
+            self?.posts.append(id)
+        }
         bus.notify = { [weak self] in self?.notices.append($0) }
         if connected { connect(bus) }
         return (bus, releases)
@@ -48,14 +54,183 @@ import XCTest
         bus.update(RoomConditions(foreground: true, authorized: true, linked: true, ready: true, owner: owner))
     }
 
-    func thread() throws -> String {
+    func thread() throws -> String { try field("thread") }
+    func lastVersion() throws -> String { try field("last") }
+
+    private func field(_ name: String) throws -> String {
         let data = try Data(contentsOf: record)
         let saved = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-        return try XCTUnwrap(saved["thread"] as? String)
+        return try XCTUnwrap(saved[name] as? String)
+    }
+
+    func grantOriginalVersion() throws {
+        let original = launch("1.0")
+        original.releases.optIn(true)
+        XCTAssertEqual(try lastVersion(), "1.0")
+        original.bus.update(RoomConditions())
     }
 }
 
 final class ReleaseConsentTests: XCTestCase {
+    @MainActor func testRepairWithoutConnectionChangeReleasesExactlyOnePendingVersion() async throws {
+        for blocked in [LinkChatStorage.State.missing, .damaged, .unknownSelection, .unavailable] {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            try store.grantOriginalVersion()
+            let original = try store.thread()
+            let upgrade = store.launch("1.1", connected: false)
+            let bus = upgrade.bus
+            let submitted = expectation(description: "One update on chat repair")
+            bus.postUpdate = { text, id, allowed, markSubmitted in
+                XCTAssertTrue(allowed())
+                XCTAssertEqual(text, "MusePad 1.1")
+                XCTAssertEqual(id.uuidString, original)
+                XCTAssertEqual(try store.lastVersion(), "1.0")
+                try markSubmitted()
+                XCTAssertTrue(allowed())
+                XCTAssertThrowsError(try markSubmitted())
+                XCTAssertEqual(try store.lastVersion(), "1.1")
+                store.posts.append(id)
+                submitted.fulfill()
+                throw URLError(.networkConnectionLost)
+            }
+            bus.link.chatStorage = blocked
+            store.connect(bus)
+            let connection = bus.conditions
+            for _ in 0..<5 { await Task.yield() }
+            XCTAssertTrue(upgrade.releases.refreshOptIn)
+            XCTAssertTrue(store.posts.isEmpty)
+            XCTAssertEqual(try store.lastVersion(), "1.0")
+
+            // The selected local destination can change independently of the
+            // dedicated update conversation. No RoomConditions event follows.
+            if blocked == .damaged { bus.link.chatGeneration &+= 1 }
+            bus.link.chatCreating = blocked == .unknownSelection
+            bus.link.sending = blocked == .unavailable
+            bus.link.chatStorage = .ready
+            if bus.link.chatCreating || bus.link.sending {
+                for _ in 0..<5 { await Task.yield() }
+                XCTAssertTrue(store.posts.isEmpty)
+                XCTAssertEqual(try store.lastVersion(), "1.0")
+                bus.link.chatCreating = false
+                bus.link.sending = false
+            }
+            await fulfillment(of: [submitted], timeout: 2)
+            XCTAssertEqual(bus.conditions, connection)
+            XCTAssertEqual(store.posts.count, 1)
+            bus.link.chatStorage = .unavailable
+            bus.link.chatStorage = .ready
+            for _ in 0..<5 { await Task.yield() }
+            bus.update(RoomConditions())
+            let restarted = store.launch("1.1")
+            for _ in 0..<5 { await Task.yield() }
+            XCTAssertEqual(store.posts.count, 1)
+            restarted.bus.update(RoomConditions())
+        }
+    }
+
+    @MainActor func testPreflightFailureDoesNotConsumeGrantAndColdStartCanRetry() async throws {
+        let store = try ConsentSandbox()
+        defer { store.dispose() }
+        try store.grantOriginalVersion()
+        let upgrade = store.launch("1.1", connected: false)
+        let bus = upgrade.bus
+        let refused = expectation(description: "Storage disappeared during preflight")
+        bus.postUpdate = { [weak bus] _, _, allowed, markSubmitted in
+            XCTAssertTrue(allowed())
+            bus?.link.chatStorage = .missing
+            XCTAssertFalse(allowed())
+            XCTAssertThrowsError(try markSubmitted())
+            refused.fulfill()
+            throw URLError(.cannotOpenFile)
+        }
+        store.connect(bus)
+        await fulfillment(of: [refused], timeout: 2)
+        XCTAssertEqual(try store.lastVersion(), "1.0")
+        XCTAssertTrue(store.posts.isEmpty)
+        bus.update(RoomConditions())
+        let restored = store.launch("1.1", connected: false)
+        let sent = expectation(description: "Repaired launch notified the same owner")
+        restored.bus.postUpdate = { _, thread, allowed, markSubmitted in
+            XCTAssertTrue(allowed())
+            try markSubmitted()
+            store.posts.append(thread)
+            sent.fulfill()
+        }
+        store.connect(restored.bus)
+        await fulfillment(of: [sent], timeout: 2)
+        XCTAssertEqual(store.posts.count, 1)
+        XCTAssertEqual(try store.lastVersion(), "1.1")
+    }
+
+    @MainActor func testWithdrawalInvalidatesPendingAndAlreadyQueuedUpdateWriters() async throws {
+        enum Withdrawal: CaseIterable { case replaceGrant, presence, changeOwner, remove }
+        for queued in [false, true] {
+            for loss in Withdrawal.allCases {
+                let store = try ConsentSandbox()
+                defer { store.dispose() }
+                try store.grantOriginalVersion()
+                let upgrade = store.launch("1.1", connected: false)
+                let bus = upgrade.bus
+                let releases = upgrade.releases
+                let verified = expectation(description: "Old update authorization expired")
+                bus.postUpdate = { [weak bus, weak releases] _, id, allowed, markSubmitted in
+                    guard let bus, let releases else { return }
+                    XCTAssertTrue(allowed())
+                    if queued {
+                        try markSubmitted()
+                        XCTAssertTrue(allowed())
+                    }
+                    switch loss {
+                    case .replaceGrant:
+                        releases.optIn(false)
+                        XCTAssertFalse(allowed())
+                        releases.optIn(true)
+                        XCTAssertNotEqual(try store.thread(), id.uuidString)
+                    case .presence:
+                        bus.presenceAllowed = false
+                        XCTAssertFalse(allowed())
+                        bus.presenceAllowed = true
+                    case .changeOwner:
+                        var next = bus.conditions
+                        next.owner = "another-owner"
+                        bus.link.owner = next.owner
+                        bus.update(next)
+                        XCTAssertFalse(releases.refreshOptIn)
+                    case .remove:
+                        bus.discardOwner()
+                        try bus.eraseOwnerData()
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: store.record.path))
+                    }
+                    XCTAssertFalse(allowed())
+                    XCTAssertThrowsError(try markSubmitted())
+                    verified.fulfill()
+                }
+                store.connect(bus)
+                await fulfillment(of: [verified], timeout: 2)
+                XCTAssertTrue(store.posts.isEmpty)
+                bus.update(RoomConditions())
+            }
+        }
+    }
+
+    @MainActor func testRepairAfterOptOutCannotRestoreTheOldGrant() async throws {
+        let store = try ConsentSandbox()
+        defer { store.dispose() }
+        try store.grantOriginalVersion()
+        let upgrade = store.launch("1.1", connected: false)
+        let bus = upgrade.bus
+        bus.link.chatStorage = .damaged
+        store.connect(bus)
+        XCTAssertTrue(upgrade.releases.refreshOptIn)
+        upgrade.releases.optIn(false)
+        bus.link.chatStorage = .ready
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertFalse(upgrade.releases.refreshOptIn)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.record.path))
+        XCTAssertTrue(store.posts.isEmpty)
+    }
+
     @MainActor func testOffCancelsQueuedPostAndSurvivesFailedDeletionAndSettingsDismissal() async throws {
         let store = try ConsentSandbox()
         defer { store.dispose() }

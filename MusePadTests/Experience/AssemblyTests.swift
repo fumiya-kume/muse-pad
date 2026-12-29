@@ -39,6 +39,7 @@ final class AssemblyTests: XCTestCase {
         XCTAssertNotNil(bus.createChat)
         XCTAssertNotNil(bus.switchChat)
         XCTAssertNotNil(bus.postDevice)
+        XCTAssertNotNil(bus.postUpdate)
         XCTAssertNotNil(bus.download)
         XCTAssertNotNil(bus.linkAudio.openVoice)
         XCTAssertNotNil(bus.linkAudio.sendNote)

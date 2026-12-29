@@ -1,4 +1,5 @@
 #if os(iOS)
+import Combine
 import Foundation
 import SwiftUI
 
@@ -27,9 +28,24 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private var checkID = UUID()
     private var wakeup: Task<Void, Never>?
     private var refresh: Task<Void, Never>?
+    private var refreshID: UUID?
+    private var chatObservation: AnyCancellable?
+    private var chatRecovery: Task<Void, Never>?
     private weak var bus: RoomBus?
     private var consent: Consent?
-    private struct Consent: Codable { let owner: String; var last: String; let thread: UUID }
+    private struct Consent: Codable, Equatable { let owner: String; var last: String; let thread: UUID }
+    private struct ChatAvailability: Equatable {
+        let owner: String?
+        let generation: UInt64
+        let available: Bool
+
+        init(_ value: RoomLinkState) {
+            owner = value.verifiedMediaOwner
+            generation = value.chatGeneration
+            available = value.status == .ready && value.chatStorage == .ready &&
+                !value.chatCreating && !value.sending && value.activeChat == nil
+        }
+    }
     private let record: URL
     private let preferences: UserDefaults
     private let remove: Remove
@@ -70,6 +86,11 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     func install(in bus: RoomBus) {
         self.bus = bus
+        // Chat repair does not necessarily change RoomConditions. Published
+        // values arrive before assignment, so revoke immediately, then consult
+        // the live owner and file only after the new link state is installed.
+        chatObservation = bus.$link.map(ChatAvailability.init).removeDuplicates().dropFirst()
+            .sink { [weak self] availability in self?.chatChanged(availability) }
         bus.onChange { [weak self] status in self?.changed(status) }
         bus.onReset { [weak self] in self?.resetOwner() }
         bus.onOwnerErase(.updates) { [weak self] in
@@ -99,12 +120,25 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         changed(bus.conditions)
     }
 
+    private func chatChanged(_ next: ChatAvailability) {
+        cancelRefresh()
+        guard next.available, next.owner != nil else { return }
+        chatRecovery = Task { @MainActor [weak self] in
+            guard !Task.isCancelled, let self, let bus = self.bus,
+                  ChatAvailability(bus.link) == next else { return }
+            self.chatRecovery = nil
+            self.changed(bus.conditions)
+        }
+    }
+
     private func changed(_ status: RoomConditions) {
+        chatRecovery?.cancel()
+        chatRecovery = nil
         let ownerChanged = owner != status.owner
         owner = status.owner
         if ownerChanged || !canCheck {
             interrupt()
-            refresh?.cancel()
+            cancelRefresh()
         }
         let active = !awaitingOwnerErase && canCheck && status.linked &&
             owner != nil && bus?.link.verifiedMediaOwner == owner
@@ -130,21 +164,53 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                 refreshOptIn = true
             }
         }
-        guard maySend else { refresh?.cancel(); return }
-        guard versionChanged else { return }
-        refresh?.cancel()
-        refresh = Task { [weak self] in
-            // Recheck the owner and permission after yielding. Until dispatch,
-            // leaving the foreground must keep the pending version unsent.
-            guard !Task.isCancelled, let self, self.maySend, self.versionChanged, var choice = self.consent,
-                  let send = self.bus?.postDevice else { return }
-            choice.last = self.current
-            // Once submitted, a lost reply does not prove non-delivery. Commit
-            // the marker first so a restart cannot post the same request twice.
-            guard (try? self.persist(choice)) != nil else { return }
-            self.consent = choice
-            try? await send("MusePad " + self.current, choice.thread)
+        guard maySend else { cancelRefresh(); return }
+        guard refresh == nil, versionChanged, let choice = consent, let bus,
+              let send = bus.postUpdate else { return }
+        let ticket = UUID()
+        let permission = bus.chatPermissionRevision
+        let generation = bus.link.chatGeneration
+        refreshID = ticket
+        refresh = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.refreshID == ticket {
+                    self.refresh = nil
+                    self.refreshID = nil
+                }
+            }
+            // This check remains valid after committing the new version. The
+            // writer also calls it while the POST is waiting to leave the queue.
+            let authorized: @MainActor () -> Bool = { [weak self] in
+                guard let self, self.refreshID == ticket, self.maySend,
+                      self.bus?.chatPermissionRevision == permission,
+                      self.bus?.link.chatGeneration == generation else { return false }
+                return self.consent?.owner == choice.owner && self.consent?.thread == choice.thread
+            }
+            guard !Task.isCancelled, authorized(), self.versionChanged else { return }
+            try? await send("MusePad " + self.current, choice.thread, authorized) {
+                try Task.checkCancellation()
+                guard authorized(), self.versionChanged, self.consent == choice,
+                      try self.recordExists(),
+                      try JSONDecoder().decode(Consent.self, from: Data(contentsOf: self.record)) == choice
+                else { throw CancellationError() }
+                // Link has checked local storage and the subscription. Mark the
+                // version only at the POST boundary. A lost reply is not proof
+                // of non-delivery, so never undo this marker on failure.
+                var sent = choice
+                sent.last = self.current
+                try self.persist(sent)
+                self.consent = sent
+            }
         }
+    }
+
+    private func cancelRefresh() {
+        chatRecovery?.cancel()
+        chatRecovery = nil
+        refreshID = nil
+        refresh?.cancel()
+        refresh = nil
     }
 
     private var canCheck: Bool {
@@ -164,8 +230,8 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
               !preferences.bool(forKey: Self.pendingKey), bus.link.verifiedMediaOwner == choice.owner else { return false }
         let status = bus.conditions
         return status.linked && status.ready && bus.chatAllowed && !status.pendingDecision &&
-            !status.manualRest && status.owner == choice.owner &&
-            bus.link.status == .ready && bus.postDevice != nil
+            !status.manualRest && status.owner == choice.owner && refreshOptIn &&
+            ChatAvailability(bus.link).available && bus.postUpdate != nil
     }
 
     private func schedule() {
@@ -337,8 +403,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     }
 
     private func forgetConsent() {
-        refresh?.cancel()
-        refresh = nil
+        cancelRefresh()
         consent = nil
         if refreshOptIn { refreshOptIn = false }
     }

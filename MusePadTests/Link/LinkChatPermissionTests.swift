@@ -18,7 +18,7 @@ final class LinkChatPermissionTests: XCTestCase {
         catch let reason as RoomFailure { XCTAssertEqual(reason.reason, expected) }
         do { try await create("Test", true); XCTFail() }
         catch let reason as RoomFailure { XCTAssertEqual(reason.reason, expected) }
-        do { try await note(Data([1]), true); XCTFail() }
+        do { try await note(Data([1]), true, { true }); XCTFail() }
         catch let reason as RoomFailure { XCTAssertEqual(reason.reason, expected) }
         XCTAssertFalse(bus.link.sending)
         XCTAssertNil(bus.link.owner)

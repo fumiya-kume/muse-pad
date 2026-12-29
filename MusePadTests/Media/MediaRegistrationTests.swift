@@ -223,7 +223,7 @@ final class MediaRegistrationTests: XCTestCase {
         bus.panel = .chat
         let owner = try XCTUnwrap(bus.link.owner)
         var sent = 0
-        bus.linkAudio.sendNote = { _, _ in sent += 1 }
+        bus.linkAudio.sendNote = { _, _, _ in sent += 1 }
         for queued in [false, true] {
             let target = VoiceNoteDestination(owner: owner, bus: bus, generation: media.generation)
             XCTAssertTrue(target.matches(bus, generation: media.generation))

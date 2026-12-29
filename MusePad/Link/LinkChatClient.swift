@@ -1,5 +1,23 @@
 import Foundation
 
+/// One instance per owner and VM. Each turn takes a fixed snapshot so its
+/// own persistent corrections can still replace live text. The next turn
+/// sees even the last partial batch delivered before cancellation or loss.
+@MainActor final class LinkChatReplay {
+    private var ids = [String: [LinkTurn.Reference]]()
+
+    func turn(_ room: LinkDestination, receipt: LinkReceipt) -> LinkTurn {
+        LinkTurn(room: room, receipt: receipt, retired: Set(ids[room.thread ?? "Main"] ?? []))
+    }
+
+    fileprivate func remember(_ turn: LinkTurn, from offset: Int) {
+        guard offset < turn.used.count else { return }
+        let key = turn.room.thread ?? "Main"
+        ids[key, default: []].append(contentsOf: turn.used.dropFirst(offset))
+        if let count = ids[key]?.count, count > 512 { ids[key]?.removeFirst(count - 512) }
+    }
+}
+
 @MainActor struct LinkChatClient {
     let mux: LinkMultiplexer
     let node: String
@@ -28,12 +46,16 @@ import Foundation
 
     /// Responses may precede their receipt. The stream retains up to 512 KiB in
     /// order, without dispatching any events before the matching IDs are known.
-    func post(_ post: LinkPost, creating: Bool,
-              authorized: (() -> Bool)? = nil) async throws -> (LinkReceipt, Subscription?) {
-        guard authorized?() != false else { throw LinkFailure.refused }
+    func post(_ post: LinkPost, creating: Bool, authorized: (() -> Bool)? = nil,
+              uploadAllowed: (() -> Bool)? = nil, beforePost: () throws -> Void = {}) async throws
+        -> (LinkReceipt, Subscription?) {
+        // Composer visibility gates every outgoing byte. Once sent, the
+        // accepted chat can still receive a caption after its composer closes.
+        let posting = { authorized?() != false && uploadAllowed?() != false }
+        guard posting() else { throw LinkFailure.refused }
         let request = try post.request(node: node)
         var subscription: Subscription?
-        do { subscription = try await subscribe(post.destination, authorized: authorized) }
+        do { subscription = try await subscribe(post.destination, authorized: posting) }
         catch LinkFailure.http(404, _) where creating && post.destination.id != nil {
             subscription = nil
         }
@@ -41,7 +63,17 @@ import Foundation
         // Recheck when the writer actually takes each envelope off its queue.
         // After the POST the source may legitimately end before its receipt.
         let source = subscription?.stream
-        let maySend = { authorized?() != false && source?.receiving != false }
+        let maySend = { [weak mux] in mux?.closed == false && posting() && source?.receiving != false }
+        do {
+            try Task.checkCancellation()
+            guard maySend() else { throw LinkFailure.refused }
+            try beforePost()
+        } catch {
+            // No POST has been attempted. In particular a local commit
+            // error must not be reported as ambiguous service delivery.
+            subscription?.stream.cancel()
+            throw error
+        }
         do {
             try Task.checkCancellation()
             guard maySend() else { throw LinkFailure.refused }
@@ -63,13 +95,17 @@ import Foundation
         }
     }
 
-    func replies(_ initial: LinkTurn, stream: Subscription,
+    func replies(_ initial: LinkTurn, stream: Subscription, replay: LinkChatReplay? = nil,
                  changed: (LinkTurn) throws -> Void) async throws -> LinkTurn {
         var current = initial
+        var remembered = 0
         var lines = LinkLines()
         let deadline = Date().addingTimeInterval(120)
         var next: Data? = stream.initial
-        defer { stream.stream.cancel() }
+        defer {
+            replay?.remember(current, from: remembered)
+            stream.stream.cancel()
+        }
         while true {
             try Task.checkCancellation()
             let ended = next == nil
@@ -77,7 +113,11 @@ import Foundation
             for line in decoded {
                 if let event = LinkChatEvent(line) { try current.receive(event) }
             }
-            if !decoded.isEmpty { try changed(current) }
+            if !decoded.isEmpty {
+                replay?.remember(current, from: remembered)
+                remembered = current.used.count
+                try changed(current)
+            }
             let now = Date()
             if let ready = current.settles, now >= ready || ended { return current }
             guard !ended else { throw LinkFailure.closed }
@@ -188,7 +228,7 @@ extension RoomBus {
     private var sendingTraining: UUID?
     private var speechEpoch = UUID()
     private var busy = Set<String>()
-    private var retired = [String: [String]]()
+    private var replay = LinkChatReplay()
     private var spoken: Task<Void, Never>?
     var idleForRegistration: Bool {
         sendingTraining == nil && busy.isEmpty && storage?.creating != true && spoken == nil
@@ -247,14 +287,31 @@ extension RoomBus {
             guard let self else { throw LinkFailure.closed }
             try await self.send(text: text)
         }
-        bus.linkAudio.sendNote = { [weak self] bytes, voice in
+        bus.linkAudio.sendNote = { [weak self] bytes, voice, visible in
             guard let self else { throw LinkFailure.closed }
             let file = LinkAttachment(file: "voice_note.wav", mime: "audio/wav", bytes: bytes)
-            try await self.send(text: "", attachment: file, voice: voice)
+            try await self.send(text: "", attachment: file, voice: voice, uploadAllowed: { visible() })
         }
         bus.postDevice = { [weak self] message, id in
             guard let self else { throw LinkFailure.closed }
             try await self.device(message: message, thread: id)
+        }
+        bus.postUpdate = { [weak self, weak bus] message, thread, allowed, beforePost in
+            guard let self, let bus, let storage = self.storage, allowed() else { throw LinkFailure.closed }
+            let permission = try bus.chatPermission()
+            let api = try self.client()
+            let epoch = self.generation
+            let revision = self.selectionRevision
+            let key = thread.uuidString.lowercased()
+            guard self.busy.insert(key).inserted else { throw LinkFailure.busy }
+            defer { if epoch == self.generation { self.busy.remove(key) } }
+            try await storage.postUpdate(message, thread: thread, client: api, authorized: { [weak self, weak storage] in
+                guard let self, let storage, self.storage === storage, self.generation == epoch,
+                      self.selectionRevision == revision, self.owner?.registered === api.mux,
+                      self.owner?.scope == self.scope else { return false }
+                return allowed() && permission()
+            }, beforePost: beforePost)
+            try self.check(epoch, api)
         }
         bus.onReset { [weak self] in self?.reset() }
         bus.onChange { [weak self] value in
@@ -420,7 +477,7 @@ extension RoomBus {
         disconnected()
         storage = nil
         scope = nil
-        retired.removeAll()
+        replay = LinkChatReplay()
     }
 
     private func check(_ epoch: UUID, _ client: LinkChatClient) throws {
@@ -463,8 +520,8 @@ extension RoomBus {
     }
 
     func send(text: String, attachment: LinkAttachment? = nil, voice: Bool = false,
-              authorized: (() -> Bool)? = nil) async throws {
-        guard authorized?() != false else { throw LinkFailure.refused }
+              authorized: (() -> Bool)? = nil, uploadAllowed: (() -> Bool)? = nil) async throws {
+        guard authorized?() != false, uploadAllowed?() != false else { throw LinkFailure.refused }
         guard let bus, !bus.link.sending, bus.link.activeChat == nil, storage?.creating != true else {
             throw LinkFailure.busy
         }
@@ -489,11 +546,12 @@ extension RoomBus {
         }
         bus.link.sending = true
         let post = LinkPost(destination: room, text: text, voice: voice, attachment: attachment)
-        let (receipt, channel) = try await api.post(post, creating: false, authorized: current)
+        let (receipt, channel) = try await api.post(post, creating: false, authorized: current,
+                                                    uploadAllowed: uploadAllowed)
         guard let channel else { throw LinkFailure.uncertain }
         defer { channel.stream.cancel() }
         try check(epoch, api)
-        let turn = LinkTurn(room: room, receipt: receipt, retired: Set(retired[key] ?? []))
+        let turn = replay.turn(room, receipt: receipt)
         let subject = text.isEmpty ? (attachment?.file == "voice_note.wav" ? cabinText("Voice note", "音声メモ") : attachment?.file ?? "") : text
         let prior = bus.priorLines(in: room.name)
         func display(_ value: LinkTurn) throws {
@@ -510,7 +568,7 @@ extension RoomBus {
         }
         try display(turn)
         let final: LinkTurn
-        do { final = try await api.replies(turn, stream: channel, changed: display) }
+        do { final = try await api.replies(turn, stream: channel, replay: replay, changed: display) }
         catch {
             try check(epoch, api)
             bus.notify(cabinText("The message was sent. The reply couldn’t be confirmed.",
@@ -518,7 +576,6 @@ extension RoomBus {
             return
         }
         try check(epoch, api)
-        retired[key] = Array(((retired[key] ?? []) + final.used).suffix(512))
         guard voice, speechEpoch == speech, current(), !bus.conditions.muted else { return }
         let playback = Task { @MainActor [weak self] in
             await api.speak(final.rows, authorized: { [weak self] in
