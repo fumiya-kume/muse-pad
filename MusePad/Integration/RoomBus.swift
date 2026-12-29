@@ -92,6 +92,7 @@ struct RoomWidget: Identifiable, Equatable {
     @Published var trustedDevicePresent = false
     @Published var phoneBusy = false
     @Published var phoneCardVisible = false
+    @Published var phonePromptVisible = false
     @Published var browserVisible = false
     @Published var widgets: [RoomWidget] = []
     @Published var memo = ""
@@ -128,6 +129,7 @@ struct RoomWidget: Identifiable, Equatable {
         spokenPromptID = nil
         browserVisible = false
         phoneCardVisible = false
+        phonePromptVisible = false
         widgets = []
         memo = ""
         scheduledWidget = nil

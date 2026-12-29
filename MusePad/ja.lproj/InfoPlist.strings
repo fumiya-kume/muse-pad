@@ -1,4 +1,4 @@
-"NSBluetoothAlwaysUsageDescription" = "ペアリング中にスマートフォンのMuseアプリからこのiPadを見つけるために使います。";
+"NSBluetoothAlwaysUsageDescription" = "設定時にスマートフォンのMuseアプリからこのiPadを見つけます。希望する場合は、MusePadの使用中に登録したiPhoneが近くにあるか確認します。";
 "NSMicrophoneUsageDescription" = "Museとの会話と、iPad上での音声操作に使います。会話中の音声は接続したMuseに送ります。";
 "NSSpeechRecognitionUsageDescription" = "このiPad上で有効にしたフレーズを認識し、声で操作できるようにします。";
 "NSAppleMusicUsageDescription" = "ライブラリから選んだ音楽を検索して再生します。";
