@@ -196,6 +196,11 @@ private var verificationHelp: String {
               "iPadで本人確認するか、設定用パスコードを作成してから再度お試しください。")
 }
 
+private var registrationBusy: String {
+    cabinText("Wait for the conversation or recording to finish, then review the change again.",
+              "通話の終了処理や録音が終わってから、もう一度変更を確認してください。")
+}
+
 private struct RegistrationHelp: View {
     @EnvironmentObject var bus: RoomBus
 
@@ -234,7 +239,8 @@ private struct RegistrationRemoval: View {
                     guard checking == attempt, !Task.isCancelled else { bus.cancelRegistration(choice); return }
                     review = choice
                     confirming = true
-                } catch { if checking == attempt { self.error = verificationHelp } }
+                } catch LinkFailure.busy { if checking == attempt { self.error = registrationBusy } }
+                catch { if checking == attempt { self.error = verificationHelp } }
             }
         } label: {
             Text(recovery ? cabinText("Review registration reset", "登録情報の初期化を確認") :
@@ -251,6 +257,7 @@ private struct RegistrationRemoval: View {
                 guard let choice = review, let erase = bus.unpair else { dismiss(); return }
                 review = nil
                 do { try erase(choice, true) }
+                catch LinkFailure.busy { self.error = registrationBusy }
                 catch {
                     self.error = cabinText("Couldn’t complete removal. Check your registration again.",
                                            "消去を完了できませんでした。登録情報を再読み込みしてください。")
@@ -479,7 +486,8 @@ struct PairingSteps: View {
                     tokenReview = choice
                     replacing = true
                 } else { save(choice, approved: false) }
-            } catch { if checking == attempt { self.error = verificationHelp } }
+            } catch LinkFailure.busy { if checking == attempt { self.error = registrationBusy } }
+            catch { if checking == attempt { self.error = verificationHelp } }
         }
     }
 
@@ -499,6 +507,8 @@ struct PairingSteps: View {
             try save(token, choice, approved)
             value = ""
             error = nil
+        } catch LinkFailure.busy {
+            self.error = registrationBusy
         } catch {
             self.error = cabinText("Couldn’t save the token. Check your registration and try again.",
                                    "保存できませんでした。登録情報を確認してやり直してください。")

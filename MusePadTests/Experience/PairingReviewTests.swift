@@ -33,6 +33,69 @@ final class PairingReviewTests: XCTestCase {
         }
     }
 
+    @MainActor func testLocalRegistrationRefusesDeferredCallsInvitationRecordingAndFinalization() {
+        let bus = RoomBus()
+        XCTAssertTrue(MuseLink.registrationIdle(bus, callsIdle: true))
+        for phase in [RoomPhase.connect, .listen, .think, .speak, .wait] {
+            bus.media.phase = phase
+            bus.media.deferringCard = true
+            XCTAssertFalse(MuseLink.registrationIdle(bus, callsIdle: true))
+        }
+        bus.media = RoomMediaState()
+        bus.media.invitation = "pending"
+        XCTAssertFalse(MuseLink.registrationIdle(bus, callsIdle: true))
+        bus.media.invitation = nil
+        bus.media.capturing = true
+        XCTAssertFalse(MuseLink.registrationIdle(bus, callsIdle: true))
+        bus.media.capturing = false
+        bus.media.noteRecording = true
+        XCTAssertFalse(MuseLink.registrationIdle(bus, callsIdle: true))
+        bus.media.noteRecording = false
+        bus.link.activeChat = "Main"
+        XCTAssertFalse(MuseLink.registrationIdle(bus, callsIdle: true))
+        bus.link.activeChat = nil
+        XCTAssertFalse(MuseLink.registrationIdle(bus, callsIdle: false))
+        bus.media.wakeEnabled = true
+        XCTAssertTrue(MuseLink.registrationIdle(bus, callsIdle: true))
+    }
+
+    @MainActor func testEndPostDuringVerificationOrConfirmationRequiresANewLocalReview() async throws {
+        let bus = RoomBus()
+        let gate = LinkRegistrationGate()
+        let endings = LinkEndOperations()
+        let owner = "test"
+        let binding = LinkRegistrationGate.Binding.linked(UUID(), owner: owner, sdk: UUID().uuidString)
+        endings.load(owner, restorePause: false)
+        func current() throws -> LinkRegistrationGate.Binding {
+            guard MuseLink.registrationIdle(bus, callsIdle: !endings.closing && endings.retryCount == 0)
+            else { throw LinkFailure.busy }
+            return binding
+        }
+        let first = LinkAdmission(scope: owner, node: "test", destination: .main)
+        let notice = try LinkEndNotice(call: first, thread: nil, now: Date())
+        do {
+            _ = try await gate.review(.remove, current: current) {
+                XCTAssertTrue(endings.begin(notice))
+                return true
+            }
+            XCTFail("An in-flight end must block local removal")
+        } catch LinkFailure.busy {}
+        XCTAssertTrue(endings.inProgress(notice))
+        endings.finish(notice, reply: nil)
+        let old = try await gate.review(.remove, current: current) { true }
+        let next = LinkAdmission(scope: owner, node: "test", destination: .main)
+        let waiting = try LinkEndNotice(call: next, thread: nil, now: Date())
+        XCTAssertTrue(endings.begin(waiting))
+        XCTAssertThrowsError(try gate.consume(old, for: .remove, approved: true, current: current))
+        XCTAssertTrue(endings.inProgress(waiting))
+        endings.finish(waiting, reply: nil)
+        XCTAssertThrowsError(try gate.consume(old, for: .remove, approved: true, current: current))
+        let fresh = try await gate.review(.remove, current: current) { true }
+        XCTAssertEqual(try gate.consume(fresh, for: .remove, approved: true, current: current), .removeAccount)
+        XCTAssertTrue(endings.paused)
+        XCTAssertEqual(endings.queue.pending, [notice, waiting])
+    }
+
     @MainActor func testInterruptedOrStaleConfirmationCannotStartPairing() async throws {
         let bus = RoomBus()
         bus.link.vaultAccess = .ready

@@ -91,7 +91,8 @@ import UIKit
     }
 
     private func changed(_ state: RoomConditions) {
-        if !state.modal || state.phoneBusy { registration.invalidate() }
+        let idle = bus.map { Self.registrationIdle($0, callsIdle: calls.idleForRegistration) } ?? false
+        if !state.modal || state.phoneBusy || !idle { registration.invalidate() }
         if active != state.foreground {
             active = state.foreground
             if active {
@@ -224,12 +225,22 @@ import UIKit
         }
     }
 
+    // A call can finish locally before its mandatory end POST has left
+    // the iPad. This is a condition for local edits only. Remote revocation
+    // and resuming an already committed erase must remain unconditional.
+    static func registrationIdle(_ bus: RoomBus, callsIdle: Bool) -> Bool {
+        callsIdle && bus.link.activeChat == nil && !bus.conditions.inCall && !bus.conditions.preserveCall &&
+            !bus.media.inCall && bus.media.invitation == nil && !bus.media.deferringCard &&
+            !bus.media.noteRecording && !bus.media.capturing && !bus.trainingVisible
+    }
+
     /// Re-read before review and again on the actual press. The displayed
     /// suffix and a retained owner name are never proof of registration.
     private func binding() throws -> LinkRegistrationGate.Binding {
         guard let bus, active, pairing == nil, bus.conditions.foreground, bus.conditions.modal,
               bus.conditions.authorized, !bus.conditions.phoneBusy, !bus.phoneBusy,
               UIApplication.shared.isProtectedDataAvailable else { throw LinkFailure.locked }
+        guard Self.registrationIdle(bus, callsIdle: calls.idleForRegistration) else { throw LinkFailure.busy }
         let access = bus.link.vaultAccess
         guard access == .ready || access == .corrupt else { throw LinkFailure.locked }
         do {
