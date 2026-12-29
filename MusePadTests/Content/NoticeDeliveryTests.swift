@@ -41,7 +41,12 @@ final class NoticeDeliveryTests: XCTestCase {
         var wakes = 0
         room.bus.reconnect = {
             wakes += 1
-            XCTAssertEqual(try store.load().attempted["weekly"], 20260112)
+            do {
+                let saved = try store.load()
+                XCTAssertEqual(saved.attempted["weekly"], 20260112)
+            } catch {
+                XCTFail("Could not read the saved schedule before reconnecting")
+            }
         }
         room.bus.postDevice = { _, thread, allowed, submit in
             let saved = try store.load()
