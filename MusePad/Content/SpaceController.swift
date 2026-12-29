@@ -276,7 +276,9 @@ extension MuseContent {
         if let notice = library.notices.first(where: { $0.name == panel.name }), !notice.span.contains(time) {
             return false
         }
-        if bus.selectedWidget == panel.name { return true }
+        // Refreshing an already displayed panel updates its contents in place.
+        // Preserve that panel's original deadline even when a different save finishes.
+        if let showing = bus.selectedWidget { return showing == panel.name }
         return bus.showWidget(panel.name, 30)
     }
 }
