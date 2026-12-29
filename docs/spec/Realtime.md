@@ -4,7 +4,7 @@ This document complements the device-link specification. It describes the messag
 
 ## 1. Authorization, routing and ownership
 
-A tap, an enabled local wake trigger or an accepted incoming invitation can begin a call. A pending invitation alone must never open the microphone. Explain microphone use with `NSMicrophoneUsageDescription` and obtain permission before recording. A separate speech permission is necessary only when the app actually uses local speech recognition through the system service. No camera is required. Video mode receives the remote picture and sends audio. It has no upstream camera stream.
+An owner tap, a recognized enabled wake trigger or explicit acceptance of an incoming invitation can begin a call. An invitation alone never authorizes recording. If the owner has previously enabled hands-free answers, the end of the prompt may start a clearly indicated, time-limited voice answer window under that permission. Without that permission the answer window is touch-only. Explain microphone use with `NSMicrophoneUsageDescription` and obtain permission before recording. A separate speech permission is necessary only when the app actually uses local speech recognition through the system service. No camera is required. Video mode receives the remote picture and sends audio. It has no upstream camera stream.
 
 Keep the registered gadget control connection available for device commands. Media uses a separate Noise socket for the same owner and selected VM. Retrieve fresh VM credentials, require the same VM ID, include the `app_id` query value `hatch-web` and do not register a gadget on this media socket. The daemon service is numbered 0. Allow 15 seconds for discovery, approximately 35 seconds for the media link and another 35 seconds for call readiness. Use the same negotiated transport, message ordering and origin restrictions as in Link.md.
 
@@ -36,7 +36,7 @@ Readiness requires both a successful HTTP response status and exactly one event 
 
 Each outbound frame is one event of type `input_audio_buffer.append`. Its `audio` field is standard Base64 for raw mono, signed 16-bit little-endian PCM at 24,000 samples per second, without a WAV header. Each event contains 1–960 whole samples, at most 1,920 bytes or 40 ms. The integer `send_timestamp_ms` is Unix time in milliseconds at transmission. Send at real time with bounded queues. Live silence is valid PCM. If a finite authorized source ends while awaiting a reply, continue silent 40 ms frames while the input is open. The server determines speech boundaries. Do not synthesize local speech boundary messages. A held input or active half-duplex gate suspends transmission and discards newly captured microphone samples for that interval.
 
-A local wake feature is opt-in. For a wake-triggered call, up to the final second of recent audio can preserve a contiguous utterance. Keep any consented pre-roll local until readiness. Catch up at no more than three times real time, then return to normal pacing. Bound setup buffering, avoid writing speech to disk and discard the buffer if admission fails or is cancelled. For a tap-triggered call, avoid uploading the device's own connect cue. Do not omit the start of an utterance immediately following a wake word.
+A local wake feature is opt-in. For a wake-triggered call, up to one second of permitted post-phrase speech may preserve a contiguous utterance. Exclude unrelated background speech. Keep this short buffer local until readiness. Catch up at no more than three times real time, then return to normal pacing. Bound setup buffering, avoid writing speech to disk and discard the buffer if admission fails or is cancelled. For a tap-triggered call, avoid uploading the device's own connect cue. Do not omit the start of an utterance immediately following a wake word.
 
 | Received event `type` | Media data |
 | --- | --- |
@@ -80,7 +80,7 @@ Silence timing begins only after readiness and pauses during recognized speech, 
 | Standard | 7 seconds | 15 seconds | 30 seconds |
 | Long | 14 seconds | 30 seconds | 60 seconds |
 
-Use a 30-minute app call ceiling. An ongoing reply or activity may finish within up to two additional minutes. Normal idle timeouts and explicit hangup remain independent of that ceiling. A remote stop or clean end can drain authorized pending audio for up to about 5.2 seconds plus output latency. An explicit owner stop, revocation or app deactivation must stop local capture promptly.
+Use a 30-minute app call ceiling. An ongoing Muse reply or its processing may finish within up to two additional minutes. Normal idle timeouts and explicit hangup remain independent of that ceiling. A remote stop or clean end can drain authorized pending audio for up to about 5.2 seconds plus output latency. An explicit owner stop, revocation or app deactivation must stop local capture promptly.
 
 The independent registered link can subscribe to the selected chat during a call. This allows text that Muse wrote without speaking to appear alongside other captions, including during video calls. Filter by the correct session and current call period, suppress duplicates of speech and delay briefly while the current spoken response completes. A failed caption subscription must never tear down working media.
 
@@ -194,7 +194,7 @@ The integrity calculation uses the STUN header length through MESSAGE-INTEGRITY 
 
 | Requirement | Observable check |
 | --- | --- |
-| RT1 | Reject mismatched ownership, permission denial, stale prewarming and concurrent admissions. Verify that a pending invitation alone opens no microphone. Changing the next chat must not redirect a call in progress. |
+| RT1 | Reject mismatched ownership, permission denial, stale prewarming and concurrent admissions. Verify that the prompt itself never opens a microphone, that unauthorized automatic recording remains blocked, and that a permitted answer timer starts only after the prompt. Changing the next chat must not redirect a call in progress. |
 | RT2A | Verify audio startup with a peer that waits for both initial lines before sending the status. Exercise multiple lines per chunk, split multibyte UTF-8, refusal and missing, repeated or mismatched session identity. No captured speech precedes readiness. |
 | RT2B | Confirm 24 kHz framing, duration, timestamps, conservative buffering, half duplex, hold and release, and valid legacy audio. Detect malformed Base64, odd PCM lengths, foreign rates and oversized deltas. No held audio escapes later. |
 | RT2C | Check captions, duplicate utterances, suppressed turns, delayed acceptance, pending handoffs, overlapping response IDs, barge-in, remote stop, late packets and advisory versus fatal errors. Never substitute a response or control ID for the admission ID. |
