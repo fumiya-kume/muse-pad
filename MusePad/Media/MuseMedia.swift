@@ -147,14 +147,17 @@ import UIKit
                 else { self.blockedUntil = self.now + 1; self.refreshStandby() }
             }
         })
-        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
-                                            queue: .main) { [weak self] notification in
-            let reason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
-            guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue ||
-                  reason == AVAudioSession.RouteChangeReason.noSuitableRouteForCategory.rawValue ||
-                  reason == AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue else { return }
-            Task { @MainActor in self?.audioRouteChanged() }
-        })
+        // The reason alone cannot distinguish our own category switch from
+        // a physical change. Compare the actual active route after the current
+        // synchronous setup completes. Also cover an in-place engine change.
+        for event in [AVAudioSession.routeChangeNotification, Notification.Name.AVAudioEngineConfigurationChange] {
+            observers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.device.routeChanged(now: self.now, notified: true) else { return }
+                    self.audioRouteChanged()
+                }
+            })
+        }
         for event in [AVAudioSession.mediaServicesWereResetNotification,
                       AVAudioSession.mediaServicesWereLostNotification,
                       UIApplication.protectedDataWillBecomeUnavailableNotification,
@@ -166,12 +169,16 @@ import UIKit
     }
 
     func audioRouteChanged() {
-        let wasRecording = call != nil || practice != nil || recordingNote
+        let active = call != nil || practice != nil || testing || recordingNote ||
+            sound != nil || speechID != nil || training != nil
+        permissionID = UUID()
+        permissionWaiting = false
+        call?.session?.discardInput()
         halt()
         blockedUntil = now + 1
-        if wasRecording {
-            bus.notify(cabinText("Audio route changed. Start again when ready.",
-                                 "音声の接続先が変わりました。準備ができたら再開してください。"))
+        if active && conditions.foreground {
+            bus.notify(cabinText("Audio stopped. Check the microphone and output, then start again.",
+                                 "音声を停止しました。マイクと出力先を確認してから再開してください。"))
         }
     }
 
@@ -339,7 +346,9 @@ import UIKit
         if testing && time >= testDeadline {
             endTest(matched: false)
         }
-        if device.installed && (!device.capturing || time - device.lastInput > 3) {
+        if device.routeChanged(now: time) {
+            audioRouteChanged()
+        } else if device.installed && (!device.capturing || time - device.lastInput > 3) {
             warning = cabinText("Check the microphone route.", "マイクの接続先を確認してください。")
             recognitionFailures += 1
             audioRouteChanged()

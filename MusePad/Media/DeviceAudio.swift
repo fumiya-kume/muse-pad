@@ -45,6 +45,14 @@ private final class CaptureConverter {
     }
 }
 
+private struct CapturedBlock {
+    let delivered: Double
+    let hardware: Double?
+    let duration: Double
+    let offset: Double
+    let samples: [Int16]
+}
+
 @MainActor final class DeviceAudio {
     private let session = AVAudioSession.sharedInstance()
     private var engine: AVAudioEngine?
@@ -53,6 +61,7 @@ private final class CaptureConverter {
     private var loop: Task<Void, Never>?
     private var shortPlayer: AVAudioPlayer?
     private var configured = false
+    private var route = AudioRouteWatch()
     private var captureID = UUID()
     private var boundary = CaptureBoundary()
     /// Reject delayed buffers whose hardware interval began before the gate
@@ -68,8 +77,8 @@ private final class CaptureConverter {
         }
     }
     var capturing: Bool { installed && engine?.isRunning == true }
-    var inputLatency: Double { PlaybackGate.latency(session.inputLatency) }
-    var outputLatency: Double { PlaybackGate.latency(session.outputLatency) }
+    var inputLatency: Double { route.active?.inputLatency ?? PlaybackGate.latency(session.inputLatency) }
+    var outputLatency: Double { route.active?.outputLatency ?? PlaybackGate.latency(session.outputLatency) }
     var effectPlaying: Bool { shortPlayer?.isPlaying == true }
     var effectPosition: Double { shortPlayer?.currentTime ?? 0 }
 
@@ -81,6 +90,25 @@ private final class CaptureConverter {
         return await withCheckedContinuation { continuation in
             AVAudioApplication.requestRecordPermission { granted in continuation.resume(returning: granted) }
         }
+    }
+
+    private func currentRoute() -> AudioRoute {
+        func port(_ value: AVAudioSessionPortDescription) -> AudioRoute.Port {
+            AudioRoute.Port(kind: value.portType.rawValue, id: value.uid,
+                            source: value.selectedDataSource?.dataSourceID.intValue)
+        }
+        let device = session.currentRoute
+        let input = session.category == .playAndRecord
+        return AudioRoute(category: session.category.rawValue, mode: session.mode.rawValue,
+                          inputs: input ? device.inputs.map(port) : [], outputs: device.outputs.map(port),
+                          inputChannels: input && session.isInputAvailable ? session.inputNumberOfChannels : 0,
+                          outputChannels: session.outputNumberOfChannels, rate: session.sampleRate,
+                          bufferDuration: session.ioBufferDuration,
+                          inputLatency: input ? session.inputLatency : 0, outputLatency: session.outputLatency)
+    }
+
+    func routeChanged(now: Double, notified: Bool = false) -> Bool {
+        route.changed(now: now, notified: notified, read: currentRoute)
     }
 
     private func configure(input: Bool, duck: Bool) throws {
@@ -102,6 +130,13 @@ private final class CaptureConverter {
         try session.setCategory(input ? .playAndRecord : .playback, mode: .default, options: options)
         try session.setActive(true)
         configured = true
+        let active = currentRoute()
+        // Reusing the standby tap is safe only with its original input and
+        // timing. An engine built for a different route must not be reused.
+        guard active.usable(input: input), !installed || (input && active == route.active) else {
+            throw RoomFailure("Audio route changed.")
+        }
+        route.set(active)
         ducking = duck
     }
 
@@ -111,6 +146,7 @@ private final class CaptureConverter {
         guard Self.microphoneGranted else { throw RoomFailure("Allow microphone access.") }
         if capturing {
             if duck != ducking { try configure(input: true, duck: duck) }
+            guard capturing, currentRoute() == route.active else { throw RoomFailure("Audio route changed.") }
             return
         }
         if installed { stop() }
@@ -136,29 +172,43 @@ private final class CaptureConverter {
         let id = UUID()
         captureID = id
         boundary = CaptureBoundary()
-        let latency = inputLatency
-        let stream = AsyncStream<(Double, [Int16])>.makeStream(bufferingPolicy: .bufferingNewest(10))
+        let stream = AsyncStream<CapturedBlock>.makeStream(bufferingPolicy: .bufferingNewest(10))
         let sink = stream.continuation
         source.installTap(onBus: 0, bufferSize: AVAudioFrameCount(format.sampleRate * 0.02),
                           format: format) { input, timestamp in
+            // Never feed a reformatted buffer into an old converter, even
+            // when a hardware change precedes its notification.
+            guard input.format.isEqual(format) else { sink.finish(); return }
             let hardware: Double? = timestamp.isHostTimeValid ? AVAudioTime.seconds(forHostTime: timestamp.hostTime) : nil
-            let start = CaptureBoundary.firstBlock(delivered: ProcessInfo.processInfo.systemUptime,
-                                                   duration: Double(input.frameLength) / format.sampleRate,
-                                                   inputLatency: latency, hardware: hardware)
+            let delivered = ProcessInfo.processInfo.systemUptime
+            let duration = Double(input.frameLength) / format.sampleRate
             for (index, block) in conversion.convert(input).enumerated() {
-                sink.yield((start + Double(index) * 0.020, block))
+                sink.yield(CapturedBlock(delivered: delivered, hardware: hardware, duration: duration,
+                                         offset: Double(index) * 0.020, samples: block))
             }
         }
         installed = true
         engine.prepare()
         try engine.start()
+        let activated = currentRoute()
+        guard activated.usable(input: true), source.outputFormat(forBus: 0).isEqual(format),
+              activated.inputs == route.active?.inputs, activated.outputs == route.active?.outputs else {
+            throw RoomFailure("Audio route changed.")
+        }
+        // The active input's latency can settle when the engine starts.
+        route.set(activated)
         lastInput = ProcessInfo.processInfo.systemUptime
         loop = Task { @MainActor [weak self, items = stream.stream] in
-            for await (began, block) in items {
+            for await packet in items {
                 guard !Task.isCancelled, let self, captureID == id else { break }
                 lastInput = ProcessInfo.processInfo.systemUptime
-                if boundary.permits(start: began) { receive(block) }
+                let first = CaptureBoundary.firstBlock(delivered: packet.delivered, duration: packet.duration,
+                                                       inputLatency: inputLatency, hardware: packet.hardware)
+                if boundary.permits(start: first + packet.offset) { receive(packet.samples) }
             }
+            // A converter format change terminates the stream. Let the
+            // existing stopped-engine watchdog retire this capture only.
+            if !Task.isCancelled, let self, self.captureID == id { self.lastInput = -.infinity }
         }
     }
 
@@ -215,6 +265,7 @@ private final class CaptureConverter {
         catch { stopEffect(); return 0 }
     }
     func stop() {
+        route.set(nil)
         stopInput()
         stopEffect()
         player?.stop()
