@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import CryptoKit
+import Darwin
 
 enum WakeMethod: String, Codable {
     case standard, text, practice, trained, paused
@@ -46,10 +47,22 @@ struct MediaStorage {
         let checksum: Data
     }
     private let root: URL
+    private let remove: (URL) throws -> Void
     private var file: URL { root.appendingPathComponent("choices") }
-    init(container: URL? = nil) {
+    init(container: URL? = nil,
+         remove: @escaping (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }) {
         let base = container ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         root = base.appendingPathComponent("Voice", isDirectory: true)
+        self.remove = remove
+    }
+
+    // An inaccessible or malformed path is not evidence that the old
+    // recordings are gone. Inspect the entry itself, including a broken link.
+    private func exists(_ url: URL) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return true }
+        guard errno == ENOENT else { throw LinkFailure.storage }
+        return false
     }
     private func digest(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
 
@@ -72,7 +85,7 @@ struct MediaStorage {
     }
 
     func read(owner: String) throws -> MediaChoices {
-        guard FileManager.default.fileExists(atPath: file.path) else { return MediaChoices() }
+        guard try exists(file) else { return MediaChoices() }
         let info = try file.resourceValues(forKeys: [.fileSizeKey])
         guard let bytes = info.fileSize, bytes <= 12 * 1024 * 1024 else { throw RoomFailure("Unreadable audio preferences.") }
         let record = try JSONDecoder().decode(Record.self, from: Data(contentsOf: file))
@@ -89,7 +102,9 @@ struct MediaStorage {
     }
 
     func erase() throws {
-        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
+        guard try exists(root) else { return }
+        try remove(root)
+        if try exists(root) { throw LinkFailure.storage }
     }
 }
 #endif

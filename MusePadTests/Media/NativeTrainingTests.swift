@@ -642,7 +642,10 @@ extension TrainerTests {
         media.updateTraining(pending, now: media.now)
         XCTAssertNil(media.training)
         XCTAssertTrue(room.peer.seen.isEmpty)
-        media.discardOwner()
+        media.bind()
+        for area in RoomBus.OwnerDataArea.allCases where area != .media { bus.onOwnerErase(area) {} }
+        bus.discardOwner()
+        try bus.eraseOwnerData()
         XCTAssertNil(media.approvedTrainer)
         XCTAssertEqual(media.choices, MediaChoices())
         XCTAssertEqual(try media.storage.read(owner: room.owner), MediaChoices())

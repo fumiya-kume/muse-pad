@@ -107,6 +107,10 @@ import UIKit
     func bind() {
         bus.onChange { [weak self] state in self?.reconcile(state) }
         bus.onReset { [weak self] in self?.discardOwner() }
+        bus.onOwnerErase(.media) { [weak self] in
+            guard let self else { throw LinkFailure.storage }
+            try self.storage.erase()
+        }
         bus.mediaRegistrationChanged = { [weak self] in self?.registrationChanged() }
         bus.trainingAuthorityChanged = { [weak self] in self?.recheckTrainingAuthority() }
         bus.startCall = { [weak self] in self?.tap() }
@@ -330,18 +334,20 @@ import UIKit
         }
     }
 
-    func discardOwner() {
+    private func discardOwner() {
+        activeTask?.cancel()
+        activeTask = nil
+        owner = nil
+        call?.session?.discardInput()
         invalidate()
         music.clear()
         choices = MediaChoices()
-        owner = nil
         cleanupPending = false
         waitingForClose = false
         damaged = false
         warning = nil
         practiceHint = ""
-        do { try storage.erase() }
-        catch { bus.notify(cabinText("Device storage unavailable. Retry after unlock.", "端末をロック解除してから再試行してください。")) }
+        trainingNotice = nil
         bus.media = RoomMediaState()
     }
 
