@@ -142,21 +142,32 @@ private struct CabinArt: View {
     }
 }
 
-private struct CabinClock: View {
+private struct CabinClock: View, Equatable {
     let date: Date
     let size: CGSize
     let narrow: Bool
 
     var body: some View {
         let digitSize = min(size.height * 0.155, size.width * (narrow ? 0.143 : 0.105), 158)
+        let time = CabinTime(date)
+        let period = Text(time.period ?? "")
+            .font(.system(size: max(13, digitSize * 0.22), weight: .semibold, design: .rounded))
+            .tracking(0.5)
+            .foregroundStyle(.white.opacity(0.9))
+            .lineLimit(1)
+            .layoutPriority(1)
         VStack(alignment: .leading, spacing: 1) {
-            Text(date.formatted(.dateTime.hour(.defaultDigits(amPM: .omitted)).minute()))
-                .font(.system(size: max(36, digitSize), weight: .light, design: .rounded))
-                .monospacedDigit()
-                .tracking(-1.4)
-                .lineLimit(1)
-                .minimumScaleFactor(0.74)
-                .accessibilityIdentifier("room.time")
+            HStack(alignment: .lastTextBaseline, spacing: max(4, digitSize * 0.055)) {
+                if time.prefix { period }
+                Text(time.digits)
+                    .font(.system(size: max(36, digitSize), weight: .light, design: .rounded))
+                    .monospacedDigit()
+                    .tracking(-1.4)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.68)
+                if time.period != nil && !time.prefix { period }
+            }
+            .accessibilityIdentifier("room.time")
             Text(date.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
                 .font(.system(size: min(32, max(16, digitSize * 0.23)), weight: .medium, design: .rounded))
                 .lineLimit(1)
@@ -342,7 +353,7 @@ struct RoomSurface: View {
         VStack {
             HStack(alignment: .top) {
                 if !(short && bus.panel != .center) && !(room.shownWidget?.full == true && bus.panel == .widgets) {
-                    CabinClock(date: room.now, size: size, narrow: compact)
+                    CabinClock(date: room.now, size: size, narrow: compact).equatable()
                 }
                 Spacer(minLength: 0)
                 UpdateBadge(releases: room.releases)

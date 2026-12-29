@@ -120,6 +120,9 @@ private struct CabinWindow: View {
             room.restoreDisplay()
             room.handleIdle()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)) { _ in
+            room.now = Date()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSCalendarDayChanged)) { _ in
             room.now = Date()
         }

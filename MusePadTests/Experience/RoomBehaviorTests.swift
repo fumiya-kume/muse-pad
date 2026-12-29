@@ -85,6 +85,35 @@ final class RoomBehaviorTests: XCTestCase {
         XCTAssertTrue(AttemptDelay.validPIN("0184"))
     }
 
+    func testClockKeepsHourCycleAndDayPeriodOrderIncludingNoonAndMidnight() {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        let midnight = Date(timeIntervalSince1970: 0)
+        let noon = midnight.addingTimeInterval(12 * 3600)
+        let afternoon = midnight.addingTimeInterval(17 * 3600 + 48 * 60)
+
+        formatter.dateFormat = "hh:mm a"
+        XCTAssertEqual(CabinTime(midnight, using: formatter).period, "AM")
+        XCTAssertEqual(CabinTime(noon, using: formatter).period, "PM")
+        let twelve = CabinTime(afternoon, using: formatter)
+        XCTAssertEqual(twelve.digits, "05:48")
+        XCTAssertEqual(twelve.period, "PM")
+        XCTAssertFalse(twelve.prefix)
+
+        formatter.dateFormat = "HH:mm"
+        let twentyFour = CabinTime(afternoon, using: formatter)
+        XCTAssertEqual(twentyFour.digits, "17:48")
+        XCTAssertNil(twentyFour.period)
+        formatter.dateFormat = "ah:mm"
+        formatter.amSymbol = "午前"
+        formatter.pmSymbol = "午後"
+        let japanese = CabinTime(afternoon, using: formatter)
+        XCTAssertEqual(japanese.digits, "5:48")
+        XCTAssertEqual(japanese.period, "午後")
+        XCTAssertTrue(japanese.prefix)
+    }
+
     func testLocalLightingChangesAtSixWithoutPersistingPreview() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 9 * 3600)!
