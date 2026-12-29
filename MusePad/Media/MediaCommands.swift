@@ -98,7 +98,8 @@ extension MuseMedia {
         })?.name
     }
 
-    func tryShortcut(_ phrase: String, live: LiveAudioCall?) -> Bool {
+    func tryShortcut(_ phrase: String, live: LiveAudioCall?,
+                     wakeAllowed: (@MainActor () -> Bool)? = nil) -> Bool {
         guard let steps = choices.shortcuts.match(phrase, widget: widgetForPhrase), !steps.isEmpty,
               canCall, pendingAction == nil else { return false }
         guard live == nil || live === call else { return false }
@@ -120,6 +121,11 @@ extension MuseMedia {
             if first.name == "music_player" && bus.player == nil &&
                 !bus.widgets.contains(where: { $0.name == "music_player" }) { return false }
         }
+        // A one-breath wake has no call phase. Reveal the room only after
+        // resolving a usable shortcut and before asking it to show a card.
+        if let wakeAllowed {
+            guard bus.revealWakeRequest(.shortcut), wakeAllowed() else { return true }
+        }
         // Immediate settings and display steps check current permissions and
         // return actual success while the temporary call can still continue.
         if let first = remaining.first, !first.action.transport {
@@ -139,15 +145,21 @@ extension MuseMedia {
         if remaining.isEmpty { return true }
         let ticket = generation
         let owner = self.owner
+        let shortcuts = revisions.shortcuts
         pendingAction = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { if self.generation == ticket { self.pendingAction = nil } }
+            guard let self, !Task.isCancelled, let action = self.pendingAction else { return }
+            defer { if self.pendingAction == action { self.pendingAction = nil } }
+            let active: @MainActor () -> Bool = { [weak self] in
+                guard let self else { return false }
+                return self.generation == ticket && self.owner == owner && self.canCall && self.call == nil &&
+                    self.pendingAction == action && !action.isCancelled && self.choices.shortcuts.enabled &&
+                    self.revisions.shortcuts == shortcuts && wakeAllowed?() != false
+            }
             for step in remaining {
-                guard self.generation == ticket, self.owner == owner, self.canCall, self.call == nil,
-                      !Task.isCancelled, self.choices.shortcuts.enabled else { return }
-                do { try await self.run(step) }
+                guard active() else { return }
+                do { try await self.run(step, active: active) }
                 catch {
-                    if self.generation == ticket && !Task.isCancelled {
+                    if active() {
                         self.bus.notify(cabinText("Shortcut stopped. Review the action and permissions.",
                                                   "ショートカットを停止しました。操作と権限を確認してください。"))
                     }
@@ -158,11 +170,11 @@ extension MuseMedia {
         return true
     }
 
-    private func run(_ step: QuickStep) async throws {
+    private func run(_ step: QuickStep, active: @escaping @MainActor () -> Bool) async throws {
         let unavailable = RoomFailure("Shortcut unavailable.")
         switch step.action {
         case .play, .pause, .next, .previous, .restart:
-            let result = try await music.perform(step.action.rawValue, input: [:], origin: .shortcut)
+            let result = try await music.perform(step.action.rawValue, input: [:], origin: .shortcut, active: active)
             if result["available"] as? Bool == false { throw unavailable }
         default: try runImmediate(step)
         }

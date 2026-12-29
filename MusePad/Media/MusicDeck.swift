@@ -439,7 +439,24 @@ struct MusicPauseReceipt {
         return ["available": true, "count": selected.count, "current_index": current, "items": rows]
     }
 
-    func perform(_ command: String, input: RoomCommand.Object, origin: Origin) async throws -> RoomCommand.Object {
+    /// The player may still be changing tracks for the preceding step. A
+    /// retired spoken request must not resume after this asynchronous wait.
+    static func waitForTrackChange(pending: @MainActor () -> Bool,
+                                   active: (@MainActor () -> Bool)?,
+                                   pause: @MainActor () async throws -> Void = {
+                                       try await Task.sleep(for: .milliseconds(50))
+                                   }) async throws {
+        for _ in 0..<45 {
+            guard active?() != false else { throw CancellationError() }
+            if !pending() { return }
+            try await pause()
+        }
+        guard active?() != false else { throw CancellationError() }
+    }
+
+    func perform(_ command: String, input: RoomCommand.Object, origin: Origin,
+                 active: (@MainActor () -> Bool)? = nil) async throws -> RoomCommand.Object {
+        guard active?() != false else { throw CancellationError() }
         if command == "media.show_queue" { return try presentQueue(origin: origin) }
         updateAccess()
         guard let media, authorized, let player else { throw RoomFailure("Connect Music in Settings.") }
@@ -485,14 +502,12 @@ struct MusicPauseReceipt {
                 return ["source": source, "result": "already dispatched", "already_done": true]
             }
             // A different saved step must wait its turn and revalidate.
-            for _ in 0..<45 where switching?.id == pending.id {
-                try await Task.sleep(for: .milliseconds(50))
-            }
+            try await Self.waitForTrackChange(pending: { self.switching?.id == pending.id }, active: active)
             guard switching == nil, context == scope(media), media.canCall, media.call == nil,
                   !Task.isCancelled, media.choices.shortcuts.enabled else {
                 throw RoomFailure("Music control session changed.")
             }
-            return try await perform(command, input: input, origin: origin)
+            return try await perform(command, input: input, origin: origin, active: active)
         }
         guard switching == nil || origin == .touch else { throw RoomFailure("Previous Music change pending.") }
         cancelResume()

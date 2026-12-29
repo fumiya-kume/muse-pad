@@ -1,6 +1,52 @@
 #if os(iOS)
 import Foundation
 
+/// The Apple recognizer can finish a request after a conversation change.
+/// Keep only the identity of its permissions, never a copy of its audio.
+@MainActor struct TextWakeAdmission {
+    private let owner: String?
+    private let generation: UUID
+    private let permission: UUID
+    private let method, enabled, request: UInt64
+
+    init(_ media: MuseMedia) {
+        owner = media.owner
+        generation = media.generation
+        permission = media.permissionID
+        method = media.revisions.wake
+        enabled = media.revisions.invitation
+        request = media.bus.wakeRequestRevision
+    }
+
+    #if DEBUG
+    // Synthetic callbacks never start a microphone or present an OS prompt.
+    var simulatedPermissions: (@MainActor () -> Bool)?
+    #endif
+
+    private var deviceAllowsInput: Bool {
+        #if DEBUG
+        if let simulatedPermissions { return simulatedPermissions() }
+        #endif
+        return DeviceAudio.microphoneGranted && AppleListener.authorized
+    }
+
+    func permits(_ media: MuseMedia) -> Bool {
+        let bus = media.bus
+        guard owner != nil, media.owner == owner, media.generation == generation,
+              media.permissionID == permission, media.revisions.wake == method,
+              media.revisions.invitation == enabled, bus.wakeRequestRevision == request,
+              media.canCall, media.call == nil, media.sound == nil, media.practice == nil,
+              !media.testing, !media.recordingNote, !media.permissionWaiting,
+              !media.damaged, !media.cleanupPending, !media.waitingForClose,
+              media.noteTask == nil, media.speechID == nil, media.choices.enabled, bus.media.wakeEnabled,
+              media.choices.method == .standard || media.choices.method == .text,
+              bus.link.chatStorage == .ready, !bus.link.chatCreating, bus.link.activeChat == nil,
+              !bus.phoneCardVisible, !bus.phonePromptVisible, !bus.browserVisible,
+              !bus.trainingVisible, bus.spokenPromptID == nil else { return false }
+        return deviceAllowsInput
+    }
+}
+
 extension MuseMedia {
     func requestAccess(microphone: Bool, transcription: Bool,
                        then action: @escaping @MainActor () -> Void) {
@@ -150,12 +196,15 @@ extension MuseMedia {
                                         "音声認識が利用できません。タップか端末内の練習をご利用ください。")
                     return
                 }
-                try speech.begin(personal: custom) { [weak self] in self?.heard($0) }
+                let admission = TextWakeAdmission(self)
+                try speech.begin(personal: custom) { [weak self] in self?.heard($0, admission: admission) }
+                bus.stopTextListener = { [weak self] in self?.stopStandby() }
             }
             try capture(duck: false)
             listeningStarted = now
             bus.media.wakeListening = true
         } catch {
+            bus.stopTextListener = nil
             speech.stop()
             device.stop()
             scanner = nil
@@ -165,6 +214,7 @@ extension MuseMedia {
     }
 
     func stopStandby(keepDevice: Bool = false) {
+        bus.stopTextListener = nil
         let owned = bus.media.wakeListening || bridge != nil || speech.active
         if bridge != nil { bus.media.capturing = false }
         bridge = nil
@@ -185,30 +235,12 @@ extension MuseMedia {
         }
     }
 
-    func heard(_ event: AppleListener.Result) {
+    func heard(_ event: AppleListener.Result, admission: TextWakeAdmission) {
         guard canListen, bus.media.wakeListening else { stopStandby(); return }
         switch event {
         case .matched(let bridge): detected(bridge)
         case .request(let text):
-            stopStandby()
-            guard canCall else { return }
-            blockedUntil = now + 1
-            if !tryShortcut(text, live: nil) {
-                guard !SpokenText.goodbye(text, first: true), let send = bus.sendText else { return }
-                bus.panel = .chat
-                let id = generation
-                pendingAction = Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    defer { if self.generation == id { self.pendingAction = nil } }
-                    guard self.generation == id, self.canCall, !Task.isCancelled else { return }
-                    do { try await send(text) }
-                    catch {
-                        guard self.generation == id, !Task.isCancelled else { return }
-                        self.bus.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
-                                                  "送信を確認できません。再試行前にチャットを確認してください。"))
-                    }
-                }
-            }
+            receivedWakeText(text, admission: admission)
         case .expired:
             stopStandby()
             if now - listeningStarted >= 30 {
@@ -218,6 +250,61 @@ extension MuseMedia {
         case .failed:
             stopStandby()
             recognitionFailed()
+        }
+    }
+
+    /// Apple supplied a complete post-phrase request. Consume this listener
+    /// just once. A plain dismissal never opens the room or starts a chat.
+    func receivedWakeText(_ text: String, admission: TextWakeAdmission) {
+        guard bus.media.wakeListening else { return }
+        stopStandby()
+        blockedUntil = now + 1
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !bus.link.sending, pendingAction == nil, admission.permits(self) else { return }
+        let allowed: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return !Task.isCancelled && admission.permits(self) && self.bus.wakeRoomActive()
+        }
+        // A successful music stop takes precedence over the word “stop”.
+        if tryShortcut(text, live: nil, wakeAllowed: allowed) { return }
+        guard !SpokenText.goodbye(text, first: true), let send = bus.sendWakeText,
+              admission.permits(self), bus.revealWakeRequest(.chat), allowed() else { return }
+        pendingAction = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, let action = self.pendingAction else { return }
+            defer {
+                if self.pendingAction == action {
+                    self.pendingAction = nil
+                    if !action.isCancelled, self.bus.panel == .chat, self.bus.wakeRoomActive() {
+                        self.bus.activity()
+                    }
+                }
+            }
+            // Link may evaluate this on a different task while the current
+            // send is marked busy. Retain this task's cancellation identity.
+            let writing: @MainActor () -> Bool = { [weak self] in
+                guard let self else { return false }
+                return self.pendingAction == action && !action.isCancelled && allowed() &&
+                    self.bus.panel == .chat && self.bus.selectedWidget == nil
+            }
+            guard !self.bus.link.sending, writing() else { return }
+            // Stopping audio cancels this request's write permission. It
+            // must not cancel a read-only reply after its final byte was
+            // submitted. Link still checks pairing, presence and destination.
+            let delivery = Task { @MainActor in
+                guard writing() else { throw CancellationError() }
+                try await send(text, writing)
+            }
+            do { try await delivery.value }
+            catch {
+                // A service drop also retires the write permission. The
+                // same owner still needs to know that delivery is uncertain.
+                let disconnected = self.bus.link.waitingForService && self.physicalAccess &&
+                    !self.conditions.autoRest && !self.conditions.modal && !self.conditions.pendingDecision &&
+                    self.bus.panel == .chat && self.bus.selectedWidget == nil
+                guard self.pendingAction == action, !action.isCancelled, writing() || disconnected else { return }
+                self.bus.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
+                                          "送信を確認できません。再試行前にチャットを確認してください。"))
+            }
         }
     }
 

@@ -36,6 +36,7 @@ final class AssemblyTests: XCTestCase {
         XCTAssertNotNil(bus.unpair)
         XCTAssertNotNil(bus.fileTransfer)
         XCTAssertNotNil(bus.sendText)
+        XCTAssertNotNil(bus.sendWakeText)
         XCTAssertNotNil(bus.createChat)
         XCTAssertNotNil(bus.switchChat)
         XCTAssertNotNil(bus.postDevice)

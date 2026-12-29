@@ -49,8 +49,8 @@ import Foundation
     func post(_ post: LinkPost, creating: Bool, authorized: (() -> Bool)? = nil,
               uploadAllowed: (() -> Bool)? = nil, beforePost: () throws -> Void = {}) async throws
         -> (LinkReceipt, Subscription?) {
-        // Composer visibility gates every outgoing byte. Once sent, the
-        // accepted chat can still receive a caption after its composer closes.
+        // A voice note or spoken request needs permission until its last
+        // outgoing byte. Only the original chat can receive the reply.
         let posting = { authorized?() != false && uploadAllowed?() != false }
         guard posting() else { throw LinkFailure.refused }
         let request = try post.request(node: node)
@@ -286,6 +286,10 @@ extension RoomBus {
         bus.sendText = { [weak self] text in
             guard let self else { throw LinkFailure.closed }
             try await self.send(text: text)
+        }
+        bus.sendWakeText = { [weak self] text, allowed in
+            guard let self else { throw LinkFailure.closed }
+            try await self.send(text: text, uploadAllowed: { allowed() })
         }
         bus.linkAudio.sendNote = { [weak self] bytes, voice, visible in
             guard let self else { throw LinkFailure.closed }

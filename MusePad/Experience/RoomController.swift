@@ -300,6 +300,11 @@ enum NativeCard {
         }
         bus.notify = { [weak self] in self?.show($0) }
         bus.activity = { [weak self] in self?.touch() }
+        bus.revealWakeRequest = { [weak self] in self?.revealWakeRequest($0) ?? false }
+        bus.wakeRoomActive = { [weak self] in
+            guard let self else { return false }
+            return self.resting == .awake && self.canRevealWakeRequest
+        }
         bus.rest = { [weak self] in self?.sleep(manual: true) }
         bus.showWidget = { [weak self] key, seconds in
             guard let self else { return false }
@@ -483,6 +488,30 @@ enum NativeCard {
         sync()
         scheduleExpiry()
         handleIdle()
+    }
+
+    /// A complete one-breath request has no call phase to wake the room.
+    /// Check the live window as well as Media's last published conditions.
+    private var canRevealWakeRequest: Bool {
+        bus.media.wakeEnabled && !inConversation && !bus.media.noteRecording &&
+        !deciding && !bus.phoneCardVisible && !bus.browserVisible && overlay == nil &&
+        currentConditions().permitsConversation(existing: false)
+    }
+
+    private func revealWakeRequest(_ target: WakeDestination) -> Bool {
+        guard canRevealWakeRequest else { return false }
+        if resting == .automatic { wake() }
+        guard resting == .awake, canRevealWakeRequest else { return false }
+        switch target {
+        case .chat:
+            // This also dismisses a right-hand or temporary widget and
+            // protects the request from the next scheduled card change.
+            move(to: .chat)
+            return bus.panel == .chat && bus.selectedWidget == nil
+        case .shortcut:
+            touch()
+            return true
+        }
     }
 
     /// The Media service has already admitted the wake. A shortcut can

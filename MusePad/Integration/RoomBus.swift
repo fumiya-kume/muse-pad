@@ -2,6 +2,8 @@
 import Foundation
 import SwiftUI
 
+enum WakeDestination { case shortcut, chat }
+
 enum LinkStatus: Equatable {
     case unpaired, enrolling, reconnecting, offline, ready, damaged
     /// The paired VM was selected but its service did not connect.
@@ -129,6 +131,14 @@ struct RoomWidget: Identifiable, Equatable {
         didSet {
             // Wait for assignment, not the publisher's willSet. Stopping a
             // live audio session can itself clear link.activeChat.
+            if link.status != oldValue.status || link.verifiedMediaOwner != oldValue.verifiedMediaOwner ||
+                link.chatStorage != oldValue.chatStorage || link.chatGeneration != oldValue.chatGeneration ||
+                link.selection != oldValue.selection || link.selectionID != oldValue.selectionID ||
+                link.activeChat != oldValue.activeChat || link.chatCreating != oldValue.chatCreating {
+                // Never carry a partial local transcript into another chat,
+                // even if the selection returns before the recognition callback.
+                retireWakeRequest()
+            }
             if link.verifiedMediaOwner != oldValue.verifiedMediaOwner { mediaRegistrationChanged() }
         }
     }
@@ -144,6 +154,9 @@ struct RoomWidget: Identifiable, Equatable {
     @Published var conditions = RoomConditions() {
         didSet {
             if conditions.presenceAllowed != oldValue.presenceAllowed { chatPermissionRevision &+= 1 }
+            if oldValue.permitsConversation(existing: false) && !conditions.permitsConversation(existing: false) {
+                retireWakeRequest()
+            }
             if !conditions.foreground || conditions.muted || !conditions.presenceAllowed ||
                 conditions.phoneBusy || conditions.manualRest || conditions.autoRest {
                 phoneVoiceInput?.cancel()
@@ -153,7 +166,7 @@ struct RoomWidget: Identifiable, Equatable {
     @Published var presenceAllowed = true {
         didSet {
             if oldValue != presenceAllowed { chatPermissionRevision &+= 1 }
-            if !presenceAllowed { phoneVoiceInput?.cancel() }
+            if !presenceAllowed { retireWakeRequest(); phoneVoiceInput?.cancel() }
         }
     }
     // Contact and notification permissions are separate from conversation access.
@@ -169,21 +182,22 @@ struct RoomWidget: Identifiable, Equatable {
         }
     }
     @Published var phoneBusy = false {
-        didSet { if phoneBusy { phoneVoiceInput?.cancel() } }
+        didSet { if phoneBusy { retireWakeRequest(); phoneVoiceInput?.cancel() } }
     }
     @Published var phoneCardVisible = false {
-        didSet { if phoneCardVisible { phoneVoiceInput?.cancel() } }
+        didSet { if phoneCardVisible { retireWakeRequest(); phoneVoiceInput?.cancel() } }
     }
     /// Owned by the current call. The visible phone sheet closes the remote
     /// microphone path synchronously, including before SwiftUI reconciliation.
     weak var phoneVoiceInput: PhoneVoiceInput?
     @Published var phonePromptVisible = false {
         didSet {
+            if phonePromptVisible { retireWakeRequest() }
             if oldValue != phonePromptVisible { phoneVoiceInput?.visibility(phonePromptVisible) }
         }
     }
     @Published var trainingVisible = false {
-        didSet { if trainingVisible { phoneVoiceInput?.cancel() } }
+        didSet { if trainingVisible { retireWakeRequest(); phoneVoiceInput?.cancel() } }
     }
     var browserVideoFailure: (() -> Void)?
     var refreshBrowserDecision: (() -> Void)?
@@ -202,7 +216,7 @@ struct RoomWidget: Identifiable, Equatable {
     }
     @Published var browserVisible = false {
         didSet {
-            if browserVisible { phoneVoiceInput?.cancel() }
+            if browserVisible { retireWakeRequest(); phoneVoiceInput?.cancel() }
             else if browserDecisionVisible { browserDecisionVisible = false }
         }
     }
@@ -326,6 +340,9 @@ struct RoomWidget: Identifiable, Equatable {
     }
     var refreshAvatar: () -> Void = {}
     var sendText: ((String) async throws -> Void)?
+    /// The extra permission applies only through the last write, not to
+    /// receiving an already submitted message's text and captions.
+    var sendWakeText: ((String, @escaping @MainActor () -> Bool) async throws -> Void)?
     var switchChat: ((String) async throws -> Void)?
     var reloadChats: (() throws -> Void)?
     var reviewChatRepair: (() async throws -> LinkChatStorage.Review)?
@@ -340,12 +357,20 @@ struct RoomWidget: Identifiable, Equatable {
 
     // Media
     var mediaRegistrationChanged: () -> Void = {}
+    var revealWakeRequest: (WakeDestination) -> Bool = { _ in false }
+    var wakeRoomActive: () -> Bool = { false }
+    private(set) var wakeRequestRevision: UInt64 = 0
+    var stopTextListener: (() -> Void)?
+    private func retireWakeRequest() {
+        wakeRequestRevision &+= 1
+        stopTextListener?()
+    }
     /// Track changes request automatic focus. Explicit display and touches
     /// receive the actual presentation decision and can renew an open player.
     var spotlightMusic: ((Int) -> Void)?
     var requestMusic: (Int) -> Bool = { _ in false }
     @Published var spokenPromptID: UUID? {
-        didSet { if spokenPromptID != nil { phoneVoiceInput?.cancel() } }
+        didSet { if spokenPromptID != nil { retireWakeRequest(); phoneVoiceInput?.cancel() } }
     }
     var consumeSpokenAnswer: ((String, UUID) -> Bool)?
     var setWake: ((Bool) -> Void)?
