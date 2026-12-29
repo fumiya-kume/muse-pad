@@ -6,7 +6,7 @@ extension MuseMedia {
         registerSounds()
         music.registerCommands()
         registerTrainingCommands()
-        bus.register(RoomCommand("audio.set_volume", "Change MusePad output only, with owner permission.",
+        bus.register(mediaCommand("audio.set_volume", "Change MusePad output only, with owner permission.",
                                  required: ["percent": .init(.integer, "0 to 100")]) { [weak self] inputs in
             guard let self else { throw RoomFailure("Output unavailable.") }
             try self.authorizedCommand()
@@ -17,13 +17,13 @@ extension MuseMedia {
             self.applyGain(percent, feedback: true)
             return ["percent": percent, "level": self.volume, "max_level": 100]
         })
-        bus.register(RoomCommand("quick.list", "Read enabled state and saved shortcut steps.") { [weak self] _ in
+        bus.register(mediaCommand("quick.list", "Read enabled state and saved shortcut steps.") { [weak self] _ in
             guard let self else { throw RoomFailure("Shortcuts unavailable.") }
             try self.authorizedCommand()
             return ["enabled": self.choices.shortcuts.enabled,
                     "actions": self.choices.shortcuts.saved.map(\.object)]
         })
-        bus.register(RoomCommand("quick.add", "Save one phrase and up to five ordered local actions.",
+        bus.register(mediaCommand("quick.add", "Save one phrase and up to five ordered local actions.",
                                  required: ["phrase": .init(.string, "Up to 24 characters"),
                                             "steps": .init(.array, "Ordered command and params objects")]) {
             [weak self] data in
@@ -35,7 +35,7 @@ extension MuseMedia {
             guard self.save(copy) else { throw RoomFailure("Cannot save the shortcut.") }
             return ["saved": entry.phrase, "steps": entry.steps.count, "enabled": copy.shortcuts.enabled]
         })
-        bus.register(RoomCommand("quick.remove", "Delete one saved phrase.",
+        bus.register(mediaCommand("quick.remove", "Delete one saved phrase.",
                                  required: ["phrase": .init(.string, "Saved phrase")]) { [weak self] data in
             guard let self, let phrase = data["phrase"] as? String else { throw RoomFailure("Invalid shortcut.") }
             try self.authorizedCommand()

@@ -48,6 +48,7 @@ struct MusicPauseReceipt {
     private var identity: MPMediaEntityPersistentID?
     private var selected = [MPMediaItem]()
     private var revision = UUID()
+    var queueRevision: UUID { revision }
     private var listedRevision: UUID?
     private var acceptingUntil = 0.0
     private var missingSince: Double?
@@ -92,6 +93,11 @@ struct MusicPauseReceipt {
     }
 
     func attach(_ media: MuseMedia) { self.media = media }
+    func permissionsChanged() {
+        listedRevision = nil
+        if media?.choices.controlMusic != true { cancelResume() }
+    }
+
     func newConversation() {
         conversation = UUID()
         echoes = MusicEchoes()
@@ -118,7 +124,7 @@ struct MusicPauseReceipt {
         for key in actions.keys.sorted() {
             let required: [String: RoomCommand.Field] = key == "media.play_item"
                 ? ["index": .init(.integer, "One-based queue position")] : [:]
-            media.bus.register(RoomCommand(key, actions[key] ?? key, required: required) { [weak self] params in
+            media.bus.register(media.mediaCommand(key, actions[key] ?? key, required: required) { [weak self] params in
                 guard let self, let media = self.media else { throw RoomFailure("Music unavailable.") }
                 try media.authorizedCommand()
                 return try await self.perform(key, input: params, origin: .remote)

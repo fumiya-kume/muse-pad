@@ -14,7 +14,16 @@ import UIKit
     var now: Double { ProcessInfo.processInfo.systemUptime }
     var conditions: RoomConditions { bus.conditions }
 
-    @Published var choices = MediaChoices()
+    private(set) var revisions = MediaRevisions()
+    @Published var choices = MediaChoices() {
+        didSet {
+            revisions.change(from: oldValue, to: choices)
+            if oldValue.musicConnected != choices.musicConnected ||
+                oldValue.shareMusic != choices.shareMusic || oldValue.controlMusic != choices.controlMusic {
+                music.permissionsChanged()
+            }
+        }
+    }
     @Published var sensitivity = WakeSensitivity(saved: UserDefaults.standard.string(forKey: "voice.sensitivity")) {
         didSet { UserDefaults.standard.set(sensitivity.rawValue, forKey: "voice.sensitivity") }
     }
@@ -28,7 +37,9 @@ import UIKit
     private(set) var waitingForClose = false
     @Published var owner: String?
     @Published var training: TrainingFlow?
-    @Published var approvedTrainer: ApprovedTrainer?
+    @Published var approvedTrainer: ApprovedTrainer? {
+        didSet { revisions.equipment &+= 1 }
+    }
     private var trainerRecheckAt = 0.0
     @Published var trainingNotice: String?
     var trainedListener: TrainedWakeListener?
