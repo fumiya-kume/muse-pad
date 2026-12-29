@@ -41,12 +41,15 @@ enum NativeCard {
     @Published private(set) var approval: ApprovalRequest?
     @Published var drafts = RoomDrafts()
     @Published var brightnessAllowed = false {
-        didSet { defaults.set(brightnessAllowed, forKey: "room.brightnessAllowed") }
+        didSet {
+            defaults.set(brightnessAllowed, forKey: "room.brightnessAllowed")
+            if !brightnessAllowed { restoreBrightness() }
+        }
     }
     @Published var showRestore = false
     private var answer: CheckedContinuation<Bool,Never>?
     private var decisionDeadline: Task<Void,Never>?
-    private var lastAppliedBrightness: CGFloat?
+    let displayBrightness: RoomBrightness
     @Published var timer = CabinTimer() {
         didSet {
             guard timer != oldValue else { return }
@@ -91,8 +94,7 @@ enum NativeCard {
     private var activity = RoomInactivity()
     private(set) var idleDeadline: Date?
     private var idleTask, alertTask, expiryTask, spotlightTask: Task<Void, Never>?
-    private let defaults = UserDefaults.standard
-    private var previousBrightness: CGFloat?
+    private let defaults: UserDefaults
     private var phoneInProgress = false
     private var lastStatus: LinkStatus?
     private var outage: Task<Void, Never>?
@@ -137,7 +139,9 @@ enum NativeCard {
         return items
     }
 
-    init() {
+    init(display: (any BrightnessDisplay)? = nil, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        displayBrightness = RoomBrightness(screen: display ?? UIScreen.main)
         if let bytes = defaults.data(forKey: "room.timer"),
            let saved = try? JSONDecoder().decode(CabinTimer.self, from: bytes) {
             timer = saved
@@ -212,17 +216,10 @@ enum NativeCard {
             if seconds > 0 { _ = self?.spotlight(NativeCard.player, seconds: seconds, automated: true) }
             else { self?.bus.dismissPlayer() }
         }
-        bus.brightnessPercent = { Int((UIScreen.main.brightness * 100).rounded()) }
+        bus.brightnessPercent = { [weak self] in self?.displayBrightness.percent ?? 0 }
         bus.setBrightness = { [weak self] percent in
-            guard let self, self.foreground, self.brightnessAllowed, (0...100).contains(percent) else {
-                throw RoomFailure("Display unavailable")
-            }
-            if self.previousBrightness == nil { self.previousBrightness = UIScreen.main.brightness }
-            UIScreen.main.brightness = CGFloat(percent) / 100
-            self.lastAppliedBrightness = UIScreen.main.brightness
-            self.showRestore = true
-            self.show(cabinText("Brightness", "明るさ") + "  " + String(self.bus.brightnessPercent()) + "%", seconds: 1.6)
-            return self.bus.brightnessPercent()
+            guard let self else { throw RoomFailure("Display unavailable") }
+            return try self.applyBrightness(percent)
         }
         bus.onReset { [weak self] in self?.clearOwner() }
         installModules()
@@ -232,16 +229,6 @@ enum NativeCard {
         DisplayCommands.install(in: bus)
         releases.install(in: bus)
         RoomFeatures.install(in: bus)
-    }
-
-    func restoreBrightness() {
-        if let previousBrightness, let lastAppliedBrightness,
-           abs(UIScreen.main.brightness - lastAppliedBrightness) < 0.015 {
-            UIScreen.main.brightness = previousBrightness
-        }
-        previousBrightness = nil
-        lastAppliedBrightness = nil
-        showRestore = false
     }
 
     private func requestApproval(title: String, message: String, action: String, forPhone: Bool = false,
@@ -359,6 +346,7 @@ enum NativeCard {
     }
 
     func sync() {
+        reconcileBrightness()
         reconcileDrafts()
         // A note can finish microphone authorization after the user has left
         // its controls. Never record or auto-send from a hidden composer.

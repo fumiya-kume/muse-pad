@@ -80,9 +80,19 @@ private struct CabinWindow: View {
             }
             if phase != .active || !room.foreground { PrivacyShade() }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if phase == .active, room.showRestore, room.brightnessRecovery == .room {
+                BrightnessRecoveryButton()
+            }
+        }
         .tint(CabinPaint.pine)
         .sheet(item: $room.overlay, onDismiss: room.closeOverlay) { route in
             RoomSheet(route: route)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if phase == .active, room.showRestore, room.brightnessRecovery == .approval {
+                        BrightnessRecoveryButton()
+                    }
+                }
                 .overlay { if phase != .active || !room.foreground { PrivacyShade() } }
                 .presentationBackground(.regularMaterial)
                 .presentationCornerRadius(30)
@@ -108,6 +118,9 @@ private struct CabinWindow: View {
         .onChange(of: bus.memo) { _, _ in room.scheduleChanged() }
         .onChange(of: bus.link.sending) { _, sending in
             if !sending { room.restoreDisplay(); room.touch() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIScreen.brightnessDidChangeNotification)) { _ in
+            room.reconcileBrightness()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
             room.protectionLost()

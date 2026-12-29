@@ -277,13 +277,6 @@ struct RoomSurface: View {
     @ViewBuilder private func liveExtras(size: CGSize, compact: Bool, short: Bool, inset: CGFloat) -> some View {
         if !room.rightOccupied && room.deferredConversation == nil {
             VStack(alignment: .trailing, spacing: 7) {
-                if room.showRestore {
-                    Button(action: room.restoreBrightness) {
-                        Label(cabinText("Restore", "元に戻す"), systemImage: "sun.max.fill")
-                            .padding(.horizontal, 14).frame(minHeight: 44)
-                            .cabinGlass(radius: 23)
-                    }.buttonStyle(.plain)
-                }
                 if room.timer.started && !(bus.panel == .widgets && room.chosen == NativeCard.timer) {
                     TimerStrip()
                 }
