@@ -53,7 +53,11 @@ import XCTest
         bus.discardOwner()
         bus.update(RoomConditions())
         preferences.removePersistentDomain(forName: suite)
-        try? FileManager.default.removeItem(at: root)
+        // The reset observer owns the archive. A second removal here would
+        // both hide cleanup failures and attempt to erase an absent directory.
+        let parent = root.deletingLastPathComponent()
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: parent.path)
+            .contains(root.lastPathComponent), "Owner removal left the test archive in place")
     }
 }
 

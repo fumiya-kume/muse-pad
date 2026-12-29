@@ -1,23 +1,55 @@
 #if os(iOS)
 import AVFoundation
+import Dispatch
 import ImageIO
 import UniformTypeIdentifiers
 import XCTest
 @testable import MusePad
 
 final class RoomPicturesTests: XCTestCase {
-    /// The encoder owns files under a per-test inbox. Keep both source clips
-    /// through all asynchronous AV reads, then tear down the directory once.
+    /// An encoder workspace, a Files source, and the app's archive are separate.
+    /// The support directory keeps the test inbox out of the disposable tmp tree.
     private func inbox() throws -> URL {
-        let folder = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        addTeardownBlock {
-            if FileManager.default.fileExists(atPath: folder.path) {
-                try FileManager.default.removeItem(at: folder)
-            }
-        }
+        let manager = FileManager.default
+        let support = try manager.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                      appropriateFor: nil, create: true)
+        let folder = support.appendingPathComponent("PictureTest-" + UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false,
+                                    attributes: [.protectionKey: FileProtectionType.complete])
+        addTeardownBlock { try Self.removeAndVerify(folder) }
+        var options = URLResourceValues()
+        options.isExcludedFromBackup = true
+        var directory = folder
+        try directory.setResourceValues(options)
         return folder
+    }
+
+    private static func removeAndVerify(_ directory: URL) throws {
+        let manager = FileManager.default
+        do {
+            try manager.removeItem(at: directory)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            // A concurrent cleanup can finish first. A successful parent
+            // listing below must prove absence, including in this case.
+        }
+        let siblings = try manager.contentsOfDirectory(atPath: directory.deletingLastPathComponent().path)
+        guard !siblings.contains(directory.lastPathComponent) else {
+            throw RoomFailure("Picture test directory is still present after cleanup")
+        }
+    }
+
+    func testInboxCleanupRequiresConfirmedAbsenceAndPreservesSiblings() throws {
+        let folder = try inbox()
+        let child = folder.appendingPathComponent("owned", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+        let control = folder.appendingPathComponent("kept")
+        let data = Data([4, 5, 6])
+        try data.write(to: control, options: [.atomic, .completeFileProtection])
+        try data.write(to: child.appendingPathComponent("own"), options: [.atomic, .completeFileProtection])
+        try Self.removeAndVerify(child)
+        try Self.removeAndVerify(child)
+        XCTAssertThrowsError(try Self.removeAndVerify(child.appendingPathComponent("no-readable-parent")))
+        XCTAssertEqual(try Data(contentsOf: control), data)
     }
 
     private func png() throws -> Data {
@@ -42,7 +74,7 @@ final class RoomPicturesTests: XCTestCase {
             XCTFail("Rejected input should retain its type")
         } catch is RoomFailure { }
         let url = try inbox().appendingPathComponent("disguised.mp4")
-        try data.write(to: url)
+        try data.write(to: url, options: [.atomic, .completeFileProtection])
         do {
             _ = try await RoomPictures.inspectVideo(url, bytes: data, id: UUID())
             XCTFail("A renamed still should not play")
@@ -50,50 +82,13 @@ final class RoomPicturesTests: XCTestCase {
     }
 
     private func writeMovie(at url: URL, moving: Bool) async throws -> Data {
-        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
-        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
-        defer { if writer.status == .writing { writer.cancelWriting() } }
-        let settings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 160]
-        let lane = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
-        let buffers = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: lane,
-            sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                                         kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 160])
-        guard writer.canAdd(lane) else { throw XCTSkip("H.264 encoder unavailable") }
-        writer.add(lane)
-        guard writer.startWriting() else { throw XCTSkip("Simulator could not start an H.264 encoder") }
-        writer.startSession(atSourceTime: .zero)
-        let pool = try XCTUnwrap(buffers.pixelBufferPool)
-        for index in 0..<15 {
-            let deadline = Date().addingTimeInterval(3)
-            while !lane.isReadyForMoreMediaData && Date() < deadline {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            guard lane.isReadyForMoreMediaData else { writer.cancelWriting(); throw RoomFailure("Encoder stopped") }
-            var output: CVPixelBuffer?
-            XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &output), kCVReturnSuccess)
-            let buffer = try XCTUnwrap(output)
-            CVPixelBufferLockBaseAddress(buffer, [])
-            let bytes = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt32.self)
-            let stride = CVPixelBufferGetBytesPerRow(buffer) / 4
-            let center = moving ? index * 16 + 32 : 160
-            for y in 0..<160 {
-                for x in 0..<320 {
-                    bytes[y * stride + x] = abs(x - center) < 21 && abs(y - 80) < 20 ? 0xffffffff : 0xff154131
-                }
-            }
-            CVPixelBufferUnlockBaseAddress(buffer, [])
-            guard buffers.append(buffer, withPresentationTime: CMTime(value: Int64(index), timescale: 15)) else {
-                throw RoomFailure("Test H.264 writer rejected a frame")
-            }
-        }
-        writer.endSession(atSourceTime: CMTime(value: 15, timescale: 15))
-        lane.markAsFinished()
-        await writer.finishWriting()
-        guard writer.status == .completed, FileManager.default.fileExists(atPath: url.path) else {
-            throw RoomFailure("Test H.264 writer did not finalize its output")
-        }
-        let bytes = try Data(contentsOf: url)
+        let work = url.deletingLastPathComponent().appendingPathComponent("encoded-" + UUID().uuidString + ".mp4")
+        try await SyntheticMovie(url: work, moving: moving).write()
+        let bytes = try Data(contentsOf: work)
         XCTAssertTrue(bytes.dropFirst(4).prefix(4).elementsEqual("ftyp".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        try bytes.write(to: url, options: [.atomic, .completeFileProtection])
+        XCTAssertEqual(try Data(contentsOf: url), bytes)
         return bytes
     }
 
@@ -148,6 +143,9 @@ final class RoomPicturesTests: XCTestCase {
         let remove = try await fixture.command(.forget, ["name": "think"])
         XCTAssertEqual(remove["removed"] as? Bool, true)
         XCTAssertTrue(fixture.model.library.actions.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: url), gesture)
+        let archive = try XCTUnwrap(fixture.model.archive)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.file(second.asset).path))
     }
 
     @MainActor
@@ -190,7 +188,142 @@ final class RoomPicturesTests: XCTestCase {
         let video = try await silent.loadTracks(withMediaType: .video)
         let audio = try await silent.loadTracks(withMediaType: .audio)
         XCTAssertEqual(video.count, 1)
+        let source = RoomPictures.movie(installed)
+        let tracks = try await source.loadTracks(withMediaType: .video)
+        let lane = try XCTUnwrap(tracks.first)
+        let formats = try await lane.load(.formatDescriptions)
+        XCTAssertFalse(formats.isEmpty)
+        XCTAssertTrue(formats.allSatisfy { CMFormatDescriptionGetMediaSubType($0) == kCMVideoCodecType_H264 })
         XCTAssertTrue(audio.isEmpty)
+    }
+}
+
+/// One second of original H.264 test material. AVFoundation asks for frames on
+/// a single serial queue. The writer, readiness callback and watchdog never
+/// mutate state from different queues, even when a finish callback arrives late.
+private final class SyntheticMovie: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "MusePadTests.picture.encoder", qos: .userInitiated)
+    private let writer: AVAssetWriter
+    private let input: AVAssetWriterInput
+    private let adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private let moving: Bool
+    private let count = 15
+    private var next = 0
+    private var finishing = false
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var deadline = DispatchTime.now()
+
+    init(url: URL, moving: Bool) throws {
+        self.moving = moving
+        writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let compression: [String: Any] = [AVVideoAllowFrameReorderingKey: false, AVVideoMaxKeyFrameIntervalKey: 1]
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 160,
+            AVVideoCompressionPropertiesKey: compression
+        ]
+        let track = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        track.expectsMediaDataInRealTime = false
+        input = track
+        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: track,
+            sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                                         kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 160])
+    }
+
+    func write() async throws {
+        defer { withExtendedLifetime(self) {} }
+        try await withCheckedThrowingContinuation { (result: CheckedContinuation<Void, Error>) in
+            queue.async {
+                self.continuation = result
+                guard self.writer.canAdd(self.input) else { self.fail("cannot add track"); return }
+                self.writer.add(self.input)
+                guard self.writer.startWriting() else { self.fail("start failed"); return }
+                self.writer.startSession(atSourceTime: .zero)
+                self.deadline = .now() + .seconds(60)
+                self.checkProgress()
+                self.input.requestMediaDataWhenReady(on: self.queue) { [weak self] in self?.appendReadyFrames() }
+            }
+        }
+    }
+
+    private func checkProgress() {
+        queue.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
+            guard let self, self.continuation != nil else { return }
+            if self.writer.status == .failed || self.writer.status == .cancelled {
+                self.fail("writer terminated")
+            } else if DispatchTime.now() >= self.deadline {
+                self.fail("no progress for 60 seconds")
+            } else {
+                self.checkProgress()
+            }
+        }
+    }
+
+    private func appendReadyFrames() {
+        guard continuation != nil, !finishing else { return }
+        guard writer.status == .writing else { fail("unexpected writer state"); return }
+        while next < count && input.isReadyForMoreMediaData {
+            guard let pool = adaptor.pixelBufferPool else { fail("pixel pool unavailable"); return }
+            var output: CVPixelBuffer?
+            let allocation = CVPixelBufferPoolCreatePixelBuffer(nil, pool, &output)
+            guard allocation == kCVReturnSuccess, let buffer = output else {
+                fail("pixel allocation \(allocation)")
+                return
+            }
+            guard draw(buffer) else { fail("pixel buffer unavailable"); return }
+            let stamp = CMTime(value: Int64(next), timescale: 15)
+            guard adaptor.append(buffer, withPresentationTime: stamp) else { fail("frame rejected"); return }
+            next += 1
+            deadline = .now() + .seconds(60)
+        }
+        guard next == count else { return }
+        finishing = true
+        writer.endSession(atSourceTime: CMTime(value: Int64(count), timescale: 15))
+        input.markAsFinished()
+        writer.finishWriting { [weak self] in
+            self?.queue.async { [weak self] in
+                guard let self, let result = self.continuation else { return }
+                guard self.writer.status == .completed else { self.fail("finalization failed"); return }
+                self.continuation = nil
+                result.resume(returning: ())
+            }
+        }
+    }
+
+    private func draw(_ buffer: CVPixelBuffer) -> Bool {
+        guard CVPixelBufferGetWidth(buffer) == 320, CVPixelBufferGetHeight(buffer) == 160,
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetBytesPerRow(buffer) >= 320 * 4,
+              CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return false }
+        guard let bytes = CVPixelBufferGetBaseAddress(buffer) else {
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            return false
+        }
+        let stride = CVPixelBufferGetBytesPerRow(buffer)
+        let center = moving ? next * 16 + 32 : 160
+        for y in 0..<160 {
+            let row = bytes.advanced(by: y * stride).assumingMemoryBound(to: UInt32.self)
+            row.initialize(repeating: 0xff154131, count: 320)
+            if abs(y - 80) < 20 {
+                row.advanced(by: center - 20).update(repeating: 0xffffffff, count: 41)
+            }
+        }
+        return CVPixelBufferUnlockBaseAddress(buffer, []) == kCVReturnSuccess
+    }
+
+    private func fail(_ reason: String) {
+        guard let result = continuation else { return }
+        continuation = nil
+        let phase = finishing ? "finishing" : "writing"
+        let variant = moving ? "motion" : "frozen"
+        let status = writer.status
+        let detail = writer.error.map { error -> String in
+            let failure = error as NSError
+            return " \(failure.domain) \(failure.code)"
+        } ?? ""
+        if status == .writing { writer.cancelWriting() }
+        result.resume(throwing: RoomFailure(
+            "H.264 \(variant), \(phase) \(next)/\(count), status \(status.rawValue): \(reason)\(detail)"
+        ))
     }
 }
 #endif
