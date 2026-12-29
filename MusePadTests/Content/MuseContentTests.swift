@@ -30,6 +30,7 @@ import XCTest
             self?.bus.selectedWidget = nil
             return shown
         }
+        bus.link.vaultAccess = .ready
         model.install(in: bus)
         change(owner: local ? nil : "one")
     }

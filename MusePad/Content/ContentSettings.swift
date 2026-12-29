@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct ContentSettings: View {
     @ObservedObject var model: MuseContent
+    let session: UUID
     @State private var destination = 0
     @State private var action = ""
     @State private var selecting = false
@@ -39,6 +40,15 @@ struct ContentSettings: View {
     }
 
     var body: some View {
+        if model.epoch == session {
+            editor
+        } else {
+            ContentUnavailableView(cabinText("Reopen room settings", "部屋の設定を開き直してください"),
+                                   systemImage: "lock.shield")
+        }
+    }
+
+    private var editor: some View {
         Form {
             if model.problem {
                 Section {
@@ -234,7 +244,7 @@ struct ContentSettings: View {
             }
             ForEach(panel.access.hosts, id: \.self) { host in
                 Divider()
-                HostPermission(model: model, panel: panel, host: host, failure: $failure)
+                HostPermission(model: model, session: session, panel: panel, host: host, failure: $failure)
             }
         }
     }
@@ -281,6 +291,7 @@ struct ContentSettings: View {
     }
 
     private func remove(_ selection: Removal) {
+        guard session == model.epoch else { return }
         do {
             switch selection {
             case .background(let key, let id):
@@ -302,6 +313,7 @@ struct ContentSettings: View {
 
 private struct HostPermission: View {
     @ObservedObject var model: MuseContent
+    let session: UUID
     let panel: SavedPanel
     let host: String
     @Binding var failure: Bool
@@ -333,6 +345,7 @@ private struct HostPermission: View {
 
     private func set(_ choice: WidgetAccess.Choice) {
         Task {
+            guard model.epoch == session else { return }
             do { try await model.setAccess(choice, panel: panel, host: host) }
             catch { failure = true }
         }
@@ -350,7 +363,7 @@ struct WidgetApproval: View {
     }
 
     @ViewBuilder private var approval: some View {
-        if let prompt = model.prompt, !bus.conditions.modal, bus.conditions.foreground,
+        if let prompt = model.prompt, model.available, !bus.conditions.modal, bus.conditions.foreground,
            !bus.phonePromptVisible, !bus.trainingVisible {
             GeometryReader { box in
                 let width = max(0, min(460, box.size.width - 32))

@@ -8,10 +8,11 @@ import Security
 /// invalidate it synchronously. WebKit receives the data alone, never these sockets.
 @MainActor final class WidgetNetwork {
     private var active = [UUID: WidgetFetch]()
+    var permits: (SavedPanel) -> Bool = { _ in false }
 
     func request(_ text: String, panel: SavedPanel, page: UUID,
                  completion: @escaping (WidgetHTTP?) -> Void) {
-        guard active.count < 4, let target = try? WidgetDestination(text, allowed: panel.access.allowed) else {
+        guard permits(panel), active.count < 4, let target = try? WidgetDestination(text, allowed: panel.access.allowed) else {
             completion(nil)
             return
         }

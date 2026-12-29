@@ -6,12 +6,16 @@ import AVFoundation
 struct ContentAvatarClip: View {
     let url: URL
     let active: Bool
+    @EnvironmentObject private var bus: RoomBus
 
     var body: some View {
-        SilentPanorama(url: url, movie: true, active: active, request: nil, maximum: 1024) { _ in }
-            .id(url)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        if bus.link.vaultAccess == .ready, bus.link.owner != nil, bus.link.avatarVideo == url,
+           bus.conditions.foreground {
+            SilentPanorama(url: url, movie: true, active: active, request: nil, maximum: 1024) { _ in }
+                .id(url)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 }
 
