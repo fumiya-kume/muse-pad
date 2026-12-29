@@ -24,9 +24,9 @@ final class AssemblyTests: XCTestCase {
             "scene.list", "scene.remove_action", "display.card", "widget.save", "widget.save_data",
             "widget.show", "widget.hide", "widget.list", "widget.words", "widget.remove",
             "notice.schedule", "notice.list", "notice.remove",
-            "phone.auto_record", "phone.call", "phone.calls", "phone.contacts",
-            "phone.delete_recording", "phone.hang_up", "phone.notifications", "phone.recording"
+            "phone.call", "phone.calls", "phone.contacts", "phone.notifications"
         ]
+        XCTAssertEqual(registered.count, 60)
         XCTAssertEqual(Set(registered.keys), required)
         XCTAssertNotNil(bus.saveToken)
         XCTAssertNotNil(bus.startPairing)
@@ -70,6 +70,11 @@ final class AssemblyTests: XCTestCase {
         let params = try XCTUnwrap(envelope["params"] as? [String: Any])
         let advertised = try XCTUnwrap(params["commands_v2"] as? [String: Any])
         XCTAssertEqual(Set(advertised.keys), Set(bus.commands.keys))
+        for name in ["phone.hang_up", "phone.recording", "phone.delete_recording", "phone.auto_record"] {
+            XCTAssertNil(bus.commands[name], name)
+            XCTAssertNil(registered[name], name)
+            XCTAssertNil(advertised[name], name)
+        }
         XCTAssertTrue(registered.values.allSatisfy { (1...300).contains($0.description.utf8.count) })
         let bytes = try JSONSerialization.data(withJSONObject: envelope)
         XCTAssertLessThan(bytes.count, 256 * 1024)

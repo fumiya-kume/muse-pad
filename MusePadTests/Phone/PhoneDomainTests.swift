@@ -41,9 +41,24 @@ final class PhoneDomainTests: XCTestCase {
         XCTAssertNil((data["contacts"] as? [RoomCommand.Object])?.first?["identifier"])
     }
 
-    func testEightCommandsValidateAndRefuseUnavailableCapabilities() throws {
+    func testOnlySupportedPhoneCommandsAreAdvertised() throws {
         let options = PhoneOperation.commands { _ in [:] }
-        XCTAssertEqual(Set(options.map(\.name)).count, 8)
+        let supported: Set<String> = ["phone.calls", "phone.contacts", "phone.notifications", "phone.call"]
+        XCTAssertEqual(options.count, supported.count)
+        XCTAssertEqual(Set(options.map(\.name)), supported)
+        XCTAssertTrue(options.allSatisfy { $0.timeoutMS == 50_000 })
+        let commands = Dictionary(uniqueKeysWithValues: options.map { ($0.name, $0) })
+        let envelope = LinkCommands.register(id: UUID().uuidString, node: "test-ipad", commands: commands)
+        let params = try XCTUnwrap(envelope["params"] as? RoomCommand.Object)
+        let wire = try XCTUnwrap(params["commands_v2"] as? RoomCommand.Object)
+        XCTAssertEqual(Set(wire.keys), supported)
+        for name in supported {
+            let descriptor = try XCTUnwrap(wire[name] as? RoomCommand.Object, name)
+            XCTAssertEqual(descriptor["timeout_ms"] as? Int, 50_000, name)
+        }
+    }
+
+    func testPhoneCommandArguments() throws {
         XCTAssertEqual(try PhoneOperation.parse("phone.calls", [:]), .calls(kind: nil, query: nil, limit: 20))
         XCTAssertEqual(try PhoneOperation.parse("phone.contacts", ["query": "  架空 "]), .contacts(query: "架空"))
         for invalid: Any in [false, 0, 201, -1, 1.1, "20", NSNull()] {
@@ -54,13 +69,36 @@ final class PhoneDomainTests: XCTestCase {
         XCTAssertThrowsError(try PhoneOperation.parse("phone.calls", ["query": 1]))
         XCTAssertThrowsError(try PhoneOperation.parse("phone.call", ["to": " "]))
         XCTAssertThrowsError(try PhoneOperation.parse("phone.call", ["to": String(repeating: "絵", count: 41)]))
+    }
+
+    func testUnadvertisedControlsAreParsedAndRejectedWithoutAProvider() throws {
+        let cases: [(String, RoomCommand.Object, PhoneOperation)] = [
+            ("phone.hang_up", [:], .hangUp),
+            ("phone.recording", [:], .recording(index: 1)),
+            ("phone.recording", ["call": 5], .recording(index: 5)),
+            ("phone.delete_recording", [:], .delete(index: 1, all: false)),
+            ("phone.delete_recording", ["call": 2, "all": true], .delete(index: 2, all: true)),
+            ("phone.auto_record", ["on": true], .autoRecord(true)),
+            ("phone.auto_record", ["on": false], .autoRecord(false))
+        ]
+        let published = Set(PhoneOperation.commands { _ in [:] }.map(\.name))
+        for (name, fields, expected) in cases {
+            XCTAssertFalse(published.contains(name), name)
+            let request = try PhoneOperation.parse(name, fields)
+            XCTAssertEqual(request, expected, name)
+            XCTAssertNil(request.readScope, name)
+            let refusal = try XCTUnwrap(request.unavailable, name)
+            XCTAssertFalse(refusal.reason.isEmpty, name)
+            XCTAssertThrowsError(try request.requireProvider(), name) { error in
+                XCTAssertEqual((error as? RoomFailure)?.reason, refusal.reason, name)
+            }
+        }
         XCTAssertThrowsError(try PhoneOperation.parse("phone.hang_up", ["value": true]))
         XCTAssertThrowsError(try PhoneOperation.parse("phone.auto_record", ["on": 1]))
+        XCTAssertThrowsError(try PhoneOperation.parse("phone.auto_record", [:]))
         XCTAssertThrowsError(try PhoneOperation.parse("phone.recording", ["call": 6]))
-        XCTAssertNotNil(try PhoneOperation.parse("phone.recording", [:]).unavailable)
-        XCTAssertNotNil(try PhoneOperation.parse("phone.delete_recording", ["all": true]).unavailable)
-        XCTAssertNotNil(try PhoneOperation.parse("phone.auto_record", ["on": false]).unavailable)
-        XCTAssertNotNil(try PhoneOperation.parse("phone.hang_up", [:]).unavailable)
+        XCTAssertThrowsError(try PhoneOperation.parse("phone.delete_recording", ["call": 0]))
+        XCTAssertThrowsError(try PhoneOperation.parse("phone.delete_recording", ["all": "true"]))
     }
 
     func testObservedRingDismissalAndOverlappingCalls() {

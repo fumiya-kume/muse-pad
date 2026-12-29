@@ -47,7 +47,7 @@ extension MusePhone {
     }
 
     func perform(_ request: PhoneOperation) async throws -> RoomCommand.Object {
-        if let failure = request.unavailable { throw failure }
+        try request.requireProvider()
         guard admitted, operationID == nil, !settingsVisible, !bus.conditions.modal,
               !bus.conditions.pendingDecision, !bus.phonePromptVisible, review == nil, !dialInProgress else {
             throw RoomFailure("busy: keep the room open and check the current phone connection.")
