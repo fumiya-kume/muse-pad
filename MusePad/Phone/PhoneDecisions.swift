@@ -16,7 +16,10 @@ extension MusePhone {
     private var admitted: Bool {
         guard usable, bus.link.status == .ready, archive.owner != nil,
               bus.conditions.owner == archive.owner, bus.conditions.ready,
-              bus.presenceAllowed, !archive.preferences.requiresPhone || radio.verified,
+              UIApplication.shared.applicationState == .active, bus.chatAllowed,
+              bus.link.chatStorage == .ready, bus.link.selectionID != nil, !bus.link.chatCreating,
+              bus.link.vaultAccess == .ready, !archive.preferences.requiresPhone || radio.verified,
+              operationID == nil || (operationRecipient == recipient && operationGate == bus.chatPermissionRevision),
               !bus.phoneBusy, !bus.phoneCardVisible, !calls.busy, !bus.browserVisible,
               !bus.conditions.manualRest, !bus.conditions.autoRest, !bus.link.sending,
               !bus.media.noteRecording, !bus.trainingVisible, bus.media.invitation == nil,
@@ -46,7 +49,21 @@ extension MusePhone {
         return PhonePerson.search(query, authorized: selected, among: available)
     }
 
-    func perform(_ request: PhoneOperation) async throws -> RoomCommand.Object {
+    private var readState: PhoneReadPermit.State {
+        PhoneReadPermit.State(ticket: operationID, owner: archive.owner, recipient: recipient,
+                              preferences: archive.preferences, history: archive.history, passcode: bus.passcodeSet,
+                              trusted: bus.trustedDevicePresent, nearby: radio.verified)
+    }
+
+    private func retire(_ ticket: UUID) {
+        guard operationID == ticket else { return }
+        operationID = nil
+        operationRecipient = nil
+        operationGate = nil
+        finish(.cancelled)
+    }
+
+    func perform(_ request: PhoneOperation) async throws -> RoomReply {
         try request.requireProvider()
         guard admitted, operationID == nil, !settingsVisible, !bus.conditions.modal,
               !bus.conditions.pendingDecision, !bus.phonePromptVisible, review == nil, !dialInProgress else {
@@ -54,12 +71,10 @@ extension MusePhone {
         }
         let ticket = UUID()
         operationID = ticket
-        defer {
-            if operationID == ticket {
-                operationID = nil
-                finish(.cancelled)
-            }
-        }
+        operationRecipient = recipient
+        operationGate = bus.chatPermissionRevision
+        var queued = false
+        defer { if !queued { retire(ticket) } }
         purge()
         try check(ticket)
         if case .call(let target) = request {
@@ -87,12 +102,13 @@ extension MusePhone {
             }
         }
 
+        let question = PhoneReview(operation: request, choices: [], locked: ownerCheckNeeded)
+        var approvedOnce = false
         if policy == .ask || ownerCheckNeeded {
-            let question = PhoneReview(operation: request, choices: [], locked: ownerCheckNeeded)
             let answer = await decide(question)
             try check(ticket)
             switch answer {
-            case .once: break
+            case .once: approvedOnce = true
             case .ongoing:
                 guard commit({ $0.preferences.reads.record(.ongoing, for: scope) }) else {
                     throw RoomFailure("Unable to save the permission.")
@@ -101,26 +117,42 @@ extension MusePhone {
             }
             guard question.current else { throw failure(.timeout) }
         }
-        // Look up contacts only after the sharing decision and recheck the
-        // allowlist, OS authorization, owner epoch and channel before returning.
         try check(ticket)
-        guard archive.preferences.reads[scope] != .blocked else { throw RoomFailure("Read access revoked.") }
+        purge()
+        try check(ticket)
+        let permit = PhoneReadPermit(state: readState, scope: scope, review: question, approvedOnce: approvedOnce)
+        let payload: RoomCommand.Object
+        let revalidate: (@MainActor () async -> Bool)?
         switch request {
         case .contacts(let query):
             let records = try await people(query, for: ticket)
             try check(ticket)
-            return PhoneResults.contacts(records)
+            payload = PhoneResults.contacts(records)
+            // An iOS limited-access grant can change while its authorization
+            // status remains "limited". Re-read the same scoped contacts once
+            // the socket queue clears, never the whole address book.
+            revalidate = { [weak self] in
+                guard let self, let fresh = try? await self.people(query, for: ticket) else { return false }
+                return fresh.sorted { $0.identifier < $1.identifier } == records.sorted { $0.identifier < $1.identifier }
+            }
         case .notifications(let limit):
-            purge()
-            try check(ticket)
-            return PhoneResults(now: .now).notifications(archive.history.notices, limit: limit)
+            payload = PhoneResults(now: .now).notifications(archive.history.notices, limit: limit)
+            revalidate = nil
         case let .calls(kind, query, limit):
-            purge()
-            try check(ticket)
             let calls = archive.history.selectedCalls(kind: kind, query: query)
-            return PhoneResults(now: .now).calls(calls, limit: limit)
+            payload = PhoneResults(now: .now).calls(calls, limit: limit)
+            revalidate = nil
         default: throw RoomFailure("Phone source unavailable.")
         }
+        let reply = RoomReply(payload, authorized: { [weak self] in
+            guard let self, self.admitted, !self.settingsVisible, self.review == nil,
+                  !self.bus.phonePromptVisible else { return false }
+            return permit.permits(self.readState, admitted: self.admitted,
+                                  contactsAllowed: scope != .contacts || PhoneBook.permission.canLookUp)
+        }, revalidate: revalidate, retire: { [weak self] in self?.retire(ticket) })
+        guard reply.authorized else { throw RoomFailure("Phone authorization changed.") }
+        queued = true
+        return reply
     }
 
     private func requestHandoff(_ target: String, ticket: UUID) async throws {

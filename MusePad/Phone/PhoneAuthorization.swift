@@ -22,6 +22,53 @@ struct PhoneLookupPermit {
     }
 }
 
+/// This snapshot is local to one pending disclosure. The recipient revision
+/// changes even when a chat is switched away and then immediately restored.
+struct PhoneReadPermit {
+    struct State {
+        var ticket: UUID?
+        var owner: String?
+        var recipient: UUID
+        var preferences: PhonePreferences
+        var history: PhoneHistory
+        var passcode: Bool
+        var trusted: Bool
+        var nearby: Bool
+    }
+
+    let state: State
+    let scope: PhoneScope
+    let review: PhoneReview
+    let approvedOnce: Bool
+
+    func permits(_ now: State, admitted: Bool, contactsAllowed: Bool, date: Date = .now,
+                 instant: ContinuousClock.Instant = .now) -> Bool {
+        guard admitted, state.ticket != nil, state.ticket == now.ticket,
+              state.owner != nil, state.owner == now.owner, state.recipient == now.recipient,
+              state.passcode == now.passcode, state.trusted == now.trusted,
+              !state.nearby || now.nearby, !now.trusted || now.nearby,
+              state.preferences == now.preferences, !now.preferences.requiresPhone || now.nearby,
+              review.operation?.readScope == scope, date >= review.created,
+              date < review.deadline, instant < review.limit else { return false }
+        switch now.preferences.reads[scope] {
+        case .blocked: return false
+        case .ask: guard approvedOnce else { return false }
+        case .ongoing: break
+        }
+        let earliest = date.addingTimeInterval(-PhoneHistory.maximumAge)
+        switch scope {
+        case .contacts:
+            return contactsAllowed && (1...32).contains(now.preferences.selectedContacts.count)
+        case .notifications:
+            return state.history.notices == now.history.notices &&
+                now.history.notices.allSatisfy { $0.time > earliest && $0.time <= date }
+        case .calls:
+            return state.history.calls == now.history.calls &&
+                now.history.calls.allSatisfy { $0.time > earliest && $0.time <= date }
+        }
+    }
+}
+
 struct PhoneReview: Identifiable {
     let id = UUID()
     let operation: PhoneOperation?

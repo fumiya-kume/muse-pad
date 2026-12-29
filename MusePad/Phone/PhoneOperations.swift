@@ -97,12 +97,12 @@ enum PhoneOperation: Equatable {
         }
     }
 
-    static func commands(_ perform: @escaping @MainActor (PhoneOperation) async throws -> RoomCommand.Object)
+    static func commands(_ perform: @escaping @MainActor (PhoneOperation) async throws -> RoomReply)
         -> [RoomCommand] {
         typealias Field = RoomCommand.Field
         func op(_ name: String, _ purpose: String,
                 required: [String: Field] = [:], optional: [String: Field] = [:]) -> RoomCommand {
-            RoomCommand(name, purpose, required: required, optional: optional, timeoutMS: 50_000) { fields in
+            RoomCommand(protected: name, purpose, required: required, optional: optional, timeoutMS: 50_000) { fields in
                 try await perform(parse(name, fields))
             }
         }

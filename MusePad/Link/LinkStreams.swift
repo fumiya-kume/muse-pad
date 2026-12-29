@@ -74,11 +74,12 @@ import Foundation
     }
 
     func write(_ data: Data, end: Bool = false, valid: (() -> Bool)? = nil,
-               authorized: (() -> Bool)? = nil) async throws {
+               revalidate: (@MainActor () async -> Bool)? = nil, authorized: (() -> Bool)? = nil) async throws {
         guard failure == nil, !writeEnd, let owner else { throw failure ?? LinkFailure.closed }
         try Task.checkCancellation()
         if end { writeEnd = true }
-        try await owner.send(self, kind: 4, payload: LinkFrame.chunk(data, end: end), valid: valid, authorized: authorized)
+        try await owner.send(self, kind: 4, payload: LinkFrame.chunk(data, end: end),
+                             valid: valid, revalidate: revalidate, authorized: authorized)
         completeIfNeeded()
     }
 
@@ -157,15 +158,17 @@ import Foundation
 @MainActor final class LinkMultiplexer {
     /// The sink receives exactly one complete service envelope at a time.
     typealias Sink = @MainActor (Data) async throws -> Void
+    typealias AuthorizedSink = @MainActor (Data, (() -> Bool)?) async throws -> Void
     private struct Pending {
         let stream: UInt64
         let envelope: Data
         let reset: Bool
         let valid: (() -> Bool)?
         let authorized: (() -> Bool)?
+        let revalidate: (@MainActor () async -> Bool)?
         var done: CheckedContinuation<Void, Error>?
     }
-    private let sink: Sink
+    private let sink: AuthorizedSink
     private var counter: UInt64 = 0
     private var streams = [UInt64: LinkStream]()
     private var outgoing: [Pending] = []
@@ -174,7 +177,8 @@ import Foundation
     private(set) var closed = false
     var shutdown: (() -> Void)?
 
-    init(sink: @escaping Sink) { self.sink = sink }
+    init(sink: @escaping Sink) { self.sink = { data, _ in try await sink(data) } }
+    init(authorizedSink: @escaping AuthorizedSink) { self.sink = authorizedSink }
 
     fileprivate func onlyStream(_ stream: LinkStream) -> Bool {
         !closed && streams.count == 1 && streams[stream.id] === stream && outgoing.isEmpty && sender == nil
@@ -190,16 +194,23 @@ import Foundation
     private func drain() async {
         defer { sender = nil }
         while !closed, let pending = outgoing.first {
-            // A stale audio frame can be discarded. Revoked file or chat
-            // authorization must instead fail the operation before encryption.
-            if pending.authorized?() == false {
-                pending.done?.resume(throwing: LinkFailure.refused)
+            // A cancelled stream can retire while the source (for example,
+            // limited Contacts access) is being refreshed. Only the live queue
+            // owns the continuation after that suspension.
+            var current = true
+            if let refresh = pending.revalidate, streams[pending.stream] != nil {
+                if pending.authorized?() == false { current = false }
+                else { current = await refresh() }
+                guard !closed else { return }
+            }
+            if !current || pending.authorized?() == false {
+                outgoing[0].done?.resume(throwing: LinkFailure.refused)
             } else if pending.valid?() == false {
-                pending.done?.resume()
+                outgoing[0].done?.resume()
             } else if streams[pending.stream] == nil && !pending.reset {
-                pending.done?.resume(throwing: LinkFailure.closed)
+                outgoing[0].done?.resume(throwing: LinkFailure.closed)
             } else {
-                do { try await sink(pending.envelope) }
+                do { try await sink(pending.envelope, pending.authorized) }
                 catch { close(error); return }
                 guard !closed else { return }
                 outgoing[0].done?.resume()
@@ -242,14 +253,14 @@ import Foundation
             let bytes = LinkFrame.wrap(service: stream.service, stream: stream.id, kind: 5,
                                        data: LinkProto.number(1, reset))
             guard outgoing.count < 1024 else { close(LinkFailure.tooLarge); return }
-            outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: true, valid: nil, authorized: nil, done: nil))
+            outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: true, valid: nil, authorized: nil, revalidate: nil, done: nil))
             queuedBytes += bytes.count
             schedule()
         }
     }
 
     func send(_ stream: LinkStream, kind: Int, payload: Data, valid: (() -> Bool)? = nil,
-              authorized: (() -> Bool)? = nil) async throws {
+              revalidate: (@MainActor () async -> Bool)? = nil, authorized: (() -> Bool)? = nil) async throws {
         guard authorized?() != false else { throw LinkFailure.refused }
         guard streams[stream.id] === stream, !closed else { throw LinkFailure.closed }
         let bytes = LinkFrame.wrap(service: stream.service, stream: stream.id, kind: kind, data: payload)
@@ -258,7 +269,8 @@ import Foundation
         }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { result in
-                outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: false, valid: valid, authorized: authorized, done: result))
+                outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: false, valid: valid, authorized: authorized,
+                                        revalidate: revalidate, done: result))
                 queuedBytes += bytes.count
                 schedule()
             }

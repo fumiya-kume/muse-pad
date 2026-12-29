@@ -1,4 +1,5 @@
 #if os(iOS)
+import Combine
 import Contacts
 import CoreBluetooth
 import Foundation
@@ -10,6 +11,28 @@ struct PhoneArchive: Codable, Equatable {
     var preferences = PhonePreferences()
     var history = PhoneHistory()
     var trust: PhoneTrust?
+}
+
+private struct PhoneRecipient: Equatable {
+    let owner: String?
+    let status: LinkStatus
+    let selection: String
+    let selectionID: UUID?
+    let active: String?
+    let generation: UInt64
+    let storage: LinkChatStorage.State
+    let ready: Bool
+
+    init(_ link: RoomLinkState) {
+        owner = link.owner
+        status = link.status
+        selection = link.selection
+        selectionID = link.selectionID
+        active = link.activeChat
+        generation = link.chatGeneration
+        storage = link.chatStorage
+        ready = link.vaultAccess == .ready && !link.sending && !link.chatCreating
+    }
 }
 
 @MainActor final class MusePhone: ObservableObject {
@@ -34,6 +57,10 @@ struct PhoneArchive: Codable, Equatable {
     var timer: Task<Void, Never>?
     var verification: Task<Void, Never>?
     var operationID: UUID?
+    var operationRecipient: UUID?
+    var operationGate: UInt64?
+    private(set) var recipient = UUID()
+    private var destinationObserver: AnyCancellable?
     var dialInProgress = false
     var deniedDestinations: [String: ContinuousClock.Instant] = [:]
     private(set) var settingsVisible = false
@@ -72,6 +99,17 @@ struct PhoneArchive: Codable, Equatable {
     }
 
     private func bind() {
+        destinationObserver = bus.$link.map(PhoneRecipient.init).removeDuplicates().dropFirst().sink { [weak self] _ in
+            // RoomBus publishes from the main actor. Invalidate the revision
+            // synchronously. Dismiss the UI after @Published finishes willSet.
+            guard let self else { return }
+            self.recipient = UUID()
+            guard let ticket = self.operationID else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.operationID == ticket else { return }
+                self.invalidate()
+            }
+        }
         radio.admit = { [weak self] proof in self?.admit(proof) == true }
         radio.stopped = { [weak self] in self?.lostPhone() }
         radio.mayReceive = { [weak self] in
@@ -86,7 +124,7 @@ struct PhoneArchive: Codable, Equatable {
         source.start()
         let center = NotificationCenter.default
         subscriptions.append(center.addObserver(forName: .CNContactStoreDidChange, object: nil, queue: .main) {
-            [weak self] _ in Task { @MainActor in self?.contactsChanged() }
+            [weak self] _ in MainActor.assumeIsolated { self?.contactsChanged() }
         })
         subscriptions.append(center.addObserver(forName: UIApplication.significantTimeChangeNotification,
                                                  object: nil, queue: .main) { [weak self] _ in
@@ -279,6 +317,8 @@ struct PhoneArchive: Codable, Equatable {
         refreshing?.cancel()
         choosing = nil
         operationID = nil
+        operationRecipient = nil
+        operationGate = nil
         finish(.cancelled)
     }
 
@@ -304,6 +344,7 @@ struct PhoneArchive: Codable, Equatable {
     }
 
     func enterSettings() {
+        if operationID != nil { invalidate() }
         settingsVisible = true
         contactsPermission = PhoneBook.permission
         purge()

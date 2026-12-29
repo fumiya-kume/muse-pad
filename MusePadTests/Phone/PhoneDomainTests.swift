@@ -42,7 +42,7 @@ final class PhoneDomainTests: XCTestCase {
     }
 
     func testOnlySupportedPhoneCommandsAreAdvertised() throws {
-        let options = PhoneOperation.commands { _ in [:] }
+        let options = PhoneOperation.commands { _ in RoomReply([:]) }
         let supported: Set<String> = ["phone.calls", "phone.contacts", "phone.notifications", "phone.call"]
         XCTAssertEqual(options.count, supported.count)
         XCTAssertEqual(Set(options.map(\.name)), supported)
@@ -81,7 +81,7 @@ final class PhoneDomainTests: XCTestCase {
             ("phone.auto_record", ["on": true], .autoRecord(true)),
             ("phone.auto_record", ["on": false], .autoRecord(false))
         ]
-        let published = Set(PhoneOperation.commands { _ in [:] }.map(\.name))
+        let published = Set(PhoneOperation.commands { _ in RoomReply([:]) }.map(\.name))
         for (name, fields, expected) in cases {
             XCTAssertFalse(published.contains(name), name)
             let request = try PhoneOperation.parse(name, fields)
