@@ -78,11 +78,15 @@ struct VideoVoiceQueue {
     var pending: Int { samples.count / Self.block }
 
     mutating func discard() { samples = Data() }
-    mutating func substituteSilence() { samples = Data(count: samples.count) }
+    mutating func silencePending() {
+        // Keep the next 20 ms slot, without dragging a backlog into a new turn.
+        samples = Data(count: pending > 0 ? Self.block : 0)
+    }
 
     mutating func add(_ frame: Data) {
         guard !frame.isEmpty, frame.count <= 1_920, frame.count.isMultiple(of: 2) else { return }
-        if frame.allSatisfy({ $0 == 0 }) { discard() }
+        // Actual capture may also be digital silence. An explicit gate
+        // transition is the only reason to replace an earlier valid block.
         samples.append(frame)
         let limit = 8 * Self.block
         if samples.count > limit { samples = Data(samples.suffix(limit)) }
@@ -96,6 +100,66 @@ struct VideoVoiceQueue {
         samples = Data(samples.dropFirst(Self.block))
         return block
     }
+}
+
+/// A private decision can begin while the serial encoder queue is backlogged.
+/// Revoke the current generation synchronously. A previously captured packet
+/// must still hold its original generation at the point of handoff to Network.
+final class VideoCaptureBarrier {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    var current: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+    @discardableResult
+    func revoke() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        generation &+= 1
+        return generation
+    }
+    func ifCurrent(_ value: UInt64, _ action: () -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        if generation == value { action() }
+    }
+}
+
+/// The main actor can revoke the active capture synchronously. Only the
+/// serial media queue touches the pacer, encoder or applied generation.
+final class VideoVoiceSender {
+    private let gate = VideoCaptureBarrier()
+    private var generation: UInt64 = 0
+    private var frames = VideoVoiceQueue()
+
+    var current: UInt64 { gate.current }
+
+    @discardableResult
+    func revoke() -> UInt64 { gate.revoke() }
+
+    func applyRevocation(_ value: UInt64) -> Bool {
+        guard value == gate.current, generation != value else { return false }
+        frames.silencePending()
+        generation = value
+        return true
+    }
+
+    func enqueue(_ frame: Data, captured: UInt64) -> Bool {
+        guard generation == captured, gate.current == captured else { return false }
+        frames.add(frame)
+        return true
+    }
+
+    func sendNext(now: Double, prepare: (Data) throws -> Data?, deliver: (Data) -> Void) rethrows {
+        let preparedFor = generation
+        guard preparedFor == gate.current, let frame = frames.take(now: now),
+              let packet = try prepare(frame) else { return }
+        gate.ifCurrent(preparedFor) { deliver(packet) }
+    }
+
+    func discard() { frames.discard() }
 }
 
 /// Video has no response.cancel event. Flush immediately and discard the old
