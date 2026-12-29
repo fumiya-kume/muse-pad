@@ -22,8 +22,14 @@ import SwiftUI
 @MainActor protocol LinkVoiceSession: AnyObject {
     /// A frame is 1...960 samples. Callers control half-duplex and capture pacing.
     func send(_ frame: Data)
+    /// Revoke buffered microphone input without cancelling an incoming reply.
+    func discardInput()
     func interrupt()
     func close()
+}
+
+extension LinkVoiceSession {
+    func discardInput() {}
 }
 
 @MainActor final class LinkAudioPort {

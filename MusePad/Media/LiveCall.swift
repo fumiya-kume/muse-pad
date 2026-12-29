@@ -14,6 +14,7 @@ import Foundation
     var log = ConversationLog()
     var clock: CallClock
     var ready = false
+    var privacyHeld = false
     var waitingAnswer: Bool
     var pending = false
     var thinking = false
@@ -184,6 +185,7 @@ extension MuseMedia {
         case .hold(let held):
             run.gate.held = held
             if held { run.pacer.discard() }
+            else { device.discardCaptured(before: now) }
         case .speechStarted:
             run.speechStarts += 1
             run.spokenPromptAtStart = bus.spokenPromptID
@@ -223,9 +225,26 @@ extension MuseMedia {
         }
     }
 
+    func synchronizePrivacy(_ run: LiveAudioCall, held: Bool) {
+        guard call === run, run.privacyHeld != held else { return }
+        run.privacyHeld = held
+        run.pacer.discard()
+        run.session?.discardInput()
+        run.firstLevel = 0
+        run.preRoll = false
+        run.incomingSpeechID = nil
+        run.promptItemID = nil
+        device.discardCaptured(before: now)
+        if held {
+            bus.media.capturing = false
+            bus.media.level = 0
+            bus.media.countdown = nil
+        }
+    }
+
     func microphone(_ frame: [Int16], in run: LiveAudioCall) {
         let instant = now
-        guard !conditions.holdInput, run.drainUntil == nil,
+        guard !conditions.holdInput, !run.privacyHeld, run.drainUntil == nil,
               instant >= run.cueEnds, run.gate.permits(instant) else {
             run.pacer.discard()
             return
@@ -269,7 +288,9 @@ extension MuseMedia {
         do {
             try device.playPCM(pcm) { [weak self, weak run] in
                 guard let self, let run, self.call === run else { return }
+                guard run.gate.epoch == id else { return }
                 run.gate.played(samples: length, audible: audible, epoch: id, now: self.now)
+                if audible { self.device.discardCaptured(before: run.gate.releaseTime) }
             }
         } catch {
             bus.notify(cabinText("Voice output unavailable. Check your audio route.",
@@ -291,7 +312,8 @@ extension MuseMedia {
             if instant - run.start >= 88 { finishCall(cue: false) }
             return
         }
-        let safe = !conditions.holdInput && run.gate.permits(instant) && instant >= run.cueEnds
+        synchronizePrivacy(run, held: conditions.holdInput)
+        let safe = !run.privacyHeld && run.gate.permits(instant) && instant >= run.cueEnds
         if safe {
             if let frame = run.pacer.packet(now: instant) { run.session?.send(frame) }
         } else {
@@ -401,6 +423,7 @@ extension MuseMedia {
     }
     func flush(_ run: LiveAudioCall) {
         run.gate.flush(now: now)
+        device.discardCaptured(before: run.gate.releaseTime)
         run.pacer.discard()
         device.flush()
     }

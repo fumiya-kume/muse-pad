@@ -26,23 +26,39 @@ struct VoiceNoteBuffer {
 import AVFoundation
 import SwiftUI
 
+struct VoiceNoteDestination: Equatable {
+    let owner: String
+    let chat: String
+    let generation: UUID
+    @MainActor func matches(_ bus: RoomBus, generation: UUID) -> Bool {
+        generation == self.generation && bus.panel == .chat && bus.link.owner == owner &&
+        bus.conditions.owner == owner && bus.link.selection == chat && !bus.link.sending &&
+        !bus.browserVisible && !bus.phoneCardVisible && !bus.trainingVisible &&
+        !bus.phonePromptVisible && bus.spokenPromptID == nil && !bus.conditions.autoRest
+    }
+}
+
 extension MuseMedia {
     func beginNote() {
-        guard canCall, !recordingNote, call == nil, sound == nil, speechID == nil,
-              !bus.link.sending, noteTask == nil, bus.linkAudio.sendNote != nil else {
+        guard let owner, canCall, !recordingNote, call == nil, sound == nil, speechID == nil,
+              bus.panel == .chat, !bus.link.sending, noteTask == nil, bus.linkAudio.sendNote != nil else {
             bus.notify(cabinText("Voice notes unavailable. Check your connection and microphone.",
                                  "音声メモを使えません。接続とマイクを確認してください。"))
             return
         }
+        let target = VoiceNoteDestination(owner: owner, chat: bus.link.selection, generation: generation)
+        guard target.matches(bus, generation: generation) else { return }
         requestAccess(microphone: true, transcription: false) { [weak self] in
-            guard let self, self.call == nil, self.sound == nil else { return }
+            guard let self, self.call == nil, self.sound == nil, self.speechID == nil,
+                  self.noteTask == nil, self.bus.linkAudio.sendNote != nil, self.owner == owner,
+                  target.matches(self.bus, generation: self.generation) else { return }
             guard self.canCall else {
                 self.bus.notify(cabinText("Tap again after the connection returns.", "接続後にもう一度タップしてください。"))
                 return
             }
             self.stopStandby()
             self.note = VoiceNoteBuffer()
-            self.noteChat = self.bus.link.selection
+            self.noteTarget = target
             self.noteSeconds = 0
             do {
                 try self.capture(duck: true)
@@ -57,6 +73,7 @@ extension MuseMedia {
         }
     }
     func record(_ frame: [Int16]) {
+        guard noteTarget?.matches(bus, generation: generation) == true else { stopNote(send: false); return }
         let stop = note.append(frame)
         if noteSeconds != note.seconds { noteSeconds = note.seconds }
         if stop { stopNote(send: true) }
@@ -70,10 +87,10 @@ extension MuseMedia {
         blockedUntil = now + 1
         let capture = note
         note = VoiceNoteBuffer()
-        let original = noteChat
-        noteChat = nil
+        let original = noteTarget
+        noteTarget = nil
         guard send, canCall, let deliver = bus.linkAudio.sendNote else { return }
-        guard original == bus.link.selection else {
+        guard let original, original.matches(bus, generation: generation) else {
             bus.notify(cabinText("Chat changed. Recording discarded.", "チャットが変わったため録音を破棄しました。"))
             return
         }
@@ -82,13 +99,12 @@ extension MuseMedia {
             return
         }
         let current = generation
-        let target = bus.link.selection
         let aloud = choices.spokenNotes
         noteTask = Task { @MainActor [weak self] in
             let wave = await Task.detached(priority: .userInitiated) { VoicePCM.note(capture.samples) }.value
             guard let self, self.generation == current else { return }
             defer { self.noteTask = nil }
-            guard !Task.isCancelled, self.canCall, self.bus.link.selection == target,
+            guard !Task.isCancelled, self.canCall, original.matches(self.bus, generation: self.generation),
                   let wave, wave.count <= 2_097_152 else { return }
             do { try await deliver(wave, aloud) }
             catch {

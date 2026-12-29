@@ -114,6 +114,11 @@ extension LinkMediaLease: VideoAdmission {}
         stream?.send(frame)
     }
 
+    func discardInput() {
+        guard ready, !stopped else { return }
+        stream?.discardInput()
+    }
+
     func interrupt() {
         guard ready, !stopped else { return }
         epoch &+= 1

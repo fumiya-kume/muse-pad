@@ -4,6 +4,33 @@ import MediaPlayer
 import SwiftUI
 import UIKit
 
+/// A playback pause grants no authority over an externally selected queue.
+/// Keep a receipt only for the exact local queue and position we paused.
+struct MusicPauseReceipt {
+    let owner: UUID
+    let queue: UUID
+    let song: UInt64
+    let index: Int
+    let position: Double
+    let pausedAt: Double
+
+    init?(owner: UUID, queue: UUID, song: UInt64, index: Int, position: Double,
+          owned: Bool, permitted: Bool, playing: Bool, now: Double) {
+        guard owned && permitted && playing, song != 0, index >= 0,
+              position.isFinite, position >= 0 else { return nil }
+        self.owner = owner
+        self.queue = queue
+        self.song = song
+        self.index = index
+        self.position = position
+        self.pausedAt = now
+    }
+    func matches(owner: UUID, queue: UUID, song: UInt64, index: Int, position: Double) -> Bool {
+        self.owner == owner && self.queue == queue && self.song == song && self.index == index &&
+        position.isFinite && abs(position - self.position) < 0.75
+    }
+}
+
 @MainActor final class MusicDeck: ObservableObject {
     enum Origin { case touch, shortcut, remote }
     private weak var media: MuseMedia?
@@ -20,6 +47,9 @@ import UIKit
     private var externalChangePending = false
     private var switching = false
     private var queueUntil = 0.0
+    private var phoneActive = false
+    private var pause: MusicPauseReceipt?
+    private var resume: Task<Void, Never>?
     private let source = "iPad Music"
 
     @Published var title: String?
@@ -112,7 +142,52 @@ import UIKit
             refresh()
         }
     }
+    func cancelResume() {
+        resume?.cancel()
+        resume = nil
+        pause = nil
+    }
+
+    private func samePause(_ receipt: MusicPauseReceipt) -> Bool {
+        guard let media, let player, authorized, canControl,
+              let song = player.nowPlayingItem else { return false }
+        let index = player.indexOfNowPlayingItem
+        guard selected.indices.contains(index), selected[index].persistentID == song.persistentID else { return false }
+        return receipt.matches(owner: media.generation, queue: revision, song: song.persistentID,
+                               index: index, position: player.currentPlaybackTime)
+    }
+
+    func phonePriority(_ busy: Bool) {
+        guard busy != phoneActive else { return }
+        phoneActive = busy
+        if busy {
+            cancelResume()
+            guard let media, let player, authorized, canControl,
+                  let song = player.nowPlayingItem else { return }
+            let index = player.indexOfNowPlayingItem
+            let owns = selected.indices.contains(index) && selected[index].persistentID == song.persistentID
+            guard let receipt = MusicPauseReceipt(owner: media.generation, queue: revision,
+                    song: song.persistentID, index: index, position: player.currentPlaybackTime,
+                    owned: owns, permitted: media.choices.controlMusic,
+                    playing: player.playbackState == .playing, now: media.now) else { return }
+            pause = receipt
+            player.pause()
+        } else if let pause {
+            resume = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard let self else { return }
+                defer { self.pause = nil; self.resume = nil }
+                guard !self.phoneActive, self.pause != nil, self.samePause(pause),
+                      let media = self.media, !media.interrupted, !media.bus.phoneBusy,
+                      !media.conditions.phoneBusy, !media.bus.trainingVisible, !media.conditions.manualRest,
+                      self.player?.playbackState == .paused else { return }
+                self.player?.play()
+            }
+        }
+    }
+
     func clear() {
+        cancelResume()
         player = nil
         identity = nil
         title = nil
@@ -138,6 +213,7 @@ import UIKit
         }
     }
     private func discardQueue() {
+        cancelResume()
         selected.removeAll()
         revision = UUID()
         listedRevision = nil
@@ -148,7 +224,8 @@ import UIKit
 
     /// Only reached after an explicit second confirmation in the visible picker.
     func replace(with collection: MPMediaItemCollection, owner: UUID) {
-        guard authorized, let media, media.generation == owner, let player,
+        guard authorized, let media, !media.bus.phoneBusy, !media.conditions.phoneBusy,
+              media.generation == owner, let player,
               media.conditions.authorized, !collection.items.isEmpty,
               collection.items.allSatisfy({ !$0.isCloudItem && $0.mediaType.contains(.music) }) else {
             accessProblem = cabinText("Choose music available on this iPad.", "このiPadで利用できる曲を選んでください。")
@@ -174,6 +251,10 @@ import UIKit
         guard let media, let player, authorized else { return }
         let time = media.now
         lastUpdate = time
+        if let pause, !samePause(pause) ||
+            (time - pause.pausedAt > 0.5 && player.playbackState != .paused) {
+            cancelResume()
+        }
         let priorState = state
         let newState: String
         switch player.playbackState {
@@ -186,7 +267,7 @@ import UIKit
         if state != newState { state = newState }
         if playing { lastPlaying = time; pausedSince = nil }
         else if pausedSince == nil { pausedSince = time }
-        let pose = playing || time - lastPlaying < 4
+        let pose = !media.bus.phoneBusy && !media.conditions.phoneBusy && (playing || time - lastPlaying < 4)
         if media.bus.media.playing != pose { media.bus.media.playing = pose }
         guard let item = player.nowPlayingItem else {
             if missingSince == nil { missingSince = time }
@@ -294,7 +375,7 @@ import UIKit
     func perform(_ command: String, input: RoomCommand.Object, origin: Origin) async throws -> RoomCommand.Object {
         updateAccess()
         guard let media, authorized, let player else { throw RoomFailure("Connect Music in Settings.") }
-        guard !media.conditions.phoneBusy, !media.interrupted else { throw RoomFailure("Another call has audio priority.") }
+        guard !media.bus.phoneBusy, !media.conditions.phoneBusy, !media.interrupted else { throw RoomFailure("Another call has audio priority.") }
         let permittedRead = origin != .remote || media.choices.shareMusic
         let permittedChange = origin == .touch || media.choices.controlMusic
         refresh()
@@ -331,6 +412,7 @@ import UIKit
         if origin == .remote && media.now < media.localMusicUntil {
             return ["source": source, "result": "already done on the device", "already_done": true]
         }
+        cancelResume()
         guard !switching || origin == .touch else { throw RoomFailure("Previous Music change pending.") }
         let before = item.persistentID
         let beforeIndex = player.indexOfNowPlayingItem

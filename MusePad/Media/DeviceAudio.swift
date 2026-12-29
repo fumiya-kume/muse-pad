@@ -54,6 +54,10 @@ private final class CaptureConverter {
     private var shortPlayer: AVAudioPlayer?
     private var configured = false
     private var captureID = UUID()
+    private var allowFrom = 0.0
+    /// Reject delayed buffers whose hardware interval began before the gate
+    /// reopened. A partial block held by the converter is excluded as well.
+    func discardCaptured(before instant: Double) { allowFrom = max(allowFrom, instant) }
     private(set) var ducking = false
     private(set) var installed = false
     private(set) var lastInput = 0.0
@@ -87,7 +91,8 @@ private final class CaptureConverter {
             if #available(iOS 26.0, *) {
                 options.insert(.allowBluetoothHFP)
             } else {
-                options.insert(.allowBluetooth)
+                // The public HFP category bit predates the SDK 26 symbol rename.
+                options.insert(AVAudioSession.CategoryOptions(rawValue: 0x4))
             }
             #else
             options.insert(.allowBluetooth)
@@ -130,21 +135,28 @@ private final class CaptureConverter {
         playbackFormat = mix
         let id = UUID()
         captureID = id
-        let stream = AsyncStream<[Int16]>.makeStream(bufferingPolicy: .bufferingNewest(10))
+        allowFrom = 0
+        let latency = inputLatency
+        let stream = AsyncStream<(Double, [Int16])>.makeStream(bufferingPolicy: .bufferingNewest(10))
         let sink = stream.continuation
         source.installTap(onBus: 0, bufferSize: AVAudioFrameCount(format.sampleRate * 0.02),
-                          format: format) { input, _ in
-            for block in conversion.convert(input) { sink.yield(block) }
+                          format: format) { input, timestamp in
+            let earliest = ProcessInfo.processInfo.systemUptime - Double(input.frameLength) / format.sampleRate - latency
+            let hardware = timestamp.isHostTimeValid ? AVAudioTime.seconds(forHostTime: timestamp.hostTime) : earliest
+            let start = min(hardware, earliest) - 0.020
+            for (index, block) in conversion.convert(input).enumerated() {
+                sink.yield((start + Double(index) * 0.020, block))
+            }
         }
         installed = true
         engine.prepare()
         try engine.start()
         lastInput = ProcessInfo.processInfo.systemUptime
         loop = Task { @MainActor [weak self, items = stream.stream] in
-            for await block in items {
+            for await (began, block) in items {
                 guard !Task.isCancelled, let self, captureID == id else { break }
                 lastInput = ProcessInfo.processInfo.systemUptime
-                receive(block)
+                if began >= allowFrom { receive(block) }
             }
         }
     }

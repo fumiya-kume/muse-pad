@@ -50,9 +50,9 @@ import Foundation
                         channel.limit(nil)
                         onThread(state.acceptedThread)
                     case .hold(true):
-                        discard()
+                        discardInput()
                     case .audio(let bytes):
-                        if Self.audible(bytes) { discard() }
+                        if Self.audible(bytes) { discardInput() }
                     case .speechStarted:
                         if let id = LinkWire.identifier(object["item_id"]) { onSpeechItem(id) }
                     default: break
@@ -93,7 +93,7 @@ import Foundation
         return energy >= 90_000 * Double(pcm.count / 2)
     }
 
-    private func discard() {
+    func discardInput() {
         generation = UUID()
         backlog.removeAll()
     }
@@ -102,7 +102,7 @@ import Foundation
         guard !closed else { return }
         closed = true
         acceptanceTimer?.cancel()
-        discard()
+        discardInput()
     }
 
     func halfClose() async {
@@ -135,7 +135,7 @@ import Foundation
 
     func interrupt() {
         guard !closed, state.ready else { return }
-        discard()
+        discardInput()
         acceptanceTimer?.cancel()
         let output = state.interrupt()
         onEvent(.pending(false))

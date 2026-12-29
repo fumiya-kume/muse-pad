@@ -52,6 +52,8 @@ private final class VideoStreamFixture: VideoStream {
     var receive: VideoDelivery?
     var onStart: (() -> Void)?
     var sends = 0
+    var discards = 0
+    func discardInput() { discards += 1 }
     var epoch: UInt64 = 0
     var stops = 0
 
@@ -62,6 +64,20 @@ private final class VideoStreamFixture: VideoStream {
 }
 
 final class VideoConversationTests: XCTestCase {
+    func testCaptureRevocationSeparatesPrivateBlocksFromResumedAudio() {
+        let gate = VideoCaptureBarrier()
+        var sent: [Int] = []
+        let old = gate.current
+        gate.ifCurrent(old) { sent.append(1) }
+        gate.revoke()
+        let privateBlock = gate.current
+        gate.ifCurrent(old) { sent.append(2) }
+        gate.revoke()
+        gate.ifCurrent(privateBlock) { sent.append(3) }
+        gate.ifCurrent(gate.current) { sent.append(4) }
+        XCTAssertEqual(sent, [1, 4])
+    }
+
     @MainActor func testBadEndpointAndMalformedJoinAlwaysEnd() async {
         for invalidEndpoint in [true, false] {
             let ticket = VideoAdmissionFixture()
@@ -125,6 +141,9 @@ final class VideoConversationTests: XCTestCase {
         XCTAssertTrue(display.connected)
         call.send(voice)
         XCTAssertEqual(stream.sends, 1)
+        call.discardInput()
+        XCTAssertEqual(stream.discards, 1)
+        XCTAssertEqual(stream.epoch, 0)
         call.interrupt()
         XCTAssertEqual(stream.epoch, 1)
         stream.receive?(.audio(voice, epoch: 0))

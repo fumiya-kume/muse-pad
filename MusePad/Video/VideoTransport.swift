@@ -16,8 +16,32 @@ typealias VideoDelivery = @MainActor (VideoTransfer) -> Void
 protocol VideoStream: AnyObject {
     func start()
     func send(_ frame: Data)
+    func discardInput()
     func interrupt(_ epoch: UInt64)
     func stop()
+}
+
+/// A private decision can begin while the serial encoder queue is backlogged.
+/// Revoke the current generation synchronously. A previously captured packet
+/// must still hold its original generation at the point of handoff to Network.
+final class VideoCaptureBarrier {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    var current: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+    func revoke() {
+        lock.lock()
+        generation &+= 1
+        lock.unlock()
+    }
+    func ifCurrent(_ value: UInt64, _ action: () -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        if generation == value { action() }
+    }
 }
 
 /// Resolution runs independently for each family. A blocking resolver holds
@@ -101,6 +125,8 @@ final class VideoTransport: VideoStream {
     private var cancelled = false
     private var closed = false
     private let receive: VideoDelivery
+    private let captureGate = VideoCaptureBarrier()
+    private var speechGeneration: UInt64 = 0
     private let captureSpace = DispatchSemaphore(value: 8)
     private let audioSpace = DispatchSemaphore(value: 12)
     private let endpoint: VideoEndpoint
@@ -340,8 +366,9 @@ final class VideoTransport: VideoStream {
                 showing = false
                 publish(.picture(nil))
             }
-            if let frame = speech.take(now: instant), let packet = try secure.sendVoice(codec.encode(frame)) {
-                write(packet, to: socket)
+            if speechGeneration == captureGate.current, let frame = speech.take(now: instant),
+               let packet = try secure.sendVoice(codec.encode(frame)) {
+                captureGate.ifCurrent(speechGeneration) { self.write(packet, to: socket) }
             }
         } catch { finish("video_failed") }
     }
@@ -353,11 +380,28 @@ final class VideoTransport: VideoStream {
         }
     }
 
+    func discardInput() {
+        captureGate.revoke()
+        let update = captureGate.current
+        // This bypasses the bounded input semaphore. A full buffer must never
+        // postpone revocation or preserve samples across a privacy transition.
+        queue.async { [weak self] in
+            guard let self, !self.closed, !self.stopped else { return }
+            self.speechGeneration = update
+            self.speech.discard()
+            // First post-transition block resets Opus and the interpolation
+            // filter, even when the owner dismissed the prompt in one frame.
+            self.speech.add(Data(count: 960))
+        }
+    }
+
     func send(_ frame: Data) {
+        let capture = captureGate.current
         guard !stopped, frame.count <= 1_920, captureSpace.wait(timeout: .now()) == .success else { return }
         queue.async { [weak self, captureSpace] in
             defer { captureSpace.signal() }
             guard let self, !self.closed, !self.stopped, self.consent.selected != nil else { return }
+            guard self.speechGeneration == capture, self.captureGate.current == capture else { return }
             self.speech.add(frame)
             self.poll()
         }

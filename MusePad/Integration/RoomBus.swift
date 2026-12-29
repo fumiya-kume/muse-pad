@@ -182,6 +182,7 @@ struct RoomWidget: Identifiable, Equatable {
     var endCall: () -> Void = {}
     var interrupt: () -> Void = {}
     var answer: ((Bool) -> Void)?
+    var enforcePhonePriority: () -> Void = {}
     var trainingOverlay: (() -> AnyView)?
     var mediaSettings: (() -> AnyView)?
     var shortcutSettings: (() -> AnyView)?

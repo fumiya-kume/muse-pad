@@ -316,6 +316,7 @@ typealias LinkVideoTicket = LinkMediaLease
     }
 
     func send(_ frame: Data) { if !ended { pipe?.send(frame) } }
+    func discardInput() { if !ended { pipe?.discardInput() } }
     func interrupt() { if !ended { pipe?.interrupt() } }
     func close() { end() }
 

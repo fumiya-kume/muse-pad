@@ -50,7 +50,7 @@ import UIKit
     var call: LiveAudioCall?
     var sound: SoundOperation?
     var note = VoiceNoteBuffer()
-    var noteChat: String?
+    var noteTarget: VoiceNoteDestination?
     var noteTask: Task<Void, Never>?
     var speechID: UUID?
     var activeTask: Task<Void, Never>?
@@ -88,6 +88,13 @@ import UIKit
         bus.onReset { [weak self] in self?.discardOwner() }
         bus.startCall = { [weak self] in self?.tap() }
         bus.endCall = { [weak self] in self?.endTapped() }
+        bus.enforcePhonePriority = { [weak self] in
+            guard let self else { return }
+            self.music.phonePriority(self.bus.phoneBusy)
+            self.permissionID = UUID()
+            self.permissionWaiting = false
+            self.halt()
+        }
         bus.interrupt = { [weak self] in self?.interruptReply() }
         bus.answer = { [weak self] yes in self?.answerByTouch(yes) }
         bus.setWake = { [weak self] on in self?.setWake(on) }
@@ -156,13 +163,15 @@ import UIKit
         permissionID = UUID()
         permissionWaiting = false
         generation = UUID()
+        music.cancelResume()
         halt()
         blockedUntil = now + 1
     }
 
     var physicalAccess: Bool {
         conditions.foreground && !conditions.muted && !conditions.manualRest &&
-        !interrupted && !conditions.phoneBusy && conditions.presenceAllowed &&
+        !interrupted && !conditions.phoneBusy && !bus.phoneBusy &&
+        conditions.presenceAllowed && bus.presenceAllowed &&
         owner != nil && conditions.owner == owner && UIApplication.shared.isProtectedDataAvailable
     }
     var canCall: Bool {
@@ -204,18 +213,13 @@ import UIKit
             music.clear()
             bus.media.wakeEnabled = false
         }
-        if !state.foreground { bus.trustedDevicePresent = false }
+        if !state.foreground { bus.trustedDevicePresent = false; music.cancelResume() }
+        music.phonePriority(state.phoneBusy || bus.phoneBusy)
         if !physicalAccess {
             halt()
         } else {
             if !canPractice { cancelPractice() }
-            if state.holdInput, let call {
-                call.pacer.discard()
-                call.firstLevel = 0
-                bus.media.capturing = false
-                bus.media.level = 0
-                bus.media.countdown = nil
-            }
+            if let call { synchronizePrivacy(call, held: state.holdInput) }
             if !canCall {
                 if call != nil { finishCall(cue: false) }
                 if recordingNote { stopNote(send: false) }
