@@ -3,12 +3,21 @@ import SwiftUI
 import UIKit
 
 enum RoomOverlay: String, Identifiable {
-    case settings, setup, memo, unlock, consent
+    case settings, setup, memo, unlock, consent, nextChat
     var id: String { rawValue }
 }
 
 enum CabinRest { case awake, automatic, manual }
 enum LocalTour { case off, widgets, sample }
+
+struct ApprovalRequest: Identifiable {
+    let id = UUID()
+    let owner: String
+    let title: String
+    let message: String
+    let deadline: Date
+    let action: String
+}
 
 enum NativeCard {
     static let today = ".today"
@@ -19,6 +28,16 @@ enum NativeCard {
 
 @MainActor final class RoomController: ObservableObject {
     let bus = RoomBus()
+    let protection = RoomProtection()
+    let releases = RoomReleases()
+    @Published private(set) var approval: ApprovalRequest?
+    @Published var brightnessAllowed = false {
+        didSet { defaults.set(brightnessAllowed, forKey: "room.brightnessAllowed") }
+    }
+    @Published var showRestore = false
+    private var answer: CheckedContinuation<Bool,Never>?
+    private var decisionDeadline: Task<Void,Never>?
+    private var lastAppliedBrightness: CGFloat?
     @Published var timer = CabinTimer() {
         didSet {
             guard timer != oldValue else { return }
@@ -49,6 +68,7 @@ enum NativeCard {
     @Published var unlocked = false
     @Published var temporary: String?
     @Published var secondary: String?
+    @Published var compactSecondary = false
     @Published var expired = false
     private var activity = RoomInactivity()
     private var idleTask, alertTask, expiryTask, spotlightTask: Task<Void, Never>?
@@ -60,9 +80,12 @@ enum NativeCard {
     var isNight: Bool { light.night(at: now) }
     var local: Bool { bus.link.owner == nil }
     var inConversation: Bool { bus.media.inCall || bus.media.invitation != nil }
-    var rightOccupied: Bool { inConversation || bus.phoneCardVisible }
+    var rightOccupied: Bool {
+        bus.phoneCardVisible || bus.media.invitation != nil ||
+            (bus.media.inCall && !bus.media.deferringCard)
+    }
     var protecting: Bool {
-        rightOccupied || bus.browserVisible || overlay != nil || bus.phoneBusy || bus.link.sending
+        inConversation || bus.media.noteRecording || rightOccupied || bus.browserVisible || overlay != nil || bus.phoneBusy || bus.link.sending
     }
     var shownWidget: RoomWidget? { bus.widgets.first { $0.id == chosen } }
     var nextCards: [String] {
@@ -85,25 +108,57 @@ enum NativeCard {
         let minutes = defaults.object(forKey: "room.sleep") as? Int ?? 10
         sleepMinutes = [0, 5, 10, 30, 60].contains(minutes) ? minutes : 10
         light = CabinLight(rawValue: defaults.string(forKey: "room.light") ?? "") ?? .automatic
+        brightnessAllowed = defaults.bool(forKey: "room.brightnessAllowed")
+        bus.passcodeSet = protection.configured
+        bus.authorizeOwner = { [weak self] in
+            guard let self, self.foreground else { return false }
+            if self.unlocked && self.bus.passcodeSet { return true }
+            if self.bus.passcodeSet {
+                return await self.requestApproval(
+                    title: cabinText("Confirm access", "アクセスの確認"),
+                    message: cabinText("Allow the pending request on this iPad?", "このiPadで保留中の操作を許可しますか？"),
+                    action: cabinText("Allow once", "今回のみ許可"))
+            }
+            return await self.protection.deviceOwner()
+        }
+        bus.confirmChat = { [weak self] name, greeting in
+            guard let self else { return false }
+            return await self.requestApproval(
+                title: cabinText("Create a chat?", "会話を作成しますか？"),
+                message: cabinText("Chat name", "会話名") + "  " + name + "\n\n" +
+                    cabinText("The first message will be", "最初に送信するメッセージ") + "\n" + greeting,
+                action: cabinText("Send and create", "送信して作成"))
+        }
         bus.notify = { [weak self] in self?.show($0) }
         bus.activity = { [weak self] in self?.touch() }
         bus.rest = { [weak self] in self?.sleep(manual: true) }
-        bus.showWidget = { [weak self] key, seconds in self?.spotlight(key, seconds: seconds) ?? false }
+        bus.showWidget = { [weak self] key, seconds in
+            guard let self else { return false }
+            let card = self.bus.widgets.first { $0.name == key || $0.id == key }?.id
+            let id = card ?? (key == "music_player" ? NativeCard.player : key)
+            return self.spotlight(id, seconds: seconds)
+        }
         bus.hideWidget = { [weak self] in self?.hideSpotlight() ?? false }
         bus.showPlayer = { [weak self] in _ = self?.spotlight(NativeCard.player, seconds: 15) }
-        bus.openPlayer = { [weak self] in self?.open(NativeCard.player) }
-        bus.dismissPlayer = { [weak self] in _ = self?.hideSpotlight() }
+        bus.openPlayer = { [weak self] in _ = self?.spotlight(NativeCard.player, seconds: 15) }
+        bus.dismissPlayer = { [weak self] in
+            guard let self, self.temporary == NativeCard.player || self.secondary == NativeCard.player else { return }
+            _ = self.hideSpotlight()
+        }
         bus.spotlightMusic = { [weak self] seconds in
             if seconds > 0 { _ = self?.spotlight(NativeCard.player, seconds: seconds) }
             else { _ = self?.hideSpotlight() }
         }
         bus.brightnessPercent = { Int((UIScreen.main.brightness * 100).rounded()) }
         bus.setBrightness = { [weak self] percent in
-            guard let self, self.foreground, (0...100).contains(percent) else {
+            guard let self, self.foreground, self.brightnessAllowed, (0...100).contains(percent) else {
                 throw RoomFailure("Display unavailable")
             }
             if self.previousBrightness == nil { self.previousBrightness = UIScreen.main.brightness }
             UIScreen.main.brightness = CGFloat(percent) / 100
+            self.lastAppliedBrightness = UIScreen.main.brightness
+            self.showRestore = true
+            self.show(cabinText("Brightness", "明るさ") + "  " + String(self.bus.brightnessPercent()) + "%", seconds: 1.6)
             return self.bus.brightnessPercent()
         }
         bus.onReset { [weak self] in self?.clearOwner() }
@@ -112,7 +167,9 @@ enum NativeCard {
     }
 
     private func installModules() {
-        // Real service modules install their own interfaces before first activation.
+        DisplayCommands.install(in: bus)
+        releases.install(in: bus)
+        RoomFeatures.install(in: bus)
     }
 
     private func installLocalMemo() {
@@ -132,7 +189,57 @@ enum NativeCard {
         bus.onReset { try? FileManager.default.removeItem(at: file) }
     }
 
+    func restoreBrightness() {
+        if let previousBrightness, let lastAppliedBrightness,
+           abs(UIScreen.main.brightness - lastAppliedBrightness) < 0.015 {
+            UIScreen.main.brightness = previousBrightness
+        }
+        previousBrightness = nil
+        lastAppliedBrightness = nil
+        showRestore = false
+    }
+
+    private func requestApproval(title: String, message: String, action: String) async -> Bool {
+        guard let owner = bus.link.owner, foreground, bus.link.status == .ready, overlay == nil,
+              !bus.browserVisible, !bus.phoneBusy, approval == nil,
+              resting == .awake, !Task.isCancelled else { return false }
+        let request = ApprovalRequest(owner: owner, title: title, message: message,
+                                      deadline: Date().addingTimeInterval(40), action: action)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                answer = continuation
+                approval = request
+                overlay = .consent
+                decisionDeadline = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(40))
+                    guard !Task.isCancelled else { return }
+                    self?.resolveApproval(false, id: request.id)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.resolveApproval(false, id: request.id) }
+        }
+    }
+
+    func resolveApproval(_ allowed: Bool, id: UUID? = nil) {
+        guard let request = approval, id == nil || request.id == id else { return }
+        let valid = allowed && foreground && Date() < request.deadline &&
+            bus.link.owner == request.owner && bus.link.status == .ready &&
+            (!bus.passcodeSet || unlocked) && !bus.phoneBusy
+        decisionDeadline?.cancel()
+        let pending = answer
+        answer = nil
+        approval = nil
+        overlay = nil
+        unlocked = false
+        pending?.resume(returning: valid)
+    }
+
     private func clearOwner() {
+        resolveApproval(false)
+        protection.cancel()
+        brightnessAllowed = false
+        restoreBrightness()
         tour = .off
         sampleAnswer = nil
         chosen = NativeCard.today
@@ -144,24 +251,32 @@ enum NativeCard {
         if overlay != .setup { overlay = nil }
     }
 
+    func protectionLost() {
+        overlay = nil
+        unlocked = false
+        resolveApproval(false)
+        phaseChanged(.background)
+    }
+
     func phaseChanged(_ phase: ScenePhase) {
         foreground = phase == .active && UIApplication.shared.isProtectedDataAvailable
         if !foreground {
             idleTask?.cancel()
             expiryTask?.cancel()
             UIApplication.shared.isIdleTimerDisabled = false
-            if let previousBrightness {
-                UIScreen.main.brightness = previousBrightness
-                self.previousBrightness = nil
-            }
+            restoreBrightness()
+            if approval != nil { resolveApproval(false) }
             if phase == .background {
+                protection.cancel()
                 unlocked = false
-                overlay = nil
+                if overlay != .setup || bus.passcodeSet { overlay = nil }
                 bus.stopPairing()
             }
             sync()
             return
         }
+        protection.reload()
+        bus.passcodeSet = protection.configured
         now = .now
         sync()
         scheduleExpiry()
@@ -169,6 +284,7 @@ enum NativeCard {
     }
 
     func sync() {
+        if approval != nil && (bus.link.status != .ready || bus.phoneBusy) { resolveApproval(false) }
         let phase: RoomPhase
         if bus.phoneCardVisible { phase = .incoming }
         else if resting != .awake { phase = .sleep }
@@ -187,7 +303,8 @@ enum NativeCard {
         UIApplication.shared.isIdleTimerDisabled = foreground && (inConversation ||
             (keepAwake && overlay == nil && !bus.browserVisible))
         if rightOccupied {
-            resting = .awake
+            if resting != .awake { resting = .awake }
+            if bus.phoneCardVisible { secondary = nil; overlay = nil }
             tour = .off
             if bus.panel != .chat { bus.panel = .chat }
         }
@@ -232,6 +349,10 @@ enum NativeCard {
         }
     }
 
+    func scheduleChanged() {
+        if activity.centered || Date.now.timeIntervalSince(activity.touched) >= 60 { resumeSchedule() }
+    }
+
     func resumeSchedule() {
         guard !protecting else { return }
         if let id = temporary ?? bus.scheduledWidget, nextCards.contains(id) {
@@ -244,7 +365,7 @@ enum NativeCard {
     }
 
     func sleep(manual: Bool) {
-        guard !rightOccupied, !bus.phoneBusy else { return }
+        guard !inConversation, !rightOccupied, !bus.phoneBusy else { return }
         overlay = nil
         idleTask?.cancel()
         resting = manual ? .manual : .automatic
@@ -266,13 +387,14 @@ enum NativeCard {
     }
 
     func present(_ value: RoomOverlay) {
-        guard !rightOccupied, resting == .awake else { return }
+        guard (!rightOccupied || value == .nextChat), resting == .awake else { return }
         touch()
         expectedOverlay = value
         overlay = bus.passcodeSet && !unlocked && value != .memo ? .unlock : value
     }
 
     func closeOverlay() {
+        resolveApproval(false)
         unlocked = false
         overlay = nil
         touch()
@@ -280,7 +402,7 @@ enum NativeCard {
 
     func tapMuse() {
         touch()
-        if rightOccupied {
+        if inConversation || rightOccupied {
             if bus.media.phase == .speak { bus.interrupt() }
             return
         }
@@ -348,6 +470,7 @@ enum NativeCard {
 
     func open(_ item: String, deliberate: Bool = true) {
         if rightOccupied {
+            compactSecondary = false
             secondary = item
             return
         }
@@ -374,6 +497,7 @@ enum NativeCard {
         guard temporary != nil || secondary != nil else { return false }
         spotlightTask?.cancel()
         temporary = nil
+        compactSecondary = false
         secondary = nil
         resumeSchedule()
         return true

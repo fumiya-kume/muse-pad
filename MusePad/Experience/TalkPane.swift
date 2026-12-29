@@ -15,6 +15,13 @@ struct TalkPane: View {
                         .font(.title2.bold()).lineLimit(1)
                 }
                 Spacer()
+                if bus.media.inCall, bus.switchChat != nil {
+                    Button { room.present(.nextChat) } label: {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                    }
+                    .buttonStyle(CabinOrb(size: 44))
+                    .accessibilityLabel(cabinText("Next chat", "次のチャット"))
+                }
                 if !room.rightOccupied {
                     Button { room.move(to: .center) } label: { Image(systemName: "xmark") }
                         .buttonStyle(CabinOrb(size: 44))
@@ -135,8 +142,12 @@ private struct InviteCard: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 58)).foregroundStyle(CabinPaint.cream)
+                if let url = bus.link.avatar, let image = UIImage(contentsOfFile: url.path) {
+                    Image(uiImage: image).resizable().scaledToFill().frame(width: 88, height: 88).clipShape(Circle())
+                } else {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: 58)).foregroundStyle(CabinPaint.cream)
+                }
                 Text(topic).font(.title2.bold()).multilineTextAlignment(.center)
                 if let detail = bus.media.invitationDetail { Text(detail).font(.headline) }
             }.frame(maxWidth: .infinity)
@@ -145,8 +156,9 @@ private struct InviteCard: View {
             Button(cabinText("Decline", "辞退")) { bus.answer?(false) }.buttonStyle(CabinPill(warning: true))
             Spacer(minLength: 6)
             Button(cabinText("Answer", "応答")) { bus.answer?(true) }
-                .buttonStyle(CabinPill())
-                .background(.green, in: Capsule())
+                .font(.headline).padding(.horizontal, 20).frame(minHeight: 49)
+                .foregroundStyle(.white).background(Color(red: 0.01, green: 0.47, blue: 0.31), in: Capsule())
+                .buttonStyle(.plain)
         }
     }
 }
@@ -240,7 +252,7 @@ private struct TextTurn: View {
             Button(action: send) {
                 Image(systemName: "arrow.up.circle.fill").font(.title).frame(width: 44, height: 44)
             }
-            .disabled(waiting || bus.link.sending || bus.link.status != .ready ||
+            .disabled(waiting || bus.media.noteRecording || bus.link.sending || bus.link.status != .ready ||
                       draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityLabel(cabinText("Send", "送信"))
         }

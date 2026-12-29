@@ -17,6 +17,7 @@ struct MusePadApp: App {
 
 private struct CabinSnapshot: Equatable {
     var phase: RoomPhase
+    var deferring, recording, unlocked: Bool
     var call, invitation, browser, phone, busy, allowed, protected, muted, linked, night: Bool
     var owner: String?
     var status: LinkStatus
@@ -29,7 +30,7 @@ private struct CabinWindow: View {
     @EnvironmentObject var bus: RoomBus
     @Environment(\.scenePhase) private var phase
     private var state: CabinSnapshot {
-        CabinSnapshot(phase: bus.media.phase, call: bus.media.inCall,
+        CabinSnapshot(phase: bus.media.phase, deferring: bus.media.deferringCard, recording: bus.media.noteRecording, unlocked: room.unlocked, call: bus.media.inCall,
                       invitation: bus.media.invitation != nil, browser: bus.browserVisible,
                       phone: bus.phoneCardVisible, busy: bus.phoneBusy, allowed: bus.presenceAllowed,
                       protected: bus.passcodeSet, muted: room.muted, linked: !room.local,
@@ -75,10 +76,15 @@ private struct CabinWindow: View {
                 room.move(to: .center)
             }
             if previous.overlay != nil && current.overlay == nil { room.touch() }
+            if previous.browser && !current.browser { room.touch() }
+            if previous.recording && !current.recording { room.touch() }
+            if previous.call && !current.call, room.expectedOverlay == .nextChat { room.closeOverlay() }
         }
-        .onChange(of: bus.scheduledWidget) { _, _ in room.handleIdle() }
+        .onChange(of: bus.scheduledWidget) { _, _ in room.scheduleChanged() }
+        .onChange(of: bus.memo) { _, _ in room.scheduleChanged() }
+        .onChange(of: bus.link.sending) { _, sending in if !sending { room.touch() } }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
-            room.phaseChanged(.background)
+            room.protectionLost()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             room.now = Date()
