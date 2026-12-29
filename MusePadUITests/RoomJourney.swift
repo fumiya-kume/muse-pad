@@ -4,19 +4,96 @@ import UIKit
 @MainActor
 final class RoomJourney: XCTestCase {
     private let app = XCUIApplication()
+    private let sampleMemo = "714062853"
 
-    private func launch(language: String) {
+    private func eventually(_ seconds: TimeInterval, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            if condition() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        } while Date() < deadline
+        return false
+    }
+
+    private func launch(language: String, restoringMemo: Bool = false) {
         XCUIDevice.shared.orientation = language == "ja" ? .portrait : .landscapeLeft
         app.launchArguments = ["-AppleLanguages", "(\(language))", "-AppleLocale",
                                language == "ja" ? "ja_JP" : "en_US"]
         app.launch()
-        XCTAssertTrue(app.buttons["room.pair"].waitForExistence(timeout: 15))
+        if restoringMemo {
+            // The pinned memo can open on its own during the first foreground update.
+            XCTAssertTrue(eventually(15) {
+                self.app.buttons["room.widgets"].exists || self.app.buttons["widgets.memo"].exists
+            }, "Expected the room or its restored widget pane")
+        } else {
+            XCTAssertTrue(app.buttons["room.pair"].waitForExistence(timeout: 15))
+        }
     }
 
     private func tap(_ name: String, file: StaticString = #filePath, line: UInt = #line) {
         let button = app.buttons[name]
-        XCTAssertTrue(button.waitForExistence(timeout: 5), name, file: file, line: line)
+        guard eventually(6, { button.exists && button.isEnabled && button.isHittable }) else {
+            XCTFail("Cannot tap " + name, file: file, line: line)
+            return
+        }
         button.tap()
+    }
+
+    /// SwiftUI creates Form rows lazily. Scroll in the sheet, keeping the
+    /// gesture above the keyboard and away from the room's own pan controls.
+    private func reveal(_ row: XCUIElement, forTap: Bool = false) -> Bool {
+        guard app.buttons["sheet.close"].waitForExistence(timeout: 5) else { return false }
+        let containers = [app.collectionViews.firstMatch, app.tables.firstMatch, app.scrollViews.firstMatch]
+        for attempt in 0...4 {
+            let form = containers.first(where: { $0.exists }) ?? app
+            var visible = form.frame.intersection(app.frame)
+            let keyboard = app.keyboards.firstMatch
+            if keyboard.exists, keyboard.frame.intersects(visible) {
+                visible.size.height = max(0, keyboard.frame.minY - visible.minY)
+            }
+            if eventually(0.8, {
+                guard row.exists else { return false }
+                if forTap { return row.isEnabled && row.isHittable }
+                let bounds = row.frame
+                return !bounds.isEmpty && visible.contains(CGPoint(x: bounds.midX, y: bounds.midY))
+            }) { return true }
+            guard attempt < 4, visible.height > 64, visible.width > 0 else { break }
+            let origin = app.coordinate(withNormalizedOffset: .zero)
+            let x = visible.midX - app.frame.minX
+            let y = visible.minY - app.frame.minY
+            let start = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.77))
+            let end = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.28))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+        return false
+    }
+
+    private func checkInvalidToken() {
+        tap("room.avatar")
+        let secure = app.secureTextFields["setup.token"]
+        XCTAssertTrue(reveal(secure, forTap: true), "Find the secure token entry")
+        secure.tap()
+        secure.typeText("bad")
+        XCTAssertTrue(reveal(app.buttons["setup.save"], forTap: true), "Reach Save token")
+        tap("setup.save")
+
+        let next = app.buttons["setup.continue"]
+        XCTAssertTrue(reveal(next), "Continue must remain present after invalid input")
+        XCTAssertFalse(next.isEnabled, "An invalid token must never allow pairing")
+        let error = app.descendants(matching: .any).matching(identifier: "setup.error").firstMatch
+        XCTAssertTrue(reveal(error), "Display the token validation error below the setup actions")
+        let message = "mgst_で始まる48文字すべてを確認してください。"
+        XCTAssertTrue(error.label.contains(message) || app.staticTexts[message].exists,
+                      "Explain the invalid token format in Japanese")
+        tap("sheet.close")
+        XCTAssertTrue(eventually(5) { !self.app.buttons["sheet.close"].exists })
+    }
+
+    private func checkMemo(_ expected: String) {
+        let memo = app.staticTexts["memo.text"]
+        XCTAssertTrue(eventually(8) {
+            !self.app.buttons["memo.save"].exists && memo.exists && memo.label == expected
+        }, "The room must display the exact saved memo")
     }
 
     private func matches(_ size: CGSize, portrait: Bool) -> Bool {
@@ -138,16 +215,10 @@ final class RoomJourney: XCTestCase {
         app.terminate()
         launch(language: "ja")
         inspect(portrait: true)
-        tap("room.avatar")
-        let secure = app.secureTextFields["setup.token"]
-        XCTAssertTrue(secure.waitForExistence(timeout: 5))
-        secure.tap()
-        secure.typeText("bad")
-        tap("setup.save")
-        XCTAssertFalse(app.buttons["setup.continue"].isEnabled)
-        tap("sheet.close")
+        checkInvalidToken()
         tap("room.chat")
         tap("chat.close")
+        XCTAssertTrue(eventually(5) { self.app.buttons["room.widgets"].exists })
         app.swipeRight()
         tap("widgets.timer")
         tap("timer.plus")
@@ -155,23 +226,33 @@ final class RoomJourney: XCTestCase {
         tap("timer.pause")
         tap("timer.resume")
         tap("timer.reset")
+        tap("timer.start")
+        tap("timer.cancel")
+        XCTAssertTrue(app.buttons["timer.start"].waitForExistence(timeout: 5))
         tap("widgets.memo")
         tap("memo.edit")
         let field = app.textViews["memo.input"]
-        XCTAssertTrue(field.waitForExistence(timeout: 4))
+        XCTAssertTrue(reveal(field, forTap: true), "Find memo editor")
         field.tap()
-        field.typeText("Seashell")
+        // A numeric test note avoids kana conversion, capitalization and suggestions.
+        field.typeText(sampleMemo)
+        XCTAssertTrue(eventually(5) { (field.value as? String) == self.sampleMemo },
+                      "Finish typing the entire test memo before saving")
         tap("memo.save")
-        XCTAssertTrue(app.staticTexts["memo.text"].waitForExistence(timeout: 5))
+        checkMemo(sampleMemo)
         app.terminate()
-        launch(language: "ja")
-        tap("room.widgets")
+        launch(language: "ja", restoringMemo: true)
+        if !app.buttons["widgets.memo"].exists { tap("room.widgets") }
         tap("widgets.memo")
-        XCTAssertTrue(app.staticTexts["memo.text"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["memo.text"].label.contains("Seashell"))
+        checkMemo(sampleMemo)
         tap("memo.edit")
+        let reopened = app.textViews["memo.input"]
+        XCTAssertTrue(reveal(reopened, forTap: true), "Reopen saved memo")
+        XCTAssertTrue(eventually(5) { (reopened.value as? String) == self.sampleMemo })
+        XCTAssertTrue(reveal(app.buttons["memo.clear"], forTap: true), "Reach Clear memo")
         tap("memo.clear")
         tap("memo.save")
+        checkMemo("ここに短いメモを残せます。")
         tap("widgets.close")
         XCTAssertTrue(app.buttons["room.pair"].waitForExistence(timeout: 4))
     }

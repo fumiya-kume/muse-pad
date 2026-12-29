@@ -1,17 +1,43 @@
-#if os(iOS)
 import Foundation
+#if os(iOS)
 import CoreBluetooth
+#endif
 
 /// CoreBluetooth can deliver a write before the phone enables notifications.
 /// Keep its reply in a private queue for that central until delivery is possible.
 struct LinkPeer {
+    enum Outcome {
+        case success
+        case rejected(String)
+        case invalidRecord(String)
+
+        var grace: Duration {
+            switch self {
+            case .success: return .milliseconds(1_500)
+            case .rejected: return .milliseconds(500)
+            case .invalidRecord: return .milliseconds(300)
+            }
+        }
+
+        var failure: String? {
+            switch self {
+            case .success: return nil
+            case let .rejected(message), let .invalidRecord(message): return message
+            }
+        }
+    }
+
+    static let spacing = Duration.milliseconds(50)
+    private(set) var outcome: Outcome?
+    private(set) var endsAt: ContinuousClock.Instant?
+
     private(set) var id: UUID?
     private(set) var subscribed = false
     private var assembly = LinkFragments()
     private(set) var queue = [Data]()
 
     mutating func bind(_ claimant: UUID, subscription: Bool) -> Bool {
-        guard id == nil || claimant == id else { return false }
+        guard (id == nil || claimant == id), outcome == nil || subscription else { return false }
         id = claimant
         if subscription { subscribed = true }
         return true
@@ -24,19 +50,45 @@ struct LinkPeer {
     }
 
     mutating func add(_ packet: Data, from claimant: UUID) -> Data? {
-        guard claimant == id else { return nil }
+        guard claimant == id, outcome == nil else { return nil }
         return assembly.consume(packet)
     }
 
     mutating func enqueue(_ payload: Data, maximum: Int) throws {
+        guard outcome == nil else { throw LinkFailure.closed }
         let packets = try LinkFragments.split(payload, maximum: maximum)
         guard queue.count + packets.count <= 512 else { throw LinkFailure.tooLarge }
         queue.append(contentsOf: packets)
     }
 
-    mutating func delivered() { if !queue.isEmpty { queue.removeFirst() } }
+    mutating func discardPending() {
+        assembly = LinkFragments()
+        queue.removeAll()
+    }
+
+    /// A terminal reply may already have been accepted synchronously by enqueue.
+    /// Otherwise bound the outstanding 50 ms intervals plus time for backpressure.
+    /// Partial progress never renews this deadline.
+    mutating func finish(_ result: Outcome, at now: ContinuousClock.Instant = ContinuousClock().now) {
+        guard outcome == nil else { return }
+        outcome = result
+        let drain = Self.spacing * queue.count + Duration.seconds(5)
+        endsAt = now.advanced(by: queue.isEmpty ? result.grace : drain)
+    }
+
+    @discardableResult
+    mutating func offer(now: () -> ContinuousClock.Instant = { ContinuousClock().now },
+                        send: (Data) -> Bool) -> Bool {
+        guard subscribed, let packet = queue.first, send(packet) else { return false }
+        queue.removeFirst()
+        if queue.isEmpty, let outcome {
+            endsAt = now().advanced(by: outcome.grace)
+        }
+        return true
+    }
 }
 
+#if os(iOS)
 @MainActor final class LinkPairing: NSObject, @preconcurrency CBPeripheralManagerDelegate {
     private let identity: LinkIdentity
     private let sdk: String
@@ -63,7 +115,7 @@ struct LinkPeer {
     private var cutoff = Date.distantPast
     private var keys: LinkPairingKeys?
     private var confirmed = false
-    private var closing = false
+    private var closing: Bool { peer.outcome != nil }
     private var delivery: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
     private var verify: Task<Void, Never>?
@@ -97,6 +149,7 @@ struct LinkPeer {
         let delay = max(0, expires.timeIntervalSinceNow)
         deadline = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled else { return }
             self?.stop(cabinText("Pairing timed out. Start again when the phone is ready.",
                                  "ペアリング時間が終了しました。スマホの準備ができたら再度開始してください。"))
         }
@@ -117,6 +170,8 @@ struct LinkPeer {
     func stop(_ message: String? = nil) {
         guard let radio = manager else { return }
         manager = nil
+        added = false
+        requestingAuthorization = false
         radio.delegate = nil
         if radio.state == .poweredOn {
             radio.stopAdvertising()
@@ -128,16 +183,22 @@ struct LinkPeer {
         ended(message)
     }
 
-    private func finish(after seconds: Double, _ failure: String?) {
+    private func finish(_ outcome: LinkPeer.Outcome) {
         guard !closing, manager != nil else { return }
-        closing = true
         keys = nil
         verify?.cancel()
         verify = nil
+        peer.finish(outcome)
+        scheduleStop()
+    }
+
+    private func scheduleStop() {
+        guard let end = peer.endsAt else { return }
         deadline?.cancel()
         deadline = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
-            self?.stop(failure)
+            do { try await Task.sleep(until: end, clock: .continuous) } catch { return }
+            guard let self, !Task.isCancelled, self.peer.endsAt == end else { return }
+            self.stop(self.peer.outcome?.failure)
         }
     }
 
@@ -198,11 +259,13 @@ struct LinkPeer {
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral,
                            didUnsubscribeFrom characteristic: CBCharacteristic) {
         guard manager === peripheral, characteristic.uuid == outgoing.uuid,
-              peer.drop(central.identifier) else { return }
-        resetPeer()
-        if !closing {
-            limit(120, cabinText("Phone disconnected. Select this device again.", "スマホが切断されました。端末を選択し直してください。"))
+              peer.id == central.identifier else { return }
+        if let outcome = peer.outcome {
+            stop(outcome.failure)
+            return
         }
+        resetPeer()
+        limit(120, cabinText("Phone disconnected. Select this device again.", "スマホが切断されました。端末を選択し直してください。"))
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
@@ -243,14 +306,24 @@ struct LinkPeer {
     }
 
     private func flush() {
-        guard delivery == nil, peer.subscribed, let central, let manager,
-              let next = peer.queue.first else { return }
-        guard manager.updateValue(next, for: outgoing, onSubscribedCentrals: [central]) else { return }
-        peer.delivered()
+        guard delivery == nil, let central, central.identifier == peer.id, let manager else { return }
+        if let end = peer.endsAt, ContinuousClock().now >= end {
+            stop(peer.outcome?.failure)
+            return
+        }
+        let characteristic = outgoing
+        guard peer.offer(send: { packet in
+            manager.updateValue(packet, for: characteristic, onSubscribedCentrals: [central])
+        }) else { return }
+        if closing && peer.queue.isEmpty {
+            scheduleStop()
+            return
+        }
         delivery = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
-            self?.delivery = nil
-            self?.flush()
+            do { try await Task.sleep(for: LinkPeer.spacing) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.delivery = nil
+            self.flush()
         }
     }
 
@@ -301,8 +374,9 @@ struct LinkPeer {
                 try accept(object)
             } catch {
                 keys = nil
+                peer.discardPending()
                 clearStatus("error_pairing_decrypt")
-                finish(after: 0.3, cabinText("Pairing verification failed.", "ペアリングを検証できませんでした。"))
+                finish(.invalidRecord(cabinText("Pairing verification failed.", "ペアリングを検証できませんでした。")))
             }
         default:
             if keys == nil { clearStatus("error_encryption_required") }
@@ -336,6 +410,7 @@ struct LinkPeer {
                 return try reply(["type": "status", "status": "wifi_failed", "reason": "no_ip"])
             }
             try protectedStatus("wifi_connected")
+            guard manager != nil, keys?.session == id else { return }
             verify = Task { [weak self] in await self?.provision(account, session: id) }
         case "pairing_client_finished": try protectedStatus("error_invalid_command")
         default: try protectedStatus("error_unknown_action")
@@ -357,11 +432,11 @@ struct LinkPeer {
             do { try commit(verified, vm) }
             catch {
                 try? protectedStatus("error_storage")
-                finish(after: 0.5, cabinText("Unlock this iPad to save the account.", "保存するにはiPadのロックを解除してください。"))
+                finish(.rejected(cabinText("Unlock this iPad to save the account.", "保存するにはiPadのロックを解除してください。")))
                 return
             }
             try? protectedStatus("auth_ok")
-            finish(after: 1.5, nil)
+            finish(.success)
         case .failure(let problem):
             if let network = problem as? URLError {
                 let reason = network.code == .timedOut ? "timeout" : "muse_unreachable"
@@ -370,7 +445,7 @@ struct LinkPeer {
                                           "ネット接続を確認し、スマホでもう一度お試しください。"))
             } else {
                 try? protectedStatus("auth_failed")
-                finish(after: 0.5, cabinText("Muse could not confirm this account.", "アカウントを確認できませんでした。"))
+                finish(.rejected(cabinText("Muse could not confirm this account.", "アカウントを確認できませんでした。")))
             }
         }
     }
