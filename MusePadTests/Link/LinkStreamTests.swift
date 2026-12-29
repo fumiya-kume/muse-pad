@@ -9,6 +9,7 @@ import XCTest
         let service: UInt64
         let kind: Int
         let path: String
+        let headers: [String: String]
         let body: Data
         let closed: Bool
     }
@@ -20,8 +21,16 @@ import XCTest
         let frame = try LinkProto(outer.bytes(2))
         let kind = try XCTUnwrap(frame.fields.first(where: { (2...5).contains($0.0) })?.0)
         let payload = try LinkProto(frame.bytes(kind))
+        var headers = [String: String]()
+        if kind == 2 {
+            for (number, item) in payload.fields where number == 3 {
+                guard case .data(let raw) = item else { throw LinkFailure.invalid }
+                let header = try LinkProto(raw)
+                headers[try header.text(1).lowercased()] = try header.text(2)
+            }
+        }
         let request = Request(stream: try frame.number(1), service: try outer.number(1), kind: kind,
-                              path: kind == 2 ? try payload.text(2) : "",
+                              path: kind == 2 ? try payload.text(2) : "", headers: headers,
                               body: kind == 5 ? Data() : try payload.bytes(kind == 2 ? 4 : 1),
                               closed: kind == 5 ? true : try payload.number(kind == 2 ? 5 : 2) != 0)
         self.seen.append(request)

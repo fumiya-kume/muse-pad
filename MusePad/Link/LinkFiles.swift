@@ -102,6 +102,46 @@ struct LinkRange {
     let current: () -> Bool
     var wait: (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
 
+    var clock: () -> ContinuousClock.Instant = { ContinuousClock().now }
+
+    private func read(_ request: LinkRequest, cap: Int, until deadline: ContinuousClock.Instant) async throws -> LinkReply {
+        try Task.checkCancellation()
+        guard current() else { throw LinkFailure.closed }
+        let remaining = clock().duration(to: deadline)
+        guard remaining > .zero else { throw LinkFailure.timeout }
+        let parts = remaining.components
+        let timeout = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+        let reply = try await mux.request(request, timeout: timeout, cap: cap, authorized: {
+            current() && clock() < deadline
+        })
+        try Task.checkCancellation()
+        guard current() else { throw LinkFailure.closed }
+        guard clock() < deadline else { throw LinkFailure.timeout }
+        if reply.status == 200 || reply.status == 206 {
+            guard !reply.body.isEmpty else { throw LinkFailure.invalid }
+            if let size = try reply.header("Content-Length") {
+                guard size.utf8.allSatisfy({ (48...57).contains($0) }),
+                      Int(size) == reply.body.count else { throw LinkFailure.invalid }
+            }
+        }
+        return reply
+    }
+
+    // A weak validator cannot authorize concatenation. Discard the partial
+    // representation, keeping its prefix only as a check against a changed file.
+    private func whole(_ path: String, service: LinkService, total: Int, prefix: Data, tag: String?,
+                       until deadline: ContinuousClock.Instant) async throws -> LinkFileResult {
+        let reply = try await read(LinkRequest(path, service: service), cap: total, until: deadline)
+        if reply.status == 404 { throw LinkFailure.missing }
+        let replacementTag = try reply.header("ETag")
+        guard reply.status == 200, try reply.header("Content-Range") == nil,
+              reply.body.count == total, reply.body.starts(with: prefix),
+              tag == nil || replacementTag == tag else { throw LinkFailure.invalid }
+        guard available(total) else { throw LinkFailure.noSpace }
+        return LinkFileResult(data: reply.body, tag: replacementTag,
+                              mime: try reply.header("Content-Type"), unchanged: false)
+    }
+
     func fetch(_ path: String, service: LinkService = .daemon, cap: Int, cached: String? = nil) async throws -> LinkFileResult {
         guard cap > 0, cap <= 512 * 1024 * 1024 else { throw LinkFailure.tooLarge }
         let avatar = service == .gadget
@@ -111,6 +151,7 @@ struct LinkRange {
         var tag: String?
         var mime: String?
         var retries = 0
+        var deadline = clock().advanced(by: .seconds(45))
         while true {
             try Task.checkCancellation()
             guard current() else { throw LinkFailure.closed }
@@ -121,9 +162,7 @@ struct LinkRange {
             let condition = avatar && offset == 0 ? LinkPaths.strongETag(cached) : nil
             if let condition { headers.append(("If-None-Match", condition)) }
             let request = LinkRequest(path, service: service, headers: headers)
-            let result = try await mux.request(request, timeout: 45, cap: offset == 0 ? cap : requested - offset + 1)
-            try Task.checkCancellation()
-            guard current() else { throw LinkFailure.closed }
+            let result = try await read(request, cap: offset == 0 ? cap : requested - offset + 1, until: deadline)
             let receivedTag = try result.header("ETag")
             let contentType = try result.header("Content-Type")
             switch result.status {
@@ -131,6 +170,7 @@ struct LinkRange {
                 let seconds = try result.header("Retry-After").flatMap(Int.init) ?? 5
                 retries += 1
                 try await wait(min(60, max(2, seconds)))
+                deadline = clock().advanced(by: .seconds(45))
                 continue
             case 304 where condition != nil:
                 guard receivedTag == nil || receivedTag == condition else { throw LinkFailure.invalid }
@@ -141,10 +181,6 @@ struct LinkRange {
             case 200, 206: break
             default: throw LinkFailure.http(result.status, nil)
             }
-            if let size = try result.header("Content-Length"), Int(size) != result.body.count {
-                throw LinkFailure.invalid
-            }
-            guard !result.body.isEmpty else { throw LinkFailure.invalid }
             guard result.body.count <= cap - offset else { throw LinkFailure.tooLarge }
             if result.status == 200 {
                 guard offset == 0, try result.header("Content-Range") == nil else { throw LinkFailure.invalid }
@@ -163,10 +199,17 @@ struct LinkRange {
             }
             guard expected == range.total, receivedTag == tag else { throw LinkFailure.invalid }
             guard available(range.total) else { throw LinkFailure.noSpace }
+            if offset == 0, result.body.count < range.total, LinkPaths.strongETag(tag) == nil {
+                return try await whole(path, service: service, total: range.total, prefix: result.body,
+                                       tag: tag, until: deadline)
+            }
             output.append(result.body)
             if output.count == range.total {
                 return LinkFileResult(data: output, tag: tag, mime: mime, unchanged: false)
             }
+            // Announcement audio (up to 512 KiB) shares one budget for all
+            // ranges. Larger media retains its per-request timeout.
+            if avatar || cap > 524_288 { deadline = clock().advanced(by: .seconds(45)) }
         }
     }
 }
