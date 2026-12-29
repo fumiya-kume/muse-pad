@@ -40,29 +40,67 @@ final class RoomJourney: XCTestCase {
         return false
     }
 
+    /// UIKit applies the image's own orientation, including mirroring. The
+    /// requested device orientation never participates in the raster transform.
+    private func uprightPNG(_ shot: XCUIScreenshot) -> Data? {
+        let source = shot.image
+        let image: UIImage
+        if source.imageOrientation == .up,
+           let encoded = UIImage(data: shot.pngRepresentation, scale: source.scale),
+           encoded.imageOrientation != .up {
+            image = encoded
+        } else {
+            image = source
+        }
+        guard let original = image.cgImage, image.scale > 0 else { return nil }
+        let pixels: CGSize
+        switch image.imageOrientation {
+        case .left, .leftMirrored, .right, .rightMirrored:
+            pixels = CGSize(width: original.height, height: original.width)
+        case .up, .upMirrored, .down, .downMirrored:
+            pixels = CGSize(width: original.width, height: original.height)
+        @unknown default: return nil
+        }
+        let points = CGSize(width: pixels.width / image.scale, height: pixels.height / image.scale)
+        let format = image.imageRendererFormat
+        format.scale = image.scale
+        let upright = UIGraphicsImageRenderer(size: points, format: format).image { context in
+            context.cgContext.interpolationQuality = .none
+            context.cgContext.setShouldAntialias(false)
+            image.draw(in: CGRect(origin: .zero, size: points), blendMode: .copy, alpha: 1)
+        }
+        guard upright.imageOrientation == .up, let png = upright.pngData(),
+              let decoded = UIImage(data: png, scale: image.scale), decoded.imageOrientation == .up,
+              let raster = decoded.cgImage, raster.width == Int(pixels.width),
+              raster.height == Int(pixels.height) else { return nil }
+        return png
+    }
+
     private func capture(_ label: String, portrait: Bool) {
         guard app.state == .runningForeground else { XCTFail("MusePad must be visible"); return }
         let window = app.windows.firstMatch
-        let settled = waitForWindow(portrait: portrait, seconds: 6)
-        var shot = window.screenshot()
-        func imageMatches(_ screenshot: XCUIScreenshot) -> Bool {
-            guard let raster = screenshot.image.cgImage else { return false }
-            return matches(screenshot.image.size, portrait: portrait) &&
-                matches(CGSize(width: raster.width, height: raster.height), portrait: portrait)
+        guard waitForWindow(portrait: portrait, seconds: 6) else {
+            XCTFail("The actual iPad app window did not rotate to the requested orientation")
+            return
         }
-        print("MusePad", label, "window", window.frame, "app", app.frame,
-              "window screenshot", shot.image.size, "orientation", shot.image.imageOrientation.rawValue)
-        if !imageMatches(shot), app.state == .runningForeground {
-            let display = XCUIScreen.main.screenshot()
-            print("MusePad screen screenshot", display.image.size, "orientation", display.image.imageOrientation.rawValue)
-            if imageMatches(display) { shot = display }
+        let shot = window.screenshot()
+        let frame = window.frame
+        guard matches(frame.size, portrait: portrait),
+              let png = uprightPNG(shot), let upright = UIImage(data: png),
+              upright.imageOrientation == .up, let raster = upright.cgImage else {
+            XCTFail("Could not capture the full upright iPad window")
+            return
         }
-        let image = XCTAttachment(data: shot.pngRepresentation, uniformTypeIdentifier: "public.png")
-        image.name = "MusePad-" + (portrait ? "portrait-" : "landscape-") + label + ".png"
-        image.lifetime = .keepAlways
-        add(image)
-        XCTAssertTrue(settled, "The actual iPad app window did not rotate to the requested orientation")
-        XCTAssertTrue(imageMatches(shot), "Screenshot pixel dimensions do not match the requested orientation")
+        let pixels = CGSize(width: raster.width, height: raster.height)
+        print("MusePad", label, "window", frame, "source orientation",
+              shot.image.imageOrientation.rawValue, "upright pixels", pixels)
+        XCTAssertTrue(matches(pixels, portrait: portrait), "The upright PNG does not match the window orientation")
+        XCTAssertEqual(pixels.width / frame.width, pixels.height / frame.height, accuracy: 0.005,
+                       "The captured pixel aspect ratio differs from the iPad window")
+        let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+        attachment.name = "MusePad-" + (portrait ? "portrait-" : "landscape-") + label + ".png"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func inspect(portrait: Bool) {
