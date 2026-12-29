@@ -87,7 +87,11 @@ extension MuseBrowser {
                   ["up", "down", "top", "bottom"].contains(direction) else {
                 throw RoomFailure("Invalid scroll direction")
             }
-            return try await scroll(direction, in: page, id: id, deadline: deadline)
+            do { return try await scroll(direction, in: page, id: id, deadline: deadline) }
+            catch {
+                if Task.isCancelled { throw RoomFailure("Scroll canceled") }
+                throw error
+            }
         case "browser.back":
             guard page.canGoBack else { return ["went_back": false] }
             let revision = document
@@ -138,8 +142,7 @@ extension MuseBrowser {
         // frames, and stop on cancellation, takeover or loss of the source.
         while true {
             try validate()
-            do { try await Task.sleep(for: .milliseconds(32)) }
-            catch { throw RoomFailure("Scroll canceled") }
+            try await Task.sleep(for: .milliseconds(32))
             try validate()
             let result = try await BrowserPage.perform(["kind": "settle", "ticket": id.uuidString], in: page)
             try validate()

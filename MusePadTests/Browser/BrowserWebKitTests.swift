@@ -354,12 +354,13 @@ final class BrowserWebKitTests: XCTestCase {
                         requestAnimationFrame(changeLayout);
                     }
                 };
-                window.scrollTo = options => {
+                const observed = options => {
                     info.calls++;
                     original(options);
                     if (info.calls === 1) requestAnimationFrame(changeLayout);
                 };
-                return true;
+                window.scrollTo = observed;
+                return window.scrollTo === observed;
                 """, arguments: ["continuous": continuous], in: nil, contentWorld: BrowserPage.world)
             XCTAssertEqual(installed as? Bool, true)
         }
@@ -749,14 +750,14 @@ final class BrowserWebKitTests: XCTestCase {
         try f.begin("browser.scroll", ["direction": "top"], hold: true)
         try await f.waitForMovement(2)
         f.cancelCommand()
-        try await f.expectRejection("cancel during settlement")
+        try await f.expectRejection("cancel during settlement", reason: "Scroll canceled")
         XCTAssertNil(f.service.delivery)
         XCTAssertTrue(f.service.controlled)
 
         try f.begin("browser.scroll", ["direction": "down"], hold: true)
         try await f.waitForMovement(3)
         f.service.takeBack()
-        try await f.expectRejection("takeover during settlement")
+        try await f.expectRejection("takeover during settlement", reason: "Visible browser permission required")
         let stopped = try await f.scrollState()
         XCTAssertEqual(stopped[0], 3)
         XCTAssertNil(f.service.delivery)
