@@ -155,7 +155,7 @@ struct PasscodeEditor: View {
                 room.sync()
                 dismiss()
             } catch {
-                error = cabinText("Couldn’t change this passcode. Check the device lock and retry.",
+                self.error = cabinText("Couldn’t change this passcode. Check the device lock and retry.",
                                   "パスコードを変更できませんでした。端末のロック状態を確認してください。")
             }
         }
