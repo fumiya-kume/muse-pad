@@ -152,6 +152,40 @@ def verify(directory):
     print("Swift ZIP verified. All 25 exported WAVs match byte for byte. Profile replay 20/20, false positives 0/5.")
 
 
+def stress(tracks, weights, threshold=0.68):
+    """Time shifts and synthetic confusables. Counts have no human interpretation."""
+    project = trainer.predictor(weights)
+    limit = math.log(threshold / (1 - threshold))
+
+    def times(rows):
+        steps = trainer.embeddings(rows, tail=16)
+        # Two adjacent 80 ms scores, each possible alignment of the onset.
+        scores = [project(trainer.window_at(steps, t)) for t in range(len(steps))]
+        return [next((i for i in range(4 + phase, len(steps), 4)
+                      if min(scores[i - 4], scores[i]) >= limit), None)
+                for phase in range(4)]
+
+    latencies = []
+    substitutions = []
+    permutations = []
+    for (kind, index), track in zip(trainer.SPEC, tracks):
+        if kind != "talk":
+            true_end = 32 + 2 * ((index - 1) % 5)
+            latencies.extend((hit - true_end) * 20 for hit in times(track.rows) if hit is not None)
+        if kind != "word":
+            continue
+        n = len(track.rows)
+        parts = [track.rows[n * i // 5:n * (i + 1) // 5] for i in range(5)]
+        for i in range(5):
+            changed = parts.copy()
+            changed[i] = parts[(i + 2) % 5]
+            substitutions.extend(times(sum(changed, [])))
+        for order in ((4, 3, 0, 2, 1), (1, 3, 2, 4, 0), (0, 4, 1, 3, 2),
+                      (2, 4, 3, 0, 1), (0, 2, 4, 1, 3)):
+            permutations.extend(times(sum([parts[i] for i in order], [])))
+    return (latencies, sum(x is not None for x in substitutions), sum(x is not None for x in permutations))
+
+
 class FeatureTests(unittest.TestCase):
     def test_independent_reference(self):
         values = dft_reference()
@@ -167,8 +201,9 @@ class FeatureTests(unittest.TestCase):
         feature = trainer.embeddings(rows)[76]
         self.assertEqual(feature, [74.5] * 32 + [66.5] * 32 + [30.5] * 32)
         self.assertEqual(trainer.mel([0] * 320), [0] * 32)
-        with self.assertRaises(trainer.TrainingError):
-            trainer.mel([0] * 319)
+        for bad in ([0] * 319, [math.nan] * 320, [32768] * 320):
+            with self.assertRaises(trainer.TrainingError):
+                trainer.mel(bad)
 
     def test_label(self):
         self.assertTrue(trainer.valid_label("ねえ ミューズ", "ねえ ミューズ"))
@@ -230,6 +265,21 @@ class EnrollmentTests(unittest.TestCase):
         self.assertEqual(self.header["steps"], 16)
         self.assertEqual(self.header["hidden"], 3)
         self.assertEqual(self.header["sample_sha256"], hashlib.sha256(b"".join(self.waves.values())).hexdigest())
+
+    def test_score_input_shape(self):
+        predict = trainer.predictor(self.weights)
+        for bad in ([0] * 1535, [0] * 1537, [math.nan] * 1536, [math.inf] * 1536):
+            with self.assertRaises(trainer.TrainingError):
+                predict(bad)
+
+    def test_order_and_onset_stress(self):
+        tracks = [trainer.Track(clip) for clip in self.pcm]
+        latency, substitutions, reorderings = stress(tracks, self.weights)
+        self.assertEqual(len(latency), 80)
+        self.assertEqual(reorderings, 0)
+        self.assertLess(substitutions, 60)
+        self.assertGreaterEqual(min(latency), -120)
+        self.assertLessEqual(max(latency), 160)
 
     def test_unseen_perturbations(self):
         # Different speed and spectral peaks, kept out of training.

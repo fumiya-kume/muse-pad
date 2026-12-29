@@ -139,7 +139,7 @@ FILTERS = filters()
 
 
 def mel(frame):
-    require(len(frame) == 320)
+    require(len(frame) == 320 and all(type(x) is int and -32768 <= x <= 32767 for x in frame))
     energy = sum(x * x for x in frame)
     if energy <= 320 * 50 * 50:
         return [0.0] * BANDS
@@ -226,7 +226,11 @@ class Track:
         self.end = len(self.rows)
 
     def window(self, t):
-        return [value for i in range(15, -1, -1) for value in self.steps[max(0, t - 4 * i)]]
+        return window_at(self.steps, t)
+
+
+def window_at(steps, t):
+    return [value for i in range(15, -1, -1) for value in steps[max(0, t - 4 * i)]]
 
 
 def dot(a, b):
@@ -278,20 +282,39 @@ def fit(tracks):
             scale.extend([1 / (weight * focus)] * BANDS)
     labels, vectors = [], []
 
-    def add(track, t, label):
-        vectors.append([x / s for x, s in zip(track.window(t), scale)])
+    def add(steps, t, label):
+        vectors.append([x / s for x, s in zip(window_at(steps, t), scale)])
         labels.append(label)
 
-    add(tracks[0], 0, -1)  # silence
+    add(tracks[0].steps, 0, -1)  # silence
     for (group, i), track in zip(SPEC, tracks):
         if group == "talk":
             for t in range(4, len(track.rows) + 10, 6):
-                add(track, t, -1)
+                add(track.steps, t, -1)
             continue
+        label = 1 if i <= 5 else 2
         for shift in (-4, 0, 4):
-            add(track, track.end + shift, 1 if i <= 5 else 2)
+            add(track.steps, track.end + shift, label)
+        # Broaden the positive evidence to cover small shifts in spectral peaks.
+        for direction in (-1, 1):
+            varied = [[x * 0.7 + 0.3 * row[max(0, min(BANDS - 1, k + direction))]
+                       for k, x in enumerate(row)] for row in track.rows]
+            add(embeddings(varied), track.end, label)
         # A partial phrase should not trigger before the characteristic ending.
-        add(track, max(0, track.end - min(16, max(10, track.end // 3))), -1)
+        add(track.steps, max(0, track.end - min(16, max(10, track.end // 3))), -1)
+        if group == "word":
+            # A rearranged internal interval can sound like the phrase while
+            # changing its order. Contrast it at neighboring score positions.
+            count = len(track.rows)
+            span = max(4, round(count * 0.22))
+            for part in range(5):
+                begin = round((count - span) * part / 4)
+                source = (begin + count // 2) % (count - span + 1)
+                altered = track.rows.copy()
+                altered[begin:begin + span] = track.rows[source:source + span]
+                steps = embeddings(altered, tail=6)
+                for shift in (-4, 1):
+                    add(steps, count + shift, -2)
     size = len(vectors)
     gram = [[0.0] * size for _ in vectors]
     for i in range(size):
@@ -308,7 +331,9 @@ def fit(tracks):
             for i in active:
                 target = 1 if labels[i] > 0 else -1
                 step = (1 - target * predicted[i]) / gram[i][i]
-                update = min(0.85, max(0.0, alpha[i] + step)) - alpha[i]
+                # Synthetic near-misses carry less weight than observed speech.
+                cap = 0.1 if labels[i] == -2 else 0.85
+                update = min(cap, max(0.0, alpha[i] + step)) - alpha[i]
                 if abs(update) <= 1e-9:
                     continue
                 alpha[i] += update
@@ -342,7 +367,7 @@ def fit(tracks):
     negative = max(contrasts)
     positive = sorted(matched)[4]
     require(positive - negative >= 0.25 and positive > 0.6, BAD_FIT)
-    center = negative + 0.42 * (positive - negative)
+    center = negative + 0.62 * (positive - negative)
     gain = 7.0 / (positive - negative)
     weights["w2"] = [gain * w for w in weights["w2"]]
     weights["b2"] = [-center * gain]
@@ -354,9 +379,12 @@ def predictor(weights):
     rows = [weights["w1"][i:i + DIMENSION] for i in range(0, len(weights["w1"]), DIMENSION)]
 
     def evaluate(window):
+        require(len(window) == DIMENSION and all(map(math.isfinite, window)), BAD_MODEL)
         normalized = [(x - m) / s for x, m, s in zip(window, base, scale)]
         values = [max(0.0, b + dot(row, normalized)) for row, b in zip(rows, weights["b1"])]
-        return dot(values, weights["w2"]) + weights["b2"][0]
+        result = dot(values, weights["w2"]) + weights["b2"][0]
+        require(math.isfinite(result), BAD_MODEL)
+        return result
     return evaluate
 
 
@@ -388,6 +416,8 @@ def parse_profile(data, about, digest):
     offset = 12 + length
     require(2 <= length <= 16_384 and offset <= len(data), BAD_MODEL)
     header = json_object(data[12:offset])
+    require(set(header) == {"version", "steps", "size", "hidden", "in_a_row", "trainer", "extractor",
+                            "phrase", "reading", "sample_sha256", "thresholds", "blocks"}, BAD_MODEL)
     for name in ("version", "steps", "size", "hidden", "in_a_row"):
         require(type(header.get(name)) is int, BAD_MODEL)
     require(header["version"] == 1 and header["steps"] == STEPS and header["size"] == WIDTH, BAD_MODEL)
@@ -533,6 +563,6 @@ if __name__ == "__main__":
         sys.exit(main())
     except TrainingError as problem:
         sys.exit(str(problem))
-    except (OSError, ValueError, struct.error, EOFError, RecursionError,
+    except (OSError, ValueError, struct.error, EOFError, RuntimeError,
             zipfile.BadZipFile, zipfile.LargeZipFile, OverflowError, MemoryError):
         sys.exit("Check the sample file, memory and write access. / ファイル、メモリ、書き込み権限を確認してください。")
