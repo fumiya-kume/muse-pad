@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import SwiftUI
 
 /// One call's callbacks, delivered on MainActor and only up to .ended.
 /// PCM is signed 16-bit mono LE at 24 kHz. .ready authorizes the first transmitted frame.
@@ -25,6 +26,7 @@ enum LinkVoiceEvent {
 }
 
 @MainActor final class LinkAudioPort {
+    var video: (any MediaVideoAdapter)?
     typealias Events = (LinkVoiceEvent) -> Void
     /// Owned by Link. False = user speaks first. Throws before any resources were allocated.
     var openVoice: ((Bool, @escaping Events) throws -> any LinkVoiceSession)?
@@ -34,5 +36,10 @@ enum LinkVoiceEvent {
     var spokenReply: ((Data?, String) async -> Void)?
     var cancelSpeech: () -> Void = {}
     var wakePaused: (Bool) -> Void = { _ in }
+}
+@MainActor protocol MediaVideoAdapter: AnyObject {
+    var available: Bool { get }
+    func open(events: @escaping LinkAudioPort.Events) throws -> any LinkVoiceSession
+    func surface() -> AnyView
 }
 #endif
