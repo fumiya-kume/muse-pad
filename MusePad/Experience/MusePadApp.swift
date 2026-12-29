@@ -45,9 +45,9 @@ private struct CabinWindow: View {
     var body: some View {
         ZStack {
             RoomSurface()
-                .disabled(room.resting != .awake || bus.browserVisible || room.deciding)
-                .accessibilityHidden(room.resting != .awake || bus.browserVisible || room.deciding)
-            if room.resting != .awake { sleeping }
+                .disabled(room.restingCoverVisible || bus.browserVisible || room.deciding)
+                .accessibilityHidden(room.restingCoverVisible || bus.browserVisible || room.deciding)
+            if room.restingCoverVisible { sleeping }
             if bus.browserVisible, let browser = bus.browser { browser() }
             if let training = bus.trainingOverlay, !bus.browserVisible, !bus.phoneBusy,
                !bus.phonePromptVisible, bus.spokenPromptID == nil, !bus.phoneCardVisible {

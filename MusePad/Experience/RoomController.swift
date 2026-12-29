@@ -93,11 +93,13 @@ enum NativeCard {
     private var idleTask, alertTask, expiryTask, spotlightTask: Task<Void, Never>?
     private let defaults = UserDefaults.standard
     private var previousBrightness: CGFloat?
+    private var phoneInProgress = false
     private var lastStatus: LinkStatus?
     private var outage: Task<Void, Never>?
     var expectedOverlay = RoomOverlay.settings
     var isNight: Bool { light.night(at: now) }
     var local: Bool { bus.link.owner == nil }
+    var restingCoverVisible: Bool { resting != .awake && !bus.phoneCardVisible }
     var verifiedOwner: Bool {
         foreground && (unlocked || (bus.trustedDevicePresent && bus.presenceAllowed))
     }
@@ -342,6 +344,20 @@ enum NativeCard {
         touch()
     }
 
+    /// An incoming card may temporarily sit above the dimmed room. It does
+    /// not revoke the owner's request to keep the microphone asleep.
+    func reconcilePhoneActivity() {
+        if bus.phoneCardVisible && resting == .automatic {
+            resting = .awake
+            now = Date()
+        }
+        let occupied = bus.phoneBusy || bus.phoneCardVisible
+        guard occupied != phoneInProgress else { return }
+        phoneInProgress = occupied
+        if occupied { cancelIdle() }
+        else { touch() }
+    }
+
     func sync() {
         reconcileDrafts()
         // A note can finish microphone authorization after the user has left
@@ -356,7 +372,7 @@ enum NativeCard {
             resolveApproval(false)
         }
         if bus.phonePromptVisible && overlay != nil && overlay != .consent { closeOverlay() }
-        if bus.phoneCardVisible && resting != .awake { resting = .awake }
+        reconcilePhoneActivity()
         revealAutomaticWake()
         if bus.phoneCardVisible && (secondary != nil || overlay != nil || bus.browserVisible) {
             if bus.browserVisible { bus.closeBrowser() }
@@ -562,7 +578,8 @@ enum NativeCard {
     }
 
     func tapMuse() {
-        guard !deciding, !editingDraft, !bus.media.noteRecording, overlay == nil, !bus.browserVisible else { return }
+        guard resting == .awake, !deciding, !editingDraft, !bus.media.noteRecording,
+              overlay == nil, !bus.browserVisible else { return }
         touch()
         if inConversation || rightOccupied {
             if bus.media.phase == .speak { bus.interrupt() }

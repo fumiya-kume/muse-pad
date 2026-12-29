@@ -231,7 +231,11 @@ struct RoomSurface: View {
             let inset = min(52, max(16, size.width * 0.038))
             let short = size.height < 580
             ZStack {
-                roomTargets(size: size, compact: compact)
+                if room.resting == .manual && bus.phoneCardVisible {
+                    Color.black.opacity(0.72).ignoresSafeArea()
+                } else {
+                    roomTargets(size: size, compact: compact)
+                }
                 if !room.rightOccupied && room.deferredConversation == nil {
                     header(size: size, compact: compact, short: short, inset: inset)
                 }
