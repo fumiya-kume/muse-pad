@@ -131,6 +131,99 @@ final class CompactRoomTests: XCTestCase {
         XCTAssertEqual(RoomPaneLayout(size: keyboard, room: room, largeText: false).settings, .panel)
     }
 
+    @MainActor private func withLiveRoom(_ check: @MainActor (RoomController) throws -> Void) throws {
+        let suite = "CompactRoomTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let room = RoomController(defaults: defaults, installFeatures: { _, _ in })
+        defer {
+            room.phaseChanged(.background, protectedData: true)
+            room.timer.cancel()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        room.foreground = true
+        room.bus.link.vaultAccess = .ready
+        room.bus.player = { AnyView(Color.clear) }
+        room.bus.media.playerTitle = String(repeating: "曲名とアーティスト · ", count: 10)
+        room.bus.widgets = [RoomWidget(id: "right", name: "Example", full: true, right: true)]
+        try check(room)
+    }
+
+    @MainActor func testTimerAndMusicClearTheEntireChatOrRightWidgetIncludingClose() throws {
+        try withLiveRoom { room in
+            let sizes = [CGSize(width: 1024, height: 768), CGSize(width: 320, height: 694),
+                         CGSize(width: 620, height: 580), CGSize(width: 768, height: 1024)]
+            for (timer, music) in [(true, false), (false, true), (true, true)] {
+                room.timer.cancel()
+                if timer {
+                    room.timer.choose(180)
+                    room.timer.start(at: .now)
+                }
+                room.bus.media.playing = music
+                for right in [false, true] {
+                    if right { room.open("right", deliberate: false) }
+                    else { room.move(to: .chat) }
+                    XCTAssertEqual(room.bus.panel, .chat)
+                    XCTAssertEqual(room.rightWidget, right)
+                    for size in sizes {
+                        for type in [DynamicTypeSize.large, .accessibility5] {
+                            let layout = RoomPaneLayout(size: size, room: room, largeText: type.isAccessibilitySize)
+                            let live = try XCTUnwrap(layout.strips)
+                            XCTAssertEqual(live.timer, timer)
+                            XCTAssertEqual(live.title, music ? room.bus.media.playerTitle : nil)
+                            XCTAssertGreaterThanOrEqual(live.top - layout.headerTop - layout.settingsSize, 7.99)
+                            let top = size.height - layout.bottom - layout.paneSize.height
+                            XCTAssertGreaterThanOrEqual(top - live.top - live.height, 7.99)
+                            XCTAssertGreaterThanOrEqual(layout.paneSize.height, 299.99)
+                            XCTAssertLessThanOrEqual(live.width, size.width - 2 * layout.inset)
+                            XCTAssertGreaterThanOrEqual(live.rowHeight, 44)
+                            if timer && music {
+                                XCTAssertEqual(live.stacked, size.width == 620 || size.width == 768)
+                                if !live.stacked {
+                                    XCTAssertGreaterThanOrEqual(live.width - live.timerWidth - 8, 44)
+                                }
+                            }
+                            if !right {
+                                _ = fitted(RoomLiveStrips(layout: live), room: room,
+                                           width: live.width, height: live.height, type: type)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor func testLiveStripsReturnAfterLeavingTheirCardAndYieldToConversations() throws {
+        try withLiveRoom { room in
+            @MainActor func strips() -> RoomLiveStripLayout? {
+                RoomPaneLayout(size: CGSize(width: 1024, height: 768), room: room, largeText: true).strips
+            }
+            room.bus.media.playing = true
+            room.timer.start(at: .now)
+            room.open(NativeCard.timer)
+            XCTAssertFalse(try XCTUnwrap(strips()).timer)
+            XCTAssertEqual(strips()?.title, room.bus.media.playerTitle)
+            room.open(NativeCard.player)
+            XCTAssertTrue(try XCTUnwrap(strips()).timer)
+            XCTAssertNil(strips()?.title)
+            room.closeCard()
+            XCTAssertEqual(room.bus.panel, .center)
+            XCTAssertTrue(try XCTUnwrap(strips()).timer)
+            XCTAssertEqual(strips()?.title, room.bus.media.playerTitle)
+            room.bus.media.phase = .listen
+            XCTAssertNil(strips())
+            room.bus.media.phase = .idle
+            room.bus.phoneCardVisible = true
+            XCTAssertNil(strips())
+            room.bus.phoneCardVisible = false
+            room.bus.player = nil
+            XCTAssertNil(strips()?.title)
+            XCTAssertTrue(try XCTUnwrap(strips()).timer)
+            room.timer.cancel()
+            XCTAssertNil(strips())
+        }
+    }
+
     @MainActor func testRotationAndAppSwitchKeepTheDraftPrivateAndRestoreItsOwnThread() throws {
         let room = makeRoom()
         defer { room.phaseChanged(.background, protectedData: true) }

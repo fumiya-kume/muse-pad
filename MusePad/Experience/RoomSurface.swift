@@ -147,8 +147,14 @@ private struct CabinClock: View, Equatable {
     let size: CGSize
     let narrow: Bool
 
+    static func digitSize(_ size: CGSize, narrow: Bool) -> CGFloat {
+        min(size.height * 0.155, size.width * (narrow ? 0.143 : 0.105), 158)
+    }
+
+    static func dateSize(_ digitSize: CGFloat) -> CGFloat { min(32, max(16, digitSize * 0.23)) }
+
     var body: some View {
-        let digitSize = min(size.height * 0.155, size.width * (narrow ? 0.143 : 0.105), 158)
+        let digitSize = Self.digitSize(size, narrow: narrow)
         let time = CabinTime(date)
         let period = Text(time.period ?? "")
             .font(.system(size: max(13, digitSize * 0.22), weight: .semibold, design: .rounded))
@@ -169,7 +175,7 @@ private struct CabinClock: View, Equatable {
             }
             .accessibilityIdentifier("room.time")
             Text(date.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
-                .font(.system(size: min(32, max(16, digitSize * 0.23)), weight: .medium, design: .rounded))
+                .font(.system(size: Self.dateSize(digitSize), weight: .medium, design: .rounded))
                 .lineLimit(1)
                 .minimumScaleFactor(0.72)
                 .padding(.leading, max(1, digitSize * 0.035))
@@ -258,6 +264,84 @@ struct RoomWelcomeActions: View {
     }
 }
 
+/// Keep live controls in a bounded part of the header. A narrow window has
+/// room below the clock, while a wider one can use the clock's trailing side.
+struct RoomLiveStripLayout {
+    let timer: Bool
+    let title: String?
+    let top: CGFloat
+    let width: CGFloat
+    let stacked: Bool
+    let rowHeight: CGFloat
+    var height: CGFloat { stacked ? rowHeight * 2 + 8 : rowHeight }
+    var timerWidth: CGFloat { title != nil && !stacked ? (width - 8) * 0.54 : width }
+
+    @MainActor init?(room: RoomController, size: CGSize, compact: Bool, inset: CGFloat,
+                     headerTop: CGFloat, settingsSize: CGFloat, bottom: CGFloat, largeText: Bool) {
+        let bus = room.bus
+        let timer = room.timer.started && !(bus.panel == .widgets && room.chosen == NativeCard.timer)
+        let music = bus.media.playing && bus.player != nil &&
+            !(bus.panel == .widgets && room.chosen == NativeCard.player)
+        let title = music ? bus.media.playerTitle : nil
+        guard timer || title != nil else { return nil }
+
+        let available = max(0, size.width - inset * 2)
+        let besideClock = available - size.width * (compact ? 0.62 : 0.36) - 8
+        let belowClock = besideClock < 138
+        let digits = CabinClock.digitSize(size, narrow: compact)
+        let clockHeight = ceil((max(36, digits) + CabinClock.dateSize(digits)) * 1.3) + 1
+        let top = headerTop + (belowClock ? max(clockHeight, settingsSize) : settingsSize) + 8
+        let width = belowClock ? available : besideClock
+        let both = timer && title != nil
+        let stacked = both && !belowClock && width < 400
+        let roomForRows = size.height - bottom - 300 - 8 - top
+        let limit = stacked ? (roomForRows - 8) / 2 : roomForRows
+        self.timer = timer
+        self.title = title
+        self.top = top
+        self.width = min(width, both && !stacked ? 530 : 290)
+        self.stacked = stacked
+        rowHeight = largeText ? min(70, max(44, floor(limit))) : 44
+    }
+}
+
+struct RoomLiveStrips: View {
+    @EnvironmentObject var bus: RoomBus
+    let layout: RoomLiveStripLayout
+
+    var body: some View {
+        let row = layout.stacked ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 8)) :
+                                   AnyLayout(HStackLayout(spacing: 8))
+        row {
+            if layout.timer {
+                TimerStrip()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.4)
+                    .dynamicTypeSize(...(layout.timerWidth < 180 || layout.rowHeight < 60 ?
+                                         DynamicTypeSize.accessibility1 : .accessibility5))
+                    .frame(maxWidth: layout.timerWidth, alignment: .trailing)
+                    .frame(height: layout.rowHeight)
+                    .layoutPriority(1)
+            }
+            if let title = layout.title {
+                Button { bus.openPlayer?() } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "music.note").font(.system(size: 18, weight: .semibold))
+                        Text(title).lineLimit(1).minimumScaleFactor(0.6)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minWidth: 44, minHeight: 44, maxHeight: layout.rowHeight)
+                    .cabinGlass(radius: 23)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(cabinText("Open player", "プレーヤーを開く") + " " + title)
+                .accessibilityIdentifier("player.strip")
+            }
+        }
+        .frame(width: layout.width, height: layout.height, alignment: .trailing)
+    }
+}
+
 /// In a shallow window the pane occupies the header's row. Give Settings a
 /// single home beside Close, including when the keyboard changes the proposal.
 struct RoomPaneLayout {
@@ -268,6 +352,7 @@ struct RoomPaneLayout {
     let settings: Settings
     let settingsSize: CGFloat
     let headerTop: CGFloat
+    let strips: RoomLiveStripLayout?
     let paneSize: CGSize
     let bottom: CGFloat
 
@@ -288,7 +373,13 @@ struct RoomPaneLayout {
         let reserved: CGFloat = deferred ? 84 : (room.rightOccupied || short ? 0 : 53)
         let margin = short ? 10 : max(18, size.height * 0.033)
         let ratio: CGFloat = compact ? (tall ? 0.55 : 0.48) : (tall ? 0.78 : 0.56)
-        let clearance: CGFloat = room.rightOccupied ? 28 : max(90, headerTop + settingsSize + 8 + margin)
+        let strips = settings == .header ? RoomLiveStripLayout(
+            room: room, size: size, compact: compact, inset: inset, headerTop: headerTop,
+            settingsSize: settingsSize, bottom: reserved + margin, largeText: largeText
+        ) : nil
+        let stripBottom = strips.map { $0.top + $0.height } ?? 0
+        let headerBottom = max(headerTop + settingsSize, stripBottom)
+        let clearance: CGFloat = room.rightOccupied ? 28 : max(90, headerBottom + 8 + margin)
         let usable = size.height - reserved - (short ? 20 : clearance)
         let desired = max(310, min(size.height * ratio, tall ? 760 : 475))
         self.compact = compact
@@ -297,6 +388,7 @@ struct RoomPaneLayout {
         self.settings = settings
         self.settingsSize = settingsSize
         self.headerTop = headerTop
+        self.strips = strips
         bottom = reserved + margin
         paneSize = CGSize(width: max(0, compact ? size.width - inset * 2 : min(538, size.width * 0.447)),
                           height: max(100, min(usable, desired)))
@@ -381,7 +473,6 @@ struct RoomSurface: View {
             let size = bounds.size
             let layout = RoomPaneLayout(size: size, room: room, largeText: narrowText)
             let compact = layout.compact
-            let inset = layout.inset
             let short = layout.short
             ZStack {
                 if room.resting == .manual && bus.phoneCardVisible {
@@ -409,7 +500,7 @@ struct RoomSurface: View {
                     }
                     .padding(.bottom, short ? 2 : 9)
                 }
-                liveExtras(size: size, compact: compact, short: short, inset: inset)
+                liveExtras(size: size, layout: layout)
             }
             .frame(width: size.width, height: size.height)
             .background(CabinArt())
@@ -428,26 +519,15 @@ struct RoomSurface: View {
         }
     }
 
-    @ViewBuilder private func liveExtras(size: CGSize, compact: Bool, short: Bool, inset: CGFloat) -> some View {
-        if !room.rightOccupied && room.deferredConversation == nil && !(short && bus.panel != .center) {
-            VStack(alignment: .trailing, spacing: 7) {
-                if room.timer.started && !(bus.panel == .widgets && room.chosen == NativeCard.timer) {
-                    TimerStrip()
-                }
-                if let title = bus.media.playerTitle, bus.media.playing,
-                   bus.player != nil, !(bus.panel == .widgets && room.chosen == NativeCard.player) {
-                    Button { bus.openPlayer?() } label: {
-                        Label(title, systemImage: "music.note")
-                            .lineLimit(1).padding(.horizontal, 14).frame(minHeight: 44)
-                            .cabinGlass(radius: 23)
-                    }
-                    .buttonStyle(.plain).frame(maxWidth: min(size.width * 0.36, 290), alignment: .trailing)
-                    .accessibilityLabel(cabinText("Open player", "プレーヤーを開く") + " " + title)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-            .padding(.trailing, inset)
-            .padding(.top, short ? 64 : min(size.height * 0.044, 45) + 62)
+    @ViewBuilder private func liveExtras(size: CGSize, layout: RoomPaneLayout) -> some View {
+        let compact = layout.compact
+        let inset = layout.inset
+        let short = layout.short
+        if let strips = layout.strips {
+            RoomLiveStrips(layout: strips)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .padding(.trailing, inset)
+                .padding(.top, strips.top)
         }
         if let conversation = room.deferredConversation {
             DeferredConversationBar(conversation: conversation)
