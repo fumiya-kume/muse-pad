@@ -38,6 +38,7 @@ struct WidgetPane: View {
     @EnvironmentObject var bus: RoomBus
     @Environment(\.dynamicTypeSize) private var typography
     var item: String?
+    var showSettings = false
     var key: String { item ?? room.chosen }
     private var title: String {
         switch key {
@@ -63,10 +64,7 @@ struct WidgetPane: View {
                     }
                 }
                 Spacer(minLength: 1)
-                Button(action: room.closeCard) { Image(systemName: "xmark") }
-                    .buttonStyle(CabinOrb(size: 44))
-                    .accessibilityLabel(cabinText("Close", "閉じる"))
-                    .accessibilityIdentifier("widgets.close")
+                RoomPanelActions(showSettings: showSettings, closeID: "widgets.close", close: room.closeCard)
             }
             HStack(spacing: 9) {
                 content

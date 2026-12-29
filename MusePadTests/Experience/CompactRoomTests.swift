@@ -64,6 +64,73 @@ final class CompactRoomTests: XCTestCase {
         }
     }
 
+    @MainActor func testSettingsAndCloseUseSeparateTargetsInNarrowAndKeyboardReducedPanes() {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let sizes = [CGSize(width: 320, height: 694), CGSize(width: 694, height: 320),
+                     CGSize(width: 320, height: 320), CGSize(width: 1024, height: 320)]
+        for panel in [RoomPanel.chat, .widgets] {
+            room.move(to: panel)
+            for size in sizes {
+                for type in [DynamicTypeSize.large, .accessibility5] {
+                    let layout = RoomPaneLayout(size: size, room: room, largeText: type.isAccessibilitySize)
+                    let inline = size.height == 320
+                    XCTAssertEqual(layout.settings, inline ? .panel : .header)
+                    // Measure the actual SwiftUI button group after panel padding.
+                    // Two 44-point targets require 98 points with their separation.
+                    let actions = RoomPanelActions(showSettings: layout.settings == .panel,
+                                                   closeID: panel == .chat ? "chat.close" : "widgets.close") {}
+                    let available = layout.paneSize.width - (panel == .chat ? 48 : 42)
+                    let controls = fitted(actions, room: room, width: available, height: 44, type: type)
+                    XCTAssertEqual(controls.width, inline ? 98 : 44, accuracy: 0.5)
+                    if panel == .chat {
+                        _ = fitted(TalkPane(showSettings: inline), room: room, width: layout.paneSize.width,
+                                   height: layout.paneSize.height, type: type)
+                    } else {
+                        _ = fitted(WidgetPane(showSettings: inline), room: room, width: layout.paneSize.width,
+                                   height: layout.paneSize.height, type: type)
+                    }
+                }
+            }
+            room.present(.settings)
+            XCTAssertEqual(room.overlay, .settings)
+            room.closeOverlay()
+            XCTAssertEqual(room.bus.panel, panel)
+            if panel == .chat { room.move(to: .center) } else { room.closeCard() }
+            XCTAssertEqual(room.bus.panel, .center)
+        }
+    }
+
+    @MainActor func testKeyboardBoundaryReservesHeaderSpaceAndProtectsLiveControls() {
+        let room = makeRoom()
+        let keyboard = CGSize(width: 694, height: 320)
+        XCTAssertEqual(RoomPaneLayout(size: keyboard, room: room, largeText: true).settings, .header)
+        for panel in [RoomPanel.widgets, .chat] {
+            room.move(to: panel)
+            for height in [CGFloat(579), 580, 620, 694, 768, 834] {
+                let size = CGSize(width: 1024, height: height)
+                let layout = RoomPaneLayout(size: size, room: room, largeText: true)
+                if height < 580 {
+                    XCTAssertEqual(layout.settings, .panel)
+                } else {
+                    XCTAssertEqual(layout.settings, .header)
+                    let top = height - layout.bottom - layout.paneSize.height
+                    XCTAssertGreaterThanOrEqual(top - layout.headerTop - layout.settingsSize, 7.99)
+                }
+            }
+        }
+
+        room.bus.media.phase = .listen
+        XCTAssertEqual(RoomPaneLayout(size: keyboard, room: room, largeText: false).settings, .hidden)
+        room.bus.media.deferringCard = true
+        XCTAssertEqual(RoomPaneLayout(size: keyboard, room: room, largeText: false).settings, .hidden)
+        room.bus.media = RoomMediaState()
+        room.bus.phoneCardVisible = true
+        XCTAssertEqual(RoomPaneLayout(size: keyboard, room: room, largeText: false).settings, .hidden)
+        room.bus.phoneCardVisible = false
+        XCTAssertEqual(RoomPaneLayout(size: keyboard, room: room, largeText: false).settings, .panel)
+    }
+
     @MainActor func testRotationAndAppSwitchKeepTheDraftPrivateAndRestoreItsOwnThread() throws {
         let room = makeRoom()
         defer { room.phaseChanged(.background, protectedData: true) }

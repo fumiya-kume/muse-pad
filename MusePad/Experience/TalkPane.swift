@@ -2,6 +2,7 @@
 import SwiftUI
 
 struct TalkPane: View {
+    var showSettings = false
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
     var body: some View {
@@ -10,6 +11,7 @@ struct TalkPane: View {
                 if room.local && room.tour == .sample {
                     Label(cabinText("Sample chat", "サンプル会話"), systemImage: "sparkles")
                         .font(.headline).foregroundStyle(CabinPaint.honey)
+                        .lineLimit(1).minimumScaleFactor(0.65)
                 } else {
                     Text(room.local ? cabinText("Conversation", "会話") : bus.link.name)
                         .font(.title2.bold()).lineLimit(1)
@@ -23,10 +25,9 @@ struct TalkPane: View {
                     .accessibilityLabel(cabinText("Next chat", "次のチャット"))
                 }
                 if !room.rightOccupied {
-                    Button { room.move(to: .center) } label: { Image(systemName: "xmark") }
-                        .buttonStyle(CabinOrb(size: 44))
-                        .accessibilityIdentifier("chat.close")
-                        .accessibilityLabel(cabinText("Close", "閉じる"))
+                    RoomPanelActions(showSettings: showSettings, closeID: "chat.close") {
+                        room.move(to: .center)
+                    }
                 }
             }
             if room.local {

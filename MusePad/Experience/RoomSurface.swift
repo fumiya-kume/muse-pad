@@ -258,6 +258,116 @@ struct RoomWelcomeActions: View {
     }
 }
 
+/// In a shallow window the pane occupies the header's row. Give Settings a
+/// single home beside Close, including when the keyboard changes the proposal.
+struct RoomPaneLayout {
+    enum Settings: Equatable { case header, panel, hidden }
+    let compact: Bool
+    let short: Bool
+    let inset: CGFloat
+    let settings: Settings
+    let settingsSize: CGFloat
+    let headerTop: CGFloat
+    let paneSize: CGSize
+    let bottom: CGFloat
+
+    @MainActor init(size: CGSize, room: RoomController, largeText: Bool) {
+        let compact = PanoramaFrame.isCompact(width: size.width, height: size.height)
+        let short = size.height < 580
+        let inset = min(52, max(16, size.width * 0.038))
+        let deferred = room.deferredConversation != nil
+        let settings: Settings
+        if room.rightOccupied || deferred {
+            settings = .hidden
+        } else {
+            settings = short && room.bus.panel != .center ? .panel : .header
+        }
+        let settingsSize: CGFloat = settings == .panel ? 44 : (compact ? 48 : 54)
+        let headerTop = short ? 10 : min(size.height * 0.044, 45)
+        let tall = room.bus.panel == .chat || room.rightOccupied || room.shownWidget?.full == true || largeText
+        let reserved: CGFloat = deferred ? 84 : (room.rightOccupied || short ? 0 : 53)
+        let margin = short ? 10 : max(18, size.height * 0.033)
+        let ratio: CGFloat = compact ? (tall ? 0.55 : 0.48) : (tall ? 0.78 : 0.56)
+        let clearance: CGFloat = room.rightOccupied ? 28 : max(90, headerTop + settingsSize + 8 + margin)
+        let usable = size.height - reserved - (short ? 20 : clearance)
+        let desired = max(310, min(size.height * ratio, tall ? 760 : 475))
+        self.compact = compact
+        self.short = short
+        self.inset = inset
+        self.settings = settings
+        self.settingsSize = settingsSize
+        self.headerTop = headerTop
+        bottom = reserved + margin
+        paneSize = CGSize(width: max(0, compact ? size.width - inset * 2 : min(538, size.width * 0.447)),
+                          height: max(100, min(usable, desired)))
+    }
+}
+
+private struct RoomSettingsButton: View {
+    @EnvironmentObject var room: RoomController
+    @EnvironmentObject var bus: RoomBus
+    let size: CGFloat
+
+    var body: some View {
+        Button { room.present(.settings) } label: {
+            Image(systemName: "gearshape.fill")
+        }
+        .buttonStyle(CabinOrb(size: size))
+        .overlay(alignment: .bottomTrailing) { statusDot }
+        .accessibilityLabel(cabinText("Settings", "設定"))
+        .accessibilityValue(statusText)
+        .accessibilityIdentifier("room.settings")
+        .keyboardShortcut(",", modifiers: .command)
+    }
+
+    private var statusDot: some View {
+        let ready = bus.link.status == .ready && !room.muted
+        return Group {
+            if room.muted {
+                Image(systemName: "mic.slash.fill")
+                    .font(.system(size: 11, weight: .bold)).padding(5)
+                    .background(Circle().fill(CabinPaint.pine))
+            } else if bus.link.status == .reconnecting || bus.link.status == .enrolling {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 11, weight: .bold)).padding(5)
+                    .background(Circle().fill(Color(white: 0.26)))
+            } else if bus.link.status == .damaged || bus.link.status == .offline || bus.link.status == .serviceUnavailable {
+                Image(systemName: bus.link.status == .offline ? "wifi.slash" : "exclamationmark")
+                    .font(.system(size: 11, weight: .bold)).padding(5)
+                    .background(Circle().fill(Color(white: 0.23)))
+            } else {
+                Circle().fill(ready ? Color.mint : Color(white: 0.83))
+                    .frame(width: 12, height: 12)
+                    .overlay(Circle().stroke(.black.opacity(0.4), lineWidth: 1.7))
+            }
+        }
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+    }
+
+    private var statusText: String {
+        if room.muted { return cabinText("Microphone locked", "マイクをロック中") }
+        return bus.link.status.caption
+    }
+}
+
+struct RoomPanelActions: View {
+    let showSettings: Bool
+    let closeID: String
+    let close: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if showSettings { RoomSettingsButton(size: 44) }
+            Button(action: close) { Image(systemName: "xmark") }
+                .buttonStyle(CabinOrb(size: 44))
+                .accessibilityLabel(cabinText("Close", "閉じる"))
+                .accessibilityIdentifier(closeID)
+        }
+        .fixedSize()
+    }
+}
+
 struct RoomSurface: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
@@ -269,23 +379,25 @@ struct RoomSurface: View {
     var body: some View {
         GeometryReader { bounds in
             let size = bounds.size
-            let compact = PanoramaFrame.isCompact(width: size.width, height: size.height)
-            let inset = min(52, max(16, size.width * 0.038))
-            let short = size.height < 580
+            let layout = RoomPaneLayout(size: size, room: room, largeText: narrowText)
+            let compact = layout.compact
+            let inset = layout.inset
+            let short = layout.short
             ZStack {
                 if room.resting == .manual && bus.phoneCardVisible {
                     Color.black.opacity(0.72).ignoresSafeArea()
                 } else {
                     roomTargets(size: size, compact: compact)
                 }
-                if !room.rightOccupied && room.deferredConversation == nil {
-                    header(size: size, compact: compact, short: short, inset: inset)
+                if layout.settings == .header {
+                    header(size: size, layout: layout)
+                        .transition(.identity)
                 }
                 if bus.panel != .center || room.rightOccupied {
-                    pane(size: size, compact: compact, short: short, inset: inset)
+                    pane(layout: layout)
                         .transition(.opacity)
                 }
-                if !room.rightOccupied && room.deferredConversation == nil {
+                if layout.settings == .header {
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
                         if bus.panel == .center {
@@ -395,6 +507,9 @@ struct RoomSurface: View {
             .accessibilityLabel(room.rightOccupied ? cabinText("Interrupt response", "応答を中断") :
                                  cabinText("Return to the room", "部屋に戻る"))
             .accessibilityIdentifier("room.return")
+            // The visible Close button already returns from an ordinary pane.
+            // Keep the separate interrupt action available during a call.
+            .accessibilityHidden(!room.rightOccupied)
         }
     }
 
@@ -418,59 +533,20 @@ struct RoomSurface: View {
         .keyboardShortcut(left ? .leftArrow : .rightArrow, modifiers: [.command])
     }
 
-    private func header(size: CGSize, compact: Bool, short: Bool, inset: CGFloat) -> some View {
+    private func header(size: CGSize, layout: RoomPaneLayout) -> some View {
         VStack {
             HStack(alignment: .top) {
-                if !(short && bus.panel != .center) && !(room.shownWidget?.full == true && bus.panel == .widgets) {
-                    CabinClock(date: room.now, size: size, narrow: compact).equatable()
+                if !(room.shownWidget?.full == true && bus.panel == .widgets) {
+                    CabinClock(date: room.now, size: size, narrow: layout.compact).equatable()
                 }
                 Spacer(minLength: 0)
                 UpdateBadge(releases: room.releases)
-                Button { room.present(.settings) } label: {
-                    Image(systemName: "gearshape.fill")
-                }.buttonStyle(CabinOrb(size: compact ? 48 : 54))
-                .overlay(alignment: .bottomTrailing) {
-                    statusDot
-                }
-                .accessibilityLabel(cabinText("Settings", "設定"))
-                .accessibilityValue(statusText)
-                .accessibilityIdentifier("room.settings")
-                .keyboardShortcut(",", modifiers: .command)
+                RoomSettingsButton(size: layout.settingsSize)
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, inset)
-        .padding(.top, short ? 10 : min(size.height * 0.044, 45))
-    }
-
-    private var statusDot: some View {
-        let ready = bus.link.status == .ready && !room.muted
-        return Group {
-            if room.muted {
-                Image(systemName: "mic.slash.fill")
-                    .font(.system(size: 11, weight: .bold)).padding(5)
-                    .background(Circle().fill(CabinPaint.pine))
-            } else if bus.link.status == .reconnecting || bus.link.status == .enrolling {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 11, weight: .bold)).padding(5)
-                    .background(Circle().fill(Color(white: 0.26)))
-            } else if bus.link.status == .damaged || bus.link.status == .offline || bus.link.status == .serviceUnavailable {
-                Image(systemName: bus.link.status == .offline ? "wifi.slash" : "exclamationmark")
-                    .font(.system(size: 11, weight: .bold)).padding(5)
-                    .background(Circle().fill(Color(white: 0.23)))
-            } else {
-                Circle().fill(ready ? Color.mint : Color(white: 0.83))
-                    .frame(width: 12, height: 12)
-                    .overlay(Circle().stroke(.black.opacity(0.4), lineWidth: 1.7))
-            }
-        }
-        .accessibilityHidden(true)
-        .allowsHitTesting(false)
-    }
-
-    private var statusText: String {
-        if room.muted { return cabinText("Microphone locked", "マイクをロック中") }
-        return bus.link.status.caption
+        .padding(.horizontal, layout.inset)
+        .padding(.top, layout.headerTop)
     }
 
     @ViewBuilder private var invitation: some View {
@@ -522,36 +598,29 @@ struct RoomSurface: View {
         }
     }
 
-    private func pane(size: CGSize, compact: Bool, short: Bool, inset: CGFloat) -> some View {
+    private func pane(layout: RoomPaneLayout) -> some View {
         let chat = bus.panel == .chat || room.rightOccupied
         let rightWidget = room.rightWidget
-        let tall = chat || room.shownWidget?.full == true || narrowText
-        let width = compact ? size.width - inset * 2 : min(538, size.width * 0.447)
-        let reserved: CGFloat = room.deferredConversation != nil ? 84 : (room.rightOccupied || short ? 0 : 53)
-        let roomHeight = size.height - reserved
-        let ratio: CGFloat = compact ? (tall ? 0.55 : 0.48) : (tall ? 0.78 : 0.56)
-        let controlClearance: CGFloat = room.rightOccupied ? 28 : 90
-        let usable = roomHeight - (short ? 20 : controlClearance)
-        let desired = max(310, min(size.height * ratio, tall ? 760 : 475))
-        let height = max(100, min(usable, desired))
+        let compact = layout.compact
+        let inline = layout.settings == .panel
         return HStack(alignment: .bottom) {
             if chat && !compact { Spacer(minLength: 0) }
             Group {
                 if bus.phoneCardVisible, let phone = bus.phoneCard {
                     phone()
                 } else if chat && !rightWidget {
-                    TalkPane()
+                    TalkPane(showSettings: inline)
                 } else {
-                    WidgetPane()
+                    WidgetPane(showSettings: inline)
                 }
             }
-            .frame(width: max(0, width), height: height)
+            .frame(width: layout.paneSize.width, height: layout.paneSize.height)
             .cabinGlass()
             .environment(\.colorScheme, .dark)
             if !chat && !compact { Spacer(minLength: 0) }
         }
-        .padding(.horizontal, inset)
-        .padding(.bottom, reserved + (short ? 10 : max(18, size.height * 0.033)))
+        .padding(.horizontal, layout.inset)
+        .padding(.bottom, layout.bottom)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     }
 }
