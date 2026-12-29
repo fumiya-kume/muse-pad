@@ -108,11 +108,13 @@ struct WidgetPane: View {
                 Label(label, systemImage: symbol).fixedSize().font(.subheadline.bold())
                 Image(systemName: symbol).font(.headline)
             }
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
             .foregroundStyle(key == id ? CabinPaint.cream : Color.white.opacity(0.8))
             .background(Capsule().fill(.white.opacity(key == id ? 0.18 : 0)))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
         .accessibilityLabel(label)
         .accessibilityIdentifier("widgets" + id)
         .accessibilityAddTraits(key == id ? .isSelected : [])
