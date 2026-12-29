@@ -43,8 +43,8 @@ enum NativeCard {
 
 @MainActor final class RoomController: ObservableObject {
     let bus = RoomBus()
-    let protection = RoomProtection()
-    let releases = RoomReleases()
+    let protection: RoomProtection
+    let releases: RoomReleases
     @Published private(set) var approval: ApprovalRequest?
     @Published var drafts = RoomDrafts()
     @Published var brightnessAllowed = false {
@@ -230,6 +230,8 @@ enum NativeCard {
              releases.install(in: bus)
              RoomFeatures.install(in: bus)
          }) {
+        protection = RoomProtection()
+        releases = RoomReleases()
         self.defaults = defaults
         displayBrightness = RoomBrightness(screen: display ?? UIScreen.main)
         if let bytes = defaults.data(forKey: "room.timer"),
@@ -331,6 +333,28 @@ enum NativeCard {
         bus.onReset { [weak self] in self?.clearOwner() }
         installFeatures(bus, releases)
     }
+
+    #if DEBUG
+    /// A separate initializer avoids installing any device or network services.
+    /// The real room model still owns navigation, cards and sample interactions.
+    init(preview: RoomPreviewScene) {
+        let local = RoomPreviewDefaults.isolated()
+        defaults = local
+        protection = RoomProtection(preview: ())
+        releases = RoomReleases(current: "Preview", record: local.unusedRecord, preferences: local, load: { [] })
+        displayBrightness = RoomBrightness(screen: RoomPreviewScreen())
+        bus.link.vaultAccess = .ready
+        light = preview.light
+        now = preview.time
+        switch preview {
+        case .day, .night: break
+        case .widgets: startTour()
+        case .sample:
+            sample()
+            sampleAnswer = 0
+        }
+    }
+    #endif
 
     func verifyDeviceOwner() async -> Bool {
         guard foreground, !Task.isCancelled else { return false }
@@ -709,6 +733,9 @@ enum NativeCard {
     }
 
     func present(_ value: RoomOverlay) {
+        #if DEBUG
+        guard !protection.previewOnly else { return }
+        #endif
         guard registrationAvailable || value == .settings,
               !deciding, !bus.browserVisible, overlay == nil, (!rightOccupied || value == .nextChat),
               resting == .awake else { return }

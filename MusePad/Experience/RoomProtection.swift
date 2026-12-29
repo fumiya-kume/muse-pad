@@ -34,7 +34,20 @@ import Security
 
     init() { reload() }
 
+    #if DEBUG
+    private(set) var previewOnly = false
+
+    /// A canvas must fail closed without querying or changing a real verifier.
+    init(preview: Void) {
+        previewOnly = true
+        inaccessible = true
+    }
+    #endif
+
     func reload() {
+        #if DEBUG
+        guard !previewOnly else { return }
+        #endif
         var lookup = query
         lookup[kSecReturnData as String] = true
         lookup[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -85,6 +98,9 @@ import Security
     }
 
     func set(_ code: String) async throws {
+        #if DEBUG
+        guard !previewOnly else { throw Problem.inaccessible }
+        #endif
         guard !computing, AttemptDelay.validPIN(code) else { throw Problem.malformed }
         computing = true
         defer { computing = false }
@@ -102,6 +118,9 @@ import Security
     }
 
     func remove() throws {
+        #if DEBUG
+        guard !previewOnly else { throw Problem.inaccessible }
+        #endif
         guard !computing else { throw Problem.inaccessible }
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw Problem.failed }
@@ -138,6 +157,9 @@ import Security
     }
 
     func deviceOwner() async -> Bool {
+        #if DEBUG
+        guard !previewOnly else { return false }
+        #endif
         guard context == nil else { return false }
         let check = LAContext(), id = revision
         guard check.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { return false }
