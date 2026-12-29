@@ -202,6 +202,32 @@ private var eraseWarning: String {
               "ペアリング、トークン、会話、部屋の画像と動画、メモ、ウィジェット、電話情報、閲覧セッションをこのiPadから消去します。接続先のデータは残る場合があります。")
 }
 
+/// The confirmation is single-use, including failed starts. No local media is
+/// removed here. Content replaces its private archive only on owner admission.
+@MainActor final class PairingReview {
+    private(set) var id: UUID?
+
+    private func available(_ bus: RoomBus) -> Bool {
+        bus.conditions.foreground && bus.conditions.modal && bus.conditions.authorized &&
+            bus.link.owner == nil && bus.link.status == .unpaired &&
+            bus.link.tokenSuffix != nil && bus.startPairing != nil
+    }
+
+    func request(in bus: RoomBus) -> Bool {
+        id = available(bus) ? UUID() : nil
+        return id != nil
+    }
+
+    func cancel() { id = nil }
+
+    func confirm(_ decision: UUID, in bus: RoomBus) async throws {
+        guard id == decision else { throw CancellationError() }
+        id = nil
+        guard !Task.isCancelled, available(bus), let start = bus.startPairing else { throw CancellationError() }
+        try await start()
+    }
+}
+
 struct PairingSteps: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
@@ -210,6 +236,8 @@ struct PairingSteps: View {
     @State private var error: String?
     @State private var waiting = false
     @State private var replacing = false
+    @State private var review = PairingReview()
+    @State private var confirmingPairing = false
     @FocusState private var editing: Bool
     private var saved: Bool { bus.link.tokenSuffix != nil }
 
@@ -242,11 +270,33 @@ struct PairingSteps: View {
         .alert(cabinText("Replace your token?", "トークンを差し替えますか？"), isPresented: $replacing) {
             Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
             Button(cabinText("Replace", "差し替える"), role: .destructive) { save() }
-        } message: { Text(eraseWarning) }
+        } message: {
+            Text(bus.link.status == .unpaired && room.local
+                 ? cabinText("This replaces only the saved token. Your offline memo and backdrops stay on this iPad until pairing succeeds.",
+                             "保存したトークンだけを差し替えます。接続が完了するまで、オフラインのメモと背景はこのiPadに残ります。")
+                 : eraseWarning)
+        }
+        .alert(cabinText("Erase the offline room when pairing succeeds?", "接続が完了したらオフラインの内容を消去しますか？"),
+               isPresented: $confirmingPairing) {
+            Button(cabinText("Cancel", "キャンセル"), role: .cancel) { review.cancel() }
+            Button(cabinText("Pair and erase on success", "接続を開始し、完了時に消去"), role: .destructive) {
+                beginPairing()
+            }.accessibilityIdentifier("setup.confirmPairing")
+        } message: {
+            Text(cabinText("Pairing removes this room’s offline memo and private copies of backdrop photos and videos. They won’t transfer to the account. Canceling or a failed attempt keeps them. To copy the memo first, cancel, close setup and open Widgets → Memo → Edit.",
+                           "接続が完了すると、オフラインのメモと、この部屋に保存した背景の写真・動画のコピーを消去します。アカウントには引き継ぎません。中止や失敗の場合は残ります。メモを控えるには、キャンセルして設定を閉じ、ウィジェットの「メモ」から「編集」を開いてください。"))
+        }
+        .onChange(of: bus.conditions.foreground) { _, active in
+            if !active { review.cancel(); confirmingPairing = false }
+        }
         .onChange(of: bus.link.owner) { _, owner in
             if owner != nil && stage == 2 { stage = 3; waiting = false; error = nil }
         }
-        .onDisappear { value = ""; if stage == 2 { bus.stopPairing() } }
+        .onDisappear {
+            review.cancel()
+            value = ""
+            if stage == 2 { bus.stopPairing() }
+        }
     }
 
     private var heading: String {
@@ -279,8 +329,12 @@ struct PairingSteps: View {
                     error = cabinText("Check all 48 characters, starting with mgst_.", "mgst_で始まる48文字すべてを確認してください。")
                     return
                 }
-                if saved && (bus.tokenDiffers?(token) ?? true) { replacing = true }
-                else { save() }
+                if bus.link.status == .unavailable && room.local {
+                    error = cabinText("Unlock this iPad and reopen MusePad to check the existing registration.",
+                                      "iPadのロックを解除し、MusePadを開き直して登録状態を確認してください。")
+                } else if bus.link.status == .damaged || ((saved || !room.local) && (bus.tokenDiffers?(token) ?? true)) {
+                    replacing = true
+                } else { save() }
             }.disabled(value.isEmpty || waiting).accessibilityIdentifier("setup.save")
         } header: {
             Text(cabinText("Personal SDK token", "個人用SDKトークン"))
@@ -316,6 +370,20 @@ struct PairingSteps: View {
         }
     }
 
+    private func beginPairing() {
+        guard let decision = review.id, stage == 2 else { return }
+        waiting = true
+        Task {
+            defer { waiting = false }
+            do { try await review.confirm(decision, in: bus) }
+            catch is CancellationError { return }
+            catch {
+                self.error = bus.link.pairingDetail ?? cabinText("Pairing stopped. Check Bluetooth and retry.",
+                                                                 "接続を停止しました。Bluetoothを確認してやり直してください。")
+            }
+        }
+    }
+
     @ViewBuilder private var bluetooth: some View {
         Section {
             Text(cabinText("In Muse on your phone, open Settings → Devices. In developer options, allow community devices. Pair in a private place.",
@@ -330,25 +398,22 @@ struct PairingSteps: View {
             }
             if bus.link.status == .enrolling || waiting {
                 Button(cabinText("Stop pairing", "ペアリングを停止"), role: .destructive) {
+                    review.cancel()
                     waiting = false
                     bus.stopPairing()
                 }
             } else {
                 Button(cabinText("Start pairing", "ペアリングを開始")) {
-                    guard let pair = bus.startPairing else { return }
                     error = nil
-                    waiting = true
-                    Task {
-                        defer { waiting = false }
-                        do { try await pair() }
-                        catch {
-                            self.error = bus.link.pairingDetail ?? cabinText("Pairing stopped. Check Bluetooth and retry.",
-                                                                             "接続を停止しました。Bluetoothを確認し、やり直してください。")
-                        }
+                    confirmingPairing = review.request(in: bus)
+                    if !confirmingPairing {
+                        error = cabinText("Check the saved token and try again.", "保存済みトークンを確認してもう一度お試しください。")
                     }
-                }.disabled(bus.startPairing == nil)
+                }
+                .disabled(bus.startPairing == nil)
+                .accessibilityIdentifier("setup.startPairing")
             }
-            Button(cabinText("Edit token", "トークンを編集")) { bus.stopPairing(); stage = 1; error = nil }
+            Button(cabinText("Edit token", "トークンを編集")) { review.cancel(); bus.stopPairing(); stage = 1; error = nil }
         }
     }
 

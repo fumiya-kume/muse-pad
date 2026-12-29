@@ -157,13 +157,29 @@ import UIKit
         }
     }
 
+    enum TokenChange: Equatable { case tokenOnly, resetAccount, unavailable }
+
+    static func tokenChange(for state: RoomLinkState, authenticated: Bool) -> TokenChange {
+        if state.status == .enrolling || (state.status == .unavailable && state.owner == nil) {
+            return .unavailable
+        }
+        // Only a positively identified, unpaired registration can update
+        // its token without a reset. An unreadable registration is ambiguous.
+        if state.status == .unpaired, state.owner == nil, !authenticated { return .tokenOnly }
+        return .resetAccount
+    }
+
     private func save(_ input: String) throws {
         guard active, let device = identity, pairing == nil, let bus else { throw LinkFailure.locked }
         guard let token = LinkRules.acceptSDK(input) else {
             throw RoomFailure(cabinText("Check the entire SDK token.", "SDKトークン全体を確認してください。"))
         }
         guard sdk != token else { return }
-        if sdk != nil || scope != nil { try remove(repair: false) }
+        switch Self.tokenChange(for: bus.link, authenticated: authority != nil) {
+        case .unavailable: throw LinkFailure.locked
+        case .resetAccount: try remove(repair: false)
+        case .tokenOnly: break
+        }
         try vault.save(.init(installation: device.installation, sdk: token))
         sdk = token
         bus.link.tokenSuffix = String(token.suffix(4))
