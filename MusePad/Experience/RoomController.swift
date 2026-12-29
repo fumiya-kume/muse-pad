@@ -81,7 +81,9 @@ enum NativeCard {
             if oldValue != overlay { accessSession = UUID() }
         }
     }
-    @Published private(set) var accessSession = UUID()
+    @Published private(set) var accessSession = UUID() {
+        didSet { if oldValue != accessSession { bus.pairingAccess.dismiss() } }
+    }
     @Published private(set) var displayWindow: UUID?
     private var hadRegistration = false
     @Published var resting = CabinRest.awake
@@ -91,7 +93,11 @@ enum NativeCard {
     @Published var toast: String?
     @Published var now = Date()
     @Published var foreground = false
-    @Published var unlocked = false
+    @Published var unlocked = false {
+        didSet {
+            if oldValue && !unlocked && bus.passcodeSet { bus.pairingAccess.dismiss() }
+        }
+    }
     @Published private(set) var temporary: String?
     private var temporaryIsExplicit = false
     private(set) var temporaryDeadline: Date?
@@ -107,7 +113,9 @@ enum NativeCard {
     private var phoneInProgress = false
     private var outageOwner: String?
     private var outage: Task<Void, Never>?
-    var expectedOverlay = RoomOverlay.settings
+    var expectedOverlay = RoomOverlay.settings {
+        didSet { if oldValue != expectedOverlay { bus.pairingAccess.dismiss() } }
+    }
     var isNight: Bool { light.night(at: now) }
     var local: Bool { bus.link.owner == nil }
     var registrationAvailable: Bool { bus.link.registrationVerified }
@@ -129,6 +137,29 @@ enum NativeCard {
         if !registrationAvailable { return settingsAllowed ? .settings : .unlock }
         if route != .memo && !settingsAllowed { return .unlock }
         return route == .unlock ? expectedOverlay : route
+    }
+
+    /// Both direct setup and a child of Settings can host pairing. The
+    /// parent sheet alone does not prove that the user is still on that page.
+    func showPairingPage(_ id: UUID, session: UUID) {
+        guard let route = overlay, session == accessSession else { return }
+        let target = destination(for: route)
+        guard target == .setup || target == .settings else { return }
+        let policy = bus.trainingPolicyRevision
+        let phone = bus.trainingPhoneRevision
+        let presence = bus.chatPermissionRevision
+        let byPhone = bus.passcodeSet && !unlocked
+        bus.pairingAccess.present(id) { [weak self] in
+            guard let self, self.foreground, self.resting == .awake, !self.deciding,
+                  self.overlay == route, self.accessSession == session, self.registrationAvailable,
+                  self.settingsAllowed, self.destination(for: route) == target,
+                  self.bus.trainingPolicyRevision == policy else { return false }
+            return !byPhone || (self.bus.trainingPhoneRevision == phone && self.bus.chatPermissionRevision == presence)
+        }
+    }
+
+    func leavePairingPage(_ id: UUID) {
+        bus.pairingAccess.dismiss(id)
     }
 
     /// UIKit is configured for a single scene. Only one SwiftUI root may ever

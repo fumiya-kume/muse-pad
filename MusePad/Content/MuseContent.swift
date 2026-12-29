@@ -89,7 +89,7 @@ import UIKit
         bus.guides["notices"] = RoomDesign.notices
         bus.offlineContents = { [weak self] in
             guard let self, self.available, let bus = self.bus,
-                  bus.link.owner == nil, bus.link.status == .unpaired, self.owner == nil,
+                  bus.link.owner == nil, [.unpaired, .enrolling].contains(bus.link.status), self.owner == nil,
                   self.archive != nil, !self.problem, self.transfer == nil,
                   !self.defaults.bool(forKey: self.resetKey) else { return .unknown }
             let room = self.library

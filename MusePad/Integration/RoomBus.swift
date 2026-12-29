@@ -308,8 +308,9 @@ struct RoomWidget: Identifiable, Equatable {
     var cancelRegistration: (LinkRegistrationReview) -> Void = { _ in }
     var saveToken: ((String, LinkRegistrationReview, Bool) throws -> Void)?
     var confirmChat: ((String, String) async -> Bool)?
-    var startPairing: (() async throws -> Void)?
-    var stopPairing: () -> Void = {}
+    let pairingAccess = LinkPairingAccess()
+    var startPairing: ((LinkPairingAccess.Approval) throws -> Void)?
+    func stopPairing() { pairingAccess.cancel() }
     var unpair: ((LinkRegistrationReview, Bool) throws -> Void)?
     var reconnect: () -> Void = {}
     var finishRemoval: ((UUID) -> Void)?
@@ -335,6 +336,7 @@ struct RoomWidget: Identifiable, Equatable {
     var fileTransfer: (() -> AnyView)?
     /// Post a device-only message to the given dedicated session ID.
     var postDevice: ((String, UUID) async throws -> Void)?
+    var postUpdate: ((String, UUID, @escaping @MainActor () -> Bool, @MainActor () throws -> Void) async throws -> Void)?
 
     // Media
     var mediaRegistrationChanged: () -> Void = {}

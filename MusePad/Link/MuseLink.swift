@@ -2,6 +2,7 @@
 import Foundation
 import Network
 import UIKit
+import CoreBluetooth
 
 /// Process-wide link owner. A foreground epoch is narrower than an installation
 /// or owner scope. Old epoch tasks cannot reopen the radio or publish UI state.
@@ -19,7 +20,7 @@ import UIKit
     private var sdk: String?
     private(set) var authority: LinkAuthority?
     private var pairing: LinkPairing?
-    private var permissionDeadline: Date?
+    private var pairingID: UUID?
     private var monitor: NWPathMonitor?
     private var online: Bool?
     private var active = false
@@ -62,14 +63,16 @@ import UIKit
                                                        current: self.binding)
             try self.save(raw, effect: effect)
         }
-        bus.startPairing = { [weak self] in
+        bus.startPairing = { [weak self] approval in
             guard let self else { throw LinkFailure.closed }
-            try self.startPairing()
+            try self.startPairing(approval)
         }
-        bus.stopPairing = { [weak self] in
-            self?.registration.invalidate()
-            self?.permissionDeadline = nil
-            self?.pairing?.stop()
+        bus.pairingAccess.onStop = { [weak self, weak bus] id, message in
+            guard let self, let bus else { return }
+            self.registration.invalidate()
+            if self.pairingID == id { self.pairing?.stop(message) }
+            else if self.pairingID == nil && bus.link.owner == nil { bus.link.pairingDetail = message }
+            if let message { bus.notify(message) }
         }
         bus.unpair = { [weak self] review, approved in
             guard let self else { throw LinkFailure.closed }
@@ -105,25 +108,34 @@ import UIKit
     private func changed(_ state: RoomConditions) {
         let idle = bus.map { Self.registrationIdle($0, callsIdle: calls.idleForRegistration) } ?? false
         if !state.modal || state.phoneBusy || !idle { registration.invalidate() }
+        if state.foreground, bus?.link.status == .enrolling,
+           !state.modal || !state.authorized || state.pendingDecision || state.phoneBusy || !idle {
+            bus?.pairingAccess.cancel()
+        }
         if active != state.foreground {
             active = state.foreground
             if active {
                 watchNetwork()
                 restore()
-                // An OS permission sheet may transiently deactivate the app.
-                // Actual background entry calls stopPairing and clears this intent.
-                if let deadline = permissionDeadline, deadline > Date(), bus?.link.status == .unpaired {
-                    try? startPairing()
+                if let bus, bus.pairingAccess.waitingPermission {
+                    do { try startPairing(nil) }
+                    catch {
+                        bus.pairingAccess.cancel()
+                        bus.link.pairingDetail = CBManager.authorization == .denied || CBManager.authorization == .restricted
+                            ? cabinText("Allow Bluetooth for MusePad in Settings, then start again.",
+                                        "設定でMusePadのBluetooth使用を許可し、もう一度開始してください。")
+                            : LinkPairingAccess.stopped
+                    }
                 }
-                permissionDeadline = nil
             } else {
                 monitor?.cancel()
                 monitor = nil
                 online = nil
                 reconnect = LinkReconnect()
-                permissionDeadline = pairing?.permissionDeadline
-                pairing?.stop(cabinText("Pairing stopped when MusePad left the foreground.",
-                                       "MusePadが非アクティブになったためペアリングを停止しました。"))
+                bus?.pairingAccess.interrupt(permissionUntil: pairing?.permissionDeadline)
+                // Already committed or failed radios can still be draining
+                // their last response, but never advertise in the background.
+                pairing?.stop()
                 disconnect()
                 authority?.invalidate()
                 authority = nil
@@ -176,7 +188,7 @@ import UIKit
         sdk = nil
         identity = nil
         reconnect = LinkReconnect()
-        permissionDeadline = nil
+        bus?.pairingAccess.dismiss()
         // Preserve the previous owner and its files. In particular, do not
         // mount an empty offline room on an unreadable cold launch.
         guard let bus else { return }
@@ -205,8 +217,8 @@ import UIKit
             sdk = entry.sdk
             bus.link.deviceName = device.name
             bus.link.tokenSuffix = entry.sdk.map { String($0.suffix(4)) }
-            bus.link.pairingDetail = nil
             if entry.account != nil {
+                bus.link.pairingDetail = nil
                 try attach(entry, vm: nil)
             } else {
                 bus.link.status = entry.repair == true ? .damaged : .unpaired
@@ -288,21 +300,39 @@ import UIKit
         bus.link.pairingDetail = nil
     }
 
-    private func startPairing() throws {
+    private func startPairing(_ approval: LinkPairingAccess.Approval?) throws {
         guard active, let identity, let sdk, let bus, scope == nil, pairing == nil,
+              UIApplication.shared.applicationState == .active,
               bus.link.vaultAccess == .ready, bus.link.status == .unpaired else { throw LinkFailure.unavailable }
         guard case let .local(installation, saved, false) = try binding(),
               identity.installation == installation, sdk == saved else { throw LinkFailure.locked }
+        let credentials = LinkPairingAccess.Binding(identity: identity, sdk: sdk)
+        let id: UUID
+        if let approval {
+            id = try bus.pairingAccess.start(approval, binding: credentials, bus: bus)
+        } else {
+            id = try bus.pairingAccess.resume(binding: credentials, bus: bus,
+                                              permitted: CBManager.authorization == .allowedAlways)
+        }
         registration.invalidate()
+        pairingID = id
         bus.link.status = .enrolling
         let setup = LinkPairing(identity: identity, sdk: sdk, connected: { [weak self] in
             self?.online == true
-        }, update: { [weak bus] end, message in
+        }, update: { [weak self, weak bus] end, message in
+            guard self?.pairingID == id else { return }
             bus?.link.pairingEnds = end
             bus?.link.pairingDetail = message
         }, commit: { [weak self] account, vm in
-            guard let self, self.active, self.scope == nil, self.sdk == sdk,
-                  self.pairing != nil else { throw LinkFailure.closed }
+            guard let self, let bus = self.bus, self.pairingID == id, self.pairing != nil else {
+                throw LinkFailure.closed
+            }
+            guard self.active, self.scope == nil, self.sdk == sdk,
+                  Self.registrationIdle(bus, callsIdle: self.calls.idleForRegistration),
+                  UIApplication.shared.isProtectedDataAvailable, UIApplication.shared.applicationState == .active else {
+                bus.pairingAccess.cancel()
+                throw CancellationError()
+            }
             do {
                 guard let (current, stored) = try self.readRegistration(), current == identity,
                       stored.sdk == sdk, stored.account == nil, stored.repair != true else { throw LinkFailure.locked }
@@ -310,11 +340,15 @@ import UIKit
                 self.blockRegistration(error is LinkVaultIssue ? .corrupt : .locked)
                 throw error
             }
-            let entry = LinkVault.Entry(installation: identity.installation, sdk: sdk, account: account)
-            try self.vault.save(entry)
-            try self.attach(entry, vm: vm)
+            try bus.pairingAccess.commit(id, binding: credentials, bus: bus) {
+                let entry = LinkVault.Entry(installation: identity.installation, sdk: sdk, account: account)
+                try self.vault.save(entry)
+                try self.attach(entry, vm: vm)
+            }
         }, ended: { [weak self] message in
-            guard let self, let bus = self.bus else { return }
+            guard let self, let bus = self.bus, self.pairingID == id else { return }
+            bus.pairingAccess.ended(id)
+            self.pairingID = nil
             self.pairing = nil
             bus.link.pairingEnds = nil
             bus.link.pairingDetail = message
@@ -353,7 +387,7 @@ import UIKit
         guard let bus, let action = erasure.pending else { throw LinkFailure.closed }
         let device = try erasure.complete {
             registration.invalidate()
-            permissionDeadline = nil
+            bus.pairingAccess.dismiss()
             pairing?.stop()
             authority?.invalidate()
             authority = nil

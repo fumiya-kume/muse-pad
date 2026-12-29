@@ -101,7 +101,7 @@ final class PairingReviewTests: XCTestCase {
         let bus = RoomBus()
         bus.link.vaultAccess = .ready
         bus.link.tokenSuffix = "••••"
-        bus.startPairing = { XCTFail("A revoked confirmation must not start Bluetooth") }
+        bus.startPairing = { _ in XCTFail("A revoked confirmation must not start Bluetooth") }
         let review = PairingReview()
         let active = RoomConditions(foreground: true, modal: true, authorized: true)
         XCTAssertFalse(review.request(in: bus))
@@ -135,7 +135,7 @@ final class PairingReviewTests: XCTestCase {
         bus.link.tokenSuffix = "••••"
         bus.update(RoomConditions(foreground: true, modal: true, authorized: true))
         var starts = 0
-        bus.startPairing = { starts += 1 }
+        bus.startPairing = { _ in starts += 1 }
         let review = PairingReview()
         XCTAssertTrue(review.request(in: bus))
         XCTAssertFalse(review.needsConfirmation)
@@ -195,7 +195,7 @@ final class PairingReviewTests: XCTestCase {
         }
         let review = PairingReview()
         var attempts = 0
-        bus.startPairing = {
+        bus.startPairing = { _ in
             attempts += 1
             throw RoomFailure("Pairing unavailable")
         }
@@ -218,7 +218,7 @@ final class PairingReviewTests: XCTestCase {
         XCTAssertEqual(try archive.load().day, image)
         XCTAssertEqual(try Data(contentsOf: file), original)
 
-        bus.startPairing = { [weak bus] in bus?.link.status = .enrolling }
+        bus.startPairing = { [weak bus] _ in bus?.link.status = .enrolling }
         XCTAssertTrue(review.request(in: bus))
         let retry = try XCTUnwrap(review.id)
         try await review.confirm(retry, in: bus, eraseApproved: true)

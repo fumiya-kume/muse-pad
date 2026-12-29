@@ -15,7 +15,7 @@ struct RoomSheet: View {
                 case .memo: MemoEditor()
                 case .nextChat: ChatSelection()
                 case .updates: VersionPage(releases: room.releases)
-                case .setup: PairingSteps()
+                case .setup: PairingSteps(page: room.accessSession)
                 case .unlock: AccessGate()
                 case .consent:
                     if let request = room.approval {
@@ -59,6 +59,28 @@ struct RoomSettings: View {
     @EnvironmentObject var bus: RoomBus
     @Environment(\.openURL) private var openURL
     @State private var verificationFailed = false
+    @State private var pairingPage: UUID?
+
+    private var pairingDestination: Binding<UUID?> {
+        let shown = pairingPage
+        return Binding(get: { pairingPage }, set: { next in
+            guard next != shown, shown == pairingPage else { return }
+            if let shown { room.leavePairingPage(shown) }
+            pairingPage = next
+        })
+    }
+
+    private func pairingLink(_ title: String) -> some View {
+        Button { pairingPage = UUID() } label: {
+            HStack {
+                Label(title, systemImage: "link")
+                Spacer()
+                Image(systemName: "chevron.forward").font(.footnote.bold()).foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
 
     var body: some View {
         Form {
@@ -75,15 +97,12 @@ struct RoomSettings: View {
                         }
                     }
                     if room.local {
-                        NavigationLink { PairingSteps() } label: {
-                            Label(cabinText("Pair Muse", "Museと接続"), systemImage: "link")
-                        }.accessibilityIdentifier("settings.pair")
+                        pairingLink(cabinText("Pair Muse", "Museと接続"))
+                            .accessibilityIdentifier("settings.pair")
                     } else {
                         Button(cabinText("Reconnect", "再接続"), action: bus.reconnect)
                         if let upload = bus.fileTransfer { upload() }
-                        NavigationLink { PairingSteps() } label: {
-                            Label(cabinText("Manage pairing", "ペアリングを管理"), systemImage: "link")
-                        }
+                        pairingLink(cabinText("Manage pairing", "ペアリングを管理"))
                         RegistrationRemoval(recovery: false)
                     }
                     if let suffix = bus.link.tokenSuffix {
@@ -178,6 +197,7 @@ struct RoomSettings: View {
                 }
             } header: { Text(cabinText("System", "システム")) }
         }
+        .navigationDestination(item: pairingDestination) { page in PairingSteps(page: page) }
         .navigationTitle(cabinText("Settings", "設定"))
     }
 
@@ -320,6 +340,7 @@ private struct RegistrationRemoval: View {
 @MainActor final class PairingReview {
     private(set) var id: UUID?
     private(set) var contents = OfflineRoomContents.unknown
+    private var revision: UUID?
     var needsConfirmation: Bool { contents != .empty }
 
     var warning: String {
@@ -354,6 +375,7 @@ private struct RegistrationRemoval: View {
 
     func request(in bus: RoomBus) -> Bool {
         id = available(bus) ? UUID() : nil
+        revision = bus.pairingAccess.revision
         contents = id == nil ? .unknown : bus.offlineContents()
         return id != nil
     }
@@ -363,11 +385,12 @@ private struct RegistrationRemoval: View {
     func confirm(_ decision: UUID, in bus: RoomBus, eraseApproved: Bool) async throws {
         guard id == decision else { throw CancellationError() }
         id = nil
-        guard !Task.isCancelled, available(bus), let start = bus.startPairing,
+        guard !Task.isCancelled, let revision, revision == bus.pairingAccess.revision,
+              available(bus), let start = bus.startPairing,
               bus.offlineContents() == contents, !needsConfirmation || eraseApproved else {
             throw CancellationError()
         }
-        try await start()
+        try start(.init(revision: revision, contents: contents))
     }
 }
 
@@ -417,7 +440,52 @@ enum PairingStep: Equatable {
     }
 }
 
+/// SwiftUI's disappearance callback can follow the animation. Revoke at
+/// UIKit's transition start as well, including a sheet drag or edge swipe.
+/// A canceled gesture may show the page again, but requires a fresh start.
+@MainActor struct PairingTransition: UIViewControllerRepresentable {
+    let room: RoomController
+    let page: UUID
+    let session: UUID
+
+    final class Observer: UIViewController {
+        var entered: () -> Void = {}
+        var leaving: () -> Void = {}
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            entered()
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            var container: UIViewController? = self
+            while let current = container {
+                if current.isMovingFromParent || current.isBeingDismissed ||
+                    current.transitionCoordinator?.isInteractive == true {
+                    leaving()
+                    return
+                }
+                container = current.parent
+            }
+            if UIApplication.shared.applicationState == .active { leaving() }
+        }
+    }
+
+    func makeUIViewController(context: Context) -> Observer { observer() }
+
+    func observer() -> Observer {
+        let observer = Observer()
+        observer.entered = { [weak room, page, session] in room?.showPairingPage(page, session: session) }
+        observer.leaving = { [weak room, page] in room?.leavePairingPage(page) }
+        return observer
+    }
+
+    func updateUIViewController(_ observer: Observer, context: Context) {}
+}
+
 struct PairingSteps: View {
+    let page: UUID
     @Environment(\.scenePhase) private var phase
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
@@ -463,6 +531,11 @@ struct PairingSteps: View {
                 }
             }
         }
+        .background {
+            PairingTransition(room: room, page: page, session: room.accessSession)
+                .frame(width: 0, height: 0).allowsHitTesting(false)
+        }
+        .onAppear { room.showPairingPage(page, session: room.accessSession) }
         .navigationTitle(cabinText("Pair Muse", "Museと接続"))
         .alert(cabinText("Replace your token?", "トークンを差し替えますか？"), isPresented: $replacing) {
             Button(cabinText("Cancel", "キャンセル"), role: .cancel) { cancelTokenReview() }
@@ -512,7 +585,7 @@ struct PairingSteps: View {
             checking = nil
             cancelTokenReview()
             value = ""
-            if step == .bluetooth { bus.stopPairing() }
+            room.leavePairingPage(page)
         }
     }
 
