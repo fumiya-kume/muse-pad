@@ -66,9 +66,32 @@ final class MediaDisclosureTests: XCTestCase {
         bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: owner))
         let media = MuseMedia(bus: bus, storage: MediaStorage(container: directory))
         media.owner = owner
+        bus.retain(media)
         media.bind()
         media.registerCommands()
         return (bus, media)
+    }
+
+    @MainActor func testDirectOwnerChangeClearsLocalPresentationAndRetiresTheQueue() {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let (bus, media) = room(path)
+        let previous = media.music.queueRevision
+        media.music.title = "Sample"
+        media.music.artist = "Example"
+        bus.media.playerTitle = "Sample"
+        XCTAssertTrue(media.music.hasCurrentOwner)
+        // Link publishes the new identity ahead of the conditions snapshot.
+        let replacement = UUID().uuidString
+        bus.link.owner = replacement
+        XCTAssertFalse(media.music.hasCurrentOwner)
+        bus.update(RoomConditions(linked: true, ready: true, owner: replacement))
+        XCTAssertTrue(media.music.hasCurrentOwner)
+        XCTAssertNil(media.music.title)
+        XCTAssertNil(media.music.artist)
+        XCTAssertNil(bus.media.playerTitle)
+        XCTAssertNotEqual(media.music.queueRevision, previous)
+        XCTAssertFalse(media.choices.musicConnected)
     }
 
     @MainActor func testSavedAndDeletedPhrasesProtectTheRightRevision() async throws {

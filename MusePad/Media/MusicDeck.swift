@@ -83,13 +83,20 @@ struct MusicPauseReceipt {
     @Published var accessProblem: String?
     @Published var ownerBusy = false
     var playing: Bool { state == "playing" }
-    var canControl: Bool { player != nil && identity != nil && media?.choices.controlMusic == true }
+    var canControl: Bool {
+        player != nil && identity != nil && authorized && media?.choices.controlMusic == true
+    }
     var canList: Bool { player != nil && missingSince == nil && current != nil && !selected.isEmpty }
     var libraryPermitted: Bool { MPMediaLibrary.authorizationStatus() == .authorized }
     var selection: [MPMediaItem] { selected }
+    var hasCurrentOwner: Bool {
+        guard let media, let owner = media.owner else { return false }
+        return media.bus.link.owner == owner && media.conditions.owner == owner
+    }
     var authorized: Bool {
-        guard let media else { return false }
-        return media.owner != nil && media.conditions.foreground && media.choices.musicConnected && libraryPermitted
+        guard let media, hasCurrentOwner, media.conditions.foreground, !media.damaged,
+              UIApplication.shared.isProtectedDataAvailable else { return false }
+        return media.choices.musicConnected && libraryPermitted
     }
 
     func attach(_ media: MuseMedia) { self.media = media }
@@ -133,14 +140,14 @@ struct MusicPauseReceipt {
     }
 
     func connect() {
-        guard let media, !ownerBusy, let owner = media.owner, media.conditions.authorized else { return }
+        guard let media, !ownerBusy, hasCurrentOwner, let owner = media.owner, media.conditions.authorized else { return }
         ownerBusy = true
         let epoch = media.generation
         MPMediaLibrary.requestAuthorization { [weak self] answer in
             Task { @MainActor in
                 guard let self, let media = self.media else { return }
                 self.ownerBusy = false
-                guard media.owner == owner, media.generation == epoch else { return }
+                guard self.hasCurrentOwner, media.owner == owner, media.generation == epoch else { return }
                 guard answer == .authorized else {
                     self.accessProblem = cabinText("Allow Media & Apple Music in iPad Settings.",
                                                    "iPadの設定でメディアとApple Musicへのアクセスを許可してください。")
@@ -164,7 +171,7 @@ struct MusicPauseReceipt {
         guard let media else { return }
         guard authorized else {
             if player != nil { clear() }
-            if media.choices.musicConnected && !libraryPermitted {
+            if hasCurrentOwner && media.choices.musicConnected && !libraryPermitted {
                 accessProblem = cabinText("Music access revoked. Reconnect in Settings.",
                                           "ミュージックの許可が取り消されました。設定で再接続してください。")
                 media.edit { $0.musicConnected = false; $0.shareMusic = false; $0.controlMusic = false }
@@ -401,9 +408,11 @@ struct MusicPauseReceipt {
     }
 
     func touch(_ command: String, index: Int? = nil) {
+        guard hasCurrentOwner, let generation = media?.generation else { return }
         let queue = revision
         Task { @MainActor [weak self] in
-            guard let self, index == nil || self.revision == queue else { return }
+            guard let self, self.hasCurrentOwner, self.media?.generation == generation,
+                  self.revision == queue else { return }
             do { _ = try await self.perform(command, input: index.map { ["index": $0] } ?? [:], origin: .touch) }
             catch {
                 self.media?.bus.notify(cabinText("Music control unavailable. Check the queue.",

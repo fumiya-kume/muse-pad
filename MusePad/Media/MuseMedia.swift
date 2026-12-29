@@ -229,6 +229,8 @@ import UIKit
     func reconcile(_ state: RoomConditions) {
         if let active = state.owner, active != owner {
             invalidate()
+            // A direct pairing change may have no intermediate nil owner.
+            if owner != nil { music.clear() }
             owner = active
             recognitionFailures = 0
             damaged = false
