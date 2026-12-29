@@ -28,6 +28,11 @@ import Foundation
             self.epoch = epoch
             self.deadline = deadline
         }
+
+        func matches(_ library: RoomLibrary) -> Bool {
+            library.deviceChat == thread && library.attempted[notice.name] == day &&
+                library.notices.contains(notice)
+        }
     }
 
     var zone: () -> TimeZone = { .autoupdatingCurrent }
@@ -45,7 +50,7 @@ import Foundation
     }
 
     func cancelIfChanged(in library: RoomLibrary) {
-        if let active, !library.notices.contains(active.notice) { stop() }
+        if let attempt = active, !attempt.matches(library) { stop() }
     }
 
     func tick(_ room: MuseContent) {
@@ -82,9 +87,7 @@ import Foundation
 
     private func current(_ attempt: Attempt, in room: MuseContent) -> Bool {
         active === attempt && room.epoch == attempt.epoch && room.available &&
-            room.owner == attempt.owner && room.library.deviceChat == attempt.thread &&
-            room.library.attempted[attempt.notice.name] == attempt.day &&
-            room.library.notices.contains(attempt.notice)
+            room.owner == attempt.owner && attempt.matches(room.library)
     }
 
     private func timing(_ attempt: Attempt, in room: MuseContent) -> PanelNotice.Timing {
@@ -141,8 +144,12 @@ import Foundation
                 }
             } catch LinkFailure.http(let status, _) where status == 404 || status == 410 {
                 retiredThread = true
+            } catch LinkFailure.uncertain {
+                // Keep the day consumed even if the transport could not say
+                // whether a write completed.
+                attempt.submitted = true
             } catch {
-                // A failed or ambiguous post is never retried on the same day.
+                // A failed connection is not a reason for an automatic resend.
             }
         }
         guard !Task.isCancelled, current(attempt, in: room) else { return }
@@ -153,7 +160,12 @@ import Foundation
 
     private func retire(_ attempt: Attempt, in room: MuseContent, clearThread: Bool = false) {
         let undo = !attempt.submitted && timing(attempt, in: room) == .early
-        stop()
+        // Invalidate the write immediately. Delay cancellation until after
+        // saving, in case the time change was observed on the posting task.
+        let worker = task
+        active = nil
+        task = nil
+        defer { worker?.cancel() }
         guard undo || clearThread else { return }
         do {
             try room.commit {
