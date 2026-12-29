@@ -23,6 +23,9 @@ jobs:
           persist-credentials: false
       - name: Test platform-independent behavior
         run: swift test --jobs 4
+      - name: Test optional local trainer
+        if: always() && hashFiles('Trainer/test_trainer.py') != ''
+        run: python3 -I -B Trainer/test_trainer.py
   ipad:
     runs-on: macos-latest
     timeout-minutes: 40
@@ -30,8 +33,28 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Run Swift package with Apple frameworks
-        run: swift test --jobs 4
+      - name: Check optional trainer interpreter
+        id: python
+        if: hashFiles('Trainer/test_trainer.py') != ''
+        run: |
+          if ! python3 -I -B -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
+            echo "install=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v6
+        if: steps.python.outputs.install == 'yes'
+        with:
+          python-version: '3.12'
+      - name: Run Swift package and verify local trainer interoperability
+        run: |
+          set -euo pipefail
+          if [[ -f Trainer/test_trainer.py ]]; then
+            export MUSEPAD_TRAINER_DIRECTORY="$(mktemp -d)"
+            python3 -I -B Trainer/test_trainer.py prepare "$MUSEPAD_TRAINER_DIRECTORY"
+            swift test --jobs 4
+            python3 -I -B Trainer/test_trainer.py verify "$MUSEPAD_TRAINER_DIRECTORY"
+          else
+            swift test --jobs 4
+          fi
       - name: Run native tests on an available iPad
         if: always()
         run: bash Build/simulator.sh
@@ -44,8 +67,25 @@ jobs:
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: MusePad-iPad
-          path: build-artifacts/screens/*.png
+          name: MusePad-iPad-portrait
+          path: |
+            build-artifacts/screens/MusePad-portrait-room.png
+            build-artifacts/screens/MusePad-portrait-widgets.png
+            build-artifacts/screens/MusePad-portrait-sample.png
+            build-artifacts/screens/MusePad-portrait-settings.png
+            build-artifacts/screens/MusePad-portrait-setup.png
+          if-no-files-found: warn
+          retention-days: 5
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: MusePad-iPad-landscape
+          path: |
+            build-artifacts/screens/MusePad-landscape-room.png
+            build-artifacts/screens/MusePad-landscape-widgets.png
+            build-artifacts/screens/MusePad-landscape-sample.png
+            build-artifacts/screens/MusePad-landscape-settings.png
+            build-artifacts/screens/MusePad-landscape-setup.png
           if-no-files-found: warn
           retention-days: 5
       - name: Compile unsigned device app
@@ -53,4 +93,10 @@ jobs:
         run: |
           xcodebuild -project MusePad.xcodeproj -scheme MusePad -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath build-artifacts/DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - name: Compile unsigned iPhone companion
+        if: always() && hashFiles('Companion/MusePadPhone.xcodeproj/project.pbxproj') != ''
+        run: |
+          xcodebuild -project Companion/MusePadPhone.xcodeproj -scheme MusePadPhone -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build-artifacts/PhoneDerivedData \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
