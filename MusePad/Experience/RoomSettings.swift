@@ -6,10 +6,7 @@ struct RoomSheet: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
     let route: RoomOverlay
-    var destination: RoomOverlay {
-        if route != .memo && !room.settingsAllowed { return .unlock }
-        return route == .unlock ? room.expectedOverlay : route
-    }
+    var destination: RoomOverlay { room.destination(for: route) }
     var body: some View {
         NavigationStack {
             Group {
@@ -52,6 +49,7 @@ struct RoomSheet: View {
             }
         }
         .id(destination == .unlock)
+        .id(room.registrationAvailable)
     }
 }
 
@@ -64,99 +62,108 @@ struct RoomSettings: View {
     var body: some View {
         Form {
             Section {
-                HStack(spacing: 12) {
-                    Image(systemName: room.local ? "ipad.landscape" : "checkmark.circle.fill")
-                        .font(.title2).foregroundStyle(CabinPaint.action)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(room.local ? "MusePad" : bus.link.name).font(.headline)
-                        Text(bus.link.status.caption).foregroundStyle(.secondary).font(.subheadline)
-                    }
-                }
-                if bus.link.vaultAccess != .ready {
+                if !room.registrationAvailable {
                     RegistrationHelp()
-                } else if room.local {
-                    NavigationLink { PairingSteps() } label: {
-                        Label(cabinText("Pair Muse", "Museと接続"), systemImage: "link")
-                    }.accessibilityIdentifier("settings.pair")
                 } else {
-                    Button(cabinText("Reconnect", "再接続"), action: bus.reconnect)
-                    if let upload = bus.fileTransfer { upload() }
-                    NavigationLink { PairingSteps() } label: {
-                        Label(cabinText("Manage pairing", "ペアリングを管理"), systemImage: "link")
+                    HStack(spacing: 12) {
+                        Image(systemName: room.local ? "ipad.landscape" : "checkmark.circle.fill")
+                            .font(.title2).foregroundStyle(CabinPaint.action)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(room.local ? "MusePad" : bus.link.name).font(.headline)
+                            Text(bus.link.status.caption).foregroundStyle(.secondary).font(.subheadline)
+                        }
                     }
-                    RegistrationRemoval(recovery: false)
-                }
-                if let suffix = bus.link.tokenSuffix {
-                    LabeledContent(cabinText("SDK token", "SDKトークン"), value: "•••• " + suffix.suffix(4))
+                    if room.local {
+                        NavigationLink { PairingSteps() } label: {
+                            Label(cabinText("Pair Muse", "Museと接続"), systemImage: "link")
+                        }.accessibilityIdentifier("settings.pair")
+                    } else {
+                        Button(cabinText("Reconnect", "再接続"), action: bus.reconnect)
+                        if let upload = bus.fileTransfer { upload() }
+                        NavigationLink { PairingSteps() } label: {
+                            Label(cabinText("Manage pairing", "ペアリングを管理"), systemImage: "link")
+                        }
+                        RegistrationRemoval(recovery: false)
+                    }
+                    if let suffix = bus.link.tokenSuffix {
+                        LabeledContent(cabinText("SDK token", "SDKトークン"), value: "•••• " + suffix.suffix(4))
+                    }
                 }
             } header: {
                 Text(cabinText("Muse connection", "Museとの接続"))
             }
-            Section {
-                if bus.link.vaultAccess == .ready, bus.link.owner != nil, bus.switchChat != nil {
-                    NavigationLink { ChatSelection() } label: {
-                        Label(cabinText("Chat destination", "会話の保存先"), systemImage: "bubble.left.and.bubble.right")
-                    }
-                }
-                setting(cabinText("Conversation", "会話"), "waveform", bus.mediaSettings)
-                setting(cabinText("Voice shortcuts", "音声操作"), "mic", bus.shortcutSettings)
-                setting(cabinText("Music", "ミュージック"), "music.note", bus.musicSettings)
-                setting(cabinText("Phone", "スマートフォン"), "iphone", bus.phoneSettings)
-                setting(cabinText("Shared browser", "共有ブラウザ"), "safari", bus.browserSettings)
-                Toggle(cabinText("Lock microphone", "マイクをロック"), isOn: $room.muted)
-                    .accessibilityIdentifier("settings.mute")
-            } header: {
-                Text(cabinText("Conversation and access", "会話とアクセス"))
-            } footer: {
-                Text(cabinText("The lock stops microphone capture until you turn it off.",
-                               "ロックを解除するまでマイクの使用を停止します。"))
-            }
-            Section {
-                Picker(cabinText("Lighting", "部屋の明るさ"), selection: $room.light) {
-                    Text(cabinText("Auto", "自動")).tag(CabinLight.automatic)
-                    Text(cabinText("Day", "昼")).tag(CabinLight.day)
-                    Text(cabinText("Night", "夜")).tag(CabinLight.night)
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("settings.light")
-                setting(cabinText("Backdrops and widgets", "背景とウィジェット"), "photo.on.rectangle", bus.contentSettings)
-                Toggle(cabinText("Allow Muse and shortcuts to adjust brightness", "Museと音声操作による明るさの変更を許可"),
-                       isOn: Binding(get: { room.brightnessAllowed }, set: { value in
-                    if !value {
-                        room.brightnessAllowed = false
-                        room.restoreBrightness()
-                    } else {
-                        Task {
-                            let confirmed = await bus.authorizeOwner?() ?? false
-                            guard confirmed, room.overlay != nil else { verificationFailed = true; return }
-                            room.brightnessAllowed = true
+            if room.registrationAvailable {
+                Section {
+                    if bus.link.owner != nil, bus.switchChat != nil {
+                        NavigationLink { ChatSelection() } label: {
+                            Label(cabinText("Chat destination", "会話の保存先"), systemImage: "bubble.left.and.bubble.right")
                         }
                     }
-                }))
-                if verificationFailed {
-                    Text(cabinText("Verify with your iPad or set a settings passcode first.",
-                                   "iPadで本人確認を行うか、先に設定用パスコードを作成してください。"))
-                        .foregroundStyle(.secondary)
+                    setting(cabinText("Conversation", "会話"), "waveform", bus.mediaSettings)
+                    setting(cabinText("Voice shortcuts", "音声操作"), "mic", bus.shortcutSettings)
+                    setting(cabinText("Music", "ミュージック"), "music.note", bus.musicSettings)
+                    setting(cabinText("Phone", "スマートフォン"), "iphone", bus.phoneSettings)
+                    setting(cabinText("Shared browser", "共有ブラウザ"), "safari", bus.browserSettings)
+                    Toggle(cabinText("Lock microphone", "マイクをロック"), isOn: $room.muted)
+                        .accessibilityIdentifier("settings.mute")
+                } header: {
+                    Text(cabinText("Conversation and access", "会話とアクセス"))
+                } footer: {
+                    Text(cabinText("The lock stops microphone capture until you turn it off.",
+                                   "ロックを解除するまでマイクの使用を停止します。"))
                 }
-                if room.showRestore {
-                    Button(cabinText("Restore brightness", "明るさを元に戻す"), action: room.restoreBrightness)
-                }
-                Picker(cabinText("Rest after", "自動休止"), selection: $room.sleepMinutes) {
-                    Text(cabinText("Never", "なし")).tag(0)
-                    ForEach([5, 10, 30, 60], id: \.self) { minutes in
-                        Text(cabinText("\(minutes) min", "\(minutes)分")).tag(minutes)
+                Section {
+                    Picker(cabinText("Lighting", "部屋の明るさ"), selection: $room.light) {
+                        Text(cabinText("Auto", "自動")).tag(CabinLight.automatic)
+                        Text(cabinText("Day", "昼")).tag(CabinLight.day)
+                        Text(cabinText("Night", "夜")).tag(CabinLight.night)
                     }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("settings.light")
+                    setting(cabinText("Backdrops and widgets", "背景とウィジェット"), "photo.on.rectangle", bus.contentSettings)
+                    Toggle(cabinText("Allow Muse and shortcuts to adjust brightness", "Museと音声操作による明るさの変更を許可"),
+                           isOn: Binding(get: { room.brightnessAllowed }, set: { value in
+                        if !value {
+                            room.brightnessAllowed = false
+                            room.restoreBrightness()
+                        } else {
+                            let session = room.accessSession
+                            Task {
+                                let confirmed = await bus.authorizeOwner?() ?? false
+                                guard confirmed, room.foreground, room.registrationAvailable,
+                                      room.settingsAllowed, room.accessSession == session, room.overlay != nil else {
+                                    verificationFailed = true
+                                    return
+                                }
+                                room.brightnessAllowed = true
+                            }
+                        }
+                    }))
+                    if verificationFailed {
+                        Text(cabinText("Verify with your iPad or set a settings passcode first.",
+                                       "iPadで本人確認を行うか、先に設定用パスコードを作成してください。"))
+                            .foregroundStyle(.secondary)
+                    }
+                    if room.showRestore {
+                        Button(cabinText("Restore brightness", "明るさを元に戻す"), action: room.restoreBrightness)
+                    }
+                    Picker(cabinText("Rest after", "自動休止"), selection: $room.sleepMinutes) {
+                        Text(cabinText("Never", "なし")).tag(0)
+                        ForEach([5, 10, 30, 60], id: \.self) { minutes in
+                            Text(cabinText("\(minutes) min", "\(minutes)分")).tag(minutes)
+                        }
+                    }
+                    Toggle(cabinText("Keep room awake", "部屋の表示を維持"), isOn: $room.keepAwake)
+                    Button { room.sleep(manual: true) } label: {
+                        Label(cabinText("Rest now", "今すぐ休止"), systemImage: "moon")
+                    }
+                    .accessibilityIdentifier("settings.rest")
+                } header: {
+                    Text(cabinText("Display", "表示"))
+                } footer: {
+                    Text(cabinText("Automatic light changes at 6 AM and 6 PM. To keep this iPad in one app, turn on Guided Access in Settings → Accessibility.",
+                                   "自動の場合は6時と18時に切り替わります。アプリを固定するには「設定」→「アクセシビリティ」でアクセスガイドを有効にします。"))
                 }
-                Toggle(cabinText("Keep room awake", "部屋の表示を維持"), isOn: $room.keepAwake)
-                Button { room.sleep(manual: true) } label: {
-                    Label(cabinText("Rest now", "今すぐ休止"), systemImage: "moon")
-                }
-                .accessibilityIdentifier("settings.rest")
-            } header: {
-                Text(cabinText("Display", "表示"))
-            } footer: {
-                Text(cabinText("Automatic light changes at 6 AM and 6 PM. To keep this iPad in one app, turn on Guided Access in Settings → Accessibility.",
-                               "自動の場合は6時と18時に切り替わります。アプリを固定するには「設定」→「アクセシビリティ」でアクセスガイドを有効にします。"))
             }
             Section {
                 NavigationLink { PasscodeEditor() } label: {
@@ -337,6 +344,7 @@ private struct RegistrationRemoval: View {
 }
 
 struct PairingSteps: View {
+    @Environment(\.scenePhase) private var phase
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
     @State private var stage = 1
@@ -403,6 +411,15 @@ struct PairingSteps: View {
         }
         .onChange(of: bus.conditions.foreground) { _, active in
             if !active { review.cancel(); confirmingPairing = false; cancelTokenReview() }
+        }
+        .onChange(of: phase) { _, next in
+            guard next == .background else { return }
+            review.cancel()
+            checking = nil
+            confirmingPairing = false
+            cancelTokenReview()
+            value = ""
+            editing = false
         }
         .onChange(of: bus.link.owner) { _, owner in
             if owner != nil && stage == 2 { stage = 3; waiting = false; error = nil }

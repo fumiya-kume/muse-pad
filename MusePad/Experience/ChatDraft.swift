@@ -26,7 +26,7 @@ struct RoomDrafts {
 
 extension RoomController {
     var draftDestination: DraftDestination? {
-        guard let owner = bus.link.owner, bus.chatAllowed, bus.link.chatStorage == .ready,
+        guard foreground, registrationAvailable, let owner = bus.link.owner, bus.chatAllowed, bus.link.chatStorage == .ready,
               drafts.owner == nil || drafts.owner == owner else { return nil }
         return DraftDestination(owner: owner, name: bus.link.selection, thread: bus.link.selectionID,
                                 generation: bus.link.chatGeneration, session: drafts.session)

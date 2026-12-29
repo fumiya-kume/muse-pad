@@ -8,20 +8,53 @@ struct MusePadApp: App {
 
     var body: some Scene {
         WindowGroup {
-            CabinWindow()
+            CabinScene()
                 .environmentObject(room)
                 .environmentObject(room.bus)
         }
     }
 }
 
+/// The second root never presents a sheet, attaches service observers or
+/// changes the primary window's foreground state.
+private struct CabinScene: View {
+    @EnvironmentObject var room: RoomController
+    @Environment(\.scenePhase) private var phase
+    @State private var id = UUID()
+
+    var body: some View {
+        ZStack {
+            if room.displayWindow == id {
+                CabinWindow()
+            } else if room.displayWindow != nil {
+                ContentUnavailableView(cabinText("MusePad is open in another window", "別のウインドウで使用中です"),
+                                       systemImage: "rectangle.on.rectangle",
+                                       description: Text(cabinText("Return to the first window or close it to use this one.",
+                                                                   "元のウインドウに戻るか、閉じてこちらを使用してください。")))
+            } else {
+                PrivacyShade()
+            }
+        }
+        .onAppear { room.attachWindow(id) }
+        .onChange(of: room.displayWindow) { _, window in
+            if window == nil && phase == .active { room.attachWindow(id) }
+        }
+        .onChange(of: phase) { _, next in
+            if next == .active && room.displayWindow == nil { room.attachWindow(id) }
+        }
+        .onDisappear { room.detachWindow(id) }
+    }
+}
+
 private struct CabinSnapshot: Equatable {
     var phase: RoomPhase
     var deferring, recording, unlocked, playing, trusted, phonePrompt, training: Bool
+    var browserDecision: Bool
     var spokenPrompt: UUID?
     var call, invitation, browser, phone, busy, allowed, protected, muted, linked, night: Bool
     var owner: String?
     var status: LinkStatus
+    var vault: LinkVaultAccess
     var rest: CabinRest
     var overlay: RoomOverlay?
 }
@@ -34,15 +67,16 @@ private struct CabinWindow: View {
         CabinSnapshot(phase: bus.media.phase, deferring: bus.media.deferringCard, recording: bus.media.noteRecording,
                       unlocked: room.unlocked, playing: bus.media.playing, trusted: bus.trustedDevicePresent,
                       phonePrompt: bus.phonePromptVisible, training: bus.trainingVisible,
-                      spokenPrompt: bus.spokenPromptID, call: bus.media.inCall,
+                      browserDecision: bus.browserDecisionVisible, spokenPrompt: bus.spokenPromptID,
+                      call: bus.media.inCall,
                       invitation: bus.media.invitation != nil, browser: bus.browserVisible,
                       phone: bus.phoneCardVisible, busy: bus.phoneBusy, allowed: bus.presenceAllowed,
                       protected: bus.passcodeSet, muted: room.muted, linked: !room.local,
-                      night: room.isNight, owner: bus.link.owner, status: bus.link.status,
+                      night: room.isNight, owner: bus.link.owner, status: bus.link.status, vault: bus.link.vaultAccess,
                       rest: room.resting, overlay: room.overlay)
     }
 
-    var body: some View {
+    private var roomContents: some View {
         ZStack {
             RoomSurface()
                 .disabled(room.restingCoverVisible || bus.browserVisible || room.deciding)
@@ -78,8 +112,32 @@ private struct CabinWindow: View {
                     Spacer()
                 }.padding(24)
             }
-            if phase != .active || !room.foreground { PrivacyShade() }
         }
+    }
+
+    private var shielded: Bool { phase != .active || !room.foreground }
+
+    var body: some View {
+        ZStack {
+            if room.registrationAvailable {
+                roomContents
+            } else if room.resting != .awake {
+                sleeping
+            } else {
+                ContentUnavailableView {
+                    Label(cabinText("Room locked", "部屋をロック中"), systemImage: "lock.shield")
+                } description: {
+                    Text(cabinText("Open Settings to check the saved registration. Your room stays private until it can be verified.",
+                                   "設定で登録情報を確認してください。確認できるまで部屋の内容は表示されません。"))
+                } actions: {
+                    Button(cabinText("Settings", "設定")) { room.present(.settings) }
+                        .accessibilityIdentifier("room.settings")
+                }
+            }
+        }
+        .disabled(shielded)
+        .accessibilityHidden(shielded)
+        .overlay { if shielded { PrivacyShade() } }
         .safeAreaInset(edge: .top, spacing: 0) {
             if phase == .active, room.showRestore, room.brightnessRecovery == .room {
                 BrightnessRecoveryButton()
@@ -88,12 +146,14 @@ private struct CabinWindow: View {
         .tint(CabinPaint.pine)
         .sheet(item: $room.overlay, onDismiss: room.closeOverlay) { route in
             RoomSheet(route: route)
+                .disabled(shielded)
+                .accessibilityHidden(shielded)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if phase == .active, room.showRestore, room.brightnessRecovery == .approval {
                         BrightnessRecoveryButton()
                     }
                 }
-                .overlay { if phase != .active || !room.foreground { PrivacyShade() } }
+                .overlay { if shielded { PrivacyShade() } }
                 .presentationBackground(.regularMaterial)
                 .presentationCornerRadius(30)
                 .tint(CabinPaint.action)

@@ -8,7 +8,9 @@ final class PhoneRestTests: XCTestCase {
         room.resting = .manual
         room.foreground = true
         room.bus.link.owner = "test"
+        room.bus.link.vaultAccess = .ready
         room.bus.link.status = .ready
+        PhonePriority.apply(PhoneArchive(owner: "test"), liveProof: false, busy: false, to: room.bus)
         room.bus.media.wakeEnabled = true
         let events: [(busy: Bool, card: Bool, active: Bool)] = [
             (true, true, true), (true, false, true), (true, false, false),

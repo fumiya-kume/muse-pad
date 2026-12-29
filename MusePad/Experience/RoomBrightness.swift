@@ -54,7 +54,7 @@ enum BrightnessRecovery { case room, approval, unavailable }
 
 extension RoomController {
     var brightnessRecovery: BrightnessRecovery {
-        guard foreground, resting == .awake else { return .unavailable }
+        guard foreground, registrationAvailable, resting == .awake else { return .unavailable }
         switch overlay {
         case nil: return .room
         case .consent, .unlock: return .approval
