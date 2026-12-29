@@ -15,6 +15,7 @@ import Foundation
     var clock: CallClock
     var ready = false
     var privacyHeld = false
+    let phoneVoice = PhoneVoiceInput { PhoneOnDevice($0) }
     var waitingAnswer: Bool
     var pending = false
     var thinking = false
@@ -99,6 +100,7 @@ extension MuseMedia {
         run.preRoll = origin == .wake && !initial.isEmpty
         for frame in initial.prefix(50) { run.pacer.add(frame, buffered: true) }
         call = run
+        attachPhoneVoice(to: run)
         bus.activity()
         let deferred = run.allowShortcuts && bus.panel != .chat
         var state = bus.media
@@ -141,6 +143,7 @@ extension MuseMedia {
     }
 
     func reportVideoFailure() {
+        bus.browserVideoFailure?()
         bus.notify(cabinText("Video unavailable. Choose Voice in Conversation settings.",
                              "ビデオを利用できません。会話の設定で音声を選択してください。"))
     }
@@ -188,6 +191,7 @@ extension MuseMedia {
             guard run.ready else { finishCall(cue: false); return }
             play(data, in: run)
         case .hold(let held):
+            if held { run.phoneVoice.playback() }
             run.gate.held = held
             if held { run.pacer.discard() }
             else { device.discardCaptured(before: now) }
@@ -234,7 +238,39 @@ extension MuseMedia {
         }
     }
 
-    func synchronizePrivacy(_ run: LiveAudioCall, held: Bool) {
+    func attachPhoneVoice(to run: LiveAudioCall) {
+        run.phoneVoice.onVisibility = { [weak self, weak run] visible in
+            guard let self, let run, self.call === run else { return }
+            if visible {
+                self.synchronizePrivacy(run, held: true)
+                run.spokenPromptAtStart = nil
+                run.allowShortcuts = false
+                run.intentUntil = nil
+            }
+            // Neither the previous turn nor the tail of a private answer
+            // belongs to the new microphone destination.
+            self.device.discardCaptured(before: self.now + (visible ? 0.10 : 0.35))
+        }
+        run.phoneVoice.readiness = { [weak self, weak run] in
+            guard let self, let run, self.call === run, self.bus.phoneVoiceInput === run.phoneVoice,
+                  !run.video, run.ready, run.session != nil, !run.waitingAnswer, run.drainUntil == nil,
+                  self.canCall, self.device.capturing, DeviceAudio.microphoneGranted,
+                  self.bus.phonePromptVisible, !self.bus.passcodeSet, !self.bus.trainingVisible,
+                  !self.bus.phoneBusy, !self.bus.browserVisible, self.bus.spokenPromptID == nil,
+                  self.bus.media.inCall, !self.bus.media.announcement, self.bus.media.invitation == nil,
+                  self.bus.link.activeChat == run.chat else { return .blocked }
+            let instant = self.now
+            guard self.conditions.pendingDecision, self.conditions.holdInput, run.privacyHeld,
+                  instant >= run.cueEnds, run.gate.permits(instant), run.gate.queuedSamples == 0,
+                  !self.bus.media.playing, self.bus.media.phase != .speak,
+                  !self.device.effectPlaying else { return .waiting }
+            return .ready
+        }
+        bus.phoneVoiceInput = run.phoneVoice
+    }
+
+    func synchronizePrivacy(_ run: LiveAudioCall, held requested: Bool) {
+        let held = requested || bus.phonePromptVisible
         guard call === run, run.privacyHeld != held else { return }
         run.privacyHeld = held
         run.pacer.discard()
@@ -252,6 +288,11 @@ extension MuseMedia {
     }
 
     func microphone(_ frame: [Int16], in run: LiveAudioCall) {
+        if bus.phonePromptVisible {
+            run.pacer.discard()
+            if call === run && run.privacyHeld && conditions.holdInput { run.phoneVoice.route(frame) }
+            return
+        }
         let instant = now
         guard !conditions.holdInput, !run.privacyHeld, run.drainUntil == nil,
               instant >= run.cueEnds, run.gate.permits(instant) else {
@@ -288,6 +329,7 @@ extension MuseMedia {
         // Never enqueue a muted waveform. A later gain change must not
         // expose old buffered speech outside the half-duplex gate.
         guard volume > 0, device.gain > 0 else { return }
+        run.phoneVoice.playback()
         let pcm = VoicePCM.samples(bytes)
         let audible = VoicePCM.rms(pcm) >= 300
         // The transport cannot tell if a decoded reply will reach the speaker.
@@ -390,7 +432,7 @@ extension MuseMedia {
             for event in waiting { self.event(event, for: run) }
             return
         }
-        if bus.trainingVisible || run.privacyHeld {
+        if bus.trainingVisible || bus.phonePromptVisible || run.privacyHeld {
             run.allowShortcuts = false
             run.intentUntil = nil
             return
@@ -467,6 +509,7 @@ extension MuseMedia {
         updateLines(run)
     }
     func drain(_ run: LiveAudioCall) {
+        run.phoneVoice.cancel()
         guard run.ready, !run.waitingAnswer else { finishCall(cue: false); return }
         run.drainUntil = now + 5.2 + device.outputLatency
         run.pacer.discard()
@@ -482,6 +525,8 @@ extension MuseMedia {
 
     func finishCall(cue: Bool, preserve: Bool = false) {
         guard let run = call else { return }
+        run.phoneVoice.cancel()
+        if bus.phoneVoiceInput === run.phoneVoice { bus.phoneVoiceInput = nil }
         call = nil
         blockedUntil = now + 1
         run.pacer.discard()

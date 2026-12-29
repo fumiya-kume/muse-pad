@@ -203,6 +203,8 @@ struct PhonePermissions: Codable, Equatable, Sendable {
 
 struct PhonePreferences: Codable, Equatable, Sendable {
     var reads = PhonePermissions()
+    // Absent in older archives means disabled. A Speech grant alone is never consent.
+    var spokenDecisions: Bool?
     var selectedContacts = Set<String>()
     var savesCalls = false
     var receivesNotes = false

@@ -107,14 +107,25 @@ struct RoomWidget: Identifiable, Equatable {
     /// A selection made during a call applies to the next conversation.
     var lineDestination: String?
     @Published var lines: [RoomLine] = []
-    @Published var media = RoomMediaState()
+    @Published var media = RoomMediaState() {
+        didSet {
+            if media.phase == .speak || media.playing || !media.inCall { phoneVoiceInput?.playback() }
+        }
+    }
     @Published var conditions = RoomConditions() {
         didSet {
             if conditions.presenceAllowed != oldValue.presenceAllowed { chatPermissionRevision &+= 1 }
+            if !conditions.foreground || conditions.muted || !conditions.presenceAllowed ||
+                conditions.phoneBusy || conditions.manualRest || conditions.autoRest {
+                phoneVoiceInput?.cancel()
+            }
         }
     }
     @Published var presenceAllowed = true {
-        didSet { if oldValue != presenceAllowed { chatPermissionRevision &+= 1 } }
+        didSet {
+            if oldValue != presenceAllowed { chatPermissionRevision &+= 1 }
+            if !presenceAllowed { phoneVoiceInput?.cancel() }
+        }
     }
     // Contact and notification permissions are separate from conversation access.
     // A phone reconnect cannot revive an earlier pending send.
@@ -122,11 +133,27 @@ struct RoomWidget: Identifiable, Equatable {
     var chatAllowed: Bool { presenceAllowed && conditions.presenceAllowed }
     /// An audio route, unlocked screen or disabled call gate never proves companion identity.
     @Published var trustedDevicePresent = false
-    @Published var phoneBusy = false
-    @Published var phoneCardVisible = false
-    @Published var phonePromptVisible = false
-    @Published var trainingVisible = false
-    @Published var browserVisible = false
+    @Published var phoneBusy = false {
+        didSet { if phoneBusy { phoneVoiceInput?.cancel() } }
+    }
+    @Published var phoneCardVisible = false {
+        didSet { if phoneCardVisible { phoneVoiceInput?.cancel() } }
+    }
+    /// Owned by the current call. The visible phone sheet closes the remote
+    /// microphone path synchronously, including before SwiftUI reconciliation.
+    weak var phoneVoiceInput: PhoneVoiceInput?
+    @Published var phonePromptVisible = false {
+        didSet {
+            if oldValue != phonePromptVisible { phoneVoiceInput?.visibility(phonePromptVisible) }
+        }
+    }
+    @Published var trainingVisible = false {
+        didSet { if trainingVisible { phoneVoiceInput?.cancel() } }
+    }
+    var browserVideoFailure: (() -> Void)?
+    @Published var browserVisible = false {
+        didSet { if browserVisible { phoneVoiceInput?.cancel() } }
+    }
     @Published var widgets: [RoomWidget] = []
     @Published var memo = ""
     @Published var scheduledWidget: String?
@@ -134,7 +161,9 @@ struct RoomWidget: Identifiable, Equatable {
     @Published var customScene = false
     @Published var selectedWidget: String?
     @Published var panel = RoomPanel.center
-    @Published var passcodeSet = false
+    @Published var passcodeSet = false {
+        didSet { if passcodeSet { phoneVoiceInput?.cancel() } }
+    }
 
     private var modules: [AnyObject] = []
     /// Installed implementations are the inventory, including operations that
@@ -181,6 +210,7 @@ struct RoomWidget: Identifiable, Equatable {
         browserVisible = false
         phoneCardVisible = false
         phonePromptVisible = false
+        phoneVoiceInput = nil
         trainingVisible = false
         widgets = []
         memo = ""
@@ -220,7 +250,9 @@ struct RoomWidget: Identifiable, Equatable {
     /// receive the actual presentation decision and can renew an open player.
     var spotlightMusic: ((Int) -> Void)?
     var requestMusic: (Int) -> Bool = { _ in false }
-    @Published var spokenPromptID: UUID?
+    @Published var spokenPromptID: UUID? {
+        didSet { if spokenPromptID != nil { phoneVoiceInput?.cancel() } }
+    }
     var consumeSpokenAnswer: ((String, UUID) -> Bool)?
     var setWake: ((Bool) -> Void)?
     var voiceNote: (() -> AnyView)?

@@ -51,6 +51,10 @@ private struct PhoneRecipient: Equatable {
     @Published private(set) var contactsPermission = PhoneBook.permission
     @Published var feedback: String?
     @Published var review: PhoneReview?
+    @Published var voiceEvent: PhoneVoiceEvent?
+    var voiceConversation: UUID?
+    var voicePrompt: UUID?
+    var approvedByVoice: UUID?
     @Published var verificationPending = false
     @Published var choosing: PhoneSelection?
     var approval: CheckedContinuation<PhoneAnswer, Never>?
@@ -319,6 +323,7 @@ private struct PhoneRecipient: Equatable {
         operationID = nil
         operationRecipient = nil
         operationGate = nil
+        approvedByVoice = nil
         finish(.cancelled)
     }
 
@@ -582,6 +587,31 @@ extension MusePhone {
                 $0.preferences.selectedContacts.removeAll()
                 $0.preferences.reads.contacts = .ask
             }
+        }
+    }
+
+    func setSpokenDecisions(_ enabled: Bool) {
+        guard canConfigure else { return }
+        guard enabled else {
+            invalidate()
+            _ = commit { $0.preferences.spokenDecisions = false }
+            return
+        }
+        guard !bus.passcodeSet else { return }
+        let revision = epoch
+        // Speech permission is requested only from this explicit Settings
+        // action, never because a paired service invoked a command.
+        Task { [weak self] in
+            guard let self, self.canConfigure, self.epoch == revision, !self.bus.passcodeSet else { return }
+            let permitted = await AppleListener.permission()
+            guard self.canConfigure, self.epoch == revision, !self.bus.passcodeSet else { return }
+            guard permitted, AppleListener.supported() else {
+                self.feedback = cabinText("On-device recognition is unavailable. Check Speech Recognition and your language on this iPad. Use touch to decide.",
+                                          "端末内で認識できません。iPadの音声認識と言語を確認してください。画面での確認は利用できます。")
+                return
+            }
+            self.feedback = nil
+            _ = self.commit { $0.preferences.spokenDecisions = true }
         }
     }
 

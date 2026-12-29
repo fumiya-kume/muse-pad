@@ -20,6 +20,8 @@ extension MusePhone {
               bus.link.chatStorage == .ready, bus.link.selectionID != nil, !bus.link.chatCreating,
               bus.link.vaultAccess == .ready, !archive.preferences.requiresPhone || radio.verified,
               operationID == nil || (operationRecipient == recipient && operationGate == bus.chatPermissionRevision),
+              approvedByVoice == nil || (!bus.passcodeSet && approvedByVoice == bus.phoneVoiceInput?.id &&
+                                         bus.media.inCall && archive.preferences.spokenDecisions == true),
               !bus.phoneBusy, !bus.phoneCardVisible, !calls.busy, !bus.browserVisible,
               !bus.conditions.manualRest, !bus.conditions.autoRest, !bus.link.sending,
               !bus.media.noteRecording, !bus.trainingVisible, bus.media.invitation == nil,
@@ -60,6 +62,7 @@ extension MusePhone {
         operationID = nil
         operationRecipient = nil
         operationGate = nil
+        approvedByVoice = nil
         finish(.cancelled)
     }
 
@@ -217,6 +220,15 @@ extension MusePhone {
     }
 
     private func present(_ question: PhoneReview) {
+        voicePrompt = nil
+        voiceConversation = nil
+        voiceEvent = nil
+        if archive.preferences.spokenDecisions == true, bus.media.inCall, !bus.media.video,
+           question.spokenAnswer(.yes, id: question.id, passcodeSet: bus.passcodeSet) != nil,
+           let conversation = bus.phoneVoiceInput {
+            voiceConversation = conversation.id
+            voiceEvent = .waiting
+        }
         review = question
         if !question.local { bus.phonePromptVisible = true }
         bus.activity()
@@ -224,6 +236,42 @@ extension MusePhone {
             do { try await Task.sleep(until: question.limit, clock: .continuous) } catch { return }
             if self?.review?.id == question.id { self?.finish(.timeout) }
         }
+    }
+
+    private func permitsVoice(_ id: UUID) -> Bool {
+        guard voicePrompt == id, let conversation = voiceConversation, bus.phoneVoiceInput?.id == conversation,
+              admitted, bus.phonePromptVisible, !verificationPending, !bus.passcodeSet, !bus.conditions.muted,
+              !UIAccessibility.isVoiceOverRunning, bus.media.inCall, !bus.media.video, operationID != nil,
+              archive.preferences.spokenDecisions == true, let question = review,
+              question.spokenAnswer(.yes, id: id, passcodeSet: bus.passcodeSet) != nil else { return false }
+        return true
+    }
+
+    /// Arm only after SwiftUI has presented the actual request. Reappearing
+    /// views and late recognition callbacks cannot grant a second attempt.
+    func displayed(_ id: UUID) {
+        guard review?.id == id, voiceEvent == .waiting, voicePrompt == nil else { return }
+        voicePrompt = id
+        guard permitsVoice(id), let input = bus.phoneVoiceInput else { voiceEvent = .touch; return }
+        input.begin(id, permitted: { [weak self] in self?.permitsVoice(id) == true }) { [weak self] event in
+            guard let self, self.review?.id == id, self.voicePrompt == id else { return }
+            guard case .answer(let word) = event else { self.voiceEvent = event; return }
+            guard self.permitsVoice(id), let question = self.review,
+                  let decision = question.spokenAnswer(word, id: id, passcodeSet: self.bus.passcodeSet) else {
+                self.voiceEvent = .touch
+                return
+            }
+            if word == .yes { self.approvedByVoice = self.voiceConversation }
+            self.answer(decision, id: id)
+        }
+    }
+
+    func stopVoice(_ id: UUID) {
+        guard voicePrompt == id else { return }
+        voicePrompt = nil
+        voiceConversation = nil
+        voiceEvent = .touch
+        bus.phoneVoiceInput?.cancel(id)
     }
 
     func unlock(_ id: UUID) {
@@ -271,6 +319,9 @@ extension MusePhone {
 
     func finish(_ result: PhoneAnswer) {
         guard let question = review else { return }
+        stopVoice(question.id)
+        voiceEvent = nil
+        voiceConversation = nil
         timer?.cancel()
         timer = nil
         verification?.cancel()

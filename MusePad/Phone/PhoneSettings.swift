@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 private enum PhoneAction: Identifiable {
-    case require, release, unlock, forget, enableNotes, saveCalls, remove(PhoneScope), reset
+    case require, release, unlock, forget, enableNotes, saveCalls, voice, remove(PhoneScope), reset
 
     var id: String { heading }
     var destructive: Bool {
@@ -20,6 +20,7 @@ private enum PhoneAction: Identifiable {
         case .forget: return cabinText("Remove iPhone trust?", "iPhoneの登録を解除しますか？")
         case .enableNotes: return cabinText("Show notes in the room?", "部屋にメモを表示しますか？")
         case .saveCalls: return cabinText("Keep observed call activity?", "確認できた通話の履歴を残しますか？")
+        case .voice: return cabinText("Allow spoken decisions during voice conversations?", "音声での会話中に声での確認を許可しますか？")
         case .remove(let scope): return cabinText("Delete ", "削除しますか？　") + scope.title
         case .reset: return cabinText("Reset all phone data?", "電話データをリセットしますか？")
         }
@@ -41,6 +42,9 @@ private enum PhoneAction: Identifiable {
         case .enableNotes:
             return cabinText("Everyone in the room may see notes sent manually from your iPhone. Notes stay encrypted on this iPad for up to seven days. This does not grant Muse read access.",
                              "iPhoneから手動で送ったメモが部屋にいる人に見えることがあります。メモはこのiPadで暗号化して最長7日間保存します。Museの読み取りは別に許可します。")
+        case .voice:
+            return cabinText("Anyone nearby could say yes to share private data once or open a single number in the system dialer. The iPad listens only while a request is visible in an active voice conversation. Recognition stays on this iPad. Use touch for ongoing access and when a settings passcode is set.",
+                             "近くの人の「はい」でも、個人情報を一度だけ共有したり、候補が1件の発信画面を開いたりできます。音声で会話中に確認画面を表示している間だけ、このiPad内で認識します。継続許可と、設定用パスコードがある場合の確認にはタッチが必要です。")
         case .saveCalls:
             return cabinText("Save only times and call states reported here. No caller identities or audio. History stays encrypted for up to seven days. Muse needs separate permission.",
                              "ここで確認できた通話の時刻と状態だけを保存します。相手の情報や音声は含みません。履歴は暗号化し、最長7日間保存します。Museへの共有は別に許可します。")
@@ -84,6 +88,7 @@ struct PhoneSettings: View {
                         notes
                         activity
                         sharing
+                        voice
                         limits
                     }
                 }
@@ -117,6 +122,7 @@ struct PhoneSettings: View {
         case .forget: phone.forget()
         case .enableNotes: phone.enableNotes(true)
         case .saveCalls: phone.saveCalls(true)
+        case .voice: phone.setSpokenDecisions(true)
         case .remove(let scope): phone.eraseHistory(scope)
         case .reset: phone.recover(erase: true)
         }
@@ -393,6 +399,29 @@ struct PhoneSettings: View {
         } footer: {
             Text(cabinText("Sharing is optional for each category. Declining a request or waiting 40 seconds blocks that category until you enable requests again. Deleting local history cannot remove copies already shared.",
                            "読み取りは種類ごとに選べます。拒否または40秒の時間切れで、その種類の依頼は再開するまで停止します。このiPadの履歴を削除しても共有済みのデータは削除できません。"))
+        }
+    }
+
+    private var voice: some View {
+        Section {
+            Toggle(cabinText("Accept a spoken yes or no", "「はい」「いいえ」を声で受け付ける"), isOn: Binding(
+                get: { preferences.spokenDecisions == true },
+                set: { if $0 { decision = .voice } else { phone.setSpokenDecisions(false) } }))
+                .disabled(phone.bus.passcodeSet && preferences.spokenDecisions != true)
+                .accessibilityIdentifier("phone.spokenDecisions")
+            if phone.bus.passcodeSet {
+                Text(cabinText("A settings passcode is set. Use touch for every decision.",
+                               "設定用パスコードがあるため、すべての確認にタッチが必要です。"))
+            } else if !AppleListener.authorized {
+                Text(cabinText("On-device Speech Recognition permission is needed. Touch is always available.",
+                               "端末内の音声認識の許可が必要です。画面での確認はいつでも利用できます。"))
+                openSettings
+            }
+        } header: {
+            Text(cabinText("During a voice conversation", "音声での会話中"))
+        } footer: {
+            Text(cabinText("While a phone request is visible, Muse receives no microphone audio. If enabled, this iPad can recognize one short answer locally. Yes shares once or opens the only proposed number. No declines. Anyone nearby can speak. Use touch for multiple choices, ongoing access or unavailable recognition.",
+                           "電話の確認画面を表示中はマイクの音声をMuseに送りません。有効にすると、このiPadで短い返事を1回だけ認識します。「はい」は今回のみ共有、または候補1件の発信画面を開き、「いいえ」は拒否します。近くの人の声にも反応します。複数候補や継続許可、認識できない場合は画面で確認してください。"))
         }
     }
 
