@@ -187,7 +187,8 @@ enum LinkCommands {
         }
         let duration = min(budget, command.timeoutMS)
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(duration))
-        let completion = onAction(name, args)
+        let observed = ShortcutCompletion.localArguments(name, input: args)
+        let completion = observed.flatMap { onAction(name, $0) }
         let work = Task { @MainActor [weak self] in
             guard let self, self.valid, !Task.isCancelled else { return }
             do {
@@ -198,8 +199,12 @@ enum LinkCommands {
                     return
                 }
                 active.expiry.cancel()
-                if !reply.isProtected && LinkWire.bool(reply.payload["already_done"]) != true {
-                    completion?(reply.payload)
+                // The device action has taken place. Record that fact once,
+                // independently of when the protected response can be written.
+                // The full payload still needs authorization at every send.
+                if let completion, let observed, reply.authorized,
+                   let receipt = ShortcutCompletion.localReceipt(name, arguments: observed, result: reply.payload) {
+                    completion(receipt)
                 }
                 self.send(id, key: key, reply: reply, deadline: deadline)
             } catch {
