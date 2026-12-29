@@ -75,6 +75,16 @@ struct VoiceSample {
     private var talking = false
 
     var detecting: Bool { talking }
+    var noiseReference: Double { noise }
+
+    /// A short cue-to-speech gap can contain no useful quiet blocks. Accept an
+    /// independently surveyed reference without treating its next block as the
+    /// entire ambient estimate.
+    mutating func calibrate(ambient: Double) {
+        guard !talking, ambient.isFinite else { return }
+        noise = min(1_500, max(40, ambient))
+        surveyed = 6
+    }
 
     mutating func measureNoise(_ samples: [Int16]) {
         let level = VoicePCM.rms(samples)

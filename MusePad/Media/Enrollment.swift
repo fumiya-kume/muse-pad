@@ -42,6 +42,8 @@ struct EnrollmentCapture {
     }
 
     private var mic = VoiceSample()
+    private var ambient: Double?
+    private var survey = [Double]()
     private(set) var recordings = [Data]()
     private(set) var waitingToMove = false
     private(set) var deadline: Double
@@ -61,6 +63,7 @@ struct EnrollmentCapture {
 
     /// The next 600 ms protect against a cue entering the next sample.
     mutating func cue(now: Double, length: Double) {
+        survey.removeAll(keepingCapacity: true)
         measureAfter = now + max(0, length) + 0.07
         promptEnds = max(now + 0.60, measureAfter + 0.10)
     }
@@ -71,26 +74,50 @@ struct EnrollmentCapture {
         cue(now: now, length: cueLength)
     }
 
+    private mutating func applySurvey() {
+        defer { survey.removeAll(keepingCapacity: true) }
+        // Ignore a single impact or an early syllable. The lower quartile
+        // retains quiet measurements in an otherwise noisy settling window.
+        if survey.count >= 4 {
+            let ordered = survey.sorted()
+            let measured = ordered[(ordered.count - 1) / 4]
+            // In a very short window even all of the measured blocks may
+            // already be speech. Keep the preceding quiet reference in that case.
+            if ordered.count >= 12 || ambient == nil || measured < (ambient ?? 40) * 3 {
+                ambient = min(1_500, max(40, measured))
+            }
+        }
+        if let ambient { mic.calibrate(ambient: ambient) }
+    }
+
     mutating func append(_ samples: [Int16], now: Double) -> Event {
         guard line != nil else { return .completed }
         guard now < deadline else { return .timedOut }
         guard !waitingToMove, samples.count == 480, now >= measureAfter else { return .settling }
         if needsQuiet {
-            retryQuiet = VoicePCM.rms(samples) < 160 ? retryQuiet + 1 : 0
+            retryQuiet = VoicePCM.rms(samples) < max(160, (ambient ?? 40) * 1.8) ? retryQuiet + 1 : 0
             if retryQuiet >= 12 || now > promptEnds + 2 { needsQuiet = false }
             return .settling
         }
-        guard now >= promptEnds else { mic.measureNoise(samples); return .settling }
+        guard now >= promptEnds else {
+            if survey.count < 50 { survey.append(VoicePCM.rms(samples)) }
+            return .settling
+        }
+        if !survey.isEmpty { applySurvey() }
         switch mic.append(samples) {
         case .waiting: return .speaking
         case .rejected(let reason):
+            ambient = mic.noiseReference
             mic = VoiceSample()
+            if let ambient { mic.calibrate(ambient: ambient) }
             needsQuiet = reason == .long
             retryQuiet = 0
             cue(now: now, length: 0)
             return .retry(reason)
         case .accepted(let pcm):
+            ambient = mic.noiseReference
             mic = VoiceSample()
+            if let ambient { mic.calibrate(ambient: ambient) }
             recordings.append(VoicePCM.bytes(pcm))
             deadline = now + 90
             cue(now: now, length: 0)
@@ -102,6 +129,8 @@ struct EnrollmentCapture {
 
     mutating func erase() {
         recordings.removeAll()
+        survey.removeAll()
+        ambient = nil
         mic = VoiceSample()
         waitingToMove = false
     }

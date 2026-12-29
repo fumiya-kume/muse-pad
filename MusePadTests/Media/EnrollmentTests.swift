@@ -41,6 +41,51 @@ final class EnrollmentTests: XCTestCase {
         XCTAssertTrue(capture.recordings.isEmpty)
     }
 
+    func testContinuousRoomNoiseCueLeakAndEarlySyllableAtTwentyMillisecondIntervals() {
+        var capture = EnrollmentCapture(now: 0, cueLength: 0.40)
+        let room = [Int16](repeating: 170, count: 480)
+        let syllable = [Int16](repeating: 900, count: 480)
+        let impact = [Int16](repeating: 8_000, count: 480)
+        var frame = 0
+        func feed(_ block: [Int16], _ count: Int) -> EnrollmentCapture.Event {
+            var event = EnrollmentCapture.Event.settling
+            for _ in 0..<count {
+                event = capture.append(block, now: Double(frame) / 50)
+                frame += 1
+            }
+            return event
+        }
+        // The initial cue and an isolated impact are followed by steady room
+        // noise above the default onset. The owner starts 100 ms early.
+        _ = feed(impact, 23)
+        _ = feed(room, 12)
+        _ = feed(impact, 1)
+        _ = feed(room, 9)
+        _ = feed(syllable, 30)
+        XCTAssertEqual(feed(room, 23), .accepted)
+        XCTAssertEqual(capture.count, 1)
+        XCTAssertEqual(capture.recordings.first?.count, 25 * 960)
+        for _ in 0..<4 {
+            capture.cue(now: Double(frame) / 50, length: 0.4)
+            _ = feed(impact, 23)
+            _ = feed(room, 2)
+            // The five 20 ms blocks just before the prompt are also the
+            // owner's speech. They must not raise the ambient threshold.
+            _ = feed(syllable, 31)
+            XCTAssertEqual(feed(room, 23), .accepted)
+        }
+        XCTAssertEqual(capture.count, 5)
+        XCTAssertTrue(capture.recordings.allSatisfy { VoicePCM.samples($0).allSatisfy { $0 == 900 } })
+    }
+
+    func testOneEarlyNoiseFrameCannotPoisonAnOtherwiseEmptySurvey() {
+        var capture = EnrollmentCapture(now: 0, cueLength: 0.4)
+        XCTAssertEqual(capture.append(speech, now: 0.98), .settling)
+        for i in 0..<20 { _ = capture.append(speech, now: 1 + Double(i) / 50) }
+        for i in 0..<22 { _ = capture.append(quiet, now: 1.4 + Double(i) / 50) }
+        XCTAssertEqual(capture.append(quiet, now: 1.84), .accepted)
+    }
+
     func testRejectionsAndDeadlineDoNotAdvance() {
         for (count, strength, rejection) in [(10, Int16(500), VoiceSample.Rejection.short),
                                               (126, 500, .long), (20, Int16.min, .clipped)] {
