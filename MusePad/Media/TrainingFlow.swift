@@ -2,18 +2,6 @@
 import Foundation
 import SwiftUI
 
-struct ApprovedTrainer {
-    let receipt: TrainerPreflight
-    let owner: String
-    let generation: UUID
-    let manual: Bool
-
-    func current(owner: String?, generation: UUID, now: Date = Date()) -> Bool {
-        self.owner == owner && self.generation == generation &&
-        receipt.isCurrent(now: now) && (receipt.destination != .ownerComputer || manual)
-    }
-}
-
 enum TrainingProblem {
     case busy, unavailable, missing, expired, changed, interrupted, declined, timeout
     case budget, invalid, download, uncertain, storage, mismatch, unsupported

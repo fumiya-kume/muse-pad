@@ -6,17 +6,27 @@ final class PairingReviewTests: XCTestCase {
     @MainActor func testTokenCorrectionRequiresAnExplicitlyUnpairedRegistration() {
         var state = RoomLinkState()
         state.tokenSuffix = "••••"
+        XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .unavailable)
+        state.vaultAccess = .ready
         XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .tokenOnly)
-        XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: true), .resetAccount)
+        XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: true), .unavailable)
         state.owner = "first"
-        XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .resetAccount)
-        for status in [LinkStatus.offline, .damaged, .reconnecting, .unavailable, .ready] {
+        XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .unavailable)
+        for status in [LinkStatus.offline, .reconnecting, .unavailable, .ready] {
             state.status = status
             XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: true), .resetAccount)
+            XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .unavailable)
         }
+        state.status = .unavailable
+        for access in [LinkVaultAccess.checking, .locked, .corrupt] {
+            state.vaultAccess = access
+            XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .unavailable)
+            XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: true), .unavailable)
+        }
+        state.vaultAccess = .ready
         state.owner = nil
         state.status = .damaged
-        XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .resetAccount)
+        XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .tokenOnly)
         for status in [LinkStatus.unavailable, .enrolling] {
             state.status = status
             XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .unavailable)
@@ -25,6 +35,7 @@ final class PairingReviewTests: XCTestCase {
 
     @MainActor func testInterruptedOrStaleConfirmationCannotStartPairing() async throws {
         let bus = RoomBus()
+        bus.link.vaultAccess = .ready
         bus.link.tokenSuffix = "••••"
         bus.startPairing = { XCTFail("A revoked confirmation must not start Bluetooth") }
         let review = PairingReview()
@@ -56,6 +67,7 @@ final class PairingReviewTests: XCTestCase {
         let room = RoomFixture(local: true)
         defer { room.close() }
         let bus = room.bus
+        bus.link.vaultAccess = .ready
         bus.link.tokenSuffix = "••••"
         bus.update(RoomConditions(foreground: true, modal: true, authorized: true))
         var starts = 0
@@ -105,6 +117,7 @@ final class PairingReviewTests: XCTestCase {
         let room = RoomFixture(local: true)
         defer { room.close() }
         let bus = room.bus
+        bus.link.vaultAccess = .ready
         bus.link.tokenSuffix = "••••"
         bus.update(RoomConditions(foreground: true, modal: true, authorized: true))
         let archive = try XCTUnwrap(room.model.archive)

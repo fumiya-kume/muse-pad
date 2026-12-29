@@ -29,6 +29,7 @@ import UIKit
     @Published var owner: String?
     @Published var training: TrainingFlow?
     @Published var approvedTrainer: ApprovedTrainer?
+    private var trainerRecheckAt = 0.0
     @Published var trainingNotice: String?
     var trainedListener: TrainedWakeListener?
     var trainedInterval = TrainedWakeInterval()
@@ -342,6 +343,13 @@ import UIKit
             warning = cabinText("Check the microphone route.", "マイクの接続先を確認してください。")
             recognitionFailures += 1
             audioRouteChanged()
+        }
+        if approvedTrainer != nil && time >= trainerRecheckAt {
+            trainerRecheckAt = time + 1
+            if !trainerReady {
+                approvedTrainer = nil
+                trainingNotice = TrainingProblem.expired.message
+            }
         }
         if let current = training { updateTraining(current, now: time) }
         if let call { advance(call, now: time) }

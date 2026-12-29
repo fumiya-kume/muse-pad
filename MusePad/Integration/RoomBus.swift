@@ -8,6 +8,7 @@ enum LinkStatus: Equatable {
 
 struct RoomLinkState: Equatable {
     var status = LinkStatus.unpaired
+    var vaultAccess = LinkVaultAccess.checking
     /// Stable opaque pairing/workspace scope. Never a token or user-facing name.
     var owner: String?
     var name = "Muse"
@@ -122,7 +123,23 @@ struct RoomWidget: Identifiable, Equatable {
     @Published var passcodeSet = false
 
     private var modules: [AnyObject] = []
+    /// Installed implementations are the inventory, including operations that
+    /// require an owner's equipment check or a completed enrollment.
     private(set) var commands: [String: RoomCommand] = [:]
+    var trainingDestination: () -> LinkDestination? = { nil }
+    var availableTraining: () -> Set<String> = { [] }
+    @Published var registeredTraining: Set<String> = []
+    var refreshTrainingRegistration: () -> Bool = { false }
+    var canRefreshTraining: Bool {
+        conditions.foreground && conditions.modal && conditions.authorized &&
+        conditions.ready && conditions.owner != nil && conditions.owner == link.owner &&
+        link.status == .ready && !link.sending && link.activeChat == nil &&
+        !conditions.inCall && !conditions.preserveCall && !conditions.pendingDecision &&
+        !media.inCall && !media.noteRecording && !media.capturing && !media.announcement &&
+        media.invitation == nil && !trainingVisible && !browserVisible &&
+        !phoneBusy && !conditions.phoneBusy && !phoneCardVisible && !phonePromptVisible &&
+        spokenPromptID == nil && registeredTraining != availableTraining()
+    }
     private var changes: [(RoomConditions) -> Void] = []
     private var resets: [() -> Void] = []
     var guides: [String: String] = [:]
@@ -142,6 +159,7 @@ struct RoomWidget: Identifiable, Equatable {
     func discardOwner() {
         endCall()
         lineDestination = nil
+        registeredTraining = []
         lines = []
         media = RoomMediaState()
         trustedDevicePresent = false
@@ -162,12 +180,13 @@ struct RoomWidget: Identifiable, Equatable {
 
     // Link
     let linkAudio = LinkAudioPort()
-    var saveToken: ((String) async throws -> Void)?
-    var tokenDiffers: ((String) -> Bool)?
+    var reviewRegistration: ((LinkRegistrationRequest) async throws -> LinkRegistrationReview)?
+    var cancelRegistration: (LinkRegistrationReview) -> Void = { _ in }
+    var saveToken: ((String, LinkRegistrationReview, Bool) throws -> Void)?
     var confirmChat: ((String, String) async -> Bool)?
     var startPairing: (() async throws -> Void)?
     var stopPairing: () -> Void = {}
-    var unpair: (() async throws -> Void)?
+    var unpair: ((LinkRegistrationReview, Bool) throws -> Void)?
     var reconnect: () -> Void = {}
     var refreshAvatar: () -> Void = {}
     var sendText: ((String) async throws -> Void)?

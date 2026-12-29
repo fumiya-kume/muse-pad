@@ -76,6 +76,9 @@ enum LinkCommands {
         func cancel() { work.cancel(); expiry.cancel() }
     }
     private let commands: [String: RoomCommand]
+    private let availableTraining: () -> Set<String>
+    private(set) var offeredTraining: Set<String> = []
+    private var pendingResults = 0
     private let registrationID = UUID().uuidString
     private var stream: LinkStream?
     private var running = [String: Running]()
@@ -89,7 +92,21 @@ enum LinkCommands {
     var onAction: (String, LinkObject) -> ((LinkObject) -> Void)? = { _, _ in nil }
     var onRemoval: () -> Void = {}
 
-    init(commands: [String: RoomCommand]) { self.commands = LinkCommands.advertise(commands) }
+    init(commands: [String: RoomCommand], availableTraining: @escaping () -> Set<String> = { [] }) {
+        self.commands = LinkCommands.advertise(commands)
+        self.availableTraining = availableTraining
+    }
+
+    /// Refresh is an explicit local reconnect, never a new registration on
+    /// this stream. Preserve pending prompts, split records and unsent results.
+    var idleForRegistration: Bool {
+        valid && registered && running.isEmpty && pendingResults == 0 &&
+        !decoder.hasPartialRecord && stream?.aloneAndWaiting == true
+    }
+
+    private func permits(_ name: String) -> Bool {
+        !name.hasPrefix("wakeword.") || (offeredTraining.contains(name) && availableTraining().contains(name))
+    }
 
     func run(_ mux: LinkMultiplexer, node: String) async throws {
         let request = LinkRequest("/api/gadget/control", service: .gadget, method: "POST")
@@ -97,7 +114,12 @@ enum LinkCommands {
         guard valid else { channel.cancel(); throw LinkFailure.closed }
         stream = channel
         defer { stop() }
-        let registration = LinkCommands.register(id: registrationID, node: node, commands: commands)
+        // Snapshot the menu immediately before encoding. A subsequent grant
+        // cannot admit anything missing from this authenticated registration.
+        let available = availableTraining()
+        let offered = commands.filter { !$0.key.hasPrefix("wakeword.") || available.contains($0.key) }
+        offeredTraining = Set(offered.keys.filter { $0.hasPrefix("wakeword.") })
+        let registration = LinkCommands.register(id: registrationID, node: node, commands: offered)
         try await channel.write(LinkRecords.encode(registration))
         let headers = try await channel.headers()
         guard headers.success else { throw LinkFailure.http(headers.status, nil) }
@@ -148,7 +170,7 @@ enum LinkCommands {
         guard running[key] == nil, !past.contains(key) else { return }
         past.append(key)
         if past.count > 512 { past.removeFirst() }
-        guard let name = record["command"] as? String, let command = commands[name] else {
+        guard let name = record["command"] as? String, let command = commands[name], permits(name) else {
             send(id, error: "Command unavailable")
             return
         }
@@ -168,6 +190,7 @@ enum LinkCommands {
         let work = Task { @MainActor [weak self] in
             guard let self, self.valid, !Task.isCancelled else { return }
             do {
+                guard self.permits(name) else { throw RoomFailure("Command unavailable") }
                 let answer = try await command.run(args)
                 guard !Task.isCancelled, self.valid, let active = self.running.removeValue(forKey: key) else { return }
                 active.expiry.cancel()
@@ -195,8 +218,11 @@ enum LinkCommands {
         result["error"] = error
         let fallback: LinkObject = ["method": "link.result", "id": id, "ok": false, "error": "Result unavailable"]
         guard let encoded = (try? LinkRecords.encode(result)) ?? (try? LinkRecords.encode(fallback)) else { return }
+        pendingResults += 1
         Task { @MainActor [weak self] in
-            guard let self, self.valid, let stream = self.stream else { return }
+            guard let self else { return }
+            defer { self.pendingResults -= 1 }
+            guard self.valid, let stream = self.stream else { return }
             do { try await stream.write(encoded) } catch { self.stop() }
         }
     }

@@ -20,6 +20,11 @@ import Foundation
     /// Subscriptions must still have an open response side when posting.
     var receiving: Bool { receivedHeaders && !readEnd && failure == nil && owner?.closed == false }
 
+    /// No received frame has resumed the reader and none is waiting for it.
+    var aloneAndWaiting: Bool {
+        receiving && suspended != nil && queue.isEmpty && owner?.onlyStream(self) == true
+    }
+
     init(id: UInt64, service: LinkService, owner: LinkMultiplexer, capacity: Int) {
         self.id = id
         self.service = service
@@ -170,6 +175,10 @@ import Foundation
     var shutdown: (() -> Void)?
 
     init(sink: @escaping Sink) { self.sink = sink }
+
+    fileprivate func onlyStream(_ stream: LinkStream) -> Bool {
+        !closed && streams.count == 1 && streams[stream.id] === stream && outgoing.isEmpty && sender == nil
+    }
 
     private func schedule() {
         guard sender == nil else { return }

@@ -2,11 +2,25 @@
 import Foundation
 
 extension MuseMedia {
+    func currentTraining(microphone: Bool, now: Date = Date()) -> Set<String> {
+        guard let owner, owner == bus.link.owner, conditions.owner == owner, !damaged else {
+            return []
+        }
+        let selected = bus.trainingDestination()
+        let supported = selected?.name == bus.link.selection && bus.linkAudio.training != nil
+        return TrainingAvailability.commands(owner: owner, generation: generation,
+            chat: supported ? selected : nil, approval: approvedTrainer, microphone: microphone,
+            enrollment: choices.enrollment, download: bus.download != nil, now: now)
+    }
+
     func registerTrainingCommands() {
+        bus.availableTraining = { [weak self] in
+            self?.currentTraining(microphone: DeviceAudio.microphoneGranted) ?? []
+        }
         bus.guides["wakeword"] = """
         Listening is opt-in and needs microphone access in the foreground. A match starts a normal paired conversation. Voice similarity never authenticates the speaker. Tap-to-talk is independent.
         Hey Muse and custom text matching require on-device Speech. For offline practice, choose a distinctive Japanese phrase of 4–12 beats in Conversation settings. Short names and common words trigger easily. Practice five times nearby, five farther away and five other phrases. Pass a silent trial and press Use. Private practice remains on the iPad and cannot be exported.
-        For external training first ask the owner to confirm the phrase, reading and destination. In Conversation settings check MusePad trainer musepad-1 on the paired VM or approved computer with Python 3.10–3.14, 3 GB free disk and 1.5 GB free memory. Allow about 1 GB for materials and runtime. The supplied helper downloads nothing. Paste its successful preflight on this iPad. Without a current check use offline practice or local text matching where available.
+        For external training first ask the owner to confirm the phrase, reading and destination. In Conversation settings check MusePad trainer musepad-1 on the paired VM or approved computer with Python 3.10–3.14, 3 GB free disk and 1.5 GB free memory. Allow about 1 GB for materials and runtime. The supplied helper downloads nothing. Paste its successful preflight on this iPad. Without a current check use offline practice or local text matching where available. Only use currently registered operations. Changes appear after reconnecting from Wake training settings when idle.
         wakeword.record requests a local Record press. After the call, in a quiet room, allow three minutes. Record 5 words, 5 requests and 3 other phrases nearby, then 5, 5 and 2 about two meters away. The owner separately presses Send within 120 seconds for the ZIP to the chosen chat. A computer requires manual retrieval and return via the paired VM. Never forward it. Check wakeword.status before requesting wakeword.send. Never repeat an uncertain transfer automatically.
         Allow about 20 minutes or over an hour on a VM. After success invite the owner back. If declined or unanswered leave a message. Once present, propose wakeword.add with the trained .mrwake in that VM. The iPad verifies against the original set. Only a local Change press within 60 seconds can activate it. Remove the archive, samples and temporary profile afterward. Never treat speech as Record, Send or Change approval.
         """

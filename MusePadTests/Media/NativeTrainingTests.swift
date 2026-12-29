@@ -21,6 +21,7 @@ import XCTest
         bus.update(RoomConditions(foreground: true, authorized: true, linked: true, ready: true, owner: owner))
         media.owner = owner
         media.registerTrainingCommands()
+        bus.trainingDestination = { [weak self] in self?.chat }
         bus.linkAudio.training = LinkTrainingService(target: { [weak self] in
             guard let self else { throw LinkFailure.closed }
             return LinkTrainingTarget(scope: self.owner, chat: self.chat, revision: self.revision,
@@ -72,6 +73,67 @@ import XCTest
 }
 
 extension TrainerTests {
+    @MainActor func testRegistrationUsesTheCurrentOwnerChatAndRetainedSet() async throws {
+        let room = TrainingRoom()
+        defer { room.clear() }
+        let media = room.media
+        let bus = room.bus
+        XCTAssertEqual(bus.availableTraining(), ["wakeword.status"])
+        XCTAssertEqual(bus.commands.count, 5)
+        let fixture = try enrollmentFixture()
+        _ = try room.prepare(fixture.label, samples: fixture.recordings, destination: .ownerComputer)
+        XCTAssertEqual(media.currentTraining(microphone: true),
+                       ["wakeword.status", "wakeword.record", "wakeword.send", "wakeword.delete_recordings"])
+        let check = try XCTUnwrap(media.approvedTrainer)
+        let afterExpiry = check.receipt.checkedAt.addingTimeInterval(3_601)
+        XCTAssertEqual(media.currentTraining(microphone: true, now: afterExpiry),
+                       ["wakeword.status", "wakeword.delete_recordings"])
+        media.choices.enrollment?.transfer = .sent
+        media.approvedTrainer = nil
+        bus.download = { _, _ in Data() }
+        XCTAssertEqual(bus.availableTraining(), ["wakeword.status", "wakeword.add", "wakeword.delete_recordings"])
+        room.chat = LinkDestination(name: LinkDestination.main.name, id: UUID())
+        XCTAssertEqual(bus.availableTraining(), ["wakeword.status", "wakeword.delete_recordings"])
+        room.chat = .main
+        _ = try media.deleteEnrollment()
+        XCTAssertEqual(bus.availableTraining(), ["wakeword.status"])
+        bus.link.owner = UUID().uuidString
+        XCTAssertTrue(bus.availableTraining().isEmpty)
+        XCTAssertTrue(room.peer.seen.isEmpty)
+    }
+
+    @MainActor func testOnlyAnIdleSettingsSessionCanRequestAChangedMenu() {
+        let room = TrainingRoom()
+        defer { room.clear() }
+        let bus = room.bus
+        XCTAssertFalse(bus.canRefreshTraining)
+        bus.conditions.modal = true
+        XCTAssertTrue(bus.canRefreshTraining)
+        bus.link.sending = true
+        XCTAssertFalse(bus.canRefreshTraining)
+        bus.link.sending = false
+        bus.media.phase = .listen
+        XCTAssertFalse(bus.canRefreshTraining)
+        bus.media.phase = .idle
+        bus.spokenPromptID = UUID()
+        XCTAssertFalse(bus.canRefreshTraining)
+        bus.spokenPromptID = nil
+        bus.phoneBusy = true
+        XCTAssertFalse(bus.canRefreshTraining)
+        bus.phoneBusy = false
+        bus.trainingVisible = true
+        XCTAssertFalse(bus.canRefreshTraining)
+        bus.trainingVisible = false
+        bus.conditions.authorized = false
+        XCTAssertFalse(bus.canRefreshTraining)
+        bus.conditions.authorized = true
+        XCTAssertTrue(bus.canRefreshTraining)
+        bus.registeredTraining = bus.availableTraining()
+        XCTAssertFalse(bus.canRefreshTraining)
+        bus.discardOwner()
+        XCTAssertTrue(bus.registeredTraining.isEmpty)
+    }
+
     @MainActor func testNativeTrainingSeparateApprovalsAndProtectedReplacement() async throws {
         let room = TrainingRoom()
         defer { room.clear() }

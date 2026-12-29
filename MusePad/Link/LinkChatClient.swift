@@ -160,6 +160,9 @@ extension RoomBus {
     private var busy = Set<String>()
     private var retired = [String: [String]]()
     private var spoken: Task<Void, Never>?
+    var idleForRegistration: Bool {
+        sendingTraining == nil && busy.isEmpty && !creating && spoken == nil
+    }
 
     private var greeting: String {
         cabinText("This chat is for conversations on MusePad.", "このチャットはMusePadでの会話に使います。")

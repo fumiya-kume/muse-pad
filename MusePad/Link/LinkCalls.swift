@@ -10,6 +10,9 @@ import UIKit
     private var active: LinkMediaLease?
     private let endings = LinkEndOperations()
     private var cleanups = [UUID: Task<Void, Never>]()
+    var idleForRegistration: Bool {
+        active == nil && cleanups.isEmpty && !endings.closing && endings.retryCount == 0
+    }
     private var notifiedPause = false
     private var notifiedClosing = false
     private var expiry: Task<Void, Never>?

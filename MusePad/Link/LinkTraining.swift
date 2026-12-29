@@ -34,8 +34,16 @@ struct LinkTrainingRoute: Codable, Equatable {
     /// Only an already trained result can outlive its preparation receipt.
     /// Never use this identity comparison to authorize capture or transfer.
     @MainActor fileprivate func matches(_ target: LinkTrainingTarget) -> Bool {
-        guard !target.client.mux.closed, trainerVersion == TrainerPreflight.version, scope == target.scope,
-              thread == target.chat.id, chatName == target.chat.name,
+        !target.client.mux.closed && appliesTo(owner: target.scope, chat: target.chat)
+    }
+
+    func belongsTo(owner: String) -> Bool { scope == owner }
+
+    /// Registration precedes the authenticated chat client. The durable binding
+    /// is sufficient for announcing a capability, never for approving an action.
+    func appliesTo(owner: String, chat: LinkDestination) -> Bool {
+        guard trainerVersion == TrainerPreflight.version, belongsTo(owner: owner),
+              thread == chat.id, chatName == chat.name,
               manualHandoff == (destination == .ownerComputer) else { return false }
         return WakeLabel(label.phrase, reading: label.reading) == label
     }

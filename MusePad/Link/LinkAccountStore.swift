@@ -31,31 +31,66 @@ import Security
         return root
     }
 
-    func load() throws -> (LinkIdentity, Entry) {
+    static func checkedIdentity(_ data: Data) throws -> LinkIdentity {
+        guard let identity = try? JSONDecoder().decode(LinkIdentity.self, from: data) else {
+            throw LinkVaultIssue.corrupt
+        }
+        let bytes = identity.mac.split(separator: ":", omittingEmptySubsequences: false)
+        guard bytes.count == 6, bytes.allSatisfy({ part in
+            part.utf8.count == 2 && part.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        }), let first = UInt8(bytes[0], radix: 16), first & 3 == 2 else { throw LinkVaultIssue.corrupt }
+        return identity
+    }
+
+    static func checkedEntry(_ data: Data, for identity: LinkIdentity) throws -> Entry {
+        guard let entry = try? JSONDecoder().decode(Entry.self, from: data),
+              entry.installation == identity.installation,
+              entry.sdk != nil || entry.repair == true,
+              entry.sdk.map({ LinkRules.acceptSDK($0) == $0 }) ?? true,
+              entry.repair != true || (entry.sdk == nil && entry.account == nil) else {
+            throw LinkVaultIssue.corrupt
+        }
+        if let account = entry.account {
+            guard entry.sdk != nil, account.node == identity.node,
+                  LinkRules.token(account.access) != nil, LinkRules.token(account.refresh) != nil,
+                  !account.refresh.hasSuffix(":"), LinkRules.vmID(account.boundVM) != nil,
+                  account.host == LinkRules.noiseHost, [LinkRules.primary, LinkRules.alternate].contains(account.api)
+            else { throw LinkVaultIssue.corrupt }
+        }
+        return entry
+    }
+
+    func identity(recovering: Bool = false) throws -> LinkIdentity {
         let url = try Self.folder("LinkInstall").appendingPathComponent("identity")
-        let identity: LinkIdentity
         do {
-            identity = try JSONDecoder().decode(LinkIdentity.self, from: Data(contentsOf: url))
+            return try Self.checkedIdentity(Data(contentsOf: url))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            identity = LinkIdentity()
-            try JSONEncoder().encode(identity).write(to: url, options: [.atomic, .completeFileProtection])
-        } catch { throw LinkFailure.locked }
+            // First use. A surviving keychain item is still checked below.
+        } catch LinkVaultIssue.corrupt where recovering {
+            // Replace malformed identity bytes only after a reviewed reset.
+        } catch LinkVaultIssue.corrupt { throw LinkVaultIssue.corrupt }
+        catch { throw LinkFailure.locked }
+        let fresh = LinkIdentity()
+        try JSONEncoder().encode(fresh).write(to: url, options: [.atomic, .completeFileProtection])
+        return fresh
+    }
+
+    static func checkedLookup(_ status: OSStatus, data: Data?, identity: LinkIdentity) throws -> Entry {
+        if status == errSecItemNotFound { return Entry(installation: identity.installation) }
+        if status == errSecDecode { throw LinkVaultIssue.corrupt }
+        guard status == errSecSuccess else { throw LinkFailure.locked }
+        guard let data else { throw LinkVaultIssue.corrupt }
+        return try checkedEntry(data, for: identity)
+    }
+
+    func load() throws -> (LinkIdentity, Entry) {
+        let device = try identity()
         var lookup = query
         lookup[kSecReturnData as String] = true
         lookup[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(lookup as CFDictionary, &result)
-        let empty = Entry(installation: identity.installation)
-        if status == errSecItemNotFound { return (identity, empty) }
-        guard status == errSecSuccess, let data = result as? Data else { throw LinkFailure.locked }
-        let entry = try JSONDecoder().decode(Entry.self, from: data)
-        guard entry.installation == identity.installation else {
-            try erase()
-            return (identity, empty)
-        }
-        guard entry.sdk == nil || LinkRules.acceptSDK(entry.sdk ?? "") != nil,
-              entry.account == nil || entry.sdk != nil else { throw LinkFailure.storage }
-        return (identity, entry)
+        return (device, try Self.checkedLookup(status, data: result as? Data, identity: device))
     }
 
     func save(_ entry: Entry) throws {

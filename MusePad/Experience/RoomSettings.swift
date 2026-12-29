@@ -59,8 +59,6 @@ struct RoomSettings: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
     @Environment(\.openURL) private var openURL
-    @State private var remove = false
-    @State private var problem = false
     @State private var verificationFailed = false
 
     var body: some View {
@@ -74,7 +72,9 @@ struct RoomSettings: View {
                         Text(bus.link.status.caption).foregroundStyle(.secondary).font(.subheadline)
                     }
                 }
-                if room.local {
+                if bus.link.vaultAccess != .ready {
+                    RegistrationHelp()
+                } else if room.local {
                     NavigationLink { PairingSteps() } label: {
                         Label(cabinText("Pair Muse", "Museと接続"), systemImage: "link")
                     }.accessibilityIdentifier("settings.pair")
@@ -84,7 +84,7 @@ struct RoomSettings: View {
                     NavigationLink { PairingSteps() } label: {
                         Label(cabinText("Manage pairing", "ペアリングを管理"), systemImage: "link")
                     }
-                    Button(cabinText("Remove account", "アカウントを解除"), role: .destructive) { remove = true }
+                    RegistrationRemoval(recovery: false)
                 }
                 if let suffix = bus.link.tokenSuffix {
                     LabeledContent(cabinText("SDK token", "SDKトークン"), value: "•••• " + suffix.suffix(4))
@@ -93,7 +93,7 @@ struct RoomSettings: View {
                 Text(cabinText("Muse connection", "Museとの接続"))
             }
             Section {
-                if bus.link.owner != nil, bus.switchChat != nil {
+                if bus.link.vaultAccess == .ready, bus.link.owner != nil, bus.switchChat != nil {
                     NavigationLink { ChatSelection() } label: {
                         Label(cabinText("Chat destination", "会話の保存先"), systemImage: "bubble.left.and.bubble.right")
                     }
@@ -177,17 +177,6 @@ struct RoomSettings: View {
             } header: { Text(cabinText("System", "システム")) }
         }
         .navigationTitle(cabinText("Settings", "設定"))
-        .alert(cabinText("Remove this account?", "このアカウントを解除しますか？"), isPresented: $remove) {
-            Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
-            Button(cabinText("Remove", "解除"), role: .destructive) {
-                guard let erase = bus.unpair else { problem = true; return }
-                Task { do { try await erase() } catch { problem = true } }
-            }
-        } message: {
-            Text(eraseWarning)
-        }
-        .alert(cabinText("Couldn’t finish removing the account.", "アカウントの解除が完了しませんでした。"),
-               isPresented: $problem) { Button("OK") {} }
     }
 
     @ViewBuilder private func setting(_ label: String, _ symbol: String, _ page: (() -> AnyView)?) -> some View {
@@ -200,6 +189,88 @@ struct RoomSettings: View {
 private var eraseWarning: String {
     cabinText("This removes the pairing, token, chats, room media, memo, widgets, phone data and browsing sessions from this iPad. Remote copies may remain.",
               "ペアリング、トークン、会話、部屋の画像と動画、メモ、ウィジェット、電話情報、閲覧セッションをこのiPadから消去します。接続先のデータは残る場合があります。")
+}
+
+private var verificationHelp: String {
+    cabinText("Verify access with your iPad or set a settings passcode, then try again.",
+              "iPadで本人確認するか、設定用パスコードを作成してから再度お試しください。")
+}
+
+private struct RegistrationHelp: View {
+    @EnvironmentObject var bus: RoomBus
+
+    var body: some View {
+        let corrupt = bus.link.vaultAccess == .corrupt
+        Label(corrupt
+              ? cabinText("The saved registration is damaged. Check again before you decide to reset it.",
+                          "登録情報が破損しています。初期化を決める前に、もう一度読み込みをお試しください。")
+              : cabinText("Saved settings are unavailable. Unlock this iPad and check again before making changes.",
+                          "登録情報を読み込めません。変更する前に、iPadのロックを解除して再読み込みしてください。"),
+              systemImage: "lock.shield")
+        Button(cabinText("Check registration again", "登録情報を再読み込み"), action: bus.reconnect)
+            .accessibilityIdentifier("setup.retryRegistration")
+        if corrupt { RegistrationRemoval(recovery: true) }
+    }
+}
+
+private struct RegistrationRemoval: View {
+    @EnvironmentObject var bus: RoomBus
+    let recovery: Bool
+    @State private var checking: UUID?
+    @State private var review: LinkRegistrationReview?
+    @State private var confirming = false
+    @State private var error: String?
+
+    var body: some View {
+        Button(role: .destructive) {
+            guard let prepare = bus.reviewRegistration else { return }
+            let attempt = UUID()
+            checking = attempt
+            error = nil
+            Task {
+                defer { if checking == attempt { checking = nil } }
+                do {
+                    let choice = try await prepare(recovery ? .recover : .remove)
+                    guard checking == attempt, !Task.isCancelled else { bus.cancelRegistration(choice); return }
+                    review = choice
+                    confirming = true
+                } catch { if checking == attempt { self.error = verificationHelp } }
+            }
+        } label: {
+            Text(recovery ? cabinText("Review registration reset", "登録情報の初期化を確認") :
+                            cabinText("Remove account", "アカウントを解除"))
+        }
+        .disabled(checking != nil || bus.reviewRegistration == nil)
+        .accessibilityIdentifier(recovery ? "setup.reviewRecovery" : "settings.reviewRemoval")
+        .alert(recovery ? cabinText("Erase and set up again?", "消去して設定をやり直しますか？") :
+                          cabinText("Remove this account?", "このアカウントを解除しますか？"),
+               isPresented: $confirming) {
+            Button(cabinText("Cancel", "キャンセル"), role: .cancel) { dismiss() }
+            Button(recovery ? cabinText("Erase registration and data", "登録とデータを消去") :
+                              cabinText("Remove", "解除"), role: .destructive) {
+                guard let choice = review, let erase = bus.unpair else { dismiss(); return }
+                review = nil
+                do { try erase(choice, true) }
+                catch {
+                    self.error = cabinText("Couldn’t complete removal. Check your registration again.",
+                                           "消去を完了できませんでした。登録情報を再読み込みしてください。")
+                }
+            }.accessibilityIdentifier("setup.confirmRemoval")
+        } message: {
+            Text(eraseWarning)
+        }
+        .onChange(of: bus.conditions.foreground) { _, active in
+            if !active { dismiss() }
+        }
+        .onDisappear { checking = nil; dismiss() }
+        if let error { Text(error).foregroundStyle(.red) }
+    }
+
+    private func dismiss() {
+        if let review { bus.cancelRegistration(review) }
+        review = nil
+        confirming = false
+    }
 }
 
 /// The confirmation is single-use, including failed starts. No local media is
@@ -235,7 +306,7 @@ private var eraseWarning: String {
 
     private func available(_ bus: RoomBus) -> Bool {
         bus.conditions.foreground && bus.conditions.modal && bus.conditions.authorized &&
-            bus.link.owner == nil && bus.link.status == .unpaired &&
+            bus.link.vaultAccess == .ready && bus.link.owner == nil && bus.link.status == .unpaired &&
             bus.link.tokenSuffix != nil && bus.startPairing != nil
     }
 
@@ -266,6 +337,8 @@ struct PairingSteps: View {
     @State private var error: String?
     @State private var waiting = false
     @State private var replacing = false
+    @State private var checking: UUID?
+    @State private var tokenReview: LinkRegistrationReview?
     @State private var review = PairingReview()
     @State private var confirmingPairing = false
     @FocusState private var editing: Bool
@@ -283,11 +356,15 @@ struct PairingSteps: View {
                 }
                 ProgressView(value: Double(stage), total: 4).accessibilityLabel(cabinText("Setup", "初期設定"))
             }
-            switch stage {
-            case 1: token
-            case 2: bluetooth
-            case 3: options
-            default: finish
+            if bus.link.vaultAccess != .ready {
+                Section { RegistrationHelp() }
+            } else {
+                switch stage {
+                case 1: token
+                case 2: bluetooth
+                case 3: options
+                default: finish
+                }
             }
             if let error {
                 Section {
@@ -298,10 +375,12 @@ struct PairingSteps: View {
         }
         .navigationTitle(cabinText("Pair Muse", "Museと接続"))
         .alert(cabinText("Replace your token?", "トークンを差し替えますか？"), isPresented: $replacing) {
-            Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
-            Button(cabinText("Replace", "差し替える"), role: .destructive) { save() }
+            Button(cabinText("Cancel", "キャンセル"), role: .cancel) { cancelTokenReview() }
+            Button(cabinText("Replace", "差し替える"), role: .destructive) {
+                if let choice = tokenReview { save(choice, approved: true) }
+            }.accessibilityIdentifier("setup.confirmReplacement")
         } message: {
-            Text(bus.link.status == .unpaired && room.local
+            Text(tokenReview?.effect.erasesData == false
                  ? cabinText("This replaces only the saved token. Your offline memo and backdrops stay on this iPad until pairing succeeds.",
                              "保存したトークンだけを差し替えます。接続が完了するまで、オフラインのメモと背景はこのiPadに残ります。")
                  : eraseWarning)
@@ -316,13 +395,18 @@ struct PairingSteps: View {
             Text(review.warning)
         }
         .onChange(of: bus.conditions.foreground) { _, active in
-            if !active { review.cancel(); confirmingPairing = false }
+            if !active { review.cancel(); confirmingPairing = false; cancelTokenReview() }
         }
         .onChange(of: bus.link.owner) { _, owner in
             if owner != nil && stage == 2 { stage = 3; waiting = false; error = nil }
         }
+        .onChange(of: bus.link.vaultAccess) { _, access in
+            if access != .ready { review.cancel(); confirmingPairing = false; cancelTokenReview(); stage = 1 }
+        }
         .onDisappear {
             review.cancel()
+            checking = nil
+            cancelTokenReview()
             value = ""
             if stage == 2 { bus.stopPairing() }
         }
@@ -358,12 +442,7 @@ struct PairingSteps: View {
                     error = cabinText("Check all 48 characters, starting with mgst_.", "mgst_で始まる48文字すべてを確認してください。")
                     return
                 }
-                if bus.link.status == .unavailable && room.local {
-                    error = cabinText("Unlock this iPad and reopen MusePad to check the existing registration.",
-                                      "iPadのロックを解除し、MusePadを開き直して登録状態を確認してください。")
-                } else if bus.link.status == .damaged || ((saved || !room.local) && (bus.tokenDiffers?(token) ?? true)) {
-                    replacing = true
-                } else { save() }
+                reviewToken(token)
             }.disabled(value.isEmpty || waiting).accessibilityIdentifier("setup.save")
         } header: {
             Text(cabinText("Personal SDK token", "個人用SDKトークン"))
@@ -379,23 +458,50 @@ struct PairingSteps: View {
         }
     }
 
-    private func save() {
+    private func reviewToken(_ token: String) {
+        guard let prepare = bus.reviewRegistration else { error = verificationHelp; return }
+        cancelTokenReview()
+        let attempt = UUID()
+        checking = attempt
+        waiting = true
+        error = nil
+        Task {
+            defer {
+                if checking == attempt { checking = nil; waiting = false }
+            }
+            do {
+                let choice = try await prepare(.token(token))
+                guard checking == attempt, !Task.isCancelled, EnrollmentInput.token(value) == token else {
+                    bus.cancelRegistration(choice)
+                    return
+                }
+                if choice.effect.requiresConfirmation {
+                    tokenReview = choice
+                    replacing = true
+                } else { save(choice, approved: false) }
+            } catch { if checking == attempt { self.error = verificationHelp } }
+        }
+    }
+
+    private func cancelTokenReview() {
+        if let tokenReview { bus.cancelRegistration(tokenReview) }
+        tokenReview = nil
+        replacing = false
+    }
+
+    private func save(_ choice: LinkRegistrationReview, approved: Bool) {
+        tokenReview = nil
         guard let token = EnrollmentInput.token(value), let save = bus.saveToken else {
-            error = cabinText("Pairing is unavailable in this build. You can still use the room offline.",
-                              "このビルドでは接続できません。部屋はオフラインで利用できます。")
+            bus.cancelRegistration(choice)
             return
         }
-        waiting = true
-        Task {
-            defer { waiting = false }
-            do {
-                try await save(token)
-                value = ""
-                error = nil
-            } catch {
-                self.error = cabinText("Couldn’t save the token. Check it and try again.",
-                                       "保存できませんでした。トークンを確認してやり直してください。")
-            }
+        do {
+            try save(token, choice, approved)
+            value = ""
+            error = nil
+        } catch {
+            self.error = cabinText("Couldn’t save the token. Check your registration and try again.",
+                                   "保存できませんでした。登録情報を確認してやり直してください。")
         }
     }
 

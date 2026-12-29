@@ -12,6 +12,7 @@ import Foundation
     private var ping: Task<Void, Never>?
     private var writeTimer: Task<Void, Never>?
     private var assemblies = LinkAssemblies()
+    var hasPartialEnvelope: Bool { assemblies.retained > 0 }
     private var pingID: UUID?
     private var stopped = false
     private(set) lazy var mux = LinkMultiplexer { [weak self] data in

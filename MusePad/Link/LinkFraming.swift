@@ -307,6 +307,7 @@ struct LinkLines {
 
 struct LinkRecords {
     private var buffer = Data()
+    var hasPartialRecord: Bool { !buffer.isEmpty }
     static func encode(_ value: LinkObject) throws -> Data {
         let bytes = try LinkWire.encode(value)
         guard bytes.count <= 256 * 1024 else { throw LinkFailure.tooLarge }

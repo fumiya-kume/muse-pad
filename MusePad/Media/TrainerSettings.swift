@@ -39,6 +39,7 @@ struct TrainerSettings: View {
             if let installed = media.choices.trained { detector(installed) }
             if let set = media.choices.enrollment { recordings(set) }
             destinationCheck
+            TrainerRegistration(media: media, bus: media.bus)
             recording
         }
         .navigationTitle(cabinText("Wake training", "呼びかけの学習"))
@@ -216,6 +217,55 @@ struct TrainerSettings: View {
                                     "接続状況、学習先、選択したチャットを確認してください。")
             media.trainingNotice = message
             media.bus.notify(message)
+        }
+    }
+}
+
+/// An acknowledged menu can lag the iPad's current choices. Reconnecting is
+/// optional and never grants recording, sending or activation consent.
+private struct TrainerRegistration: View {
+    @ObservedObject var media: MuseMedia
+    @ObservedObject var bus: RoomBus
+
+    private func summary(_ names: Set<String>) -> String {
+        let items = [
+            (TrainingAvailability.status, cabinText("Status", "状態確認")),
+            (TrainingAvailability.record, cabinText("Record", "録音")),
+            (TrainingAvailability.send, cabinText("Send", "送信")),
+            (TrainingAvailability.add, cabinText("Review result", "結果の照合")),
+            (TrainingAvailability.erase, cabinText("Erase recordings", "録音の消去"))
+        ]
+        let labels = items.compactMap { names.contains($0.0) ? $0.1 : nil }
+        return labels.isEmpty ? cabinText("None", "なし") : labels.joined(separator: cabinText(", ", "、"))
+    }
+
+    var body: some View {
+        let next = bus.availableTraining()
+        let online = bus.link.status == .ready
+        Section {
+            LabeledContent(cabinText("Current connection", "現在の接続で公開済み"),
+                           value: online ? summary(bus.registeredTraining) : cabinText("Offline", "未接続"))
+            if !online || next != bus.registeredTraining {
+                LabeledContent(cabinText("Next connection", "次の接続で公開"), value: summary(next))
+                if online {
+                    Button(cabinText("Reconnect to update actions", "再接続して操作一覧を更新")) {
+                        guard !media.permissionWaiting, media.training == nil, media.call == nil,
+                              !media.waitingForClose, media.owner == bus.link.owner,
+                              bus.refreshTrainingRegistration() else {
+                            media.trainingNotice = cabinText("The connection is busy. Try again after current activity finishes.",
+                                                             "通信中です。現在の処理が終わってからお試しください。")
+                            return
+                        }
+                        media.trainingNotice = nil
+                    }
+                    .disabled(!bus.canRefreshTraining || media.permissionWaiting || media.training != nil)
+                }
+            }
+        } header: {
+            Text(cabinText("Requests from Muse", "Museからの操作"))
+        } footer: {
+            Text(cabinText("Muse receives this list when connecting. Expired or unavailable actions stop working immediately. Reconnect when idle to update the list, or wait for the next connection.",
+                           "操作一覧は接続時にMuseに伝わります。期限が切れた操作や使えなくなった操作はすぐに拒否します。通信が終わってから再接続するか、次の接続をお待ちください。"))
         }
     }
 }
