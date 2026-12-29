@@ -246,18 +246,23 @@ struct RoomActionPair<Actions: View>: View {
 
 struct RoomWelcomeActions: View {
     @EnvironmentObject var room: RoomController
+    @EnvironmentObject var bus: RoomBus
 
     var body: some View {
+        let begin = room.tourButtonAction
+        let afterCall = bus.phoneBusy || bus.phoneCardVisible
         RoomActionPair {
             Button { room.present(.setup) } label: {
                 Label(cabinText("Pair Muse", "Museと接続"), systemImage: "iphone.gen3.radiowaves.left.and.right")
             }
             .buttonStyle(CabinPill())
             .accessibilityIdentifier("room.pair")
-            Button(action: room.startTour) {
-                Text(cabinText("Take a tour", "試してみる"))
+            Button { begin?() } label: {
+                Text(afterCall ? cabinText("Tour after the call", "通話後に体験できます")
+                               : cabinText("Take a tour", "試してみる"))
             }
             .buttonStyle(CabinPill(primary: false))
+            .disabled(begin == nil)
             .accessibilityIdentifier("room.tour")
         }
         .padding(.horizontal, 12)

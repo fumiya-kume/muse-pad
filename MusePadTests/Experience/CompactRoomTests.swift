@@ -148,6 +148,159 @@ final class CompactRoomTests: XCTestCase {
         try check(room)
     }
 
+    @MainActor func testTourStartsTodayWithOneTapAndStaysVisibleUntilSampleOrDismissal() throws {
+        try withLiveRoom { room in
+            let bus = room.bus
+            room.sync()
+            let tap = try XCTUnwrap(room.tourButtonAction)
+            tap()
+            bus.scheduledWidget = "right"
+            let afterTap = Date.now.addingTimeInterval(4)
+            room.scheduleChanged(at: afterTap)
+            room.reconcileDeck()
+            room.restoreDisplay(at: afterTap)
+            room.sync()
+            XCTAssertEqual(room.tour, .widgets)
+            XCTAssertEqual(bus.panel, .widgets)
+            XCTAssertEqual(room.chosen, NativeCard.today)
+            XCTAssertEqual(bus.selectedWidget, NativeCard.today)
+            XCTAssertNil(room.tourButtonAction)
+            room.sample()
+            XCTAssertEqual(room.tour, .sample)
+            XCTAssertEqual(bus.panel, .chat)
+            XCTAssertNil(bus.selectedWidget)
+            XCTAssertTrue(bus.lines.isEmpty)
+            XCTAssertFalse(bus.media.capturing)
+            room.move(to: .center)
+            tap()
+            room.sample()
+            XCTAssertEqual(bus.panel, .center)
+            XCTAssertEqual(room.tour, .off)
+            XCTAssertNotNil(room.tourButtonAction)
+        }
+    }
+
+    @MainActor func testHiddenCallBlocksTourUntilAFreshTapAfterHangup() throws {
+        try withLiveRoom { room in
+            let bus = room.bus
+            let archive = PhoneArchive(owner: nil)
+            var observed = ObservedCalls()
+            var event = PhoneObservation(id: UUID(), outgoing: false, connected: true, held: false, ended: false)
+            let delayedTap = try XCTUnwrap(room.tourButtonAction)
+            XCTAssertTrue(observed.receive(event, now: .now))
+            PhonePriority.apply(archive, liveProof: false, busy: observed.busy, to: bus)
+            // The busy flag can arrive before SwiftUI presents the phone card.
+            delayedTap()
+            XCTAssertEqual(room.tour, .off)
+            XCTAssertEqual(bus.panel, .center)
+            bus.phoneCardVisible = observed.card != nil
+            room.sync()
+            XCTAssertTrue(room.rightOccupied)
+            observed.dismiss(event.id)
+            bus.phoneCardVisible = observed.card != nil
+            room.sync()
+            room.finishedActivity(deferred: false)
+            XCTAssertTrue(bus.phoneBusy)
+            XCTAssertFalse(room.rightOccupied)
+            XCTAssertNil(room.tourButtonAction)
+            _ = fitted(RoomWelcomeActions(), room: room, width: 320, height: 315, type: .accessibility5)
+            room.startTour()
+            XCTAssertEqual(bus.panel, .center)
+            XCTAssertNil(bus.selectedWidget)
+            XCTAssertEqual(room.tour, .off)
+            room.move(to: .widgets)
+            XCTAssertEqual(room.tour, .off)
+            room.move(to: .chat)
+            room.sample()
+            XCTAssertEqual(room.tour, .off)
+            XCTAssertNotNil(room.toast)
+            room.move(to: .center)
+
+            event.ended = true
+            XCTAssertTrue(observed.receive(event, now: .now))
+            PhonePriority.apply(archive, liveProof: false, busy: observed.busy, to: bus)
+            room.sync()
+            XCTAssertFalse(bus.phoneBusy)
+            XCTAssertEqual(bus.panel, .center)
+            XCTAssertEqual(room.tour, .off)
+            delayedTap()
+            XCTAssertEqual(bus.panel, .center)
+            XCTAssertEqual(room.tour, .off)
+            let freshTap = try XCTUnwrap(room.tourButtonAction)
+            freshTap()
+            XCTAssertEqual(bus.panel, .widgets)
+            XCTAssertEqual(room.tour, .widgets)
+            XCTAssertEqual(bus.selectedWidget, NativeCard.today)
+        }
+    }
+
+    @MainActor func testCallWithoutCardRetiresInvitationEvenWhenCenterNeverMoves() throws {
+        try withLiveRoom { room in
+            let bus = room.bus
+            let delayedTap = try XCTUnwrap(room.tourButtonAction)
+            bus.phoneBusy = true
+            room.sync()
+            XCTAssertFalse(bus.phoneCardVisible)
+            XCTAssertEqual(bus.panel, .center)
+            XCTAssertNil(room.tourButtonAction)
+            bus.phoneBusy = false
+            room.sync()
+            delayedTap()
+            XCTAssertEqual(bus.panel, .center)
+            XCTAssertEqual(room.tour, .off)
+            let freshTap = try XCTUnwrap(room.tourButtonAction)
+            freshTap()
+            XCTAssertEqual(room.tour, .widgets)
+
+            bus.phoneBusy = true
+            room.sync()
+            room.sample()
+            bus.phoneBusy = false
+            room.sync()
+            XCTAssertEqual(room.tour, .off)
+            XCTAssertNil(room.sampleAnswer)
+        }
+    }
+
+    @MainActor func testTourDeclinesStaleOrObscuredActionsWithoutLeavingSampleModeArmed() throws {
+        try withLiveRoom { room in
+            let bus = room.bus
+            let tap = try XCTUnwrap(room.tourButtonAction)
+            room.foreground = false
+            tap()
+            room.foreground = true
+            bus.browserVisible = true
+            tap()
+            bus.browserVisible = false
+            bus.phonePromptVisible = true
+            tap()
+            bus.phonePromptVisible = false
+            bus.media.invitation = "Example"
+            tap()
+            bus.media.invitation = nil
+            room.resting = .manual
+            tap()
+            room.resting = .awake
+            bus.link.vaultAccess = .locked
+            tap()
+            bus.link.vaultAccess = .ready
+            bus.link.owner = "example"
+            bus.link.status = .ready
+            tap()
+            bus.link.owner = nil
+            bus.link.status = .unpaired
+            room.overlay = .setup
+            room.startTour()
+            room.overlay = nil
+            tap()
+            XCTAssertEqual(room.tour, .off)
+            XCTAssertEqual(bus.panel, .center)
+            XCTAssertNil(bus.selectedWidget)
+            XCTAssertNil(room.secondary)
+            XCTAssertNotNil(room.tourButtonAction)
+        }
+    }
+
     @MainActor func testTimerAndMusicClearTheEntireChatOrRightWidgetIncludingClose() throws {
         try withLiveRoom { room in
             let sizes = [CGSize(width: 1024, height: 768), CGSize(width: 320, height: 694),

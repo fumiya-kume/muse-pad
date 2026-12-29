@@ -119,6 +119,7 @@ enum NativeCard {
     private var idleTask, alertTask, expiryTask, spotlightTask: Task<Void, Never>?
     private let defaults: UserDefaults
     private var phoneInProgress = false
+    private var tourVisit = UUID()
     private var outageOwner: String?
     private var outage: Task<Void, Never>?
     var expectedOverlay = RoomOverlay.settings {
@@ -378,6 +379,7 @@ enum NativeCard {
         case .day, .night: break
         case .widgets: startTour()
         case .sample:
+            startTour()
             sample()
             sampleAnswer = 0
         }
@@ -486,6 +488,7 @@ enum NativeCard {
     func phaseChanged(_ phase: ScenePhase, protectedData: Bool) {
         foreground = phase == .active && protectedData
         if !foreground {
+            tourVisit = UUID()
             cancelIdle()
             expiryTask?.cancel()
             UIApplication.shared.isIdleTimerDisabled = false
@@ -558,8 +561,13 @@ enum NativeCard {
         let occupied = bus.phoneBusy || bus.phoneCardVisible
         guard occupied != phoneInProgress else { return }
         phoneInProgress = occupied
-        if occupied { cancelIdle() }
-        else { touch() }
+        if occupied {
+            // A hidden system call can still be active. Discard the old
+            // invitation as well as any local example interrupted by the call.
+            tourVisit = UUID()
+            if tour != .off { tour = .off; sampleAnswer = nil }
+            cancelIdle()
+        } else { touch() }
     }
 
     func sync() {
@@ -569,6 +577,9 @@ enum NativeCard {
             // Keep private storage intact. Dismiss the previous owner's views
             // and invalidate any in-flight settings authorization immediately.
             closeOverlay()
+            tourVisit = UUID()
+            tour = .off
+            sampleAnswer = nil
             cancelSpotlight()
             chosen = NativeCard.today
             schedulePending = false
@@ -840,6 +851,7 @@ enum NativeCard {
     func move(to panel: RoomPanel, deliberate: Bool = true) {
         guard !rightOccupied, !deciding, !bus.browserVisible else { return }
         if panel != .chat && bus.media.noteRecording { bus.endCall() }
+        if bus.panel == .center && panel != .center { tourVisit = UUID() }
         if deliberate {
             touch()
             chosenByUser = true
@@ -847,24 +859,57 @@ enum NativeCard {
             cancelSpotlight()
             if panel != bus.panel && panel == .widgets { chosen = nextCards.first ?? NativeCard.today }
         }
-        if panel == .center || !local { tour = .off; sampleAnswer = nil }
+        if panel == .center || !local || bus.phoneBusy { tour = .off; sampleAnswer = nil }
         if panel == .widgets, tour == .sample { tour = .widgets }
         if panel == .chat, tour == .widgets { tour = .sample }
         bus.panel = panel
         bus.selectedWidget = panel == .widgets ? chosen : nil
     }
 
+    private var localExampleVisible: Bool {
+        var visible = foreground
+        #if DEBUG
+        visible = visible || protection.previewOnly
+        #endif
+        return visible && local && registrationAvailable && resting == .awake && overlay == nil &&
+            !deciding && !bus.browserVisible && !rightOccupied && !inConversation
+    }
+
+    private var canStartTour: Bool {
+        localExampleVisible && !bus.phoneBusy && bus.panel == .center
+    }
+
+    /// Bind the button to this visit. A tap delivered after a call or a
+    /// settings sheet has closed cannot start the tour on the user's behalf.
+    var tourButtonAction: (@MainActor () -> Void)? {
+        guard canStartTour else { return nil }
+        let visit = tourVisit
+        let session = accessSession
+        return { [weak self] in
+            guard let self, self.tourVisit == visit, self.accessSession == session else { return }
+            self.startTour()
+        }
+    }
+
     func startTour() {
-        guard local else { return }
-        tour = .widgets
+        guard canStartTour else { return }
         open(NativeCard.today)
+        guard bus.panel == .widgets, bus.selectedWidget == NativeCard.today else { return }
+        tour = .widgets
     }
 
     func sample() {
-        guard local else { return }
+        guard localExampleVisible, !rightWidget,
+              (bus.panel == .widgets && tour == .widgets) || (bus.panel == .chat && tour == .off) else { return }
+        // The local chat introduction can still open during a hidden call.
+        guard !bus.phoneBusy else {
+            show(cabinText("Try the sample after the call.", "通話後にサンプルを試せます。"), seconds: 2)
+            return
+        }
+        move(to: .chat)
+        guard bus.panel == .chat else { return }
         tour = .sample
         sampleAnswer = nil
-        move(to: .chat)
     }
 
     func swipe(_ movement: RoomMovement, scrollingContent: Bool = false) {
