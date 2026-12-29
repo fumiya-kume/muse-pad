@@ -43,7 +43,7 @@ struct TalkPane: View {
                         .font(.callout)
                 } else if let destination = room.draftDestination {
                     TextTurn(destination: destination).id(destination)
-                } else if !bus.presenceAllowed {
+                } else if !bus.chatAllowed {
                     Text(cabinText("Reconnect the required phone to send messages.",
                                    "メッセージを送るには、指定したスマートフォンを再接続してください。"))
                         .font(.callout)
@@ -275,7 +275,8 @@ private struct TextTurn: View {
             Button(action: send) {
                 Image(systemName: "arrow.up.circle.fill").font(.title).frame(width: 44, height: 44)
             }
-            .disabled(waiting || bus.media.noteRecording || bus.link.sending || bus.link.status != .ready ||
+            .disabled(waiting || !bus.chatAllowed || bus.link.chatCreating || bus.media.noteRecording ||
+                      bus.link.sending || bus.link.status != .ready ||
                       draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityLabel(cabinText("Send", "送信"))
             .accessibilityIdentifier("chat.send")
@@ -286,13 +287,14 @@ private struct TextTurn: View {
         .onDisappear { room.editorChanged(editor, destination: destination, active: false) }
     }
     private func send() {
-        guard !waiting, let send = bus.sendText, let message = room.draft(for: destination) else { return }
+        guard !waiting, let permission = try? bus.chatPermission(),
+              let send = bus.sendText, let message = room.draft(for: destination) else { return }
         waiting = true
         focus = false
         Task {
             defer { waiting = false }
             do {
-                guard room.draft(for: destination) == message, room.foreground,
+                guard permission(), room.draft(for: destination) == message, room.foreground,
                       !bus.phoneBusy, !bus.media.noteRecording, !bus.link.sending,
                       bus.link.status == .ready else { return }
                 try await send(message.text)

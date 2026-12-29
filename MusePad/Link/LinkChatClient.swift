@@ -154,6 +154,15 @@ extension LinkChatStorage {
 
 #if os(iOS)
 extension RoomBus {
+    func chatPermission() throws -> () -> Bool {
+        guard chatAllowed else {
+            throw RoomFailure(cabinText("Reconnect the required phone to send messages.",
+                                        "メッセージを送るには、指定したスマートフォンを再接続してください。"))
+        }
+        let revision = chatPermissionRevision
+        return { [weak self] in self?.chatAllowed == true && self?.chatPermissionRevision == revision }
+    }
+
     /// While a call is open its captions stay with the admitted destination.
     /// Once it closes, the next selected chat owns the screen.
     func reconcileChatLines() {
@@ -253,7 +262,9 @@ extension RoomBus {
             if !value.foreground || !value.presenceAllowed || value.phoneBusy || !value.ready {
                 self?.bus?.linkAudio.training?.invalidate()
             }
-            if value.muted || !value.foreground || value.phoneBusy || value.inCall { self?.stopSpeech() }
+            if value.muted || !value.foreground || !value.presenceAllowed || value.phoneBusy || value.inCall {
+                self?.stopSpeech()
+            }
         }
         let label = RoomCommand.Field(.string, "Local chat name")
         for (method, description) in [
@@ -420,14 +431,16 @@ extension RoomBus {
     }
 
     private func create(_ name: String, select: Bool, remote: Bool) async throws {
-        guard let bus, !bus.link.sending, let storage else { throw LinkFailure.busy }
+        guard let bus, !bus.link.sending else { throw LinkFailure.busy }
+        let permission = try bus.chatPermission()
+        guard let storage else { throw LinkFailure.closed }
         let api = try client()
         let epoch = generation
         let revision = selectionRevision
         try await storage.create(name, select: select, greeting: greeting, client: api,
                                  authorized: { [weak self, weak storage] in
             guard let self, let storage else { return false }
-            return self.storage === storage && self.generation == epoch && self.selectionRevision == revision &&
+            return permission() && self.storage === storage && self.generation == epoch && self.selectionRevision == revision &&
                 self.owner?.registered === api.mux && self.owner?.scope == self.scope
         }, confirm: { label, initial in
             if !remote { return true }
@@ -453,6 +466,7 @@ extension RoomBus {
         guard let bus, !bus.link.sending, bus.link.activeChat == nil, storage?.creating != true else {
             throw LinkFailure.busy
         }
+        let permission = try bus.chatPermission()
         let room = try destination()
         let key = room.thread ?? "Main"
         let api = try client()
@@ -466,7 +480,7 @@ extension RoomBus {
         let revision = selectionRevision
         let current = { [weak self, weak bus] in
             guard let self, let bus else { return false }
-            return self.generation == epoch && self.selectionRevision == revision &&
+            return permission() && self.generation == epoch && self.selectionRevision == revision &&
                 self.owner?.registered === api.mux && self.owner?.scope == self.scope &&
                 bus.link.selection == room.name && bus.link.activeChat == nil &&
                 (try? self.destination()) == room

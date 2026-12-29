@@ -108,8 +108,18 @@ struct RoomWidget: Identifiable, Equatable {
     var lineDestination: String?
     @Published var lines: [RoomLine] = []
     @Published var media = RoomMediaState()
-    @Published var conditions = RoomConditions()
-    @Published var presenceAllowed = true
+    @Published var conditions = RoomConditions() {
+        didSet {
+            if conditions.presenceAllowed != oldValue.presenceAllowed { chatPermissionRevision &+= 1 }
+        }
+    }
+    @Published var presenceAllowed = true {
+        didSet { if oldValue != presenceAllowed { chatPermissionRevision &+= 1 } }
+    }
+    // Contact and notification permissions are separate from conversation access.
+    // A phone reconnect cannot revive an earlier pending send.
+    private(set) var chatPermissionRevision: UInt64 = 0
+    var chatAllowed: Bool { presenceAllowed && conditions.presenceAllowed }
     /// An audio route, unlocked screen or disabled call gate never proves companion identity.
     @Published var trustedDevicePresent = false
     @Published var phoneBusy = false

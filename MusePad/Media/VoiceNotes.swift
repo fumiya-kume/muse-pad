@@ -29,10 +29,24 @@ import SwiftUI
 struct VoiceNoteDestination: Equatable {
     let owner: String
     let chat: String
+    let thread: UUID?
+    let chatGeneration: UInt64
+    let permission: UInt64
     let generation: UUID
+
+    @MainActor init(owner: String, bus: RoomBus, generation: UUID) {
+        self.owner = owner
+        self.generation = generation
+        chat = bus.link.selection
+        thread = bus.link.selectionID
+        chatGeneration = bus.link.chatGeneration
+        permission = bus.chatPermissionRevision
+    }
     @MainActor func matches(_ bus: RoomBus, generation: UUID) -> Bool {
         generation == self.generation && bus.panel == .chat && bus.link.owner == owner &&
-        bus.conditions.owner == owner && bus.link.selection == chat && !bus.link.sending &&
+        bus.conditions.owner == owner && bus.link.selection == chat && bus.link.selectionID == thread &&
+        bus.link.chatStorage == .ready && bus.link.chatGeneration == chatGeneration &&
+        bus.chatAllowed && bus.chatPermissionRevision == permission && !bus.link.sending &&
         !bus.browserVisible && !bus.phoneCardVisible && !bus.trainingVisible &&
         !bus.phonePromptVisible && bus.spokenPromptID == nil && !bus.conditions.autoRest
     }
@@ -46,7 +60,7 @@ extension MuseMedia {
                                  "音声メモを使えません。接続とマイクを確認してください。"))
             return
         }
-        let target = VoiceNoteDestination(owner: owner, chat: bus.link.selection, generation: generation)
+        let target = VoiceNoteDestination(owner: owner, bus: bus, generation: generation)
         guard target.matches(bus, generation: generation) else { return }
         requestAccess(microphone: true, transcription: false) { [weak self] in
             guard let self, self.call == nil, self.sound == nil, self.speechID == nil,

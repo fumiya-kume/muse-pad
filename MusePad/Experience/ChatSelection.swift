@@ -10,6 +10,7 @@ struct ChatSelection: View {
         let id = UUID()
         let owner: String
         let generation: UInt64
+        let permission: UInt64
         let label: String
         let select: Bool
         let text: String
@@ -41,6 +42,7 @@ struct ChatSelection: View {
                 perform {
                     guard let create = bus.createChat, bus.link.owner == item.owner,
                           bus.link.chatStorage == .ready, bus.link.chatGeneration == item.generation,
+                          bus.chatAllowed, item.permission == bus.chatPermissionRevision,
                           bus.link.greeting == item.text else { throw RoomFailure("Chat unavailable") }
                     try await create(item.label, item.select)
                     name = ""
@@ -49,6 +51,7 @@ struct ChatSelection: View {
         }
         .onChange(of: bus.link.owner) { _, _ in name = ""; confirm = nil }
         .onChange(of: bus.link.chatStorage) { _, _ in confirm = nil }
+        .onChange(of: bus.chatPermissionRevision) { _, _ in confirm = nil }
     }
 
     @ViewBuilder private var destinations: some View {
@@ -85,15 +88,19 @@ struct ChatSelection: View {
             Toggle(cabinText("Use for next conversation", "次の会話で使う"), isOn: $choice)
             Text(bus.link.greeting).italic()
             Button(cabinText("Review first message", "最初のメッセージを確認")) {
-                guard let owner = bus.link.owner else { return }
+                guard let owner = bus.link.owner, bus.chatAllowed else { return }
                 confirm = Greeting(owner: owner, generation: bus.link.chatGeneration,
+                                   permission: bus.chatPermissionRevision,
                                    label: trimmed, select: choice, text: bus.link.greeting)
             }
-            .disabled(!valid || working || bus.createChat == nil || bus.link.chatCreating ||
+            .disabled(!valid || working || !bus.chatAllowed || bus.createChat == nil || bus.link.chatCreating ||
                       bus.link.status != .ready || bus.link.greeting.isEmpty || bus.link.sending)
         } header: { Text(cabinText("New chat", "新しいチャット")) }
         footer: {
-            if !trimmed.isEmpty && !valid {
+            if !bus.chatAllowed {
+                Text(cabinText("Reconnect the required phone before sending a first message.",
+                               "最初のメッセージを送るには、指定したスマートフォンを再接続してください。"))
+            } else if !trimmed.isEmpty && !valid {
                 Text(cabinText("Use a unique name of 1–32 characters, other than Main.",
                                "メイン以外で、重複しない1〜32文字の名前を入力してください。"))
             } else {
