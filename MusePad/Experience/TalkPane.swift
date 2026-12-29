@@ -37,7 +37,13 @@ struct TalkPane: View {
             } else {
                 Transcript()
                 if bus.media.inCall { liveControls }
-                else { TextTurn() }
+                else if let destination = room.draftDestination {
+                    TextTurn(destination: destination).id(destination)
+                } else if !bus.presenceAllowed {
+                    Text(cabinText("Reconnect the required phone to send messages.",
+                                   "メッセージを送るには、指定したスマートフォンを再接続してください。"))
+                        .font(.callout)
+                }
             }
         }
         .padding(.vertical, 20).padding(.horizontal, 24)
@@ -234,9 +240,12 @@ private struct BottomPreference: PreferenceKey {
 private struct TextTurn: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
-    @State private var draft = ""
+    let destination: DraftDestination
+    @State private var editor = UUID()
     @State private var waiting = false
     @FocusState private var focus: Bool
+    private var draft: String { room.draft(for: destination)?.text ?? "" }
+
     var body: some View {
         HStack(spacing: 10) {
             if !focus {
@@ -245,29 +254,47 @@ private struct TextTurn: View {
                     .accessibilityLabel(cabinText("Talk", "話しかける"))
                 if let note = bus.voiceNote { note() }
             }
-            TextField(cabinText("Message", "メッセージ"), text: $draft, axis: .vertical)
+            if focus {
+                Button { focus = false } label: { Image(systemName: "keyboard.chevron.compact.down") }
+                    .buttonStyle(CabinOrb(size: 44))
+                    .accessibilityLabel(cabinText("Finish editing", "入力を終了"))
+                    .keyboardShortcut(.cancelAction)
+            }
+            TextField(cabinText("Message", "メッセージ"), text: Binding(
+                get: { draft },
+                set: { room.editDraft($0, for: destination) }
+            ), axis: .vertical)
                 .lineLimit(1...3).padding(.horizontal, 13).frame(minHeight: 44)
                 .background(.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 17))
                 .focused($focus)
+                .accessibilityIdentifier("chat.input")
             Button(action: send) {
                 Image(systemName: "arrow.up.circle.fill").font(.title).frame(width: 44, height: 44)
             }
             .disabled(waiting || bus.media.noteRecording || bus.link.sending || bus.link.status != .ready ||
                       draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityLabel(cabinText("Send", "送信"))
+            .accessibilityIdentifier("chat.send")
         }
+        .onChange(of: focus, initial: true) { _, active in
+            room.editorChanged(editor, destination: destination, active: active)
+        }
+        .onDisappear { room.editorChanged(editor, destination: destination, active: false) }
     }
     private func send() {
-        guard !waiting, let send = bus.sendText else { return }
-        let text = draft
+        guard !waiting, let send = bus.sendText, let message = room.draft(for: destination) else { return }
         waiting = true
         focus = false
         Task {
             defer { waiting = false }
             do {
-                try await send(text)
-                if draft == text { draft = "" }
+                guard room.draft(for: destination) == message, room.foreground,
+                      !bus.phoneBusy, !bus.media.noteRecording, !bus.link.sending,
+                      bus.link.status == .ready else { return }
+                try await send(message.text)
+                room.sentDraft(message, for: destination)
             } catch {
+                guard room.draftDestination == destination else { return }
                 room.show(cabinText("Couldn’t confirm delivery. Check the conversation before retrying.",
                                     "送信を確認できません。再送する前に会話を確認してください。"))
             }

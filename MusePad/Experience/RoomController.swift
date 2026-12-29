@@ -39,6 +39,7 @@ enum NativeCard {
     let protection = RoomProtection()
     let releases = RoomReleases()
     @Published private(set) var approval: ApprovalRequest?
+    @Published var drafts = RoomDrafts()
     @Published var brightnessAllowed = false {
         didSet { defaults.set(brightnessAllowed, forKey: "room.brightnessAllowed") }
     }
@@ -88,6 +89,7 @@ enum NativeCard {
     @Published var compactSecondary = false
     @Published var expired = false
     private var activity = RoomInactivity()
+    private(set) var idleDeadline: Date?
     private var idleTask, alertTask, expiryTask, spotlightTask: Task<Void, Never>?
     private let defaults = UserDefaults.standard
     private var previousBrightness: CGFloat?
@@ -116,7 +118,7 @@ enum NativeCard {
     }
 
     var protecting: Bool {
-        inConversation || bus.media.noteRecording || rightOccupied || bus.browserVisible ||
+        editingDraft || inConversation || bus.media.noteRecording || rightOccupied || bus.browserVisible ||
             overlay != nil || bus.phoneBusy || bus.link.sending || deciding
     }
     var shownWidget: RoomWidget? { bus.widgets.first { $0.id == chosen } }
@@ -281,6 +283,7 @@ enum NativeCard {
     }
 
     private func clearOwner() {
+        drafts = RoomDrafts()
         resolveApproval(false)
         protection.cancel()
         brightnessAllowed = false
@@ -306,7 +309,7 @@ enum NativeCard {
     func phaseChanged(_ phase: ScenePhase) {
         foreground = phase == .active && UIApplication.shared.isProtectedDataAvailable
         if !foreground {
-            idleTask?.cancel()
+            cancelIdle()
             expiryTask?.cancel()
             UIApplication.shared.isIdleTimerDisabled = false
             restoreBrightness()
@@ -340,6 +343,7 @@ enum NativeCard {
     }
 
     func sync() {
+        reconcileDrafts()
         // A note can finish microphone authorization after the user has left
         // its controls. Never record or auto-send from a hidden composer.
         if bus.media.noteRecording && (bus.panel != .chat || overlay != nil ||
@@ -421,12 +425,20 @@ enum NativeCard {
         planIdle()
     }
 
-    private func planIdle() {
+    private func cancelIdle() {
         idleTask?.cancel()
+        idleTask = nil
+        idleDeadline = nil
+    }
+
+    private func planIdle() {
+        cancelIdle()
         guard foreground, !protecting, resting == .awake else { return }
         let wait = activity.centered ? sleepMinutes * 60 : 60
         guard wait > 0 else { return }
-        let delay = max(0.1, activity.touched.addingTimeInterval(Double(wait)).timeIntervalSinceNow)
+        let deadline = activity.touched.addingTimeInterval(Double(wait))
+        idleDeadline = deadline
+        let delay = max(0.1, deadline.timeIntervalSinceNow)
         idleTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled else { return }
@@ -509,9 +521,10 @@ enum NativeCard {
     }
 
     func sleep(manual: Bool) {
-        guard !inConversation, !rightOccupied, !bus.phoneBusy, !deciding else { return }
+        guard !inConversation, !rightOccupied, !bus.phoneBusy, !deciding,
+              manual || !editingDraft else { return }
         overlay = nil
-        idleTask?.cancel()
+        cancelIdle()
         resting = manual ? .manual : .automatic
         sync()
     }
@@ -549,7 +562,7 @@ enum NativeCard {
     }
 
     func tapMuse() {
-        guard !deciding, !bus.media.noteRecording, overlay == nil, !bus.browserVisible else { return }
+        guard !deciding, !editingDraft, !bus.media.noteRecording, overlay == nil, !bus.browserVisible else { return }
         touch()
         if inConversation || rightOccupied {
             if bus.media.phase == .speak { bus.interrupt() }
@@ -642,7 +655,7 @@ enum NativeCard {
     private func spotlight(_ item: String, seconds: Int, automated: Bool = false) -> Bool {
         revealAutomaticWake()
         guard nextCards.contains(item), !bus.phoneBusy, !bus.phoneCardVisible, !bus.browserVisible,
-              !bus.media.noteRecording,
+              !bus.media.noteRecording, !editingDraft,
               bus.media.invitation == nil, !deciding, overlay == nil, resting == .awake,
               !automated || (!temporaryIsExplicit && (rightOccupied || !manualChoice(at: .now))) else {
             return false
