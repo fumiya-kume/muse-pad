@@ -20,6 +20,11 @@ struct CallClock {
     private(set) var question = false
     private var idleStart: Double?
     private var speechSamples = 0
+    private struct Answer {
+        let id: String
+        var question: Bool
+    }
+    private var answers = [Answer]()
 
     init(now: Double, preset: AnswerWait) {
         started = now
@@ -27,8 +32,32 @@ struct CallClock {
     }
 
     mutating func activity(reply: String? = nil) {
+        answers.removeAll(keepingCapacity: true)
         first = false
         question = reply.map(SpokenText.questionEnding) ?? false
+        idleStart = nil
+    }
+
+    /// Keep only ordering and question metadata for this turn. Correcting
+    /// an older row cannot override a later answer. Removing a written duplicate
+    /// restores the actual last ending without starting a new interval.
+    mutating func caption(_ edit: ConversationLog.ReplyEdit) {
+        if let index = answers.firstIndex(where: { $0.id == edit.id }) {
+            guard edit.correction else { return }
+            guard let text = edit.text else {
+                answers.remove(at: index)
+                question = answers.last?.question ?? false
+                return
+            }
+            answers[index].question = SpokenText.questionEnding(text)
+            guard index == answers.count - 1 else { return }
+        } else {
+            guard let text = edit.text, !edit.correction else { return }
+            answers.append(Answer(id: edit.id, question: SpokenText.questionEnding(text)))
+            if answers.count > 128 { answers.removeFirst() }
+        }
+        first = false
+        question = answers.last?.question ?? false
         idleStart = nil
     }
 

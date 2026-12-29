@@ -216,15 +216,18 @@ extension MuseMedia {
         case .transcript(let id, let text):
             ownerCaption(text, id: id, in: run)
         case .response(let id, let text, let final):
-            run.log.response(id: id, text: text, final: final)
-            if final { run.clock.activity(reply: text) }
-            updateLines(run)
-            scheduleCard(run)
+            let previous = run.log.lines
+            run.log.response(id: id, text: text, final: final) { run.clock.caption($0) }
+            if previous != run.log.lines {
+                updateLines(run)
+                scheduleCard(run)
+            }
         case .supplemental(let id, let text):
             let previous = run.log.lines
-            if run.log.supplemental(id: id, text: text, now: now) {
-                if !text.isEmpty { run.clock.activity(reply: text) }
-                if previous != run.log.lines { updateLines(run) }
+            run.log.supplemental(id: id, text: text, now: now) { run.clock.caption($0) }
+            if previous != run.log.lines {
+                updateLines(run)
+                scheduleCard(run)
             }
         case .pending(let pending): run.pending = pending
         case .thinking(let thinking):
@@ -402,8 +405,7 @@ extension MuseMedia {
             }
         }
         let speaking = run.gate.audibleSamples > 0
-        if let extra = run.log.drain(now: instant, speaking: speaking) {
-            run.clock.activity(reply: extra)
+        if run.log.drain(now: instant, speaking: speaking, report: { run.clock.caption($0) }) != nil {
             updateLines(run)
             scheduleCard(run)
         }
