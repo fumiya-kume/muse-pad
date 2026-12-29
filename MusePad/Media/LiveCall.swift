@@ -27,6 +27,13 @@ import Foundation
     var drainUntil: Double?
     var transcriptIDs = [String]()
     var speechStarts = 0
+    // A turn may be accepted without a start event or before its final
+    // transcript. A later utterance must not inherit first-turn actions.
+    var firstAcceptedAtStart: Int?
+    var openingUtterance: Bool {
+        transcriptIDs.isEmpty && speechStarts <= 1 &&
+            (firstAcceptedAtStart == nil || firstAcceptedAtStart == speechStarts)
+    }
     var spokenPromptAtStart: UUID?
     var incomingSpeechID: String?
     var promptItemID: String?
@@ -205,7 +212,7 @@ extension MuseMedia {
             run.spokenPromptAtStart = bus.spokenPromptID
             run.promptItemID = run.incomingSpeechID
             run.incomingSpeechID = nil
-            if run.speechStarts > 1 {
+            if !run.openingUtterance {
                 run.allowShortcuts = false
                 run.intentUntil = nil
                 expand(run)
@@ -232,7 +239,12 @@ extension MuseMedia {
         case .pending(let pending): run.pending = pending
         case .thinking(let thinking):
             run.thinking = thinking
-            if thinking { scheduleCard(run) }
+            if thinking {
+                // Link emits thinking(true) for an accepted turn. Pending
+                // work alone may instead be an unconfirmed reply or greeting.
+                if run.firstAcceptedAtStart == nil { run.firstAcceptedAtStart = run.speechStarts }
+                scheduleCard(run)
+            }
         case .remoteStop: drain(run)
         case .ended(let error):
             if error == nil && run.ready { drain(run) }
@@ -432,8 +444,8 @@ extension MuseMedia {
 
     func ownerCaption(_ text: String, id: String, in run: LiveAudioCall) {
         let phrase = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !phrase.isEmpty, !run.transcriptIDs.contains(id) else { return }
-        let first = run.transcriptIDs.isEmpty
+        guard call === run, run.drainUntil == nil, !phrase.isEmpty, !run.transcriptIDs.contains(id) else { return }
+        let first = run.openingUtterance
         run.transcriptIDs.append(id)
         if run.transcriptIDs.count > 128 { run.transcriptIDs.removeFirst() }
         if run.waitingAnswer {
