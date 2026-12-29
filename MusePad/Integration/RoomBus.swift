@@ -1,0 +1,200 @@
+#if os(iOS)
+import Foundation
+import SwiftUI
+
+enum LinkStatus: Equatable {
+    case unpaired, enrolling, reconnecting, offline, unavailable, ready, damaged
+}
+
+struct RoomLinkState: Equatable {
+    var status = LinkStatus.unpaired
+    /// Stable opaque pairing/workspace scope. Never a token or user-facing name.
+    var owner: String?
+    var name = "Muse"
+    var avatar: URL?
+    var avatarVideo: URL?
+    var tokenSuffix: String?
+    var deviceName: String?
+    var pairingEnds: Date?
+    var pairingDetail: String?
+    var chatNames = ["Main"]
+    var selection = "Main"
+    var activeChat: String?
+    var greeting = ""
+    var sending = false
+}
+
+struct RoomLine: Identifiable, Equatable {
+    enum Speaker { case owner, muse }
+    let id: String
+    let speaker: Speaker
+    var text: String
+    var partial = false
+}
+
+struct RoomMediaState: Equatable {
+    var phase = RoomPhase.idle
+    var wakeEnabled = false
+    var wakeListening = false
+    var capturing = false
+    var level = 0.0
+    var countdown: Int?
+    var invitation: String?
+    var invitationDetail: String?
+    var playerTitle: String?
+    var announcement = false
+    var deferringCard = false
+    var noteRecording = false
+    var playing = false
+    var video = false
+    var inCall: Bool {
+        guard !announcement else { return false }
+        switch phase {
+        case .connect, .listen, .think, .speak, .wait: return true
+        default: return false
+        }
+    }
+}
+
+struct RoomConditions: Equatable {
+    var foreground = false
+    var muted = false
+    var manualRest = false
+    var autoRest = false
+    var modal = false
+    var authorized = false
+    var phoneBusy = false
+    var presenceAllowed = true
+    var night = false
+    var linked = false
+    var ready = false
+    var inCall = false
+    var owner: String?
+    var phase = RoomPhase.idle
+}
+
+struct RoomWidget: Identifiable, Equatable {
+    var id: String
+    var name: String
+    var full = false
+    var right = false
+}
+
+/// One instance per process. Modules install callbacks before the foreground
+/// transition, keep mutable service state private, and publish display snapshots.
+@MainActor final class RoomBus: ObservableObject {
+    @Published var link = RoomLinkState()
+    @Published var lines: [RoomLine] = []
+    @Published var media = RoomMediaState()
+    @Published var conditions = RoomConditions()
+    @Published var presenceAllowed = true
+    @Published var phoneBusy = false
+    @Published var phoneCardVisible = false
+    @Published var browserVisible = false
+    @Published var widgets: [RoomWidget] = []
+    @Published var memo = ""
+    @Published var scheduledWidget: String?
+    @Published var contentRevision = UUID()
+    @Published var customScene = false
+    @Published var selectedWidget: String?
+    @Published var panel = RoomPanel.center
+    @Published var passcodeSet = false
+
+    private var modules: [AnyObject] = []
+    private(set) var commands: [String: RoomCommand] = [:]
+    private var changes: [(RoomConditions) -> Void] = []
+    private var resets: [() -> Void] = []
+    var guides: [String: String] = [:]
+    func retain(_ module: AnyObject) { modules.append(module) }
+    func register(_ command: RoomCommand) {
+        precondition(commands[command.name] == nil, "Duplicate device command")
+        commands[command.name] = command
+    }
+    func onChange(_ handler: @escaping (RoomConditions) -> Void) { changes.append(handler) }
+    func onReset(_ handler: @escaping () -> Void) { resets.append(handler) }
+    func update(_ next: RoomConditions) {
+        guard next != conditions else { return }
+        conditions = next
+        for handler in changes { handler(next) }
+    }
+    /// Link calls synchronously before admitting any different owner and on revocation.
+    func discardOwner() {
+        endCall()
+        lines = []
+        media = RoomMediaState()
+        browserVisible = false
+        phoneCardVisible = false
+        widgets = []
+        memo = ""
+        scheduledWidget = nil
+        selectedWidget = nil
+        panel = .center
+        customScene = false
+        contentRevision = UUID()
+        for handler in resets { handler() }
+    }
+
+    // Link
+    let linkAudio = LinkAudioPort()
+    var saveToken: ((String) async throws -> Void)?
+    var tokenDiffers: ((String) -> Bool)?
+    var confirmChat: ((String, String) async -> Bool)?
+    var startPairing: (() async throws -> Void)?
+    var stopPairing: () -> Void = {}
+    var unpair: (() async throws -> Void)?
+    var reconnect: () -> Void = {}
+    var refreshAvatar: () -> Void = {}
+    var sendText: ((String) async throws -> Void)?
+    var switchChat: ((String) async throws -> Void)?
+    var createChat: ((String, Bool) async throws -> Void)?
+    var download: ((String, Int) async throws -> Data)?
+    /// Post a device-only message to the given dedicated session ID.
+    var postDevice: ((String, UUID) async throws -> Void)?
+
+    // Media
+    var spotlightMusic: ((Int) -> Void)?
+    var consumeSpokenAnswer: ((String) -> Bool)?
+    var setWake: ((Bool) -> Void)?
+    var voiceNote: (() -> AnyView)?
+    var remoteAction: (String) -> Void = { _ in }
+    var startCall: (() -> Void)?
+    var endCall: () -> Void = {}
+    var interrupt: () -> Void = {}
+    var answer: ((Bool) -> Void)?
+    var mediaSettings: (() -> AnyView)?
+    var shortcutSettings: (() -> AnyView)?
+    var musicSettings: (() -> AnyView)?
+    var player: (() -> AnyView)?
+    var videoSurface: (() -> AnyView)?
+
+    // Content
+    var saveMemo: ((String) async throws -> Void)?
+    var scene: ((CGSize, RoomPanel, RoomPhase, Bool) -> AnyView)?
+    var widget: ((String) -> AnyView)?
+    var contentSettings: (() -> AnyView)?
+    var contentOverlay: (() -> AnyView)?
+    var resolveWidget: ((String) -> String?)?
+
+    // Browser and phone
+    var browser: (() -> AnyView)?
+    var openBrowser: (() -> Void)?
+    var closeBrowser: () -> Void = {}
+    var browserSettings: (() -> AnyView)?
+    var phoneSettings: (() -> AnyView)?
+    var phoneCard: (() -> AnyView)?
+    var phoneOverlay: (() -> AnyView)?
+
+    // Experience
+    var notify: (String) -> Void = { _ in }
+    var showWidget: (String, Int) -> Bool = { _, _ in false }
+    var hideWidget: () -> Bool = { false }
+    var showPlayer: () -> Void = {}
+    var dismissPlayer: () -> Void = {}
+    var openPlayer: (() -> Void)?
+    var setBrightness: ((Int) throws -> Int)?
+    var brightnessPercent: () -> Int = { 0 }
+    var activity: () -> Void = {}
+    var rest: () -> Void = {}
+    var authorizeOwner: (() async -> Bool)?
+}
+#endif

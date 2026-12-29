@@ -1,0 +1,323 @@
+import Foundation
+
+struct LinkDestination: Codable, Equatable {
+    let name: String
+    let id: UUID?
+    static let main = LinkDestination(name: "Main", id: nil)
+    var thread: String? { id?.uuidString.lowercased() }
+
+    static func isMain(_ value: String) -> Bool {
+        ["main", "main chat", "メイン", "メインチャット"].contains(value.lowercased())
+    }
+}
+
+struct LinkChatBook: Codable {
+    private(set) var rooms = [LinkDestination]()
+    private(set) var selected: UUID?
+    private(set) var damaged = false
+    var all: [LinkDestination] { [.main] + rooms }
+
+    func active() throws -> LinkDestination {
+        guard !damaged, let room = all.first(where: { $0.id == selected }) else {
+            throw LinkFailure.missing
+        }
+        return room
+    }
+
+    func proposed(_ raw: String) throws -> LinkDestination {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...32).contains(name.count), name.rangeOfCharacter(from: .controlCharacters) == nil,
+              !LinkDestination.isMain(name), !rooms.contains(where: { $0.name == name }) else {
+            throw LinkFailure.invalid
+        }
+        return LinkDestination(name: name, id: UUID())
+    }
+
+    mutating func insert(_ room: LinkDestination, select: Bool) throws {
+        guard let id = room.id, !rooms.contains(where: { $0.id == id }),
+              try proposed(room.name).name == room.name else { throw LinkFailure.invalid }
+        rooms.append(room)
+        if select { selected = room.id; damaged = false }
+    }
+
+    mutating func choose(_ name: String) throws {
+        if LinkDestination.isMain(name) { selected = nil }
+        else if let room = rooms.first(where: { $0.name == name }) { selected = room.id }
+        else { throw LinkFailure.missing }
+        damaged = false
+    }
+
+    static func restore(_ data: Data) -> LinkChatBook {
+        if let stored = try? JSONDecoder().decode(Self.self, from: data) {
+            var checked = LinkChatBook()
+            do {
+                for room in stored.rooms { try checked.insert(room, select: false) }
+                return stored
+            } catch {}
+        }
+        var invalid = LinkChatBook()
+        invalid.damaged = true
+        return invalid
+    }
+}
+
+struct LinkAttachment {
+    let file: String?
+    let mime: String
+    let bytes: Data
+
+    func item() throws -> LinkObject {
+        guard (1...2_097_152).contains(bytes.count) else { throw LinkFailure.tooLarge }
+        let image = ["image/png", "image/jpeg", "image/webp", "image/gif"].contains(mime)
+        guard image || mime == "audio/wav" || mime == "application/zip" || mime == "audio/mp4" else {
+            throw LinkFailure.invalid
+        }
+        var object: LinkObject = ["type": image ? "image" : "file", "mime_type": mime,
+                                  "data_base64": bytes.base64EncodedString()]
+        if let file {
+            guard !file.isEmpty, file.utf8.count <= 255, file.rangeOfCharacter(from: .controlCharacters) == nil,
+                  !file.contains("/"), !file.contains("\\") else { throw LinkFailure.invalid }
+            object["filename"] = file
+        } else if !image { throw LinkFailure.invalid }
+        return object
+    }
+}
+
+struct LinkPost {
+    let destination: LinkDestination
+    let text: String
+    var voice = false
+    var attachment: LinkAttachment?
+
+    func request(node: String) throws -> LinkRequest {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachment != nil,
+              text.utf8.count <= 65_536 else { throw LinkFailure.invalid }
+        var json: LinkObject = ["message": text, "output_modality": voice ? "voice" : "text", "device_id": node]
+        json["session_id"] = destination.thread
+        if let attachment {
+            var items = [LinkObject]()
+            if !text.isEmpty { items.append(["type": "text", "text": text]) }
+            items.append(try attachment.item())
+            json["items"] = items
+        }
+        return try .post("/chat/stream", json: json)
+    }
+}
+
+struct LinkReceipt {
+    let user: String
+    let ids: Set<String>
+    let session: String?
+
+    init(_ object: LinkObject, destination: LinkDestination) throws {
+        let value = object["result"] as? LinkObject ?? object
+        guard LinkWire.validReply(object), LinkWire.validReply(value),
+              let user = LinkWire.identifier(value["message_id"], maximum: 512) else {
+            throw LinkFailure.uncertain
+        }
+        var ids: Set<String> = [user]
+        if let alt = LinkWire.identifier(value["reply_to_message_id"], maximum: 512) { ids.insert(alt) }
+        let received = value["session_id"] as? String
+        if let thread = destination.thread {
+            guard received == thread, LinkWire.bool(value["is_thread"]) == true else { throw LinkFailure.uncertain }
+        } else if LinkWire.bool(value["is_thread"]) == true ||
+                    (received != nil && received != "" && received != "main" && LinkWire.bool(value["is_thread"]) != false) {
+            throw LinkFailure.uncertain
+        }
+        self.ids = ids
+        self.user = user
+        session = received
+    }
+}
+
+enum LinkCaption {
+    static func clean(_ raw: String, limit: Int = 65_536) -> String {
+        var output = ""
+        var remaining = raw[...]
+        while let marker = remaining.range(of: "[[hatch_widget:") {
+            output += remaining[..<marker.lowerBound]
+            guard let end = remaining[marker.upperBound...].range(of: "]]") else {
+                remaining = ""
+                break
+            }
+            remaining = remaining[end.upperBound...]
+        }
+        output += remaining
+        var result = ""
+        for scalar in output.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(scalar), ![9, 10, 13].contains(scalar.value) { continue }
+            guard result.utf8.count + scalar.utf8.count <= limit else { break }
+            result.unicodeScalars.append(scalar)
+        }
+        return result
+    }
+
+    static func canonical(_ id: String) -> String {
+        let prefix = "assistant-msg-"
+        return id.hasPrefix(prefix) ? String(id.dropFirst(prefix.count)) : id
+    }
+
+    static func hidden(_ row: LinkObject) -> Bool {
+        let metadata = row["metadata"] as? LinkObject
+        return LinkWire.bool(metadata?["is_commentary"]) == true || row["recipient"] as? String == "commentary" ||
+            row["channel"] as? String == "commentary" || row["to"] as? String == "commentary"
+    }
+
+    private static func content(_ value: Any?) -> String? {
+        if let value = value as? String { return value }
+        guard let array = value as? [LinkObject] else { return nil }
+        return array.compactMap { item -> String? in
+            guard !hidden(item), ["text", "output_text"].contains(item["type"] as? String ?? "text") else { return nil }
+            return item["text"] as? String
+        }.joined()
+    }
+
+    static func final(_ row: LinkObject, id: String) -> String? {
+        if hidden(row) { return "" }
+        if let text = row["display_text"] as? String { return text }
+        if let text = row["transcript"] as? String { return text }
+        if let transcript = row["transcript"] as? LinkObject, let rows = transcript["messages"] as? [LinkObject],
+           let match = rows.first(where: {
+               canonical($0["id"] as? String ?? "") == canonical(id) && $0["role"] as? String == "assistant"
+           }) {
+            return hidden(match) ? "" : content(match["content"])
+        }
+        return content(row["content"])
+    }
+}
+
+struct LinkChatEvent {
+    let name: String
+    let payload: LinkObject
+    let message: String?
+    let parent: String?
+    let task: String?
+    let seq: Int?
+    let session: String?
+    let threaded: Bool?
+
+    init?(_ line: Data) {
+        guard let value = try? LinkWire.object(line), value["type"] as? String == "event",
+              let name = value["event"] as? String, let body = value["payload"] as? LinkObject else { return nil }
+        let outer = value["session_id"] as? String, inner = body["session_id"] as? String
+        if let outer, let inner, inner != outer { return nil }
+        if let raw = body["session_id"] ?? value["session_id"], !(raw is String || raw is NSNull) { return nil }
+        self.session = inner ?? outer
+        self.threaded = LinkWire.bool(body["is_thread"] ?? value["is_thread"])
+        self.name = name
+        payload = body
+        message = LinkWire.identifier(body["message_id"] ?? value["message_id"] ?? body["id"], maximum: 512)
+        let reference = body["reply_to_message_id"] ?? body["parent_message_id"]
+        parent = LinkWire.identifier(reference, maximum: 512).map(LinkCaption.canonical)
+        if reference != nil && !(reference is NSNull) && parent == nil { return nil }
+        task = LinkWire.identifier(body["task_id"], maximum: 512)
+        seq = LinkWire.integer(body["seq"] ?? value["seq"])
+    }
+
+    func matches(_ destination: LinkDestination, accepted: String? = nil) -> Bool {
+        if let thread = destination.thread { return session == thread && threaded != false }
+        guard threaded != true else { return false }
+        return session == nil || session == "" || session == "main" || session == accepted
+    }
+}
+
+struct LinkChatRow: Equatable {
+    let key: String
+    var server: String
+    var text: String
+    var final: Bool
+}
+
+/// Session-scoped event reducer. Parentless shared-chat replies follow the
+/// most recent user boundary. Explicit ancestry can continue across boundaries.
+struct LinkTurn {
+    let room: LinkDestination
+    let receipt: LinkReceipt
+    private let retired: Set<String>
+    private var matchesUser = false
+    private var known: Set<String>
+    private var activeTasks = Set<String>()
+    private var sequences = [String: Int]()
+    private var live = [String: String]()
+    private var terminal = false
+    private(set) var changed = Date()
+    private(set) var ownerText: String?
+    private(set) var rows = [LinkChatRow]()
+    private(set) var used = Set<String>()
+
+    init(room: LinkDestination, receipt: LinkReceipt, retired: Set<String> = []) {
+        self.room = room
+        self.receipt = receipt
+        self.retired = retired
+        known = Set(receipt.ids.map(LinkCaption.canonical))
+    }
+
+    mutating func receive(_ event: LinkChatEvent, now: Date = Date()) throws {
+        guard event.matches(room, accepted: receipt.session) else { return }
+        let id = event.message.map(LinkCaption.canonical)
+        let body = event.payload
+        let lane = event.name.hasPrefix("delta.") ? "live" : event.name
+        if let seq = event.seq, let previous = sequences[lane], seq <= previous { return }
+        if let id, retired.contains(id) { return }
+        if let task = event.task, retired.contains(task) { return }
+        if event.name == "message.user" {
+            guard let author = event.message else { matchesUser = false; return }
+            sequences[lane] = event.seq ?? sequences[lane]
+            matchesUser = receipt.ids.contains(author)
+            if matchesUser {
+                ownerText = LinkCaption.final(body, id: author).map { LinkCaption.clean($0) }
+                changed = now
+            }
+            return
+        }
+        let attributable = event.parent.map { known.contains($0) } ??
+            (matchesUser || room.id != nil || id.map { known.contains($0) } == true ||
+             event.task.map { known.contains($0) } == true)
+        guard attributable else { return }
+        if let seq = event.seq, sequences.count < 24 { sequences[lane] = seq }
+        guard used.count < 512 else { throw LinkFailure.tooLarge }
+        if event.name == "task.status" || event.name == "agent.status" {
+            let key = event.task ?? event.name
+            if event.task != nil { known.insert(key); used.insert(key) }
+            let values = ["status", "activity_code", "activity_text"].compactMap { body[$0] as? String }
+                .map { $0.lowercased() }
+            let failed = ["failed", "errored", "cancelled", "canceled"]
+            if values.contains(where: failed.contains) { throw LinkFailure.refused }
+            if values.contains("completed") {
+                activeTasks.remove(key)
+                terminal = true
+            } else if values.contains(where: { !["", "idle", "online"].contains($0) }) {
+                activeTasks.insert(key)
+                terminal = false
+            } else {
+                activeTasks.remove(key)
+            }
+            changed = now
+            return
+        }
+        guard let id, !id.isEmpty, let server = event.message,
+              ["delta.message_start", "delta.text_append", "delta.message_done", "message.assistant"].contains(event.name)
+        else { return }
+        let index = rows.firstIndex { $0.key == id }
+        if let index, rows[index].final, event.name != "message.assistant" { return }
+        if let index, rows[index].final, LinkWire.bool(body["display_text_ready"]) == false { return }
+        let final = event.name == "delta.message_done" ||
+            (event.name == "message.assistant" && LinkWire.bool(body["display_text_ready"]) != false)
+        known.insert(id)
+        used.insert(id)
+        var raw = live[id] ?? index.map { rows[$0].text } ?? ""
+        if LinkCaption.hidden(body) { raw = "" }
+        else if event.name == "delta.text_append" { raw += body["text"] as? String ?? "" }
+        else if let text = LinkCaption.final(body, id: server) { raw = text }
+        guard raw.utf8.count <= 65_536, rows.count < 128 || index != nil else { throw LinkFailure.tooLarge }
+        live[id] = final ? nil : raw
+        let row = LinkChatRow(key: id, server: server, text: LinkCaption.clean(raw), final: final)
+        if let index { rows[index] = row } else { rows.append(row) }
+        changed = now
+    }
+
+    var settles: Date? {
+        guard activeTasks.isEmpty, rows.allSatisfy(\.final), terminal || !rows.isEmpty else { return nil }
+        return changed.addingTimeInterval(terminal ? 0.8 : 3)
+    }
+}

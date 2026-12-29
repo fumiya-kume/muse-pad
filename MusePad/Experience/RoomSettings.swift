@@ -1,0 +1,387 @@
+#if os(iOS)
+import SwiftUI
+import UIKit
+
+struct RoomSheet: View {
+    @EnvironmentObject var room: RoomController
+    @EnvironmentObject var bus: RoomBus
+    let route: RoomOverlay
+    var destination: RoomOverlay {
+        if route == .unlock && room.unlocked { return room.expectedOverlay }
+        if route == .consent && bus.passcodeSet && !room.unlocked { return .unlock }
+        return route
+    }
+    var body: some View {
+        NavigationStack {
+            Group {
+                switch destination {
+                case .settings: RoomSettings()
+                case .memo: MemoEditor()
+                case .nextChat: ChatSelection()
+                case .setup: PairingSteps()
+                case .unlock: AccessGate()
+                case .consent:
+                    if let request = room.approval {
+                        Form {
+                            Text(request.message)
+                            Text(timerInterval: Date.now...max(Date.now, request.deadline), countsDown: true)
+                            Button(request.action) { room.resolveApproval(true, id: request.id) }
+                            Button(cabinText("Deny", "拒否"), role: .destructive) {
+                                room.resolveApproval(false, id: request.id)
+                            }
+                        }.navigationTitle(request.title)
+                    }
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if bus.media.inCall {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(role: .destructive, action: bus.endCall) {
+                            Image(systemName: "phone.down.fill").foregroundStyle(.red)
+                        }.accessibilityLabel(cabinText("End conversation", "会話を終了"))
+                    }
+                }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(destination == .settings ? cabinText("Done", "完了") : cabinText("Cancel", "キャンセル")) {
+                        room.closeOverlay()
+                    }
+                    .accessibilityIdentifier("sheet.close")
+                    .keyboardShortcut(.cancelAction)
+                }
+            }
+        }
+    }
+}
+
+struct RoomSettings: View {
+    @EnvironmentObject var room: RoomController
+    @EnvironmentObject var bus: RoomBus
+    @Environment(\.openURL) private var openURL
+    @State private var remove = false
+    @State private var problem = false
+    @State private var verificationFailed = false
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: room.local ? "ipad.landscape" : "checkmark.circle.fill")
+                        .font(.title2).foregroundStyle(CabinPaint.action)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(room.local ? "MusePad" : bus.link.name).font(.headline)
+                        Text(bus.link.status.caption).foregroundStyle(.secondary).font(.subheadline)
+                    }
+                }
+                if room.local {
+                    NavigationLink { PairingSteps() } label: {
+                        Label(cabinText("Pair Muse", "Museと接続"), systemImage: "link")
+                    }.accessibilityIdentifier("settings.pair")
+                } else {
+                    Button(cabinText("Reconnect", "再接続"), action: bus.reconnect)
+                    NavigationLink { PairingSteps() } label: {
+                        Label(cabinText("Manage pairing", "ペアリングを管理"), systemImage: "link")
+                    }
+                    Button(cabinText("Remove account", "アカウントを解除"), role: .destructive) { remove = true }
+                }
+                if let suffix = bus.link.tokenSuffix {
+                    LabeledContent(cabinText("SDK token", "SDKトークン"), value: "•••• " + suffix.suffix(4))
+                }
+            } header: {
+                Text(cabinText("Muse connection", "Museとの接続"))
+            }
+            Section {
+                if bus.link.owner != nil, bus.switchChat != nil {
+                    NavigationLink { ChatSelection() } label: {
+                        Label(cabinText("Chat destination", "会話の保存先"), systemImage: "bubble.left.and.bubble.right")
+                    }
+                }
+                setting(cabinText("Conversation", "会話"), "waveform", bus.mediaSettings)
+                setting(cabinText("Voice shortcuts", "音声操作"), "mic", bus.shortcutSettings)
+                setting(cabinText("Music", "ミュージック"), "music.note", bus.musicSettings)
+                setting(cabinText("Phone", "スマートフォン"), "iphone", bus.phoneSettings)
+                setting(cabinText("Shared browser", "共有ブラウザ"), "safari", bus.browserSettings)
+                Toggle(cabinText("Lock microphone", "マイクをロック"), isOn: $room.muted)
+                    .accessibilityIdentifier("settings.mute")
+            } header: {
+                Text(cabinText("Conversation and access", "会話とアクセス"))
+            } footer: {
+                Text(cabinText("The lock stops microphone capture until you turn it off.",
+                               "ロックを解除するまでマイクの使用を停止します。"))
+            }
+            Section {
+                Picker(cabinText("Lighting", "部屋の明るさ"), selection: $room.light) {
+                    Text(cabinText("Auto", "自動")).tag(CabinLight.automatic)
+                    Text(cabinText("Day", "昼")).tag(CabinLight.day)
+                    Text(cabinText("Night", "夜")).tag(CabinLight.night)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("settings.light")
+                setting(cabinText("Backdrops and widgets", "背景とウィジェット"), "photo.on.rectangle", bus.contentSettings)
+                Toggle(cabinText("Allow Muse and shortcuts to adjust brightness", "Museと音声操作による明るさの変更を許可"),
+                       isOn: Binding(get: { room.brightnessAllowed }, set: { value in
+                    if !value {
+                        room.brightnessAllowed = false
+                        room.restoreBrightness()
+                    } else {
+                        Task {
+                            let confirmed = await bus.authorizeOwner?() ?? false
+                            guard confirmed, room.overlay != nil else { verificationFailed = true; return }
+                            room.brightnessAllowed = true
+                        }
+                    }
+                }))
+                if verificationFailed {
+                    Text(cabinText("Verify with your iPad or set a settings passcode first.",
+                                   "iPadで本人確認を行うか、先に設定用パスコードを作成してください。"))
+                        .foregroundStyle(.secondary)
+                }
+                if room.showRestore {
+                    Button(cabinText("Restore brightness", "明るさを元に戻す"), action: room.restoreBrightness)
+                }
+                Picker(cabinText("Rest after", "自動休止"), selection: $room.sleepMinutes) {
+                    Text(cabinText("Never", "なし")).tag(0)
+                    ForEach([5, 10, 30, 60], id: \.self) { minutes in
+                        Text(cabinText("\(minutes) min", "\(minutes)分")).tag(minutes)
+                    }
+                }
+                Toggle(cabinText("Keep room awake", "部屋の表示を維持"), isOn: $room.keepAwake)
+                Button { room.sleep(manual: true) } label: {
+                    Label(cabinText("Rest now", "今すぐ休止"), systemImage: "moon")
+                }
+                .accessibilityIdentifier("settings.rest")
+            } header: {
+                Text(cabinText("Display", "表示"))
+            } footer: {
+                Text(cabinText("Automatic light changes at 6 AM and 6 PM. To keep this iPad in one app, turn on Guided Access in Settings → Accessibility.",
+                               "自動の場合は6時と18時に切り替わります。アプリを固定するには「設定」→「アクセシビリティ」でアクセスガイドを有効にします。"))
+            }
+            Section {
+                NavigationLink { PasscodeEditor() } label: {
+                    Label(bus.passcodeSet ? cabinText("Change passcode", "パスコードを変更") :
+                            cabinText("Set a passcode", "パスコードを設定"), systemImage: "lock.shield")
+                }.accessibilityIdentifier("settings.passcode")
+                if !bus.passcodeSet {
+                    Text(cabinText("Anyone with access to this iPad can change these settings.",
+                                   "現在、このiPadを操作する人は誰でも設定を変更できます。"))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                NavigationLink { VersionPage(releases: room.releases) } label: {
+                    LabeledContent(cabinText("Versions and updates", "バージョンと更新"), value: room.releases.current)
+                }.accessibilityIdentifier("settings.releases")
+                Button(cabinText("Open iPad Settings", "iPadの設定を開く")) {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                }
+            } header: { Text(cabinText("System", "システム")) }
+        }
+        .navigationTitle(cabinText("Settings", "設定"))
+        .alert(cabinText("Remove this account?", "このアカウントを解除しますか？"), isPresented: $remove) {
+            Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
+            Button(cabinText("Remove", "解除"), role: .destructive) {
+                guard let erase = bus.unpair else { problem = true; return }
+                Task { do { try await erase() } catch { problem = true } }
+            }
+        } message: {
+            Text(eraseWarning)
+        }
+        .alert(cabinText("Couldn’t finish removing the account.", "アカウントの解除が完了しませんでした。"),
+               isPresented: $problem) { Button("OK") {} }
+    }
+
+    @ViewBuilder private func setting(_ label: String, _ symbol: String, _ page: (() -> AnyView)?) -> some View {
+        if let page {
+            NavigationLink { page().navigationTitle(label) } label: { Label(label, systemImage: symbol) }
+        }
+    }
+}
+
+private var eraseWarning: String {
+    cabinText("This removes the pairing, token, chats, room media, memo, widgets, phone data and browsing sessions from this iPad. Remote copies may remain.",
+              "ペアリング、トークン、会話、部屋の画像と動画、メモ、ウィジェット、電話情報、閲覧セッションをこのiPadから消去します。接続先のデータは残る場合があります。")
+}
+
+struct PairingSteps: View {
+    @EnvironmentObject var room: RoomController
+    @EnvironmentObject var bus: RoomBus
+    @State private var stage = 1
+    @State private var value = ""
+    @State private var error: String?
+    @State private var waiting = false
+    @State private var replacing = false
+    @FocusState private var editing: Bool
+    private var saved: Bool { bus.link.tokenSuffix != nil }
+
+    var body: some View {
+        Form {
+            Section {
+                HStack(spacing: 14) {
+                    Text("\(stage)")
+                        .font(.title2.bold().monospacedDigit()).foregroundStyle(CabinPaint.cream)
+                        .frame(width: 43, height: 43)
+                        .background(Circle().fill(CabinPaint.pine))
+                    Text(heading).font(.title2.bold())
+                }
+                ProgressView(value: Double(stage), total: 4).accessibilityLabel(cabinText("Setup", "初期設定"))
+            }
+            switch stage {
+            case 1: token
+            case 2: bluetooth
+            case 3: options
+            default: finish
+            }
+            if let error {
+                Section {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.red).accessibilityIdentifier("setup.error")
+                }
+            }
+        }
+        .navigationTitle(cabinText("Pair Muse", "Museと接続"))
+        .alert(cabinText("Replace your token?", "トークンを差し替えますか？"), isPresented: $replacing) {
+            Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
+            Button(cabinText("Replace", "差し替える"), role: .destructive) { save() }
+        } message: { Text(eraseWarning) }
+        .onChange(of: bus.link.owner) { _, owner in
+            if owner != nil && stage == 2 { stage = 3; waiting = false; error = nil }
+        }
+        .onDisappear { value = ""; if stage == 2 { bus.stopPairing() } }
+    }
+
+    private var heading: String {
+        switch stage {
+        case 1: return cabinText("Prepare your phone", "スマートフォンを準備")
+        case 2: return cabinText("Find this iPad", "このiPadを見つける")
+        case 3: return cabinText("Choose your controls", "操作方法を選ぶ")
+        default: return cabinText("Your room is ready", "部屋の準備ができました")
+        }
+    }
+
+    @ViewBuilder private var token: some View {
+        Section {
+            Text(cabinText("Sign in to Muse on a separate phone. Both devices need internet access. Bluetooth lets the phone find this iPad during setup.",
+                           "別のスマートフォンでMuseにサインインします。両方の端末をインターネットに接続してください。設定中はBluetoothでこのiPadを見つけます。"))
+            Link(cabinText("Review SDK terms", "SDK利用規約を確認"), destination: URL(string: "https://gadgets.muse.ai/sdk-terms")!)
+            Link(cabinText("Get your personal SDK token", "自分のSDKトークンを取得"), destination: URL(string: "https://gadgets.muse.ai/settings/sdk-tokens")!)
+        }
+        Section {
+            if let suffix = bus.link.tokenSuffix {
+                Label(cabinText("Saved", "保存済み") + " •••• " + suffix.suffix(4), systemImage: "checkmark.shield")
+            }
+            SecureField(cabinText("Paste or type your token", "トークンを入力またはペースト"), text: $value)
+                .focused($editing).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .keyboardType(.asciiCapable)
+                .accessibilityIdentifier("setup.token")
+            Button(cabinText("Save token", "トークンを保存")) {
+                editing = false
+                guard let token = EnrollmentInput.token(value) else {
+                    error = cabinText("Check all 48 characters, starting with mgst_.", "mgst_で始まる48文字すべてを確認してください。")
+                    return
+                }
+                if saved && (bus.tokenDiffers?(token) ?? true) { replacing = true }
+                else { save() }
+            }.disabled(value.isEmpty || waiting).accessibilityIdentifier("setup.save")
+        } header: {
+            Text(cabinText("Personal SDK token", "個人用SDKトークン"))
+        } footer: {
+            Text(cabinText("Use the 48 characters beginning with mgst_. Keep this token private.",
+                           "mgst_から始まる48文字です。ほかの人に見せないでください。"))
+        }
+        Section {
+            Button(cabinText("Continue", "続ける")) { error = nil; stage = room.local ? 2 : 3 }
+                .disabled(!saved || !value.isEmpty || waiting).accessibilityIdentifier("setup.continue")
+            Button(cabinText("Use the room without pairing", "接続せずに部屋を使う")) { room.closeOverlay() }
+                .accessibilityIdentifier("setup.defer")
+        }
+    }
+
+    private func save() {
+        guard let token = EnrollmentInput.token(value), let save = bus.saveToken else {
+            error = cabinText("Pairing is unavailable in this build. You can still use the room offline.",
+                              "このビルドでは接続できません。部屋はオフラインで利用できます。")
+            return
+        }
+        waiting = true
+        Task {
+            defer { waiting = false }
+            do {
+                try await save(token)
+                value = ""
+                error = nil
+            } catch {
+                self.error = cabinText("Couldn’t save the token. Check it and try again.",
+                                       "保存できませんでした。トークンを確認してやり直してください。")
+            }
+        }
+    }
+
+    @ViewBuilder private var bluetooth: some View {
+        Section {
+            Text(cabinText("In Muse on your phone, open Settings → Devices. In developer options, allow community devices. Pair in a private place.",
+                           "スマートフォンのMuseで「設定」→「デバイス」を開き、開発者向けオプションでコミュニティデバイスを許可します。周囲に人がいない場所で接続してください。"))
+            if let name = bus.link.deviceName { Text(name).font(.title3.monospaced().bold()) }
+            Text(cabinText("Start below, then add the matching name in Muse and finish on the phone.",
+                           "下のボタンで開始し、Museで同じ名前を追加して、スマートフォンで設定を完了します。"))
+            if let detail = bus.link.pairingDetail { Text(detail) }
+            if let end = bus.link.pairingEnds, end > Date.now {
+                Text(timerInterval: Date.now...max(Date.now, end), countsDown: true)
+                    .font(.title.monospacedDigit())
+            }
+            if bus.link.status == .enrolling || waiting {
+                Button(cabinText("Stop pairing", "ペアリングを停止"), role: .destructive) {
+                    waiting = false
+                    bus.stopPairing()
+                }
+            } else {
+                Button(cabinText("Start pairing", "ペアリングを開始")) {
+                    guard let pair = bus.startPairing else { return }
+                    error = nil
+                    waiting = true
+                    Task {
+                        defer { waiting = false }
+                        do { try await pair() }
+                        catch {
+                            self.error = bus.link.pairingDetail ?? cabinText("Pairing stopped. Check Bluetooth and retry.",
+                                                                             "接続を停止しました。Bluetoothを確認し、やり直してください。")
+                        }
+                    }
+                }.disabled(bus.startPairing == nil)
+            }
+            Button(cabinText("Edit token", "トークンを編集")) { bus.stopPairing(); stage = 1; error = nil }
+        }
+    }
+
+    @ViewBuilder private var options: some View {
+        Section {
+            Text(cabinText("You can talk by tapping Muse. Wake listening stays local until a conversation begins. Speech in a conversation goes to Muse.",
+                           "Museをタップすると話しかけられます。呼びかけの検出はiPad内で行い、会話が始まると音声がMuseに届きます。"))
+            if let choose = bus.setWake {
+                Toggle("Hey Muse", isOn: Binding(get: { bus.media.wakeEnabled }, set: choose))
+            }
+            Text(cabinText("Without a passcode, anyone using this iPad can change settings.",
+                           "パスコードを設定しない場合、このiPadを操作する人が設定を変更できます。"))
+            NavigationLink { PasscodeEditor() } label: {
+                Label(bus.passcodeSet ? cabinText("Change passcode", "パスコードを変更") :
+                    cabinText("Set a passcode", "パスコードを設定"), systemImage: "lock.shield")
+            }
+            Button(bus.passcodeSet ? cabinText("Continue", "続ける") :
+                   cabinText("Set up later", "あとで設定")) { stage = 4 }
+        }
+    }
+
+    @ViewBuilder private var finish: some View {
+        Section {
+            HStack {
+                if let url = bus.link.avatar, let image = UIImage(contentsOfFile: url.path) {
+                    Image(uiImage: image).resizable().scaledToFill().frame(width: 66, height: 66).clipShape(Circle())
+                } else {
+                    Image(systemName: "person.crop.circle.fill").font(.largeTitle)
+                }
+                Text(bus.link.name).font(.title)
+            }
+            Text(cabinText("Tap Muse to talk. Use the red button to end a conversation. The gear opens Settings.",
+                           "Museをタップして会話を始め、赤いボタンで終了します。歯車から設定を開けます。"))
+            Button(cabinText("Enter the room", "部屋に入る")) { room.closeOverlay() }
+        }
+    }
+}
+#endif

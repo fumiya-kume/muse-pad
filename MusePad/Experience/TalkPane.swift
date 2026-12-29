@@ -1,0 +1,293 @@
+#if os(iOS)
+import SwiftUI
+
+struct TalkPane: View {
+    @EnvironmentObject var room: RoomController
+    @EnvironmentObject var bus: RoomBus
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                if room.local && room.tour == .sample {
+                    Label(cabinText("Sample chat", "サンプル会話"), systemImage: "sparkles")
+                        .font(.headline).foregroundStyle(CabinPaint.honey)
+                } else {
+                    Text(room.local ? cabinText("Conversation", "会話") : bus.link.name)
+                        .font(.title2.bold()).lineLimit(1)
+                }
+                Spacer()
+                if bus.media.inCall, bus.switchChat != nil {
+                    Button { room.present(.nextChat) } label: {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                    }
+                    .buttonStyle(CabinOrb(size: 44))
+                    .accessibilityLabel(cabinText("Next chat", "次のチャット"))
+                }
+                if !room.rightOccupied {
+                    Button { room.move(to: .center) } label: { Image(systemName: "xmark") }
+                        .buttonStyle(CabinOrb(size: 44))
+                        .accessibilityIdentifier("chat.close")
+                        .accessibilityLabel(cabinText("Close", "閉じる"))
+                }
+            }
+            if room.local {
+                if room.tour == .sample { SampleDialogue() }
+                else { localIntro }
+            } else if let invitation = bus.media.invitation {
+                InviteCard(topic: invitation)
+            } else {
+                Transcript()
+                if bus.media.inCall { liveControls }
+                else { TextTurn() }
+            }
+        }
+        .padding(.vertical, 20).padding(.horizontal, 24)
+        .foregroundStyle(.white)
+    }
+
+    private var localIntro: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: 38, weight: .light)).foregroundStyle(CabinPaint.honey)
+                Text(cabinText("Your latest conversation will appear here.",
+                               "直近の会話をここに表示します。")).font(.title2.bold())
+                Text(cabinText("Pair your Muse to talk, or explore a short example without a microphone.",
+                               "Museを接続して話すか、マイクを使わずに短いサンプルを試せます。"))
+                    .font(.body).foregroundStyle(.white.opacity(0.86))
+                Button(action: room.sample) {
+                    Text(cabinText("Try a sample", "サンプルを試す"))
+                }.buttonStyle(CabinPill()).accessibilityIdentifier("chat.sample")
+                Button { room.present(.setup) } label: {
+                    Text(cabinText("Pair Muse", "Museと接続"))
+                }.buttonStyle(CabinPill(primary: false))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }.scrollBounceBehavior(.basedOnSize)
+    }
+
+    private var liveControls: some View {
+        HStack(spacing: 10) {
+            Image(systemName: bus.media.capturing ? "mic.fill" : "mic.slash")
+                .font(.headline)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(bus.media.phase.title).font(.headline).lineLimit(2)
+                if bus.media.capturing {
+                    ProgressView(value: min(1, max(0, bus.media.level)))
+                        .accessibilityLabel(cabinText("Microphone level", "マイクレベル"))
+                }
+            }
+            Spacer(minLength: 0)
+            if let left = bus.media.countdown {
+                Text("\(left)").font(.title2.monospacedDigit()).foregroundStyle(CabinPaint.honey)
+            }
+            Button(action: bus.endCall) { Image(systemName: "phone.down.fill") }
+                .buttonStyle(CabinPill(warning: true))
+                .accessibilityLabel(cabinText("End conversation", "会話を終了"))
+                .accessibilityIdentifier("chat.end")
+                .keyboardShortcut(.cancelAction)
+        }
+    }
+}
+
+private struct SampleDialogue: View {
+    @EnvironmentObject var room: RoomController
+    private var samples: [(String, String)] {[
+        (cabinText("What can I pack for the beach?", "海へ行くときの持ち物は？"),
+         cabinText("A towel, a hat and a bottle of water. Leave a little room for a book, too.",
+                   "タオル、帽子、水筒がおすすめ。本を一冊入れる余裕も残してね。")),
+        (cabinText("Give me a moment to unwind.", "ちょっとひと休みしたいな。"),
+         cabinText("Let your shoulders drop. Find the furthest boat on the horizon and take three slow breaths.",
+                   "肩の力を抜いてみて。水平線のいちばん遠くにいる船を見つけて、ゆっくり3回深呼吸しましょう。"))
+    ]}
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 17) {
+                Label(cabinText("Offline · microphone off", "オフライン・マイク不使用"), systemImage: "mic.slash")
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.8))
+                if let index = room.sampleAnswer, samples.indices.contains(index) {
+                    Text(samples[index].0).font(.body)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .accessibilityIdentifier("sample.prompt")
+                    Text(samples[index].1).font(.title2.weight(.medium)).lineSpacing(4)
+                        .accessibilityIdentifier("sample.answer")
+                    Button(cabinText("Try another", "ほかの例を見る")) { room.sampleAnswer = nil }
+                        .buttonStyle(CabinPill(primary: false))
+                } else {
+                    Text(cabinText("Pick a question to see a sample reply.", "質問を選んで応答例を見てみましょう。"))
+                        .font(.title3.weight(.medium))
+                    ForEach(samples.indices, id: \.self) { index in
+                        Button { room.sampleAnswer = index } label: {
+                            HStack {
+                                Text(samples[index].0).font(.body.weight(.medium))
+                                    .multilineTextAlignment(.leading)
+                                Spacer(minLength: 4)
+                                Image(systemName: "arrow.up.right")
+                            }
+                            .padding(15)
+                            .background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 17))
+                        }
+                        .buttonStyle(.plain).accessibilityIdentifier("sample.choice.\(index)")
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.scrollBounceBehavior(.basedOnSize)
+        Button(cabinText("Finish tour", "体験を終える")) { room.move(to: .center) }
+            .buttonStyle(CabinPill()).accessibilityIdentifier("sample.finish")
+    }
+}
+
+private struct InviteCard: View {
+    @EnvironmentObject var bus: RoomBus
+    let topic: String
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 18) {
+                if let url = bus.link.avatar, let image = UIImage(contentsOfFile: url.path) {
+                    Image(uiImage: image).resizable().scaledToFill().frame(width: 88, height: 88).clipShape(Circle())
+                } else {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: 58)).foregroundStyle(CabinPaint.cream)
+                }
+                Text(topic).font(.title2.bold()).multilineTextAlignment(.center)
+                if let detail = bus.media.invitationDetail { Text(detail).font(.headline) }
+            }.frame(maxWidth: .infinity)
+        }
+        HStack {
+            Button(cabinText("Decline", "辞退")) { bus.answer?(false) }.buttonStyle(CabinPill(warning: true))
+            Spacer(minLength: 6)
+            Button(cabinText("Answer", "応答")) { bus.answer?(true) }
+                .font(.headline).padding(.horizontal, 20).frame(minHeight: 49)
+                .foregroundStyle(.white).background(Color(red: 0.01, green: 0.47, blue: 0.31), in: Capsule())
+                .buttonStyle(.plain)
+        }
+    }
+}
+
+private struct Transcript: View {
+    @EnvironmentObject var room: RoomController
+    @EnvironmentObject var bus: RoomBus
+    @State private var following = true
+    @State private var dragging = false
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 15) {
+                    if bus.lines.isEmpty {
+                        Text(cabinText("Tap to start talking.", "タップして会話を始めましょう。"))
+                            .font(.title3).foregroundStyle(.white.opacity(0.82))
+                    }
+                    ForEach(bus.lines) { line in
+                        let owner = line.speaker == .owner
+                        let latest = line.id == bus.lines.last(where: { $0.speaker == .muse })?.id
+                        Text(line.text)
+                            .font(latest ? .title3.weight(.medium) : .body)
+                            .lineSpacing(3)
+                            .foregroundStyle(.white.opacity(owner ? 0.82 : 1))
+                            .multilineTextAlignment(owner ? .trailing : .leading)
+                            .frame(maxWidth: .infinity, alignment: owner ? .trailing : .leading)
+                            .accessibilityLabel((owner ? cabinText("You", "あなた") : bus.link.name) + " " + line.text)
+                    }
+                    Color.clear.frame(height: 1).id("bottom")
+                        .background(GeometryReader { edge in
+                            Color.clear.preference(key: BottomPreference.self,
+                                                   value: edge.frame(in: .named("transcript")).maxY)
+                        })
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .coordinateSpace(name: "transcript")
+            .background(GeometryReader { frame in
+                Color.clear.preference(key: HeightPreference.self, value: frame.size.height)
+            })
+            .onPreferenceChange(HeightPreference.self) { visibleHeight = $0 }
+            .onPreferenceChange(BottomPreference.self) { y in
+                if y <= visibleHeight + 12 { following = true }
+                else if dragging { following = false }
+            }
+            .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in dragging = true }
+                .onEnded { _ in dragging = false })
+            .simultaneousGesture(TapGesture().onEnded { if !room.rightOccupied { room.tapMuse() } })
+            .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: bus.lines) { _, _ in
+                if following && !dragging { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            if !following {
+                Button(cabinText("Latest", "最新へ")) {
+                    following = true
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }.frame(minHeight: 44)
+            }
+        }
+    }
+    @State private var visibleHeight: CGFloat = 0
+}
+
+private struct HeightPreference: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+private struct BottomPreference: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+private struct TextTurn: View {
+    @EnvironmentObject var room: RoomController
+    @EnvironmentObject var bus: RoomBus
+    @State private var draft = ""
+    @State private var waiting = false
+    @FocusState private var focus: Bool
+    var body: some View {
+        HStack(spacing: 10) {
+            if !focus {
+                Button(action: room.tapMuse) { Image(systemName: "mic.fill") }
+                    .buttonStyle(CabinOrb(size: 44))
+                    .accessibilityLabel(cabinText("Talk", "話しかける"))
+                if let note = bus.voiceNote { note() }
+            }
+            TextField(cabinText("Message", "メッセージ"), text: $draft, axis: .vertical)
+                .lineLimit(1...3).padding(.horizontal, 13).frame(minHeight: 44)
+                .background(.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 17))
+                .focused($focus)
+            Button(action: send) {
+                Image(systemName: "arrow.up.circle.fill").font(.title).frame(width: 44, height: 44)
+            }
+            .disabled(waiting || bus.media.noteRecording || bus.link.sending || bus.link.status != .ready ||
+                      draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityLabel(cabinText("Send", "送信"))
+        }
+    }
+    private func send() {
+        guard !waiting, let send = bus.sendText else { return }
+        let text = draft
+        waiting = true
+        focus = false
+        Task {
+            defer { waiting = false }
+            do {
+                try await send(text)
+                if draft == text { draft = "" }
+            } catch {
+                room.show(cabinText("Couldn’t confirm delivery. Check the conversation before retrying.",
+                                    "送信を確認できません。再送する前に会話を確認してください。"))
+            }
+        }
+    }
+}
+
+extension RoomPhase {
+    var title: String {
+        switch self {
+        case .connect: return cabinText("Connecting", "接続中")
+        case .listen: return cabinText("Listening", "聞いています")
+        case .think: return cabinText("Thinking", "考えています")
+        case .speak: return cabinText("Speaking", "話しています")
+        case .wait: return cabinText("Waiting", "待機中")
+        case .incoming: return cabinText("Incoming", "着信")
+        case .music: return cabinText("Playing", "再生中")
+        case .sleep: return cabinText("Resting", "休止中")
+        case .idle: return cabinText("Ready", "待機中")
+        }
+    }
+}
+#endif

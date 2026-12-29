@@ -1,0 +1,430 @@
+#if os(iOS)
+import SwiftUI
+import UIKit
+
+enum CabinPaint {
+    static let pine = Color(red: 0.035, green: 0.205, blue: 0.195)
+    static let action = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark ?
+            UIColor(red: 0.49, green: 0.86, blue: 0.76, alpha: 1) :
+            UIColor(red: 0.01, green: 0.36, blue: 0.32, alpha: 1)
+    })
+    static let honey = Color(red: 1, green: 0.81, blue: 0.46)
+    static let cream = Color(red: 1.0, green: 0.965, blue: 0.865)
+}
+
+extension View {
+    func cabinGlass(radius: CGFloat = 30) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return background {
+            shape.fill(.thinMaterial)
+                .environment(\.colorScheme, .dark)
+                .overlay(shape.fill(Color.black.opacity(0.23)))
+                .overlay(shape.strokeBorder(.white.opacity(0.2), lineWidth: 1))
+                .shadow(color: .black.opacity(0.2), radius: 20, y: 6)
+        }
+    }
+}
+
+struct CabinPill: ButtonStyle {
+    var primary = true
+    var warning = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.headline)
+            .lineLimit(2)
+            .minimumScaleFactor(0.78)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 21)
+            .frame(minHeight: 49)
+            .foregroundStyle(primary && !warning ? CabinPaint.pine : .white)
+            .background {
+                if primary || warning {
+                    Capsule().fill(warning ? Color(red: 0.76, green: 0.12, blue: 0.12) : CabinPaint.cream)
+                } else {
+                    Capsule().fill(.black.opacity(0.43))
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.42)))
+                }
+            }
+            .opacity(configuration.isPressed ? 0.68 : 1)
+            .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+    }
+}
+
+struct CabinOrb: ButtonStyle {
+    var size: CGFloat = 50
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: size * 0.43, weight: .medium))
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(Circle().fill(.black.opacity(configuration.isPressed ? 0.55 : 0.32)))
+            .overlay(Circle().strokeBorder(.white.opacity(0.32)))
+            .shadow(color: .black.opacity(0.16), radius: 4, y: 2)
+            .contentShape(Circle())
+    }
+}
+
+private struct CabinArt: View {
+    @EnvironmentObject var room: RoomController
+    @EnvironmentObject var bus: RoomBus
+    @Environment(\.accessibilityReduceMotion) var reduced
+    var body: some View {
+        GeometryReader { box in
+            let size = box.size
+            let pan = PanoramaFrame(width: size.width, height: size.height, panel: bus.panel)
+            ZStack {
+                if bus.media.video, let stream = bus.videoSurface {
+                    CabinPaint.pine
+                    stream()
+                } else if bus.customScene, let scene = bus.scene {
+                    scene(size, bus.panel, bus.conditions.phase, room.isNight)
+                } else if room.local {
+                    Image(room.isNight ? "Night" : "Day")
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: pan.width, height: pan.height)
+                        .offset(x: pan.offsetX, y: pan.offsetY)
+                        .id(room.isNight)
+                        .transition(.opacity)
+                } else {
+                    accountAvatar(size: size, pan: pan)
+                }
+            }
+            .frame(width: size.width, height: size.height)
+            .clipped()
+            .overlay {
+                LinearGradient(stops: [
+                    .init(color: .black.opacity(0.35), location: 0),
+                    .init(color: .clear, location: 0.26),
+                    .init(color: .clear, location: 0.66),
+                    .init(color: .black.opacity(0.42), location: 1)
+                ], startPoint: .top, endPoint: .bottom)
+            }
+            .overlay {
+                RadialGradient(colors: [.black.opacity(0.31), .clear], center: .topLeading,
+                               startRadius: 0, endRadius: max(270, size.width * 0.49))
+            }
+            .animation(reduced ? nil : .easeInOut(duration: 0.4), value: bus.panel)
+            .animation(reduced ? nil : .easeInOut(duration: 0.5), value: room.isNight)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private func accountAvatar(size: CGSize, pan: PanoramaFrame) -> some View {
+        LinearGradient(colors: [Color(white: 0.22), Color(white: 0.11)], startPoint: .top, endPoint: .bottom)
+        let edge = min(size.width, size.height) * 0.41
+        VStack(spacing: 16) {
+            Group {
+                if let url = bus.link.avatar, let avatar = UIImage(contentsOfFile: url.path) {
+                    Image(uiImage: avatar).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "person.crop.circle.fill")
+                        .resizable().scaledToFit().foregroundStyle(CabinPaint.cream)
+                }
+            }
+            .frame(width: edge, height: edge).clipShape(Circle())
+            .overlay(Circle().stroke(.white.opacity(0.3), lineWidth: 1.5))
+            if bus.panel == .center {
+                Text(cabinText("Ask Muse to design your room", "Museに部屋のデザインを頼んでみましょう"))
+                    .font(.headline).multilineTextAlignment(.center).foregroundStyle(.white)
+            }
+        }
+        .offset(x: pan.offsetX, y: pan.offsetY * 2.5)
+    }
+}
+
+private struct CabinClock: View {
+    let date: Date
+    let size: CGSize
+    let narrow: Bool
+
+    var body: some View {
+        let digitSize = min(size.height * 0.155, size.width * (narrow ? 0.143 : 0.105), 158)
+        VStack(alignment: .leading, spacing: 1) {
+            Text(date.formatted(.dateTime.hour(.defaultDigits(amPM: .omitted)).minute()))
+                .font(.system(size: max(36, digitSize), weight: .light, design: .rounded))
+                .monospacedDigit()
+                .tracking(-1.4)
+                .lineLimit(1)
+                .minimumScaleFactor(0.74)
+                .accessibilityIdentifier("room.time")
+            Text(date.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
+                .font(.system(size: min(32, max(16, digitSize * 0.23)), weight: .medium, design: .rounded))
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+                .padding(.leading, max(1, digitSize * 0.035))
+        }
+        .frame(maxWidth: size.width * (narrow ? 0.62 : 0.36), alignment: .leading)
+        .foregroundStyle(.white)
+        .shadow(color: .black.opacity(0.42), radius: 8, y: 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(date.formatted(date: .complete, time: .shortened))
+        .accessibilityIdentifier("room.clock")
+    }
+}
+
+struct RoomSurface: View {
+    @EnvironmentObject var room: RoomController
+    @EnvironmentObject var bus: RoomBus
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var narrowText: Bool { typeSize.isAccessibilitySize }
+
+    var body: some View {
+        GeometryReader { bounds in
+            let size = bounds.size
+            let compact = PanoramaFrame.isCompact(width: size.width, height: size.height)
+            let inset = min(52, max(16, size.width * 0.038))
+            let short = size.height < 580
+            ZStack {
+                roomTargets(size: size, compact: compact)
+                if !room.rightOccupied {
+                    header(size: size, compact: compact, short: short, inset: inset)
+                }
+                if bus.panel != .center || room.rightOccupied {
+                    pane(size: size, compact: compact, short: short, inset: inset)
+                        .transition(.opacity)
+                }
+                if !room.rightOccupied {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        if bus.panel == .center {
+                            invitation(size: size, short: short)
+                        }
+                        if !short || bus.panel == .center {
+                            floorControls
+                        }
+                    }
+                    .padding(.bottom, short ? 2 : 9)
+                }
+                if room.timer.started, room.resting == .awake, !room.rightOccupied,
+                   !(bus.panel == .widgets && room.chosen == NativeCard.timer) {
+                    VStack {
+                        Spacer()
+                        TimerStrip()
+                            .padding(.bottom, bus.panel == .center ? 115 : 60)
+                    }
+                }
+            }
+            .frame(width: size.width, height: size.height)
+            .background(CabinArt())
+            .animation(reduced ? nil : .easeInOut(duration: 0.25), value: bus.panel)
+            .simultaneousGesture(DragGesture(minimumDistance: 16).onEnded { value in
+                guard room.resting == .awake, room.overlay == nil else { return }
+                room.touch()
+                room.swipe(RoomMovement(dx: value.translation.width, dy: value.translation.height, viewWidth: size.width))
+            })
+            .simultaneousGesture(TapGesture().onEnded { room.touch() })
+            .foregroundStyle(.white)
+            .tint(CabinPaint.honey)
+        }
+    }
+
+    @ViewBuilder private func roomTargets(size: CGSize, compact: Bool) -> some View {
+        let centerWidth = min(size.width * 0.6, max(size.width * 0.33, size.height * 0.48))
+        if bus.panel == .center && !room.rightOccupied {
+            HStack(spacing: 0) {
+                sideTarget(panel: .widgets, width: (size.width - centerWidth) * 0.5)
+                Button(action: room.tapMuse) {
+                    Color.clear.frame(width: centerWidth, height: size.height * 0.64).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(room.local ? cabinText("Pair with Muse", "Museとペアリング") :
+                                     cabinText("Talk to Muse", "Museと話す"))
+                .accessibilityIdentifier("room.avatar")
+                sideTarget(panel: .chat, width: (size.width - centerWidth) * 0.5)
+            }
+        } else {
+            Button {
+                if room.rightOccupied { room.tapMuse() }
+                else { room.move(to: .center) }
+            } label: {
+                Color.clear.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            .accessibilityLabel(room.rightOccupied ? cabinText("Interrupt response", "応答を中断") :
+                                 cabinText("Return to the room", "部屋に戻る"))
+            .accessibilityIdentifier("room.return")
+        }
+    }
+
+    private func sideTarget(panel: RoomPanel, width: CGFloat) -> some View {
+        let left = panel == .widgets
+        return Button { room.move(to: panel) } label: {
+            ZStack(alignment: left ? .leading : .trailing) {
+                Color.clear
+                Image(systemName: left ? "chevron.left" : "chevron.right")
+                    .font(.system(size: 23, weight: .medium, design: .rounded))
+                    .frame(width: 46, height: 46)
+                    .background(Circle().fill(.black.opacity(0.18)))
+                    .shadow(color: .black.opacity(0.5), radius: 5, y: 2)
+                    .padding(.horizontal, min(25, width * 0.1))
+            }
+            .frame(width: width).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(left ? cabinText("Widgets", "ウィジェット") : cabinText("Conversation", "会話"))
+        .accessibilityIdentifier(left ? "room.widgets" : "room.chat")
+        .keyboardShortcut(left ? .leftArrow : .rightArrow, modifiers: [.command])
+    }
+
+    private func header(size: CGSize, compact: Bool, short: Bool, inset: CGFloat) -> some View {
+        VStack {
+            HStack(alignment: .top) {
+                if !(short && bus.panel != .center) && !(room.shownWidget?.full == true && bus.panel == .widgets) {
+                    CabinClock(date: room.now, size: size, narrow: compact)
+                }
+                Spacer(minLength: 0)
+                Button { room.present(.settings) } label: {
+                    Image(systemName: "gearshape.fill")
+                }.buttonStyle(CabinOrb(size: compact ? 48 : 54))
+                .overlay(alignment: .bottomTrailing) {
+                    statusDot
+                }
+                .accessibilityLabel(cabinText("Settings", "設定"))
+                .accessibilityValue(statusText)
+                .accessibilityIdentifier("room.settings")
+                .keyboardShortcut(",", modifiers: .command)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, inset)
+        .padding(.top, short ? 10 : min(size.height * 0.044, 45))
+    }
+
+    private var statusDot: some View {
+        let ready = bus.link.status == .ready && !room.muted
+        return Group {
+            if room.muted {
+                Image(systemName: "mic.slash.fill")
+                    .font(.system(size: 11, weight: .bold)).padding(5)
+                    .background(Circle().fill(CabinPaint.pine))
+            } else {
+                Circle().fill(ready ? Color.mint : Color(white: 0.83))
+                    .frame(width: 12, height: 12)
+                    .overlay(Circle().stroke(.black.opacity(0.4), lineWidth: 1.7))
+            }
+        }
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+    }
+
+    private var statusText: String {
+        if room.muted { return cabinText("Microphone locked", "マイクをロック中") }
+        return bus.link.status.caption
+    }
+
+    @ViewBuilder private func invitation(size: CGSize, short: Bool) -> some View {
+        if room.local {
+            HStack(spacing: 12) {
+                Button { room.present(.setup) } label: {
+                    Label(cabinText("Pair Muse", "Museと接続"), systemImage: "iphone.gen3.radiowaves.left.and.right")
+                }
+                .buttonStyle(CabinPill())
+                .accessibilityIdentifier("room.pair")
+                Button(action: room.startTour) {
+                    Text(cabinText("Take a tour", "試してみる"))
+                }
+                .buttonStyle(CabinPill(primary: false))
+                .accessibilityIdentifier("room.tour")
+            }
+            .padding(.horizontal, 12)
+        } else {
+            HStack(spacing: 12) {
+                Button(action: room.tapMuse) {
+                    Label(room.muted ? cabinText("Mic locked", "ロック中") : cabinText("Talk", "話しかける"),
+                          systemImage: room.muted ? "mic.slash.fill" : "waveform")
+                }.buttonStyle(CabinPill())
+                Button {} label: { Image(systemName: "moon.fill") }
+                    .buttonStyle(CabinOrb())
+                    .simultaneousGesture(LongPressGesture(minimumDuration: 0.8).exclusively(before: TapGesture()).onEnded {
+                        switch $0 {
+                        case .first: room.toggleMute()
+                        case .second: room.sleep(manual: true)
+                        }
+                    })
+                    .accessibilityLabel(cabinText("Rest", "休止"))
+                    .accessibilityAction { room.sleep(manual: true) }
+                    .accessibilityAction(named: Text(cabinText("Toggle microphone lock", "マイクロックの切り替え"))) { room.toggleMute() }
+            }
+        }
+    }
+
+    private var floorControls: some View {
+        HStack(spacing: 0) {
+            ForEach(RoomPanel.allCases) { panel in
+                let selected = bus.panel == panel
+                Button { room.move(to: panel) } label: {
+                    Capsule()
+                        .fill(selected ? .white : .white.opacity(0.58))
+                        .frame(width: selected ? 22 : 8, height: 8)
+                        .shadow(color: .black.opacity(0.6), radius: 2)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(panel.caption)
+                .accessibilityIdentifier("position.\(panel.rawValue)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+    }
+
+    private func pane(size: CGSize, compact: Bool, short: Bool, inset: CGFloat) -> some View {
+        let chat = bus.panel == .chat || room.rightOccupied
+        let rightWidget = !room.rightOccupied && chat && room.shownWidget?.right == true && bus.selectedWidget == room.chosen
+        let tall = chat || room.shownWidget?.full == true || narrowText
+        let width = compact ? size.width - inset * 2 : min(538, size.width * 0.447)
+        let reserved: CGFloat = room.rightOccupied || short ? 0 : 53
+        let roomHeight = size.height - reserved
+        let ratio: CGFloat = compact ? (tall ? 0.55 : 0.48) : (tall ? 0.78 : 0.56)
+        let height = max(100, min(roomHeight - (short ? 20 : 90),
+                                 max(310, min(size.height * ratio, tall ? 760 : 475))))
+        return HStack(alignment: .bottom) {
+            if chat && !compact { Spacer(minLength: 0) }
+            Group {
+                if bus.phoneCardVisible, let phone = bus.phoneCard {
+                    phone()
+                } else if chat && !rightWidget {
+                    TalkPane()
+                } else {
+                    WidgetPane()
+                }
+            }
+            .frame(width: max(0, width), height: height)
+            .cabinGlass()
+            .environment(\.colorScheme, .dark)
+            if !chat && !compact { Spacer(minLength: 0) }
+        }
+        .padding(.horizontal, inset)
+        .padding(.bottom, reserved + (short ? 10 : max(18, size.height * 0.033)))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    }
+}
+
+extension RoomPanel {
+    var caption: String {
+        switch self {
+        case .widgets: return cabinText("Widgets", "ウィジェット")
+        case .center: return cabinText("Room", "部屋")
+        case .chat: return cabinText("Conversation", "会話")
+        }
+    }
+}
+
+extension LinkStatus {
+    var caption: String {
+        switch self {
+        case .unpaired: return cabinText("On this iPad", "このiPadのみ")
+        case .enrolling: return cabinText("Pairing", "ペアリング中")
+        case .reconnecting: return cabinText("Reconnecting", "再接続中")
+        case .offline: return cabinText("No network", "ネットワークに未接続")
+        case .unavailable: return cabinText("Muse unavailable", "Museに接続できません")
+        case .ready: return cabinText("Connected", "接続済み")
+        case .damaged: return cabinText("Pair again", "再ペアリングが必要です")
+        }
+    }
+}
+#endif

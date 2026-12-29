@@ -1,0 +1,83 @@
+#if os(iOS)
+import Foundation
+import CryptoKit
+
+enum WakeMethod: String, Codable {
+    case standard, text, practice, paused
+}
+
+struct MediaChoices: Codable, Equatable {
+    var enabled = false
+    var handsFree = false
+    var method = WakeMethod.standard
+    var personalText = ""
+    var profile: LocalWakeProfile?
+    var shortcuts = QuickBook()
+    var musicConnected = false
+    var shareMusic = false
+    var controlMusic = false
+    var allowVolume = false
+    var spokenNotes = true
+    var syntheticBackup = false
+
+    var valid: Bool {
+        if method == .text && (personalText.isEmpty || personalText.count > 20) { return false }
+        if method == .practice && profile == nil { return false }
+        if let profile, !profile.valid { return false }
+        return shortcuts.saved.count <= 100 && shortcuts.saved.allSatisfy { (1...5).contains($0.steps.count) }
+    }
+}
+
+/// There is only one paired owner. Bind a protected local payload to its opaque
+/// pairing scope. A checksum detects accidental damage even to valid JSON.
+struct MediaStorage {
+    private struct Record: Codable {
+        let version: Int
+        let scope: Data
+        let payload: Data
+        let checksum: Data
+    }
+    private let root: URL
+    private var file: URL { root.appendingPathComponent("choices") }
+    init(container: URL? = nil) {
+        let base = container ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        root = base.appendingPathComponent("Voice", isDirectory: true)
+    }
+    private func digest(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
+
+    func save(_ choices: MediaChoices, owner: String) throws {
+        guard !owner.isEmpty, choices.valid else { throw RoomFailure("Review the listening choices.") }
+        let data = try JSONEncoder().encode(choices)
+        let scope = digest(Data(owner.utf8))
+        let record = Record(version: 1, scope: scope, payload: data, checksum: digest(scope + data))
+        var directory = root
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                 attributes: [.protectionKey: FileProtectionType.complete])
+        var policy = URLResourceValues()
+        policy.isExcludedFromBackup = true
+        try directory.setResourceValues(policy)
+        try JSONEncoder().encode(record).write(to: file, options: [.atomic, .completeFileProtection])
+    }
+
+    func read(owner: String) throws -> MediaChoices {
+        guard FileManager.default.fileExists(atPath: file.path) else { return MediaChoices() }
+        let info = try file.resourceValues(forKeys: [.fileSizeKey])
+        guard let bytes = info.fileSize, bytes < 2_000_000 else { throw RoomFailure("Unreadable audio preferences.") }
+        let record = try JSONDecoder().decode(Record.self, from: Data(contentsOf: file))
+        guard record.version == 1, record.checksum == digest(record.scope + record.payload) else {
+            throw RoomFailure("Damaged audio preferences.")
+        }
+        guard record.scope == digest(Data(owner.utf8)) else {
+            try erase()
+            return MediaChoices()
+        }
+        let result = try JSONDecoder().decode(MediaChoices.self, from: record.payload)
+        guard result.valid else { throw RoomFailure("Damaged audio preferences.") }
+        return result
+    }
+
+    func erase() throws {
+        if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
+    }
+}
+#endif

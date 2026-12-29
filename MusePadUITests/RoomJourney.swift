@@ -1,0 +1,334 @@
+import XCTest
+import UIKit
+
+@MainActor
+final class RoomJourney: XCTestCase {
+    private let app = XCUIApplication()
+    private let sampleMemo = "714062853"
+
+    private func eventually(_ seconds: TimeInterval, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        repeat {
+            if condition() { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        } while Date() < deadline
+        return false
+    }
+
+    private func launch(language: String, restoringMemo: Bool = false) {
+        XCUIDevice.shared.orientation = language == "ja" ? .portrait : .landscapeLeft
+        app.launchArguments = ["-AppleLanguages", "(\(language))", "-AppleLocale",
+                               language == "ja" ? "ja_JP" : "en_US"]
+        app.launch()
+        if restoringMemo {
+            // The pinned memo can open on its own during the first foreground update.
+            XCTAssertTrue(eventually(15) {
+                self.app.buttons["room.widgets"].exists || self.app.buttons["widgets.memo"].exists
+            }, "Expected the room or its restored widget pane")
+        } else {
+            XCTAssertTrue(app.buttons["room.pair"].waitForExistence(timeout: 15))
+        }
+    }
+
+    private func tap(_ name: String, file: StaticString = #filePath, line: UInt = #line) {
+        let button = app.buttons[name]
+        guard eventually(6, { button.exists && button.isEnabled && button.isHittable }) else {
+            describeButton(name)
+            XCTFail("Cannot tap " + name, file: file, line: line)
+            return
+        }
+        button.tap()
+    }
+
+    /// Log geometry for fixed app controls only. Avoid dumping text, the
+    /// accessibility hierarchy, or any fields from the enrollment sheet.
+    private func describeButton(_ name: String) {
+        let button = app.buttons.matching(identifier: name).firstMatch
+        guard button.exists else { print("MusePad button", name, "absent"); return }
+        print("MusePad button", name, "frame", button.frame, "enabled", button.isEnabled,
+              "hittable", button.isHittable, "selected", button.isSelected)
+    }
+
+    private func swipeToWidgets() {
+        let target = app.buttons["room.widgets"]
+        let close = app.buttons["widgets.close"]
+        guard eventually(6, {
+            target.exists && target.isHittable && !self.app.buttons["chat.close"].exists &&
+                !close.exists && !self.app.buttons["sheet.close"].exists
+        }) else {
+            describeButton("room.widgets")
+            XCTFail("The chat did not close to the center position")
+            return
+        }
+
+        // Start away from the screen edge and drag beyond the starting
+        // button, so the same gesture cannot also activate the character.
+        let window = app.windows.firstMatch
+        let start = target.coordinate(withNormalizedOffset: CGVector(dx: 0.60, dy: 0.50))
+        let end = window.coordinate(withNormalizedOffset: CGVector(dx: 0.82, dy: 0.50))
+        start.press(forDuration: 0.05, thenDragTo: end)
+        guard eventually(6, {
+            close.exists && close.isHittable && !target.exists && !self.app.buttons["room.pair"].exists
+        }) else {
+            print("MusePad window after swipe", window.frame)
+            for name in ["room.widgets", "sheet.close", "widgets.close", "widgets.timer", "position.-1"] {
+                describeButton(name)
+            }
+            XCTFail("One rightward swipe must open the widget pane")
+            return
+        }
+    }
+
+    private func chooseWidget(_ name: String, expecting control: String,
+                              file: StaticString = #filePath, line: UInt = #line) {
+        let window = app.windows.firstMatch
+        let button = app.buttons.matching(identifier: name).firstMatch
+        let close = app.buttons["widgets.close"]
+        guard eventually(6, {
+            guard close.exists, close.isHittable, button.exists, button.isEnabled else { return false }
+            let frame = button.frame
+            return !frame.isEmpty && window.frame.contains(frame) && !self.app.buttons["sheet.close"].exists
+        }) else {
+            print("MusePad widget window", window.frame)
+            describeButton(name)
+            describeButton("widgets.close")
+            XCTFail("Expected a visible and enabled " + name, file: file, line: line)
+            return
+        }
+        describeButton(name)
+        if button.isHittable {
+            button.tap()
+        } else {
+            // Some SwiftUI adaptive labels expose a visible frame but no
+            // accessibility activation point. Exercise the same on-screen tap.
+            let frame = button.frame
+            let origin = window.coordinate(withNormalizedOffset: .zero)
+            origin.withOffset(CGVector(dx: frame.midX - window.frame.minX,
+                                       dy: frame.midY - window.frame.minY)).tap()
+        }
+        let destination = app.buttons[control]
+        guard eventually(6, { destination.exists && destination.isEnabled && close.exists }) else {
+            describeButton(name)
+            describeButton(control)
+            XCTFail(name + " did not reveal " + control, file: file, line: line)
+            return
+        }
+    }
+
+    /// SwiftUI creates Form rows lazily. Scroll in the sheet, keeping the
+    /// gesture above the keyboard and away from the room's own pan controls.
+    private func reveal(_ row: XCUIElement, forTap: Bool = false) -> Bool {
+        guard app.buttons["sheet.close"].waitForExistence(timeout: 5) else { return false }
+        let containers = [app.collectionViews.firstMatch, app.tables.firstMatch, app.scrollViews.firstMatch]
+        for attempt in 0...4 {
+            let form = containers.first(where: { $0.exists }) ?? app
+            var visible = form.frame.intersection(app.frame)
+            let keyboard = app.keyboards.firstMatch
+            if keyboard.exists, keyboard.frame.intersects(visible) {
+                visible.size.height = max(0, keyboard.frame.minY - visible.minY)
+            }
+            if eventually(0.8, {
+                guard row.exists else { return false }
+                if forTap { return row.isEnabled && row.isHittable }
+                let bounds = row.frame
+                return !bounds.isEmpty && visible.contains(CGPoint(x: bounds.midX, y: bounds.midY))
+            }) { return true }
+            guard attempt < 4, visible.height > 64, visible.width > 0 else { break }
+            let origin = app.coordinate(withNormalizedOffset: .zero)
+            let x = visible.midX - app.frame.minX
+            let y = visible.minY - app.frame.minY
+            let start = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.77))
+            let end = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.28))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+        return false
+    }
+
+    private func checkInvalidToken() {
+        tap("room.avatar")
+        let secure = app.secureTextFields["setup.token"]
+        XCTAssertTrue(reveal(secure, forTap: true), "Find the secure token entry")
+        secure.tap()
+        secure.typeText("bad")
+        XCTAssertTrue(reveal(app.buttons["setup.save"], forTap: true), "Reach Save token")
+        tap("setup.save")
+
+        let next = app.buttons["setup.continue"]
+        XCTAssertTrue(reveal(next), "Continue must remain present after invalid input")
+        XCTAssertFalse(next.isEnabled, "An invalid token must never allow pairing")
+        let error = app.descendants(matching: .any).matching(identifier: "setup.error").firstMatch
+        XCTAssertTrue(reveal(error), "Display the token validation error below the setup actions")
+        let message = "mgst_で始まる48文字すべてを確認してください。"
+        XCTAssertTrue(error.label.contains(message) || app.staticTexts[message].exists,
+                      "Explain the invalid token format in Japanese")
+        tap("sheet.close")
+        XCTAssertTrue(eventually(5) { !self.app.buttons["sheet.close"].exists })
+    }
+
+    private func checkMemo(_ expected: String) {
+        let memo = app.staticTexts["memo.text"]
+        XCTAssertTrue(eventually(8) {
+            !self.app.buttons["memo.save"].exists && memo.exists && memo.label == expected
+        }, "The room must display the exact saved memo")
+    }
+
+    private func matches(_ size: CGSize, portrait: Bool) -> Bool {
+        size.width > 0 && size.height > 0 && (portrait ? size.height > size.width : size.width > size.height)
+    }
+
+    private func waitForWindow(portrait: Bool, seconds: TimeInterval) -> Bool {
+        let window = app.windows.firstMatch
+        let end = Date().addingTimeInterval(seconds)
+        var previous = CGRect.zero, stable = 0
+        while Date() < end {
+            if window.exists {
+                let frame = window.frame
+                if matches(frame.size, portrait: portrait), frame == previous { stable += 1 }
+                else { stable = 0 }
+                if stable == 3 { return true }
+                previous = frame
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+        return false
+    }
+
+    /// UIKit applies the image's own orientation, including mirroring. The
+    /// requested device orientation never participates in the raster transform.
+    private func uprightPNG(_ shot: XCUIScreenshot) -> Data? {
+        let source = shot.image
+        let image: UIImage
+        if source.imageOrientation == .up,
+           let encoded = UIImage(data: shot.pngRepresentation, scale: source.scale),
+           encoded.imageOrientation != .up {
+            image = encoded
+        } else {
+            image = source
+        }
+        guard let original = image.cgImage, image.scale > 0 else { return nil }
+        let pixels: CGSize
+        switch image.imageOrientation {
+        case .left, .leftMirrored, .right, .rightMirrored:
+            pixels = CGSize(width: original.height, height: original.width)
+        case .up, .upMirrored, .down, .downMirrored:
+            pixels = CGSize(width: original.width, height: original.height)
+        @unknown default: return nil
+        }
+        let points = CGSize(width: pixels.width / image.scale, height: pixels.height / image.scale)
+        let format = image.imageRendererFormat
+        format.scale = image.scale
+        let upright = UIGraphicsImageRenderer(size: points, format: format).image { context in
+            context.cgContext.interpolationQuality = .none
+            context.cgContext.setShouldAntialias(false)
+            image.draw(in: CGRect(origin: .zero, size: points), blendMode: .copy, alpha: 1)
+        }
+        guard upright.imageOrientation == .up, let png = upright.pngData(),
+              let decoded = UIImage(data: png, scale: image.scale), decoded.imageOrientation == .up,
+              let raster = decoded.cgImage, raster.width == Int(pixels.width),
+              raster.height == Int(pixels.height) else { return nil }
+        return png
+    }
+
+    private func capture(_ label: String, portrait: Bool) {
+        guard app.state == .runningForeground else { XCTFail("MusePad must be visible"); return }
+        let window = app.windows.firstMatch
+        guard waitForWindow(portrait: portrait, seconds: 6) else {
+            XCTFail("The actual iPad app window did not rotate to the requested orientation")
+            return
+        }
+        let shot = window.screenshot()
+        let frame = window.frame
+        guard matches(frame.size, portrait: portrait),
+              let png = uprightPNG(shot), let upright = UIImage(data: png),
+              upright.imageOrientation == .up, let raster = upright.cgImage else {
+            XCTFail("Could not capture the full upright iPad window")
+            return
+        }
+        let pixels = CGSize(width: raster.width, height: raster.height)
+        print("MusePad", label, "window", frame, "source orientation",
+              shot.image.imageOrientation.rawValue, "upright pixels", pixels)
+        XCTAssertTrue(matches(pixels, portrait: portrait), "The upright PNG does not match the window orientation")
+        XCTAssertEqual(pixels.width / frame.width, pixels.height / frame.height, accuracy: 0.005,
+                       "The captured pixel aspect ratio differs from the iPad window")
+        let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+        attachment.name = "MusePad-" + (portrait ? "portrait-" : "landscape-") + label + ".png"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func inspect(portrait: Bool) {
+        XCUIDevice.shared.orientation = portrait ? .portrait : .landscapeLeft
+        XCTAssertTrue(app.buttons["room.settings"].waitForExistence(timeout: 8))
+        if !waitForWindow(portrait: portrait, seconds: 7) {
+            print("MusePad retry rotation from", app.windows.firstMatch.frame)
+            XCUIDevice.shared.orientation = portrait ? .landscapeLeft : .portrait
+            _ = waitForWindow(portrait: !portrait, seconds: 3)
+            XCUIDevice.shared.orientation = portrait ? .portrait : .landscapeRight
+        }
+        capture("room", portrait: portrait)
+        tap("room.tour")
+        XCTAssertTrue(app.buttons["widgets.sample"].waitForExistence(timeout: 4))
+        capture("widgets", portrait: portrait)
+        tap("widgets.sample")
+        tap("sample.choice.0")
+        XCTAssertTrue(app.staticTexts["sample.answer"].waitForExistence(timeout: 4))
+        capture("sample", portrait: portrait)
+        tap("sample.finish")
+        tap("room.pair")
+        XCTAssertTrue(app.secureTextFields["setup.token"].waitForExistence(timeout: 5))
+        capture("setup", portrait: portrait)
+        tap("sheet.close")
+        tap("room.settings")
+        XCTAssertTrue(app.buttons["sheet.close"].waitForExistence(timeout: 5))
+        capture("settings", portrait: portrait)
+        tap("sheet.close")
+    }
+
+    func testOfflineJourney() {
+        continueAfterFailure = false
+        launch(language: "en")
+        inspect(portrait: false)
+        app.terminate()
+        launch(language: "ja")
+        inspect(portrait: true)
+        checkInvalidToken()
+        tap("room.chat")
+        tap("chat.close")
+        swipeToWidgets()
+        chooseWidget("widgets.timer", expecting: "timer.plus")
+        tap("timer.plus")
+        tap("timer.start")
+        tap("timer.pause")
+        tap("timer.resume")
+        tap("timer.reset")
+        tap("timer.start")
+        tap("timer.cancel")
+        XCTAssertTrue(app.buttons["timer.start"].waitForExistence(timeout: 5))
+        chooseWidget("widgets.memo", expecting: "memo.edit")
+        tap("memo.edit")
+        let field = app.textViews["memo.input"]
+        XCTAssertTrue(reveal(field, forTap: true), "Find memo editor")
+        field.tap()
+        // A numeric test note avoids kana conversion, capitalization and suggestions.
+        field.typeText(sampleMemo)
+        XCTAssertTrue(eventually(5) { (field.value as? String) == self.sampleMemo },
+                      "Finish typing the entire test memo before saving")
+        tap("memo.save")
+        checkMemo(sampleMemo)
+        app.terminate()
+        launch(language: "ja", restoringMemo: true)
+        if !app.buttons["widgets.memo"].exists { tap("room.widgets") }
+        chooseWidget("widgets.memo", expecting: "memo.edit")
+        checkMemo(sampleMemo)
+        tap("memo.edit")
+        let reopened = app.textViews["memo.input"]
+        XCTAssertTrue(reveal(reopened, forTap: true), "Reopen saved memo")
+        XCTAssertTrue(eventually(5) { (reopened.value as? String) == self.sampleMemo })
+        XCTAssertTrue(reveal(app.buttons["memo.clear"], forTap: true), "Reach Clear memo")
+        tap("memo.clear")
+        tap("memo.save")
+        checkMemo("ここに短いメモを残せます。")
+        tap("widgets.close")
+        XCTAssertTrue(app.buttons["room.pair"].waitForExistence(timeout: 4))
+    }
+}

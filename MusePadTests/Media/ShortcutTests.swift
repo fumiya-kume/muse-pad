@@ -1,0 +1,72 @@
+import Foundation
+import XCTest
+@testable import MusePad
+
+final class ShortcutTests: XCTestCase {
+    func testActionBoundaries() {
+        var book = QuickBook()
+        func match(_ text: String) -> QuickStep? {
+            book.match(text) { subject in
+                ["にゅーす": "news", "天気予報": "forecast", "calendar": "agenda"][subject]
+            }?.first
+        }
+        XCTAssertEqual(match("Ｈｅｙ Ｍｕｓｅ、次の曲にして")?.action, .next)
+        XCTAssertEqual(match("一旦音楽を止めてください")?.action, .pause)
+        XCTAssertEqual(match("Go back a track, please")?.action, .previous)
+        XCTAssertEqual(match("ボリュームを少し上げて")?.small, true)
+        XCTAssertEqual(match("Turn the volume down a bit")?.action, .quieter)
+        XCTAssertEqual(match("ニュースを出して")?.name, "news")
+        XCTAssertEqual(match("Show my calendar")?.seconds, 60)
+        XCTAssertEqual(match("音楽のウィジェット見せて")?.name, "music_player")
+        XCTAssertEqual(match("天気予報を閉じて")?.action, .hide)
+        for text in ["次の曲について教えて", "skip this song?", "next and previous", "未知を見せて", "skipper"] {
+            XCTAssertNil(match(text), text)
+        }
+        book.disabled.insert(.next)
+        XCTAssertNil(match("次"))
+        book.disabledWidgets.insert("news")
+        XCTAssertNil(match("ニュースを出して"))
+    }
+
+    func testSavedPhrasesAreAtomicAndScoped() throws {
+        var book = QuickBook()
+        let command = ["command": "media.play"]
+        for i in 0..<100 {
+            _ = try book.register("test \(i)", rules: [command], widgets: [])
+        }
+        XCTAssertThrowsError(try book.register("another", rules: [command], widgets: []))
+        let replacement = Array(repeating: ["command": "media.pause"], count: 5)
+        _ = try book.register("Hey Muse test 4 please", rules: replacement, widgets: [])
+        XCTAssertEqual(book.saved.count, 100)
+        XCTAssertEqual(book.match("test4", widget: { _ in nil })?.count, 5)
+        XCTAssertThrowsError(try book.register("test4", rules: Array(repeating: command, count: 6), widgets: []))
+        XCTAssertThrowsError(try book.register("test4", rules: [["command": "quick.add"]], widgets: []))
+        XCTAssertEqual(book.match("test 4", widget: { _ in nil })?.first?.action, .pause)
+        _ = try book.remove("test4")
+        XCTAssertNil(book.match("test4", widget: { _ in nil }))
+    }
+
+    func testNumericTypesAndQueueWindow() throws {
+        XCTAssertNil(AudioInput.integer(true))
+        XCTAssertNil(AudioInput.integer("1"))
+        XCTAssertNil(AudioInput.integer(1.5))
+        XCTAssertNil(AudioInput.bool(1))
+        XCTAssertEqual(AudioInput.integer(20.0), 20)
+        XCTAssertEqual(AudioInput.bool(true), true)
+        XCTAssertThrowsError(try QuickStep.parse(["command": "audio.set_volume", "params": ["percent": false]], widgets: []))
+        XCTAssertThrowsError(try QuickStep.parse(["command": "widget.show", "params": ["name": "gone"]], widgets: []))
+        XCTAssertEqual(SpokenAction.quieter.level(current: 5, small: false), 0)
+        XCTAssertEqual(SpokenAction.dimmer.level(current: 5, small: true), 1)
+        XCTAssertEqual(MusicQueueWindow.rows(total: 75, current: 40), 26..<76)
+        XCTAssertTrue(MusicQueueWindow.rows(total: 75, current: 76).isEmpty)
+        XCTAssertTrue(MusicQueueWindow.rows(total: 75, current: 0).isEmpty)
+        XCTAssertEqual(MusicQueueWindow.rows(total: 3, current: 1), 1..<4)
+    }
+
+    func testAuthorizedPathShape() throws {
+        XCTAssertEqual(try AudioInput.path(" /sample/test.mp3 "), "sample/test.mp3")
+        for path in ["", "//site", "a/../b", "a%2fb", "https://invalid", "a\nb", "a\\b"] {
+            XCTAssertThrowsError(try AudioInput.path(path))
+        }
+    }
+}
