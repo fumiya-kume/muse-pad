@@ -334,6 +334,7 @@ struct BrowserSettings: View {
     @EnvironmentObject private var bus: RoomBus
     @ObservedObject var browser: MuseBrowser
     @State private var clearing = false
+    @State private var review: BrowserSiteClear?
     @State private var result: String?
 
     var body: some View {
@@ -358,8 +359,13 @@ struct BrowserSettings: View {
                                "人のアイコンで、確認後の共有や操作の委任を選べます。個人情報や認証コードは共有しないでください。「戻る」ですぐに操作を取り戻せます。「共有を停止」でアクセスを終了します。"))
             }
             Section {
-                Button(cabinText("Clear website data", "サイトデータを消去"), role: .destructive) { clearing = true }
-                    .frame(minHeight: 44)
+                Button(cabinText("Clear website data", "サイトデータを消去"), role: .destructive) {
+                    result = nil
+                    review = browser.reviewSiteClear(session: room.accessSession)
+                    clearing = review != nil
+                    if !clearing { result = unavailable }
+                }
+                .frame(minHeight: 44)
                 if let result { Text(verbatim: result) }
             } footer: {
                 Text(cabinText("Site sessions stay separate from widgets and are removed when you unpair.",
@@ -368,18 +374,46 @@ struct BrowserSettings: View {
         }
         .navigationTitle(cabinText("Shared browser", "共有ブラウザ"))
         .confirmationDialog(cabinText("Clear saved website data?", "保存したサイトデータを消去しますか？"),
-                            isPresented: $clearing, titleVisibility: .visible) {
+                            isPresented: $clearing, titleVisibility: .visible, presenting: review) { value in
             Button(cabinText("Clear and sign out", "消去してログアウト"), role: .destructive) {
-                result = browser.forgetSites()
-                    ? cabinText("Sites have been disconnected. Stored data is being removed.",
-                                "サイトの接続を解除しました。保存データを削除中です。")
-                    : cabinText("Couldn’t clear data. Unlock your iPad and retry.", "消去できません。iPadのロックを解除して再度お試しください。")
+                defer { browser.cancelSiteClear(value); review = nil }
+                guard room.foreground, room.settingsAllowed, let route = room.overlay,
+                      room.destination(for: route) == .settings else {
+                    result = unavailable
+                    return
+                }
+                do {
+                    try browser.forgetSites(value, session: room.accessSession)
+                    result = cabinText("Sites have been disconnected. Stored data is being removed.",
+                                       "サイトの接続を解除しました。保存データを削除中です。")
+                } catch BrowserStoreFailure.unverifiable {
+                    result = cabinText(
+                        "MusePad couldn’t verify which site data to remove. Retry after unlocking. If this continues, contact support.",
+                        "削除するサイトデータを確認できません。ロック解除後に再試行し、解消しない場合はサポートにご相談ください。")
+                } catch { result = unavailable }
             }
-            Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
-        } message: {
+            Button(cabinText("Cancel", "キャンセル"), role: .cancel) {
+                browser.cancelSiteClear(value)
+                review = nil
+            }
+        } message: { _ in
             Text(cabinText("You’ll be signed out of sites in MusePad. Widget permissions are unchanged.",
                            "MusePadで開いたサイトからログアウトします。ウィジェットの権限は変わりません。"))
         }
+        .onChange(of: room.accessSession) { _, _ in endReview() }
+        .onDisappear { endReview() }
+    }
+
+    private func endReview() {
+        if let review { browser.cancelSiteClear(review) }
+        clearing = false
+        review = nil
+        result = nil
+    }
+
+    private var unavailable: String {
+        cabinText("Couldn’t confirm removal. Unlock the iPad, check free storage and try again.",
+                  "消去を確認できません。ロックの解除と空き容量を確認して再度お試しください。")
     }
 }
 #endif

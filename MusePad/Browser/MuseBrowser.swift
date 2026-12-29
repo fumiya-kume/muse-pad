@@ -14,6 +14,12 @@ struct BrowserDecision: Identifiable {
     var offersControl = false
 }
 
+struct BrowserSiteClear: Equatable {
+    let id = UUID()
+    let session: UUID
+    let owner: String?
+}
+
 @MainActor final class MuseBrowser: NSObject, ObservableObject {
     weak var bus: RoomBus?
     let stores: BrowserStores
@@ -37,6 +43,8 @@ struct BrowserDecision: Identifiable {
     private var pending: CheckedContinuation<Bool, Never>?
     private var observations: [NSKeyValueObservation] = []
     private var routeObservation: AnyCancellable?
+    private var ownerDiscarded = false
+    private var siteClear: BrowserSiteClear?
     var operation: UUID?
     var delivery: UUID?
     var latest: BrowserTargets?
@@ -61,7 +69,7 @@ struct BrowserDecision: Identifiable {
     var canShare: Bool {
         guard let bus else { return false }
         return bus.conditions.foreground && bus.conditions.ready && bus.link.status == .ready &&
-            bus.link.vaultAccess == .ready && bus.chatAllowed && bus.link.owner != nil &&
+            bus.link.registrationVerified && bus.chatAllowed && bus.link.owner != nil &&
             bus.link.chatStorage == .ready &&
             !bus.conditions.phoneBusy && !bus.phonePromptVisible && !bus.trainingVisible &&
             bus.spokenPromptID == nil && (!bus.conditions.pendingDecision ||
@@ -94,16 +102,35 @@ struct BrowserDecision: Identifiable {
         // Observe every route transition, including a switch away and back
         // while the network writer is blocked. The old lease cannot revive.
         routeObservation = bus.$link.map(BrowserRecipient.init).removeDuplicates().dropFirst()
-            .sink { [weak self] _ in
-                guard let self, self.web != nil else { return }
-                self.takeBack(stop: true)
+            .sink { [weak self] route in
+                guard let self else { return }
+                if route.verified && self.bus?.link.registrationVerified == false {
+                    self.ownerDiscarded = false
+                }
+                self.siteClear = nil
+                if self.web != nil { self.takeBack(stop: true) }
             }
         bus.onChange { [weak self] next in self?.changed(next) }
-        bus.onReset { [weak self] in _ = self?.forgetSites() }
+        bus.onReset { [weak self] in
+            guard let self else { return }
+            self.ownerDiscarded = true
+            self.stores.detach()
+            self.close()
+        }
+        bus.onOwnerErase(.browser) { [weak self] in
+            guard let self, self.ownerDiscarded, self.web == nil else {
+                throw BrowserStoreFailure.blocked
+            }
+            try self.stores.erase()
+        }
         installCommands(in: bus)
     }
 
     private func changed(_ next: RoomConditions) {
+        if !next.foreground || !next.authorized || !next.modal || next.pendingDecision ||
+            next.phoneBusy || next.owner != bus?.link.owner {
+            siteClear = nil
+        }
         if next.foreground { stores.resumeCleanup() }
         guard web != nil else { return }
         if owner != next.owner || next.phoneBusy || bus?.phoneCardVisible == true || next.manualRest || next.autoRest {
@@ -122,6 +149,10 @@ struct BrowserDecision: Identifiable {
         do {
             try present()
             navigate(BrowserAddress.home)
+        } catch is BrowserStoreFailure {
+            bus.notify(cabinText(
+                "Site sessions are unavailable. To sign out and try again, choose Clear website data in Settings › Shared browser.",
+                "サイトのセッションを利用できません。設定の「共有ブラウザ」で「サイトデータを消去」を選び、ログアウトしてから再度お試しください。"))
         } catch {
             bus.notify(cabinText("The browser is unavailable. Unlock your iPad and try again.",
                                  "ブラウザを使用できません。iPadのロックを解除してからお試しください。"))
@@ -131,14 +162,16 @@ struct BrowserDecision: Identifiable {
     func present() throws {
         guard let bus, bus.conditions.foreground, !bus.phoneBusy, !bus.phoneCardVisible, !bus.trainingVisible,
               !bus.conditions.manualRest, !bus.conditions.autoRest, bus.media.invitation == nil,
-              !bus.conditions.modal, bus.link.vaultAccess == .ready,
+              !bus.conditions.modal, bus.link.registrationVerified,
               bus.link.owner != nil || bus.link.status == .unpaired,
               UIApplication.shared.isProtectedDataAvailable, web == nil else {
             throw RoomFailure("Browser unavailable")
         }
-        owner = bus.link.owner
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = try stores.open(for: owner)
+        configuration.websiteDataStore = try stores.open(for: bus.link.owner)
+        owner = bus.link.owner
+        ownerDiscarded = false
+        siteClear = nil
         configuration.userContentController = WKUserContentController()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.allowsInlineMediaPlayback = true
@@ -194,6 +227,7 @@ struct BrowserDecision: Identifiable {
     }
 
     func close() {
+        siteClear = nil
         heartbeat?.cancel()
         heartbeat = nil
         takeBack(stop: true)
@@ -216,9 +250,33 @@ struct BrowserDecision: Identifiable {
         bus?.browserVisible = false
     }
 
-    @discardableResult func forgetSites() -> Bool {
+    private var mayClearSites: Bool {
+        guard let bus else { return false }
+        return bus.conditions.foreground && bus.conditions.modal && bus.conditions.authorized &&
+            !bus.conditions.pendingDecision && !bus.conditions.phoneBusy && !bus.phoneBusy && !bus.phoneCardVisible &&
+            bus.link.registrationVerified && bus.conditions.owner == bus.link.owner &&
+            !bus.browserVisible && web == nil && UIApplication.shared.isProtectedDataAvailable
+    }
+
+    func reviewSiteClear(session: UUID) -> BrowserSiteClear? {
+        guard mayClearSites else { siteClear = nil; return nil }
+        let review = BrowserSiteClear(session: session, owner: bus?.link.owner)
+        siteClear = review
+        return review
+    }
+
+    func cancelSiteClear(_ review: BrowserSiteClear) {
+        if siteClear == review { siteClear = nil }
+    }
+
+    func forgetSites(_ review: BrowserSiteClear, session: UUID) throws {
+        guard review == siteClear else { throw BrowserStoreFailure.blocked }
+        siteClear = nil
+        guard mayClearSites, review.session == session, review.owner == bus?.link.owner else {
+            throw BrowserStoreFailure.blocked
+        }
         close()
-        do { try stores.erase(); return true } catch { return false }
+        try stores.erase()
     }
 
     func activity(muse: Bool = false) { access.activity(muse: muse) }

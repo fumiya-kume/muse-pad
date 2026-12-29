@@ -7,6 +7,7 @@ import WebKit
 /// to either requires a new sharing decision, never delivery to a new chat.
 struct BrowserRecipient: Equatable {
     let owner: String?
+    let verified: Bool
     let ready: Bool
     let destination: LinkDestination
     let activeChat: String?
@@ -14,7 +15,8 @@ struct BrowserRecipient: Equatable {
 
     init(_ link: RoomLinkState) {
         owner = link.owner
-        ready = link.vaultAccess == .ready && link.status == .ready && link.chatStorage == .ready
+        verified = link.registrationVerified
+        ready = verified && link.status == .ready && link.chatStorage == .ready
         destination = LinkDestination(name: link.selection, id: link.selectionID)
         activeChat = link.activeChat
         chatGeneration = link.chatGeneration

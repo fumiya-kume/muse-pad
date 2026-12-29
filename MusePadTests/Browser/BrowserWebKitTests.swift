@@ -327,7 +327,8 @@ final class BrowserWebKitTests: XCTestCase {
         func finish() async {
             invocation?.cancel()
             service.decline()
-            _ = service.forgetSites()
+            service.close()
+            XCTAssertNoThrow(try service.stores.erase())
             if let pending = invocation { _ = await pending.result }
             invocation = nil
             held?.finish()
@@ -730,6 +731,49 @@ final class BrowserWebKitTests: XCTestCase {
         XCTAssertFalse(f.service.videoRecovery)
         failure()
         XCTAssertFalse(f.service.videoRecovery)
+    }
+
+    @MainActor func testUnpairRetiresTheFixtureCookieStoreBeforeTheSameOwnerCanReturn() async throws {
+        let f = try await readyFixture()
+        for area in RoomBus.OwnerDataArea.allCases where area != .browser {
+            f.bus.onOwnerErase(area) {}
+        }
+        // Use a harmless appearance choice on the inert fixture origin. Both
+        // named stores are created by this fixture in its private test scope.
+        let old = f.web.configuration.websiteDataStore
+        let cookie = try XCTUnwrap(HTTPCookie(properties: [
+            .name: "garden-theme", .value: "blue", .domain: "reading.example", .path: "/"
+        ]))
+        @MainActor func hasChoice(_ store: WKWebsiteDataStore) async -> Bool {
+            await withCheckedContinuation { result in
+                store.httpCookieStore.getAllCookies { values in
+                    result.resume(returning: values.contains {
+                        $0.name == "garden-theme" && $0.value == "blue"
+                    })
+                }
+            }
+        }
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            old.httpCookieStore.setCookie(cookie) { done.resume() }
+        }
+        let before = await hasChoice(old)
+        XCTAssertTrue(before)
+        f.service.grant(control: true)
+        try f.begin("browser.read")
+        _ = try await f.prompt("unpair during review")
+        f.bus.discardOwner()
+        XCTAssertFalse(f.bus.browserDecisionVisible || f.bus.browserVisible || f.service.access.sharing)
+        XCTAssertNil(f.service.web)
+        try await f.expectRejection("unpair during review")
+        XCTAssertThrowsError(try f.service.present())
+        try f.bus.eraseOwnerData()
+        try f.service.present()
+        let fresh = try XCTUnwrap(f.service.web).configuration.websiteDataStore
+        XCTAssertFalse(fresh === old)
+        let after = await hasChoice(fresh)
+        XCTAssertFalse(after)
+        XCTAssertFalse(f.service.access.sharing)
+        XCTAssertThrowsError(try f.bus.eraseOwnerData())
     }
 
     @MainActor func testForegroundLossAndOwnerResetCancelTheVisibleDecision() async throws {
