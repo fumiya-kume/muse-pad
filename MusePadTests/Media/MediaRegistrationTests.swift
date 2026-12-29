@@ -72,6 +72,48 @@ final class MediaRegistrationTests: XCTestCase {
         XCTAssertNoThrow(try media.authorizedCommand())
     }
 
+    @MainActor func testServiceOutageKeepsLocalPracticeButCannotStartAConversationOrRecord() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let (bus, media, saved) = try room(path)
+        let owner = try XCTUnwrap(bus.link.owner)
+        bus.conditions.modal = true
+        bus.link.vaultAccess = .ready
+        let epoch = media.generation
+        var requests = 0
+        bus.reconnect = { requests += 1 }
+        for status in [LinkStatus.serviceUnavailable, .reconnecting, .offline, .serviceUnavailable] {
+            bus.link.status = status
+            var state = bus.conditions
+            state.ready = false
+            bus.update(state)
+            XCTAssertEqual(media.owner, owner)
+            XCTAssertEqual(media.generation, epoch)
+            XCTAssertTrue(media.canPractice)
+            XCTAssertFalse(media.canCall)
+            XCTAssertFalse(media.canListen)
+            XCTAssertEqual(media.choices, saved)
+            XCTAssertEqual(try media.storage.read(owner: owner), saved)
+            XCTAssertThrowsError(try media.authorizedCommand())
+        }
+        bus.conditions.modal = false
+        media.tap()
+        XCTAssertEqual(requests, 1)
+        XCTAssertFalse(media.permissionWaiting)
+        XCTAssertNil(media.call)
+        XCTAssertFalse(media.device.capturing)
+        bus.link.status = .ready
+        bus.conditions.ready = true
+        XCTAssertTrue(media.canCall)
+        XCTAssertNil(media.call)
+        XCTAssertFalse(media.device.capturing)
+        bus.link.status = .unavailable
+        XCTAssertNil(media.owner)
+        XCTAssertFalse(media.canPractice)
+        XCTAssertEqual(try media.storage.read(owner: owner), saved)
+        bus.update(RoomConditions())
+    }
+
     @MainActor func testImmediateRetirementDropsPrivateResultsAndClosesOnceBeforeReconciliation() async throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }

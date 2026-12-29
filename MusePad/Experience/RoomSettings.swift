@@ -50,6 +50,7 @@ struct RoomSheet: View {
         }
         .id(destination == .unlock)
         .id(room.registrationAvailable)
+        .id(room.accessSession)
     }
 }
 
@@ -361,11 +362,58 @@ private struct RegistrationRemoval: View {
     }
 }
 
+/// Options and completion are for one verified registration. Resolve the page
+/// before drawing it, since a reset can finish between two SwiftUI updates.
+enum PairingStep: Equatable {
+    case token, bluetooth, controls(String), complete(String)
+
+    var number: Int {
+        switch self {
+        case .token: return 1
+        case .bluetooth: return 2
+        case .controls: return 3
+        case .complete: return 4
+        }
+    }
+
+    func resolved(in link: RoomLinkState) -> Self {
+        guard link.registrationVerified else { return .token }
+        switch self {
+        case .token: return .token
+        case .bluetooth:
+            if let owner = link.verifiedMediaOwner { return .controls(owner) }
+            guard link.owner == nil, link.tokenSuffix != nil,
+                  link.status == .unpaired || link.status == .enrolling else { return .token }
+            return .bluetooth
+        case .controls(let owner), .complete(let owner):
+            return link.verifiedMediaOwner == owner ? self : .token
+        }
+    }
+
+    @MainActor func accepts(_ action: Self, in room: RoomController, session: UUID) -> Bool {
+        guard room.foreground, room.registrationAvailable, room.settingsAllowed,
+              session == room.accessSession, let route = room.overlay else { return false }
+        let sheet = room.destination(for: route)
+        return (sheet == .settings || sheet == .setup) && resolved(in: room.bus.link) == action
+    }
+
+    func continued(in link: RoomLinkState) -> Self {
+        switch self {
+        case .token:
+            guard link.tokenSuffix != nil else { return .token }
+            return Self.bluetooth.resolved(in: link)
+        case .controls(let owner): return Self.complete(owner).resolved(in: link)
+        default: return resolved(in: link)
+        }
+    }
+}
+
 struct PairingSteps: View {
     @Environment(\.scenePhase) private var phase
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
-    @State private var stage = 1
+    @State private var selection = PairingStep.token
+    private var step: PairingStep { selection.resolved(in: bus.link) }
     @State private var value = ""
     @State private var error: String?
     @State private var waiting = false
@@ -381,22 +429,22 @@ struct PairingSteps: View {
         Form {
             Section {
                 HStack(spacing: 14) {
-                    Text("\(stage)")
+                    Text("\(step.number)")
                         .font(.title2.bold().monospacedDigit()).foregroundStyle(CabinPaint.cream)
                         .frame(width: 43, height: 43)
                         .background(Circle().fill(CabinPaint.pine))
                     Text(heading).font(.title2.bold())
                 }
-                ProgressView(value: Double(stage), total: 4).accessibilityLabel(cabinText("Setup", "初期設定"))
+                ProgressView(value: Double(step.number), total: 4).accessibilityLabel(cabinText("Setup", "初期設定"))
             }
             if bus.link.vaultAccess != .ready {
                 Section { RegistrationHelp() }
             } else {
-                switch stage {
-                case 1: token
-                case 2: bluetooth
-                case 3: options
-                default: finish
+                switch step {
+                case .token: token
+                case .bluetooth: bluetooth
+                case .controls(let owner): options(for: owner)
+                case .complete(let owner): finish(for: owner)
                 }
             }
             if let error {
@@ -439,31 +487,43 @@ struct PairingSteps: View {
             value = ""
             editing = false
         }
-        .onChange(of: bus.link.owner) { _, owner in
-            if owner != nil && stage == 2 { stage = 3; waiting = false; error = nil }
-        }
-        .onChange(of: bus.link.vaultAccess) { _, access in
-            if access != .ready { review.cancel(); confirmingPairing = false; cancelTokenReview(); stage = 1 }
+        .onChange(of: step) { _, current in
+            guard current != selection else { return }
+            review.cancel()
+            confirmingPairing = false
+            cancelTokenReview()
+            checking = nil
+            waiting = false
+            error = nil
+            value = ""
+            selection = current
         }
         .onDisappear {
             review.cancel()
             checking = nil
             cancelTokenReview()
             value = ""
-            if stage == 2 { bus.stopPairing() }
+            if step == .bluetooth { bus.stopPairing() }
         }
     }
 
     private var heading: String {
-        switch stage {
-        case 1: return cabinText("Prepare your phone", "スマートフォンを準備")
-        case 2: return cabinText("Find this iPad", "このiPadを見つける")
-        case 3: return cabinText("Choose your controls", "操作方法を選ぶ")
-        default: return cabinText("Your room is ready", "部屋の準備ができました")
+        switch step {
+        case .token: return cabinText("Prepare your phone", "スマートフォンを準備")
+        case .bluetooth: return cabinText("Find this iPad", "このiPadを見つける")
+        case .controls: return cabinText("Choose your controls", "操作方法を選ぶ")
+        case .complete: return cabinText("Your room is ready", "部屋の準備ができました")
         }
     }
 
     @ViewBuilder private var token: some View {
+        if bus.link.status == .damaged {
+            Section {
+                Label(cabinText("This pairing is no longer valid. Save your token and pair this iPad again.",
+                                "ペアリングが無効になりました。トークンを保存して、このiPadをもう一度接続してください。"),
+                      systemImage: "exclamationmark.triangle")
+            }
+        }
         Section {
             Text(cabinText("Sign in to Muse on a separate phone. Both devices need internet access. Bluetooth lets the phone find this iPad during setup.",
                            "別のスマートフォンでMuseにサインインします。両方の端末をインターネットに接続してください。設定中はBluetoothでこのiPadを見つけます。"))
@@ -493,9 +553,14 @@ struct PairingSteps: View {
                            "mgst_から始まる48文字です。ほかの人に見せないでください。"))
         }
         Section {
-            Button(cabinText("Continue", "続ける")) { error = nil; stage = room.local ? 2 : 3 }
-                .disabled(!saved || !value.isEmpty || waiting).accessibilityIdentifier("setup.continue")
-            Button(cabinText("Use the room without pairing", "接続せずに部屋を使う")) { room.closeOverlay() }
+            Button(cabinText("Continue", "続ける")) {
+                error = nil
+                selection = PairingStep.token.continued(in: bus.link)
+            }
+            .disabled(!saved || !value.isEmpty || waiting || PairingStep.token.continued(in: bus.link) == .token)
+            .accessibilityIdentifier("setup.continue")
+            Button(room.local ? cabinText("Use the room without pairing", "接続せずに部屋を使う") :
+                   cabinText("Return to the room", "部屋に戻る")) { room.closeOverlay() }
                 .accessibilityIdentifier("setup.defer")
         }
     }
@@ -551,7 +616,7 @@ struct PairingSteps: View {
     }
 
     private func beginPairing(eraseApproved: Bool) {
-        guard let decision = review.id, stage == 2 else { return }
+        guard let decision = review.id, step == .bluetooth else { return }
         waiting = true
         Task {
             defer { waiting = false }
@@ -595,16 +660,20 @@ struct PairingSteps: View {
                 .disabled(bus.startPairing == nil)
                 .accessibilityIdentifier("setup.startPairing")
             }
-            Button(cabinText("Edit token", "トークンを編集")) { review.cancel(); bus.stopPairing(); stage = 1; error = nil }
+            Button(cabinText("Edit token", "トークンを編集")) { review.cancel(); bus.stopPairing(); selection = .token; error = nil }
         }
     }
 
-    @ViewBuilder private var options: some View {
+    @ViewBuilder private func options(for owner: String) -> some View {
+        let session = room.accessSession
         Section {
-            Text(cabinText("You can talk by tapping Muse. Wake listening stays local until a conversation begins. Speech in a conversation goes to Muse.",
-                           "Museをタップすると話しかけられます。呼びかけの検出はiPad内で行い、会話が始まると音声がMuseに届きます。"))
+            Text(cabinText("When connected, tap Muse to talk. Wake listening stays local until a conversation begins. Speech in a conversation goes to Muse.",
+                           "接続中はMuseをタップすると話しかけられます。呼びかけの検出はiPad内で行い、会話が始まると音声がMuseに届きます。"))
             if let choose = bus.setWake {
-                Toggle("Hey Muse", isOn: Binding(get: { bus.media.wakeEnabled }, set: choose))
+                Toggle("Hey Muse", isOn: Binding(get: { bus.media.wakeEnabled }, set: { enabled in
+                    guard selection.accepts(.controls(owner), in: room, session: session) else { return }
+                    choose(enabled)
+                }))
             }
             Text(cabinText("Without a passcode, anyone using this iPad can change settings.",
                            "パスコードを設定しない場合、このiPadを操作する人が設定を変更できます。"))
@@ -613,11 +682,15 @@ struct PairingSteps: View {
                     cabinText("Set a passcode", "パスコードを設定"), systemImage: "lock.shield")
             }
             Button(bus.passcodeSet ? cabinText("Continue", "続ける") :
-                   cabinText("Set up later", "あとで設定")) { stage = 4 }
+                   cabinText("Set up later", "あとで設定")) {
+                guard selection.accepts(.controls(owner), in: room, session: session) else { return }
+                selection = PairingStep.controls(owner).continued(in: bus.link)
+            }
         }
     }
 
-    @ViewBuilder private var finish: some View {
+    @ViewBuilder private func finish(for owner: String) -> some View {
+        let session = room.accessSession
         Section {
             HStack {
                 if bus.link.vaultAccess == .ready, let url = bus.link.avatar, let image = UIImage(contentsOfFile: url.path) {
@@ -627,9 +700,17 @@ struct PairingSteps: View {
                 }
                 Text(bus.link.name).font(.title)
             }
-            Text(cabinText("Tap Muse to talk. Use the red button to end a conversation. The gear opens Settings.",
-                           "Museをタップして会話を始め、赤いボタンで終了します。歯車から設定を開けます。"))
-            Button(cabinText("Enter the room", "部屋に入る")) { room.closeOverlay() }
+            if bus.link.waitingForService {
+                Text(bus.link.status.caption).font(.headline)
+                Text(cabinText("Your pairing is saved. You can use the room offline and talk when Muse reconnects.",
+                               "ペアリングは保存されています。オフラインでも部屋は使えます。会話は再接続後に始められます。"))
+            }
+            Text(cabinText("When connected, tap Muse to talk. The red button ends a conversation. The gear opens Settings.",
+                           "接続中はMuseをタップして会話を始め、赤いボタンで終了します。歯車から設定を開けます。"))
+            Button(cabinText("Enter the room", "部屋に入る")) {
+                guard selection.accepts(.complete(owner), in: room, session: session) else { return }
+                room.closeOverlay()
+            }
         }
     }
 }

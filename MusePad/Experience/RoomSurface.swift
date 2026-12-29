@@ -454,7 +454,7 @@ struct RoomSurface: View {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.system(size: 11, weight: .bold)).padding(5)
                     .background(Circle().fill(Color(white: 0.26)))
-            } else if bus.link.status == .damaged || bus.link.status == .offline || bus.link.status == .unavailable {
+            } else if bus.link.status == .damaged || bus.link.status == .offline || bus.link.status == .serviceUnavailable {
                 Image(systemName: bus.link.status == .offline ? "wifi.slash" : "exclamationmark")
                     .font(.system(size: 11, weight: .bold)).padding(5)
                     .background(Circle().fill(Color(white: 0.23)))
@@ -586,7 +586,8 @@ extension LinkStatus {
         case .enrolling: return cabinText("Pairing", "ペアリング中")
         case .reconnecting: return cabinText("Reconnecting", "再接続中")
         case .offline: return cabinText("No network", "ネットワークに未接続")
-        case .unavailable: return cabinText("Muse unavailable", "Museに接続できません")
+        case .serviceUnavailable: return cabinText("Muse unavailable", "Museに接続できません")
+        case .unavailable: return cabinText("Check registration", "登録情報を確認してください")
         case .ready: return cabinText("Connected", "接続済み")
         case .damaged: return cabinText("Pair again", "再ペアリングが必要です")
         }

@@ -3,20 +3,29 @@ import Foundation
 import SwiftUI
 
 enum LinkStatus: Equatable {
-    case unpaired, enrolling, reconnecting, offline, unavailable, ready, damaged
+    case unpaired, enrolling, reconnecting, offline, ready, damaged
+    /// The paired VM was selected but its service did not connect.
+    case serviceUnavailable
+    /// The local registration is not established. Never mount the retained owner.
+    case unavailable
 }
 
 struct RoomLinkState: Equatable {
     var status = LinkStatus.unpaired
     var vaultAccess = LinkVaultAccess.checking
-    /// The identity can remain visible during recovery. Private media can
-    /// mount only after registration settles, including in offline mode.
-    var verifiedMediaOwner: String? {
-        guard vaultAccess == .ready, let owner, !owner.isEmpty else { return nil }
+    /// Local features share this exact test, even while a restore is
+    /// publishing its fields. A retained owner name alone proves nothing.
+    var registrationVerified: Bool {
+        guard vaultAccess == .ready else { return false }
         switch status {
-        case .ready, .offline, .reconnecting: return owner
-        case .unpaired, .enrolling, .unavailable, .damaged: return nil
+        case .unpaired, .enrolling, .damaged: return owner == nil
+        case .ready, .offline, .reconnecting, .serviceUnavailable: return owner?.isEmpty == false
+        case .unavailable: return false
         }
+    }
+    var verifiedMediaOwner: String? { registrationVerified ? owner : nil }
+    var waitingForService: Bool {
+        registrationVerified && (status == .reconnecting || status == .serviceUnavailable || status == .offline)
     }
     /// Stable opaque pairing/workspace scope. Never a token or user-facing name.
     var owner: String?

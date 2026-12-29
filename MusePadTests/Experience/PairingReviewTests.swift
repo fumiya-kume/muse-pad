@@ -12,12 +12,13 @@ final class PairingReviewTests: XCTestCase {
         XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: true), .unavailable)
         state.owner = "first"
         XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .unavailable)
-        for status in [LinkStatus.offline, .reconnecting, .unavailable, .ready] {
+        for status in [LinkStatus.offline, .reconnecting, .serviceUnavailable, .ready] {
             state.status = status
             XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: true), .resetAccount)
             XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .unavailable)
         }
         state.status = .unavailable
+        XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: true), .unavailable)
         for access in [LinkVaultAccess.checking, .locked, .corrupt] {
             state.vaultAccess = access
             XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .unavailable)

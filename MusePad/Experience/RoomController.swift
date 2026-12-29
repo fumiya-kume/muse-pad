@@ -80,9 +80,9 @@ enum NativeCard {
             if oldValue != overlay { accessSession = UUID() }
         }
     }
-    private(set) var accessSession = UUID()
+    @Published private(set) var accessSession = UUID()
     @Published private(set) var displayWindow: UUID?
-    private var lastVaultAccess = LinkVaultAccess.checking
+    private var hadRegistration = false
     @Published var resting = CabinRest.awake
     @Published var tour = LocalTour.off
     @Published var sampleAnswer: Int?
@@ -104,12 +104,12 @@ enum NativeCard {
     private var idleTask, alertTask, expiryTask, spotlightTask: Task<Void, Never>?
     private let defaults: UserDefaults
     private var phoneInProgress = false
-    private var lastStatus: LinkStatus?
+    private var outageOwner: String?
     private var outage: Task<Void, Never>?
     var expectedOverlay = RoomOverlay.settings
     var isNight: Bool { light.night(at: now) }
     var local: Bool { bus.link.owner == nil }
-    var registrationAvailable: Bool { bus.link.vaultAccess == .ready }
+    var registrationAvailable: Bool { bus.link.registrationVerified }
     var memoAccess: MemoAccess? {
         guard foreground, registrationAvailable, overlay == .memo else { return nil }
         return MemoAccess(session: accessSession, owner: bus.link.owner)
@@ -353,6 +353,9 @@ enum NativeCard {
     }
 
     private func clearOwner() {
+        // A token replacement can keep setup open. Its previous navigation
+        // and decisions must not survive even a synchronous re-registration.
+        accessSession = UUID()
         drafts = RoomDrafts()
         resolveApproval(false)
         protection.cancel()
@@ -436,8 +439,8 @@ enum NativeCard {
     }
 
     func sync() {
-        let lostRegistration = lastVaultAccess == .ready && !registrationAvailable
-        lastVaultAccess = bus.link.vaultAccess
+        let lostRegistration = hadRegistration && !registrationAvailable
+        hadRegistration = registrationAvailable
         if lostRegistration {
             // Keep private storage intact. Dismiss the previous owner's views
             // and invalidate any in-flight settings authorization immediately.
@@ -482,14 +485,19 @@ enum NativeCard {
             if bus.selectedWidget != secondary { bus.selectedWidget = secondary }
         }
         restoreDisplay()
-        if lastStatus != bus.link.status {
-            lastStatus = bus.link.status
+        // Retrying alternates between discovery and an unavailable service.
+        // Those transitions are one outage for the same foreground owner.
+        let waiting = foreground && bus.link.waitingForService ? bus.link.owner : nil
+        if waiting != outageOwner {
+            outageOwner = waiting
             outage?.cancel()
-            if [.offline, .reconnecting, .unavailable].contains(bus.link.status) {
+            outage = nil
+            if let waiting {
                 outage = Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(120))
-                    guard !Task.isCancelled else { return }
-                    self?.show(cabinText("Still offline. Reconnect in Settings.", "接続できません。設定から再接続できます。"))
+                    do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                    guard !Task.isCancelled, let self, self.foreground, self.bus.link.waitingForService,
+                          self.bus.link.owner == waiting else { return }
+                    self.show(cabinText("Still offline. Reconnect in Settings.", "接続できません。設定から再接続できます。"))
                 }
             }
         }
@@ -502,7 +510,7 @@ enum NativeCard {
         else if bus.media.invitation != nil { phase = .incoming }
         else if bus.media.phase != .idle { phase = bus.media.phase }
         else if bus.media.playing { phase = .music }
-        else if bus.link.status == .unavailable { phase = .sleep }
+        else if bus.link.status == .serviceUnavailable { phase = .sleep }
         else { phase = .idle }
         let privateSheet = nextChatVisible || overlay == .consent
         let blockRoom = overlay != nil || bus.browserVisible || bus.phonePromptVisible
@@ -672,7 +680,7 @@ enum NativeCard {
     }
 
     func tapMuse() {
-        guard resting == .awake, !deciding, !editingDraft, !bus.media.noteRecording,
+        guard foreground, registrationAvailable, resting == .awake, !deciding, !editingDraft, !bus.media.noteRecording,
               overlay == nil, !bus.browserVisible else { return }
         touch()
         if inConversation || rightOccupied {
@@ -688,12 +696,18 @@ enum NativeCard {
             show(cabinText("Check your phone connection.", "スマートフォンとの接続を確認してください。"))
             return
         }
-        guard let start = bus.startCall, bus.link.status == .ready || bus.link.status == .unavailable else {
+        if bus.link.status == .offline {
+            show(LinkStatus.offline.caption, seconds: 1.5)
+        } else if bus.link.waitingForService {
+            // A tap requests a connection only. Never queue a microphone
+            // request or a call that would open after the user has left.
             bus.reconnect()
-            show(cabinText("Reconnecting. Tap again when ready.", "再接続中です。接続後にもう一度タップしてください。"))
-            return
+            show(cabinText("Reconnecting. Tap again when ready.", "再接続中です。接続後にもう一度タップしてください。"), seconds: 1.5)
+        } else if bus.link.status == .ready, let start = bus.startCall {
+            start()
+        } else {
+            show(cabinText("Voice is unavailable.", "音声での会話は利用できません。"))
         }
-        start()
     }
 
     func move(to panel: RoomPanel, deliberate: Bool = true) {

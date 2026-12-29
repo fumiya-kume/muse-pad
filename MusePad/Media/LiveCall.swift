@@ -52,11 +52,16 @@ import Foundation
 }
 
 extension MuseMedia {
+    private func reconnectForTap() {
+        guard physicalAccess, bus.link.waitingForService, bus.link.status != .offline else { return }
+        bus.reconnect()
+    }
+
     func tap() {
         if call != nil { interruptReply(); return }
         guard sound?.invitation != true, !recordingNote, practice == nil, !testing else { return }
         guard canCall else {
-            if !conditions.ready { bus.reconnect() }
+            reconnectForTap()
             bus.notify(cabinText("Check the microphone and connection, then tap again.",
                                  "マイクと接続を確認し、もう一度タップしてください。"))
             return
@@ -64,7 +69,7 @@ extension MuseMedia {
         requestAccess(microphone: true, transcription: false) { [weak self] in
             guard let self, self.call == nil else { return }
             guard self.canCall else {
-                if !self.conditions.ready { self.bus.reconnect() }
+                self.reconnectForTap()
                 self.bus.notify(cabinText("Voice is not ready yet. Tap again when connected.",
                                           "接続を確認しています。接続後にもう一度タップしてください。"))
                 return

@@ -29,11 +29,11 @@ import UIKit
     private var downloading = false
     private var retryDate = Date.distantPast
     private var backoff = LinkBackoff()
-    private var wakeRequested = false
+    private var reconnect = LinkReconnect()
 
     var scope: String? { bus?.link.owner }
     var registered: LinkMultiplexer? {
-        guard active, control?.registered == true, bus?.link.status == .ready,
+        guard active, control?.registered == true, bus?.link.status == .ready, bus?.link.registrationVerified == true,
               let mux = socket?.mux, !mux.closed else { return nil }
         return mux
     }
@@ -108,6 +108,7 @@ import UIKit
                 monitor?.cancel()
                 monitor = nil
                 online = nil
+                reconnect = LinkReconnect()
                 permissionDeadline = pairing?.permissionDeadline
                 pairing?.stop(cabinText("Pairing stopped when MusePad left the foreground.",
                                        "MusePadが非アクティブになったためペアリングを停止しました。"))
@@ -116,7 +117,7 @@ import UIKit
                 authority = nil
                 sdk = nil
                 registration.dismiss()
-                if scope != nil { bus?.link.status = .reconnecting }
+                if bus?.link.verifiedMediaOwner != nil { bus?.link.status = .reconnecting }
             }
         }
         if active { avatar?.update(state) }
@@ -133,6 +134,7 @@ import UIKit
                 self.online = available
                 guard self.authority != nil else { return }
                 if !available {
+                    self.reconnect = LinkReconnect()
                     self.disconnect()
                     self.bus?.link.status = .offline
                 } else if old == false || self.connection == nil {
@@ -170,6 +172,7 @@ import UIKit
         authority = nil
         sdk = nil
         identity = nil
+        reconnect = LinkReconnect()
         permissionDeadline = nil
         // Preserve the previous owner and its files. In particular, do not
         // mount an empty offline room on an unreadable cold launch.
@@ -198,12 +201,12 @@ import UIKit
             sdk = entry.sdk
             bus.link.deviceName = device.name
             bus.link.tokenSuffix = entry.sdk.map { String($0.suffix(4)) }
-            bus.link.vaultAccess = .ready
             bus.link.pairingDetail = nil
             if entry.account != nil {
                 try attach(entry, vm: nil)
             } else {
                 bus.link.status = entry.repair == true ? .damaged : .unpaired
+                bus.link.vaultAccess = .ready
             }
         } catch LinkVaultIssue.corrupt {
             blockRegistration(.corrupt)
@@ -215,13 +218,13 @@ import UIKit
     enum TokenChange: Equatable { case tokenOnly, resetAccount, unavailable }
 
     static func tokenChange(for state: RoomLinkState, authenticated: Bool) -> TokenChange {
-        guard state.vaultAccess == .ready else { return .unavailable }
+        guard state.registrationVerified else { return .unavailable }
         switch state.status {
         case .unpaired, .damaged:
             return state.owner == nil && !authenticated ? .tokenOnly : .unavailable
-        case .ready, .offline, .reconnecting, .unavailable:
+        case .ready, .offline, .reconnecting, .serviceUnavailable:
             return state.owner != nil && authenticated ? .resetAccount : .unavailable
-        case .enrolling: return .unavailable
+        case .enrolling, .unavailable: return .unavailable
         }
     }
 
@@ -329,10 +332,13 @@ import UIKit
         }
         self.authority = authority
         authority.revoked = { [weak self] in self?.revoke(repair: true) }
-        bus.link.owner = owner
+        var linked = bus.link
+        linked.owner = owner
+        linked.status = online == false ? .offline : .reconnecting
+        linked.vaultAccess = .ready
+        bus.link = linked
         chats.load(scope: owner, newPairing: vm != nil)
         calls.load(scope: owner)
-        bus.link.status = online == false ? .offline : .reconnecting
         avatar = try? LinkAvatar(bus: bus, scope: owner)
         launch(first: vm)
     }
@@ -349,7 +355,7 @@ import UIKit
         sdk = nil
         retryDate = .distantPast
         backoff = LinkBackoff()
-        wakeRequested = false
+        reconnect = LinkReconnect()
         bus.discardOwner()
         bus.link = RoomLinkState()
         bus.link.status = .unavailable
@@ -429,10 +435,20 @@ import UIKit
     private func retry() {
         guard active else { return }
         if authority == nil { restore(); return }
-        guard registered == nil, online != false else { return }
-        wakeRequested = true
+        guard registered == nil, online != false, let bus else { return }
+        guard bus.link.registrationVerified else { blockRegistration(.locked); return }
+        guard reconnect.request(running: connection != nil, deadline: retryDate) else { return }
         disconnect()
         launch()
+    }
+
+    /// Discovery and service loss are different display states. Both require
+    /// an intact local registration matching the current account and bound VM.
+    static func failureStatus(_ link: RoomLinkState, account: LinkAccount?, selected: String?) -> LinkStatus {
+        guard link.registrationVerified, let owner = link.owner, let account, let vm = account.boundVM,
+              (try? LinkOwnerStore.scope(account)) == owner else { return .unavailable }
+        guard let selected else { return .reconnecting }
+        return vm == selected ? .serviceUnavailable : .unavailable
     }
 
     private func launch(first: LinkVM? = nil) {
@@ -455,22 +471,32 @@ import UIKit
             do {
                 let cooloff = retryDate.timeIntervalSinceNow
                 if cooloff > 0 { try await Task.sleep(for: .seconds(cooloff)) }
+                guard active, epoch == id, !Task.isCancelled, self.authority === authority else { return }
+                guard Self.failureStatus(bus.link, account: authority.entry.account, selected: nil) == .reconnecting
+                else { blockRegistration(.locked); return }
+                reconnect.attempt()
                 bus.link.status = .reconnecting
                 let vm: LinkVM
                 if let initial = prepared { vm = initial; prepared = nil }
                 else { vm = try await authority.discover() }
-                selected = vm.id
+                let vmID = vm.id
+                selected = vmID
                 try Task.checkCancellation()
+                guard active, epoch == id, self.authority === authority else { return }
+                guard authority.entry.account?.boundVM == vmID else { blockRegistration(.locked); return }
                 let connected = try await LinkSocket.connect(vm: vm, media: false)
                 guard epoch == id, active, !Task.isCancelled else { connected.close(); return }
                 socket = connected
                 let channel = LinkControl(commands: bus.commands, availableTraining: bus.availableTraining)
                 control = channel
                 channel.onReady = { [weak self, weak channel] in
-                    guard let self, self.epoch == id, let channel, self.control === channel else { return }
+                    guard let self, self.epoch == id, self.authority === authority,
+                          let channel, self.control === channel else { return }
+                    guard Self.failureStatus(bus.link, account: authority.entry.account, selected: vmID) != .unavailable
+                    else { self.blockRegistration(.locked); return }
                     bus.registeredTraining = channel.offeredTraining
                     started = Date()
-                    self.wakeRequested = false
+                    self.reconnect = LinkReconnect()
                     bus.link.status = .ready
                     self.ready(connected.mux, authority: authority)
                 }
@@ -487,7 +513,9 @@ import UIKit
                 }
                 try await channel.run(connected.mux, node: node)
             } catch {
-                guard active, epoch == id, !Task.isCancelled else { return }
+                guard active, epoch == id, !Task.isCancelled, self.authority === authority else { return }
+                let next = Self.failureStatus(bus.link, account: authority.entry.account, selected: selected)
+                guard next != .unavailable else { blockRegistration(.locked); return }
                 stopServices()
                 var status: Int?
                 var delay: TimeInterval?
@@ -501,10 +529,12 @@ import UIKit
                 if (status == 429 || status == 503) && delay != nil || wait >= 30 {
                     retryDate = Date().addingTimeInterval(wait)
                 }
-                bus.link.status = selected == nil ? .reconnecting : .unavailable
-                if wakeRequested, let vm = selected, let status, [502, 503, 504].contains(status) {
+                bus.link.status = next
+                if let vm = reconnect.takeWake(status: status, vm: selected) {
                     await authority.wakeIfNeeded(vm)
+                    guard active, epoch == id, !Task.isCancelled, self.authority === authority else { return }
                 }
+                reconnect.wait()
                 do { try await Task.sleep(for: .seconds(wait)) } catch { return }
             }
         }

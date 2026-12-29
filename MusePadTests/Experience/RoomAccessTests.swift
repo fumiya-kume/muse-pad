@@ -164,12 +164,16 @@ final class RoomAccessTests: XCTestCase {
         room.present(.memo)
         let offline = try XCTUnwrap(room.memoAccess)
         room.bus.link.owner = "new"
+        XCTAssertFalse(room.registrationAvailable)
+        XCTAssertNil(room.memoAccess)
         do {
             try await room.saveMemo("Offline edit", for: offline)
             XCTFail("An offline editor wrote into a paired room")
         } catch { XCTAssertTrue(error is CancellationError) }
         XCTAssertTrue(writes.isEmpty)
         room.closeOverlay()
+        room.bus.link.status = .ready
+        XCTAssertTrue(room.registrationAvailable)
         room.present(.memo)
         let fresh = try XCTUnwrap(room.memoAccess)
         try await room.saveMemo("New", for: fresh)

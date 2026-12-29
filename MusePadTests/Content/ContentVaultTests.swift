@@ -49,12 +49,27 @@ final class ContentVaultTests: XCTestCase {
         bus.link.vaultAccess = .ready
         bus.link.owner = scope
         bus.link.status = .unavailable
+        await Task.yield()
+        XCTAssertFalse(model.available)
+        XCTAssertNil(model.archive)
+        XCTAssertThrowsError(try model.pin("Unverified"))
+        bus.link.status = .serviceUnavailable
         try await settle { model.available }
         XCTAssertEqual(model.library, library)
         XCTAssertEqual(bus.memo, library.memo)
         XCTAssertTrue(bus.customScene)
         XCTAssertEqual(try Data(contentsOf: path), Data([1, 5, 8]))
         XCTAssertThrowsError(try model.requireActive(remote: true))
+        let epoch = model.epoch
+        try model.pin("Offline update")
+        for status in [LinkStatus.reconnecting, .offline, .serviceUnavailable, .ready] {
+            bus.link.status = status
+            XCTAssertEqual(model.epoch, epoch)
+            XCTAssertTrue(model.available)
+            XCTAssertEqual(bus.memo, "Offline update")
+            XCTAssertEqual(try store.load().memo, "Offline update")
+            XCTAssertEqual(try Data(contentsOf: path), Data([1, 5, 8]))
+        }
     }
 
     @MainActor

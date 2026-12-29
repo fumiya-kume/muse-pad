@@ -129,15 +129,7 @@ enum PhoneRegistration: Equatable {
     case verified(String?)
 
     init(_ link: RoomLinkState) {
-        guard link.vaultAccess == .ready else { self = .unavailable; return }
-        switch link.status {
-        case .unavailable: self = .unavailable
-        case .unpaired, .enrolling, .damaged:
-            self = link.owner == nil ? .verified(nil) : .unavailable
-        case .offline, .reconnecting, .ready:
-            if let owner = link.owner, !owner.isEmpty { self = .verified(owner) }
-            else { self = .unavailable }
-        }
+        self = link.registrationVerified ? .verified(link.owner) : .unavailable
     }
 }
 

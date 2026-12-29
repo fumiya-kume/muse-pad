@@ -34,12 +34,7 @@ import UIKit
 
         init(_ link: RoomLinkState) {
             owner = link.owner
-            let consistent: Bool
-            switch link.status {
-            case .unpaired, .enrolling, .damaged: consistent = link.owner == nil
-            case .ready, .offline, .reconnecting, .unavailable: consistent = link.owner != nil
-            }
-            readable = link.vaultAccess == .ready && consistent
+            readable = link.registrationVerified
             connected = readable && link.status == .ready
         }
     }
@@ -502,7 +497,7 @@ extension MuseContent {
                         }
                         break
                     }
-                    if !requestedWake && bus.link.status == .unavailable {
+                    if !requestedWake && bus.link.status == .serviceUnavailable {
                         requestedWake = true
                         bus.reconnect()
                     }

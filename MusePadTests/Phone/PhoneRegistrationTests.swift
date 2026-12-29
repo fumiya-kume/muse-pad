@@ -125,6 +125,37 @@ final class PhoneRegistrationTests: XCTestCase {
         }
     }
 
+    @MainActor func testServiceOutageKeepsTheSamePhoneSettingsObserverAndLocalAdmission() {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        phone.enterSettings()
+        defer { phone.leaveSettings() }
+        let original = phone.archive
+        let epoch = phone.epoch
+        let reads = source.loads
+        let starts = source.starts
+        let writes = source.saves
+        XCTAssertTrue(phone.canConfigure)
+        for status in [LinkStatus.serviceUnavailable, .reconnecting, .serviceUnavailable, .offline, .ready] {
+            bus.link.status = status
+            var state = bus.conditions
+            state.ready = status == .ready
+            bus.update(state)
+            XCTAssertTrue(phone.usable && phone.canConfigure && phone.settingsVisible)
+            XCTAssertEqual(phone.epoch, epoch)
+            XCTAssertEqual(phone.archive, original)
+            XCTAssertTrue(bus.presenceAllowed)
+            XCTAssertEqual(source.loads, reads)
+            XCTAssertEqual(source.starts, starts)
+            XCTAssertEqual(source.saves, writes)
+            XCTAssertEqual(source.erases, 0)
+        }
+        bus.link.status = .unavailable
+        assertClosed(phone, bus)
+        XCTAssertEqual(source.record, original)
+        XCTAssertEqual(source.erases, 0)
+    }
+
     @MainActor func testTemporaryFailureInvalidatesEveryQueuedScopeEvenOnImmediateRecovery() async throws {
         let reads: [PhoneOperation] = [.notifications(limit: 1), .calls(kind: nil, query: nil, limit: 1),
                                        .contacts(query: "Sample")]
