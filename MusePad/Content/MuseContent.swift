@@ -304,12 +304,17 @@ import UIKit
         let view = RoomPanorama(size: size, panel: panel, asset: asset, url: archive.file(asset),
                                 active: bus.conditions.foreground && !bus.browserVisible,
                                 request: token) { [weak self] success in
-            guard let self, self.epoch == captured, token == self.shot?.id else { return }
-            if !success { self.sceneWarnings.insert(asset.id) }
-            self.shot = nil
-            self.refreshScene()
+            self?.sceneEnded(asset, request: token, epoch: captured, success: success)
         }
         return AnyView(view.id(captured))
+    }
+
+    func sceneEnded(_ asset: RoomAsset, request: UUID?, epoch captured: UUID, success: Bool) {
+        guard epoch == captured, request == shot?.id else { return }
+        if let shot, shot.asset != asset { return }
+        if !success { sceneWarnings.insert(asset.id) }
+        shot = nil
+        refreshScene()
     }
 
     private func widget(_ name: String) -> AnyView {
@@ -522,7 +527,9 @@ extension MuseContent {
               valid(prompt), !SpokenText.question(input) else { return false }
         let key = SpokenText.key(input)
         let negative = ["no", "deny", "decline", "dontallow", "いいえ", "拒否", "許可しない", "だめ"]
-        if negative.contains(key) || ["拒否", "許可しない", "やっぱりだめ", "butno", "dontallow"].contains(where: key.contains) {
+        let words = SpokenText.normalized(input).split(whereSeparator: { !$0.isLetter })
+        if negative.contains(key) || words.contains(where: { ["no", "never", "decline", "deny"].contains(String($0)) }) ||
+            ["いいえ", "拒否", "許可しない", "だめ", "butno", "dontallow"].contains(where: key.contains) {
             choose(.decline, for: prompt)
             return true
         }

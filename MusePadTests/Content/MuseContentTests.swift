@@ -2,7 +2,7 @@
 import XCTest
 @testable import MusePad
 
-@MainActor private final class RoomFixture {
+@MainActor final class RoomFixture {
     let root: URL
     let suite: String
     let preferences: UserDefaults

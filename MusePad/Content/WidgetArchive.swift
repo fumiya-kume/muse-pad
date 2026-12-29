@@ -28,6 +28,9 @@ struct WidgetSite: Codable, Equatable {
 
     func replacingData(_ bytes: Data) throws -> WidgetSite {
         try SpaceInput.validateJSON(bytes)
+        guard !files.keys.contains(where: { $0 != "data.json" && $0.lowercased() == "data.json" }) else {
+            throw RoomFailure("Ambiguous data.json entry")
+        }
         var revised = self
         revised.files["data.json"] = bytes
         guard revised.files.count <= 100,
