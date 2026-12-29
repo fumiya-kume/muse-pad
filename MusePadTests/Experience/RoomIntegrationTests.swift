@@ -69,7 +69,8 @@ final class RoomIntegrationTests: XCTestCase {
             blocked[keyPath: gate] = false
             XCTAssertFalse(blocked.permitsConversation(existing: true))
         }
-        for gate in [\RoomConditions.muted, \.phoneBusy, \.manualRest] {
+        let vetoes: [WritableKeyPath<RoomConditions, Bool>] = [\.muted, \.phoneBusy, \.manualRest]
+        for gate in vetoes {
             var blocked = state
             blocked[keyPath: gate] = true
             XCTAssertFalse(blocked.permitsConversation(existing: true))
@@ -161,6 +162,28 @@ final class RoomIntegrationTests: XCTestCase {
         bus.widgets.removeAll()
         room.reconcileDeck()
         XCTAssertNotEqual(bus.selectedWidget, "morning")
+    }
+
+    @MainActor func testHiddenComposerDiscardsVoiceNoteAndRejectsMusicTakeover() {
+        let room = RoomController()
+        let bus = room.bus
+        bus.panel = .chat
+        bus.media.noteRecording = true
+        bus.player = { AnyView(EmptyView()) }
+        var discards = 0
+        bus.endCall = {
+            discards += 1
+            bus.media.noteRecording = false
+        }
+        bus.spotlightMusic?(15)
+        XCTAssertNil(room.temporary)
+        XCTAssertEqual(discards, 0)
+        room.move(to: .center)
+        XCTAssertEqual(discards, 1)
+        bus.media.noteRecording = true
+        room.sync()
+        XCTAssertEqual(discards, 2)
+        bus.endCall = {}
     }
 
     @MainActor func testWidgetPermissionPreventsACompetingActionOrIdleTransition() {

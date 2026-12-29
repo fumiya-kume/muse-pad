@@ -73,12 +73,12 @@ private struct CabinWindow: View {
                     Spacer()
                 }.padding(24)
             }
-            if phase != .active { PrivacyShade() }
+            if phase != .active || !room.foreground { PrivacyShade() }
         }
         .tint(CabinPaint.pine)
         .sheet(item: $room.overlay, onDismiss: room.closeOverlay) { route in
             RoomSheet(route: route)
-                .overlay { if phase != .active { PrivacyShade() } }
+                .overlay { if phase != .active || !room.foreground { PrivacyShade() } }
                 .presentationBackground(.regularMaterial)
                 .presentationCornerRadius(30)
                 .tint(CabinPaint.action)
@@ -103,6 +103,9 @@ private struct CabinWindow: View {
         .onChange(of: bus.link.sending) { _, sending in if !sending { room.touch() } }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
             room.protectionLost()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            if phase == .active { room.phaseChanged(phase) }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             room.now = Date()

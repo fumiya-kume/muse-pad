@@ -284,6 +284,12 @@ enum NativeCard {
     }
 
     func sync() {
+        // A note can finish microphone authorization after the user has left
+        // its controls. Never record or auto-send from a hidden composer.
+        if bus.media.noteRecording && (bus.panel != .chat || overlay != nil ||
+            bus.browserVisible || deciding || resting != .awake || rightOccupied) {
+            bus.endCall()
+        }
         if let request = approval, bus.link.status != .ready || bus.phoneBusy ||
             request.owner != bus.link.owner || request.phonePrompt != bus.phonePromptVisible ||
             bus.browserVisible || !bus.presenceAllowed {
@@ -452,7 +458,7 @@ enum NativeCard {
     }
 
     func tapMuse() {
-        guard !deciding, overlay == nil, !bus.browserVisible else { return }
+        guard !deciding, !bus.media.noteRecording, overlay == nil, !bus.browserVisible else { return }
         touch()
         if inConversation || rightOccupied {
             if bus.media.phase == .speak { bus.interrupt() }
@@ -477,6 +483,7 @@ enum NativeCard {
 
     func move(to panel: RoomPanel, deliberate: Bool = true) {
         guard !rightOccupied, !deciding, !bus.browserVisible else { return }
+        if panel != .chat && bus.media.noteRecording { bus.endCall() }
         if deliberate {
             touch()
             chosenByUser = true
@@ -535,6 +542,7 @@ enum NativeCard {
 
     private func spotlight(_ item: String, seconds: Int, automated: Bool = false) -> Bool {
         guard nextCards.contains(item), !bus.phoneBusy, !bus.phoneCardVisible, !bus.browserVisible,
+              !bus.media.noteRecording,
               bus.media.invitation == nil, !deciding, overlay == nil, resting == .awake,
               !automated || !temporaryIsExplicit else { return false }
         spotlightTask?.cancel()
