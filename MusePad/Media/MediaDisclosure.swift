@@ -93,10 +93,9 @@ extension MuseMedia {
                                         queue: self.music.queueRevision)
             } else { music = nil }
             return RoomReply(result, authorized: { [weak self, weak bus = self.bus, weak enrollment = self.training] in
-                guard let self, let bus, self.owner == owner, bus.link.owner == owner, self.generation == original,
-                      self.conditions.owner == owner, self.conditions.foreground, self.conditions.linked,
-                      self.conditions.ready, self.bus.link.status == .ready, !self.damaged,
-                      UIApplication.shared.isProtectedDataAvailable else { return false }
+                guard let self, let bus, self.owner == owner, self.generation == original, self.hasCurrentOwner,
+                      self.conditions.foreground, self.conditions.linked, self.conditions.ready,
+                      bus.link.status == .ready, !self.damaged else { return false }
                 let current = self.revisions
                 if let music {
                     return music.permits(current.music, queue: self.music.queueRevision,

@@ -4,7 +4,7 @@ import Foundation
 extension MuseMedia {
     func requestAccess(microphone: Bool, transcription: Bool,
                        then action: @escaping @MainActor () -> Void) {
-        guard !permissionWaiting, let scope = owner, scope == conditions.owner else { return }
+        guard !permissionWaiting, hasCurrentOwner, let scope = owner else { return }
         let ticket = UUID()
         permissionID = ticket
         permissionWaiting = true
@@ -12,9 +12,10 @@ extension MuseMedia {
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { if self.permissionID == ticket { self.permissionWaiting = false } }
+            guard self.permissionID == ticket, self.hasCurrentOwner else { return }
             if microphone {
                 let granted = await DeviceAudio.requestMicrophone()
-                guard permissionID == ticket, self.owner == scope else { return }
+                guard permissionID == ticket, self.owner == scope, self.hasCurrentOwner else { return }
                 guard granted else {
                     self.permissionError(cabinText("Allow Microphone in iPad Settings. You can still type.",
                                                    "iPadの設定でマイクを許可してください。文字での会話は利用できます。"))
@@ -23,7 +24,7 @@ extension MuseMedia {
             }
             if transcription {
                 let granted = await AppleListener.permission()
-                guard permissionID == ticket, self.owner == scope else { return }
+                guard permissionID == ticket, self.owner == scope, self.hasCurrentOwner else { return }
                 guard granted else {
                     self.permissionError(cabinText("Allow Speech Recognition in Settings or try local practice.",
                                                    "設定で音声認識を許可するか、このiPadだけで練習できます。"))
@@ -35,7 +36,7 @@ extension MuseMedia {
             for _ in 0..<20 where !conditions.foreground {
                 try? await Task.sleep(nanoseconds: 50_000_000)
             }
-            guard permissionID == ticket, self.owner == scope, conditions.owner == scope,
+            guard permissionID == ticket, self.owner == scope, self.hasCurrentOwner,
                   conditions.foreground, !interrupted, !conditions.phoneBusy else { return }
             permissionWaiting = false
             warning = nil

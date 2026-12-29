@@ -14,6 +14,7 @@ import UIKit
     var now: Double { ProcessInfo.processInfo.systemUptime }
     var conditions: RoomConditions { bus.conditions }
 
+    private var protectedDataLocked = false
     private(set) var revisions = MediaRevisions()
     @Published var choices = MediaChoices() {
         didSet {
@@ -106,6 +107,7 @@ import UIKit
     func bind() {
         bus.onChange { [weak self] state in self?.reconcile(state) }
         bus.onReset { [weak self] in self?.discardOwner() }
+        bus.mediaRegistrationChanged = { [weak self] in self?.registrationChanged() }
         bus.startCall = { [weak self] in self?.tap() }
         bus.endCall = { [weak self] in self?.endTapped() }
         bus.enforcePhonePriority = { [weak self] in
@@ -169,9 +171,16 @@ import UIKit
                 }
             })
         }
+        for event in [UIApplication.protectedDataWillBecomeUnavailableNotification,
+                      UIApplication.protectedDataDidBecomeAvailableNotification] {
+            observers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.protectionChanged(locked: event == UIApplication.protectedDataWillBecomeUnavailableNotification)
+                }
+            })
+        }
         for event in [AVAudioSession.mediaServicesWereResetNotification,
                       AVAudioSession.mediaServicesWereLostNotification,
-                      UIApplication.protectedDataWillBecomeUnavailableNotification,
                       UIApplication.didEnterBackgroundNotification] {
             observers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.invalidate() }
@@ -204,14 +213,21 @@ import UIKit
         blockedUntil = now + 1
     }
 
+    private var verifiedOwner: String? {
+        guard !protectedDataLocked, UIApplication.shared.isProtectedDataAvailable else { return nil }
+        return bus.link.verifiedMediaOwner
+    }
+    var hasCurrentOwner: Bool {
+        guard let owner else { return false }
+        return verifiedOwner == owner && conditions.owner == owner
+    }
     var physicalAccess: Bool {
-        conditions.foreground && !conditions.muted && !conditions.manualRest &&
+        hasCurrentOwner && conditions.foreground && !conditions.muted && !conditions.manualRest &&
         !interrupted && !conditions.phoneBusy && !bus.phoneBusy &&
-        conditions.presenceAllowed && bus.presenceAllowed &&
-        owner != nil && conditions.owner == owner && bus.link.owner == owner && UIApplication.shared.isProtectedDataAvailable
+        conditions.presenceAllowed && bus.presenceAllowed
     }
     var canCall: Bool {
-        physicalAccess && (training == nil || call != nil) &&
+        physicalAccess && bus.link.status == .ready && (training == nil || call != nil) &&
             conditions.permitsConversation(existing: call != nil)
     }
     var canPractice: Bool {
@@ -226,11 +242,52 @@ import UIKit
         !bus.link.sending && noteTask == nil
     }
 
+    func protectionChanged(locked: Bool) {
+        protectedDataLocked = locked
+        registrationChanged()
+    }
+
+    private func registrationChanged() {
+        // A loss and recovery may happen before SwiftUI has a chance to
+        // publish different conditions. Always retire the old generation.
+        if owner != nil && owner != verifiedOwner { suspendRegistration() }
+        if let verifiedOwner, conditions.owner == verifiedOwner, conditions.foreground {
+            reconcile(conditions)
+        }
+    }
+
+    /// Drop private state without writing, deleting or reauthorizing any
+    /// account. Only the explicit reset handler erases the owner's file.
+    private func suspendRegistration() {
+        activeTask?.cancel()
+        activeTask = nil
+        guard owner != nil else { return }
+        let interruptedChat = call?.chat
+        owner = nil
+        call?.session?.discardInput()
+        invalidate()
+        if let interruptedChat, bus.lineDestination == interruptedChat {
+            bus.lineDestination = nil
+            bus.lines = []
+        }
+        choices = MediaChoices()
+        music.clear()
+        warning = nil
+        damaged = false
+        practiceHint = ""
+        trainingNotice = nil
+        bus.media.wakeEnabled = false
+    }
+
     func reconcile(_ state: RoomConditions) {
-        if let active = state.owner, active != owner {
+        guard let active = verifiedOwner, active == state.owner else {
+            suspendRegistration()
+            return
+        }
+        if active != owner {
+            if owner != nil { suspendRegistration() }
+            guard state.foreground else { return }
             invalidate()
-            // A direct pairing change may have no intermediate nil owner.
-            if owner != nil { music.clear() }
             owner = active
             recognitionFailures = 0
             damaged = false
@@ -244,13 +301,6 @@ import UIKit
                                     "呼びかけの設定を読み込めません。復旧方法を選んでください。")
             }
             bus.media.wakeEnabled = choices.enabled
-        }
-        if state.owner == nil && owner != nil {
-            invalidate()
-            owner = nil
-            choices = MediaChoices()
-            music.clear()
-            bus.media.wakeEnabled = false
         }
         if let current = training, !trainingAllowed(current) { cancelTraining(current, error: .changed) }
         if !state.foreground { bus.trustedDevicePresent = false; music.cancelResume() }
@@ -316,7 +366,7 @@ import UIKit
 
     @discardableResult
     func save(_ updated: MediaChoices, recover: Bool = false) -> Bool {
-        guard let owner, owner == conditions.owner, !damaged || recover else { return false }
+        guard hasCurrentOwner, let owner, !damaged || recover else { return false }
         do {
             try storage.save(updated, owner: owner)
             choices = updated

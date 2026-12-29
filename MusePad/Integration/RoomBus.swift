@@ -9,6 +9,15 @@ enum LinkStatus: Equatable {
 struct RoomLinkState: Equatable {
     var status = LinkStatus.unpaired
     var vaultAccess = LinkVaultAccess.checking
+    /// The identity can remain visible during recovery. Private media can
+    /// mount only after registration settles, including in offline mode.
+    var verifiedMediaOwner: String? {
+        guard vaultAccess == .ready, let owner, !owner.isEmpty else { return nil }
+        switch status {
+        case .ready, .offline, .reconnecting: return owner
+        case .unpaired, .enrolling, .unavailable, .damaged: return nil
+        }
+    }
     /// Stable opaque pairing/workspace scope. Never a token or user-facing name.
     var owner: String?
     var name = "Muse"
@@ -105,7 +114,13 @@ struct RoomWidget: Identifiable, Equatable {
 /// One instance per process. Modules install callbacks before the foreground
 /// transition, keep mutable service state private, and publish display snapshots.
 @MainActor final class RoomBus: ObservableObject {
-    @Published var link = RoomLinkState()
+    @Published var link = RoomLinkState() {
+        didSet {
+            // Wait for assignment, not the publisher's willSet. Stopping a
+            // live audio session can itself clear link.activeChat.
+            if link.verifiedMediaOwner != oldValue.verifiedMediaOwner { mediaRegistrationChanged() }
+        }
+    }
     /// Name of the owner-scoped chat whose messages or call captions are on screen.
     /// A selection made during a call applies to the next conversation.
     var lineDestination: String?
@@ -195,7 +210,7 @@ struct RoomWidget: Identifiable, Equatable {
     var refreshTrainingRegistration: () -> Bool = { false }
     var canRefreshTraining: Bool {
         conditions.foreground && conditions.modal && conditions.authorized &&
-        conditions.ready && conditions.owner != nil && conditions.owner == link.owner &&
+        conditions.ready && conditions.owner != nil && conditions.owner == link.verifiedMediaOwner &&
         link.status == .ready && !link.sending && link.activeChat == nil &&
         !conditions.inCall && !conditions.preserveCall && !conditions.pendingDecision &&
         !media.inCall && !media.noteRecording && !media.capturing && !media.announcement &&
@@ -266,6 +281,7 @@ struct RoomWidget: Identifiable, Equatable {
     var postDevice: ((String, UUID) async throws -> Void)?
 
     // Media
+    var mediaRegistrationChanged: () -> Void = {}
     /// Track changes request automatic focus. Explicit display and touches
     /// receive the actual presentation decision and can renew an open player.
     var spotlightMusic: ((Int) -> Void)?

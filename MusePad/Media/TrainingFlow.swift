@@ -119,11 +119,11 @@ enum TrainingProblem {
 
 extension MuseMedia {
     var trainerReady: Bool {
-        approvedTrainer?.current(owner: owner, generation: generation) == true
+        hasCurrentOwner && approvedTrainer?.current(owner: owner, generation: generation) == true
     }
 
     func verifyTrainer(_ input: String, destination: TrainerDestination, manual: Bool) {
-        guard training == nil, let owner, owner == bus.link.owner, conditions.authorized, conditions.modal,
+        guard training == nil, let owner, hasCurrentOwner, conditions.authorized, conditions.modal,
               !conditions.pendingDecision, !bus.browserVisible, !bus.phoneBusy, !bus.phonePromptVisible else { return }
         approvedTrainer = nil
         do {

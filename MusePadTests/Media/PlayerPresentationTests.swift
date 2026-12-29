@@ -7,6 +7,7 @@ final class PlayerPresentationTests: XCTestCase {
     @MainActor func testStripRenewalAndQueueRequestAreExplicitAndAutomaticTrackFocusIsNot() throws {
         let room = RoomController()
         let bus = room.bus
+        bus.link.vaultAccess = .ready
         bus.player = { AnyView(EmptyView()) }
         bus.openPlayer?()
         XCTAssertEqual(room.temporary, NativeCard.player)
@@ -29,6 +30,7 @@ final class PlayerPresentationTests: XCTestCase {
     @MainActor func testPlayerTouchExtendsCallFocusAndExplicitDisplayOutlastsShortCall() throws {
         let room = RoomController()
         let bus = room.bus
+        bus.link.vaultAccess = .ready
         bus.media.phase = .listen
         bus.player = { AnyView(EmptyView()) }
         bus.spotlightMusic?(8)
@@ -56,6 +58,8 @@ final class PlayerPresentationTests: XCTestCase {
     @MainActor func testRejectedPlayerDisplayAndEmptyHideDoNotCloseVoice() {
         let bus = RoomBus()
         bus.player = { AnyView(EmptyView()) }
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
         bus.link.owner = "test"
         bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "test"))
         let media = MuseMedia(bus: bus)

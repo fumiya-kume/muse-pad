@@ -43,7 +43,8 @@ struct VoiceNoteDestination: Equatable {
         permission = bus.chatPermissionRevision
     }
     @MainActor func matches(_ bus: RoomBus, generation: UUID) -> Bool {
-        generation == self.generation && bus.panel == .chat && bus.link.owner == owner &&
+        generation == self.generation && bus.panel == .chat && bus.link.verifiedMediaOwner == owner &&
+        bus.link.status == .ready &&
         bus.conditions.owner == owner && bus.link.selection == chat && bus.link.selectionID == thread &&
         bus.link.chatStorage == .ready && bus.link.chatGeneration == chatGeneration &&
         bus.chatAllowed && bus.chatPermissionRevision == permission && !bus.link.sending &&

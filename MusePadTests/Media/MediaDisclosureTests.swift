@@ -61,6 +61,7 @@ final class MediaDisclosureTests: XCTestCase {
     @MainActor private func room(_ directory: URL) -> (RoomBus, MuseMedia) {
         let bus = RoomBus()
         let owner = UUID().uuidString
+        bus.link.vaultAccess = .ready
         bus.link.owner = owner
         bus.link.status = .ready
         bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: owner))
@@ -85,7 +86,7 @@ final class MediaDisclosureTests: XCTestCase {
         let replacement = UUID().uuidString
         bus.link.owner = replacement
         XCTAssertFalse(media.music.hasCurrentOwner)
-        bus.update(RoomConditions(linked: true, ready: true, owner: replacement))
+        bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: replacement))
         XCTAssertTrue(media.music.hasCurrentOwner)
         XCTAssertNil(media.music.title)
         XCTAssertNil(media.music.artist)

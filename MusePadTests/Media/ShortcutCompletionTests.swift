@@ -58,6 +58,7 @@ final class ShortcutCompletionTests: XCTestCase {
 
     #if os(iOS)
     @MainActor private func wake(_ media: MuseMedia) -> LiveAudioCall {
+        media.bus.link.vaultAccess = .ready
         media.bus.link.owner = "owner"
         media.bus.link.status = .ready
         media.bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "owner"))

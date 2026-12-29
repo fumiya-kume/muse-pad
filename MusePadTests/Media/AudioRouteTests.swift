@@ -59,6 +59,8 @@ final class AudioRouteTests: XCTestCase {
     @MainActor func testRouteLossStopsVoiceAndVideoAndCannotRestartOldInput() {
         for video in [false, true] {
             let bus = RoomBus()
+            bus.link.vaultAccess = .ready
+            bus.link.status = .ready
             bus.link.owner = "test"
             bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "test"))
             let media = MuseMedia(bus: bus)

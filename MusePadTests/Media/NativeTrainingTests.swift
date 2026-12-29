@@ -16,6 +16,7 @@ import XCTest
     lazy var media = MuseMedia(bus: bus, storage: MediaStorage(container: directory))
 
     init() {
+        bus.link.vaultAccess = .ready
         bus.link.owner = owner
         bus.link.status = .ready
         bus.update(RoomConditions(foreground: true, authorized: true, linked: true, ready: true, owner: owner))
@@ -162,6 +163,37 @@ extension TrainerTests {
         XCTAssertFalse(bus.canRefreshTraining)
         bus.discardOwner()
         XCTAssertTrue(bus.registeredTraining.isEmpty)
+    }
+
+    @MainActor func testRegistrationLossCancelsTrainingApprovalAndLeavesSavedSamplesPrivate() async throws {
+        let room = TrainingRoom()
+        defer { room.clear() }
+        let media = room.media
+        let bus = room.bus
+        media.bind()
+        let sample = try enrollmentFixture()
+        let saved = try room.prepare(sample.label, samples: sample.recordings)
+        let offer = try media.requestTrainingSend()
+        await offer.work?.value
+        let ticket = try XCTUnwrap(offer.ticket)
+        let approval = offer.decision
+        XCTAssertTrue(ticket.isCurrent)
+        XCTAssertTrue(bus.trainingVisible)
+        bus.link.vaultAccess = .locked
+        XCTAssertNil(media.training)
+        XCTAssertNil(media.approvedTrainer)
+        XCTAssertNil(media.choices.enrollment)
+        XCTAssertFalse(bus.trainingVisible)
+        XCTAssertFalse(ticket.isCurrent)
+        XCTAssertTrue(media.currentTraining(microphone: true).isEmpty)
+        XCTAssertThrowsError(try media.requestTrainingSend())
+        bus.link.vaultAccess = .ready
+        XCTAssertEqual(media.choices.enrollment, saved)
+        XCTAssertEqual(media.currentTraining(microphone: true), ["wakeword.status", "wakeword.delete_recordings"])
+        media.approveTransfer(offer, decision: approval, manual: false, checkedChat: false)
+        XCTAssertThrowsError(try media.requestTrainingSend())
+        XCTAssertEqual(room.sends, 0)
+        XCTAssertTrue(room.peer.seen.isEmpty)
     }
 
     @MainActor func testNativeTrainingSeparateApprovalsAndProtectedReplacement() async throws {

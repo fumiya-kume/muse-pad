@@ -47,7 +47,7 @@ extension MuseMedia {
     }
 
     func authorizedCommand() throws {
-        guard let owner, conditions.owner == owner, bus.link.owner == owner, conditions.linked, conditions.ready,
+        guard hasCurrentOwner, bus.link.status == .ready, conditions.linked, conditions.ready,
               conditions.foreground, !damaged, !Task.isCancelled else {
             throw RoomFailure("Paired session unavailable.")
         }

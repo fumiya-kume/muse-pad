@@ -3,7 +3,7 @@ import Foundation
 
 extension MuseMedia {
     func currentTraining(microphone: Bool, now: Date = Date()) -> Set<String> {
-        guard let owner, owner == bus.link.owner, conditions.owner == owner, !damaged else {
+        guard let owner, hasCurrentOwner, !damaged else {
             return []
         }
         let selected = bus.trainingDestination()

@@ -89,13 +89,9 @@ struct MusicPauseReceipt {
     var canList: Bool { player != nil && missingSince == nil && current != nil && !selected.isEmpty }
     var libraryPermitted: Bool { MPMediaLibrary.authorizationStatus() == .authorized }
     var selection: [MPMediaItem] { selected }
-    var hasCurrentOwner: Bool {
-        guard let media, let owner = media.owner else { return false }
-        return media.bus.link.owner == owner && media.conditions.owner == owner
-    }
+    var hasCurrentOwner: Bool { media?.hasCurrentOwner == true }
     var authorized: Bool {
-        guard let media, hasCurrentOwner, media.conditions.foreground, !media.damaged,
-              UIApplication.shared.isProtectedDataAvailable else { return false }
+        guard let media, hasCurrentOwner, media.conditions.foreground, !media.damaged else { return false }
         return media.choices.musicConnected && libraryPermitted
     }
 

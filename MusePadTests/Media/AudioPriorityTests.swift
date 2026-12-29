@@ -19,6 +19,8 @@ final class AudioPriorityTests: XCTestCase {
         let id = UUID()
         let target = VoiceNoteDestination(owner: "scope", bus: bus, generation: id)
         bus.panel = .chat
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
         bus.link.owner = "scope"
         bus.update(RoomConditions(owner: "scope"))
         XCTAssertTrue(target.matches(bus, generation: id))
@@ -78,6 +80,8 @@ final class AudioPriorityTests: XCTestCase {
     @MainActor func testClosingGuardDoesNotReportFailureOrPreventAnExplicitCall() {
         let bus = RoomBus()
         let media = MuseMedia(bus: bus)
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
         bus.link.owner = "scope"
         bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "scope"))
         media.owner = "scope"
