@@ -151,9 +151,13 @@ private struct TodayCard: View {
                     Text(cabinText("Try a timer or save a memo on this iPad. The speech bubbles open a sample chat.",
                                    "タイマーやメモはこのiPadで使えます。吹き出しをタップするとサンプル会話を開けます。"))
                         .font(.callout).foregroundStyle(.white.opacity(0.87))
-                } else {
+                } else if room.local {
                     Text(cabinText("Swipe up for more. Pair Muse to add your own daily panels.",
                                    "上にスワイプして切り替え。Museと接続すると、毎日の予定などを追加できます。"))
+                        .font(.callout).foregroundStyle(.white.opacity(0.87))
+                } else {
+                    Text(cabinText("Ask Muse for a morning forecast, an evening agenda or a shopping reminder.",
+                                   "朝の天気予報や夕方の予定、買い物リストをMuseに頼んでみましょう。"))
                         .font(.callout).foregroundStyle(.white.opacity(0.87))
                 }
             }

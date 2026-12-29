@@ -148,6 +148,7 @@ struct RoomWidget: Identifiable, Equatable {
     var switchChat: ((String) async throws -> Void)?
     var createChat: ((String, Bool) async throws -> Void)?
     var download: ((String, Int) async throws -> Data)?
+    var fileTransfer: (() -> AnyView)?
     /// Post a device-only message to the given dedicated session ID.
     var postDevice: ((String, UUID) async throws -> Void)?
 
