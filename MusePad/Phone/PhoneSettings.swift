@@ -150,9 +150,6 @@ struct PhoneSettings: View {
                 .autocorrectionDisabled()
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("phone.number")
-                .onChange(of: number) { _, value in
-                    if value.count > 40 { number = String(value.prefix(40)) }
-                }
             Button {
                 phone.localNumber(number)
                 if phone.review != nil { number = "" }

@@ -79,7 +79,11 @@ enum PhoneOperation: Equatable {
             return try .contacts(query: text("query"))
         case "phone.call":
             try check(["to"])
-            return try .call(to: text("to"))
+            let target = try text("to")
+            guard !PhoneDestination.requiresNumber(target) || PhoneDestination(target) != nil else {
+                throw RoomFailure("Emergency, special and invalid numbers cannot be opened.")
+            }
+            return .call(to: target)
         case "phone.hang_up":
             try check([])
             return .hangUp

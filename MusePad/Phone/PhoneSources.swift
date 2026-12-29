@@ -76,10 +76,11 @@ enum PhoneBook {
             case CNLabelWork: type = .work
             default: type = .other
             }
-            let value = field.value.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !value.isEmpty, value.utf8.count <= 256,
-                  !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
-            else { return nil }
+            let source = field.value.stringValue
+            guard source.utf8.count <= 256,
+                  !source.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+            let value = source.trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else { return nil }
             return PhonePerson.Line(number: value, kind: type)
         }
         guard !lines.isEmpty else { return nil }

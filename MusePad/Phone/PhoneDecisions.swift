@@ -161,7 +161,7 @@ extension MusePhone {
             throw RoomFailure("declined: wait for the owner to initiate a new request.")
         }
         let choices: [PhoneChoice]
-        if PhoneDestination.looksNumeric(target) {
+        if PhoneDestination.requiresNumber(target) {
             guard let number = PhoneDestination(target) else {
                 throw RoomFailure("Emergency, special and invalid numbers cannot be opened.")
             }
@@ -298,8 +298,8 @@ extension MusePhone {
 
     func localNumber(_ text: String) {
         guard let destination = PhoneDestination(text) else {
-            feedback = cabinText("Use 3–15 digits and an optional leading +. Emergency and service numbers are blocked.",
-                                 "数字3〜15桁、先頭のみ＋を使えます。緊急通報や特殊番号は扱えません。")
+            feedback = cabinText("Use 3–15 digits, an optional leading + and up to 40 characters in all. Check the separators. Emergency and service numbers are blocked.",
+                                 "数字3〜15桁、先頭の＋と区切りを含めて40文字以内です。区切り方を確認してください。緊急通報や特殊番号は扱えません。")
             return
         }
         localChoices([PhoneChoice(destination: destination)])
