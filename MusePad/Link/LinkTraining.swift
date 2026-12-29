@@ -28,8 +28,13 @@ struct LinkTrainingRoute: Codable, Equatable {
     }
 
     @MainActor fileprivate func permits(_ target: LinkTrainingTarget, check: TrainerPreflight, now: Date) -> Bool {
-        guard check.destination == destination, check.isCurrent(now: now),
-              trainerVersion == TrainerPreflight.version, scope == target.scope,
+        check.destination == destination && check.isCurrent(now: now) && matches(target)
+    }
+
+    /// Only an already trained result can outlive its preparation receipt.
+    /// Never use this identity comparison to authorize capture or transfer.
+    @MainActor fileprivate func matches(_ target: LinkTrainingTarget) -> Bool {
+        guard !target.client.mux.closed, trainerVersion == TrainerPreflight.version, scope == target.scope,
               thread == target.chat.id, chatName == target.chat.name,
               manualHandoff == (destination == .ownerComputer) else { return false }
         return WakeLabel(label.phrase, reading: label.reading) == label
@@ -99,6 +104,11 @@ struct LinkTrainingRoute: Codable, Equatable {
                manualHandoffApproved: Bool = false) throws -> LinkTrainingRoute {
         try LinkTrainingRoute(label: label, check: check, target: target(),
                               manualHandoffApproved: manualHandoffApproved, now: now())
+    }
+
+    func matchesCurrentChat(_ route: LinkTrainingRoute) -> Bool {
+        guard let current = try? target() else { return false }
+        return route.matches(current)
     }
 
     func invalidate() {

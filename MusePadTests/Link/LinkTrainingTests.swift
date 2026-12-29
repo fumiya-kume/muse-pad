@@ -81,6 +81,7 @@ final class LinkTrainingTests: XCTestCase {
         let route = try channel.service.route(channel.label(), check)
         let restored = try JSONDecoder().decode(LinkTrainingRoute.self, from: JSONEncoder().encode(route))
         XCTAssertEqual(route, restored)
+        XCTAssertTrue(channel.service.matchesCurrentChat(restored))
         XCTAssertEqual(restored.trainerVersion, TrainerPreflight.version)
         XCTAssertEqual(restored.chatName, channel.destination.name)
         let note = try restored.note()
@@ -93,9 +94,11 @@ final class LinkTrainingTests: XCTestCase {
         XCTAssertTrue(note.contains("delete") || note.contains("削除"))
         let original = channel.destination
         channel.destination = LinkDestination(name: original.name, id: UUID())
+        XCTAssertFalse(channel.service.matchesCurrentChat(restored))
         do { _ = try await channel.service.prepare(restored, check, []); XCTFail() } catch LinkFailure.refused {}
         channel.destination = original
         channel.scope = UUID().uuidString
+        XCTAssertFalse(channel.service.matchesCurrentChat(restored))
         do { _ = try await channel.service.prepare(restored, check, []); XCTFail() } catch LinkFailure.refused {}
         XCTAssertTrue(channel.peer.seen.isEmpty)
     }
@@ -110,6 +113,7 @@ final class LinkTrainingTests: XCTestCase {
         let other = try channel.check(.pairedVM)
         do { _ = try await channel.service.prepare(route, other, []); XCTFail() } catch LinkFailure.refused {}
         channel.clock.addTimeInterval(3601)
+        XCTAssertTrue(channel.service.matchesCurrentChat(route))
         XCTAssertThrowsError(try channel.service.route(label, check, manualHandoffApproved: true))
         XCTAssertTrue(channel.peer.seen.isEmpty)
     }
