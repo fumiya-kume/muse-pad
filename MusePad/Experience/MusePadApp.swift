@@ -106,7 +106,9 @@ private struct CabinWindow: View {
         .onChange(of: bus.player != nil) { _, _ in room.reconcileDeck() }
         .onChange(of: bus.scheduledWidget) { _, _ in room.scheduleChanged() }
         .onChange(of: bus.memo) { _, _ in room.scheduleChanged() }
-        .onChange(of: bus.link.sending) { _, sending in if !sending { room.touch() } }
+        .onChange(of: bus.link.sending) { _, sending in
+            if !sending { room.restoreDisplay(); room.touch() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
             room.protectionLost()
         }
@@ -115,6 +117,7 @@ private struct CabinWindow: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             room.now = Date()
+            room.restoreDisplay()
             room.handleIdle()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSCalendarDayChanged)) { _ in

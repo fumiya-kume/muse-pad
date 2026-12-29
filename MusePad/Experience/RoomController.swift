@@ -74,6 +74,8 @@ enum NativeCard {
     @Published var unlocked = false
     @Published private(set) var temporary: String?
     private var temporaryIsExplicit = false
+    private(set) var temporaryDeadline: Date?
+    private var schedulePending = false
     private var chosenByUser = false
     @Published var secondary: String?
     @Published var compactSecondary = false
@@ -103,6 +105,9 @@ enum NativeCard {
             overlay != nil || bus.phoneBusy || bus.link.sending || deciding
     }
     var shownWidget: RoomWidget? { bus.widgets.first { $0.id == chosen } }
+    var rightWidget: Bool {
+        !rightOccupied && bus.panel == .chat && shownWidget?.right == true && bus.selectedWidget == chosen
+    }
     var nextCards: [String] {
         var items = [String]()
         if bus.player != nil { items.append(NativeCard.player) }
@@ -262,6 +267,7 @@ enum NativeCard {
         sampleAnswer = nil
         chosen = NativeCard.today
         cancelSpotlight()
+        schedulePending = false
         chosenByUser = false
         timer.cancel()
         unlocked = false
@@ -325,8 +331,11 @@ enum NativeCard {
         if rightOccupied {
             if tour != .off { tour = .off }
             if bus.panel != .chat { bus.panel = .chat }
+            if secondary == nil, bus.media.inCall, bus.media.invitation == nil, !bus.phoneCardVisible,
+               let temporary { secondary = temporary }
             if bus.selectedWidget != secondary { bus.selectedWidget = secondary }
         }
+        restoreDisplay()
         if lastStatus != bus.link.status {
             lastStatus = bus.link.status
             outage?.cancel()
@@ -391,9 +400,24 @@ enum NativeCard {
         }
     }
 
-    func scheduleChanged() {
-        guard !chosenByUser || activity.centered || Date.now.timeIntervalSince(activity.touched) >= 60 else { return }
+    private func manualChoice(at date: Date) -> Bool {
+        chosenByUser && !activity.centered && date.timeIntervalSince(activity.touched) < 60
+    }
+
+    func scheduleChanged(at date: Date = .now) {
+        guard !manualChoice(at: date) else { return }
         resumeSchedule()
+    }
+
+    /// A deadline keeps running under a sheet, browser or rest screen. Recheck
+    /// it when the app wakes, even if its delayed task has not yet resumed.
+    func restoreDisplay(at date: Date = .now) {
+        if let deadline = temporaryDeadline, deadline <= date {
+            _ = hideSpotlight()
+        } else if !protecting, resting == .awake,
+                  (schedulePending || chosenByUser), !manualChoice(at: date) {
+            resumeSchedule()
+        }
     }
 
     func reconcileDeck() {
@@ -403,12 +427,16 @@ enum NativeCard {
         if !deck.contains(chosen) { chosen = deck.first ?? NativeCard.today }
         if removed {
             if rightOccupied { bus.selectedWidget = nil }
-            else if bus.panel == .widgets, chosenByUser { bus.selectedWidget = chosen }
+            else if bus.panel == .widgets, manualChoice(at: .now) { bus.selectedWidget = chosen }
             else {
                 bus.selectedWidget = nil
-                if bus.panel == .chat { bus.panel = .center }
+                bus.panel = .center
                 resumeSchedule()
             }
+        } else if bus.selectedWidget == chosen, !rightOccupied,
+                  let card = shownWidget, !chosenByUser {
+            let side: RoomPanel = card.right ? .chat : .widgets
+            if bus.panel != side { bus.panel = side }
         }
     }
 
@@ -424,7 +452,11 @@ enum NativeCard {
     }
 
     func resumeSchedule() {
-        guard !protecting, resting == .awake else { return }
+        guard !protecting, resting == .awake else {
+            schedulePending = true
+            return
+        }
+        schedulePending = false
         chosenByUser = false
         if let id = temporary ?? bus.scheduledWidget, nextCards.contains(id) {
             open(id, deliberate: false)
@@ -471,6 +503,7 @@ enum NativeCard {
         resolveApproval(false)
         unlocked = false
         overlay = nil
+        restoreDisplay()
         touch()
     }
 
@@ -504,6 +537,7 @@ enum NativeCard {
         if deliberate {
             touch()
             chosenByUser = true
+            schedulePending = false
             cancelSpotlight()
             if panel != bus.panel && panel == .widgets { chosen = nextCards.first ?? NativeCard.today }
         }
@@ -527,13 +561,20 @@ enum NativeCard {
         move(to: .chat)
     }
 
-    func swipe(_ movement: RoomMovement) {
+    func swipe(_ movement: RoomMovement, scrollingContent: Bool = false) {
         guard !rightOccupied else { return }
         let next = movement.position(from: bus.panel)
         if next != bus.panel { move(to: next) }
-        else if bus.panel == .widgets, movement == .next || movement == .previous {
+        else if !scrollingContent, bus.panel == .widgets || rightWidget,
+                movement == .next || movement == .previous {
             changeCard(movement)
         }
+    }
+
+    func closeCard() {
+        touch()
+        if temporary != nil || secondary != nil { _ = hideSpotlight() }
+        else { move(to: .center) }
     }
 
     func changeCard(_ direction: RoomMovement) {
@@ -561,8 +602,13 @@ enum NativeCard {
         guard nextCards.contains(item), !bus.phoneBusy, !bus.phoneCardVisible, !bus.browserVisible,
               !bus.media.noteRecording,
               bus.media.invitation == nil, !deciding, overlay == nil, resting == .awake,
-              !automated || !temporaryIsExplicit else { return false }
+              !automated || (!temporaryIsExplicit && (rightOccupied || !manualChoice(at: .now))) else {
+            return false
+        }
         spotlightTask?.cancel()
+        schedulePending = false
+        chosenByUser = false
+        temporaryDeadline = Date().addingTimeInterval(Double(max(1, seconds)))
         temporaryIsExplicit = !automated
         temporary = item
         open(item, deliberate: false)
@@ -578,6 +624,7 @@ enum NativeCard {
         spotlightTask?.cancel()
         spotlightTask = nil
         if temporary != nil || secondary != nil { bus.selectedWidget = nil }
+        temporaryDeadline = nil
         temporaryIsExplicit = false
         temporary = nil
         compactSecondary = false
@@ -590,6 +637,10 @@ enum NativeCard {
             return false
         }
         cancelSpotlight()
+        if !rightOccupied && (protecting || resting != .awake) {
+            // Do not leave the expired card on the uncovered edge of a sheet.
+            bus.panel = .center
+        }
         resumeSchedule()
         return true
     }

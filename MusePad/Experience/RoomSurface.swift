@@ -177,6 +177,7 @@ struct RoomSurface: View {
     @EnvironmentObject var bus: RoomBus
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var scrollRegion = CGRect.null
     private var narrowText: Bool { typeSize.isAccessibilitySize }
 
     var body: some View {
@@ -214,8 +215,11 @@ struct RoomSurface: View {
             .simultaneousGesture(DragGesture(minimumDistance: 16).onEnded { value in
                 guard room.resting == .awake, room.overlay == nil else { return }
                 room.touch()
-                room.swipe(RoomMovement(dx: value.translation.width, dy: value.translation.height, viewWidth: size.width))
+                room.swipe(RoomMovement(dx: value.translation.width, dy: value.translation.height, viewWidth: size.width),
+                           scrollingContent: scrollRegion.contains(value.startLocation))
             })
+            .coordinateSpace(name: CardScrollRegion.space)
+            .onPreferenceChange(CardScrollRegion.self) { scrollRegion = $0 }
             .simultaneousGesture(TapGesture().onEnded { room.touch() })
             .foregroundStyle(.white)
             .tint(CabinPaint.honey)
@@ -452,7 +456,7 @@ struct RoomSurface: View {
 
     private func pane(size: CGSize, compact: Bool, short: Bool, inset: CGFloat) -> some View {
         let chat = bus.panel == .chat || room.rightOccupied
-        let rightWidget = !room.rightOccupied && chat && room.shownWidget?.right == true && bus.selectedWidget == room.chosen
+        let rightWidget = room.rightWidget
         let tall = chat || room.shownWidget?.full == true || narrowText
         let width = compact ? size.width - inset * 2 : min(538, size.width * 0.447)
         let reserved: CGFloat = room.rightOccupied || short ? 0 : 53

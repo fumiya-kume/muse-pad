@@ -1,6 +1,38 @@
 #if os(iOS)
 import SwiftUI
 
+/// Keep the position controls, header and short cards available for deck
+/// swipes. A vertical drag beginning in a longer document belongs to it.
+struct CardScrollRegion: PreferenceKey {
+    static let space = "room.deck"
+    static let defaultValue = CGRect.null
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        value = value.union(nextValue())
+    }
+}
+
+private struct CardScrollRegionReader: View {
+    var body: some View {
+        GeometryReader { box in
+            Color.clear.preference(key: CardScrollRegion.self, value: box.frame(in: .named(CardScrollRegion.space)))
+        }
+    }
+}
+
+private struct CardScrollView<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @State private var document: CGFloat = 0
+    @State private var viewport: CGFloat = 0
+
+    var body: some View {
+        ScrollView {
+            content().onGeometryChange(for: CGFloat.self) { $0.size.height } action: { document = $0 }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
+        .background { if document > viewport + 1 { CardScrollRegionReader() } }
+    }
+}
+
 struct WidgetPane: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
@@ -25,13 +57,10 @@ struct WidgetPane: View {
                     Text(cabinText("Tour", "体験中")).font(.subheadline.bold()).foregroundStyle(CabinPaint.honey)
                 }
                 Spacer(minLength: 1)
-                Button {
-                    if item != nil { _ = room.hideSpotlight() }
-                    else { room.move(to: .center) }
-                } label: { Image(systemName: "xmark") }
-                .buttonStyle(CabinOrb(size: 44))
-                .accessibilityLabel(cabinText("Close", "閉じる"))
-                .accessibilityIdentifier("widgets.close")
+                Button(action: room.closeCard) { Image(systemName: "xmark") }
+                    .buttonStyle(CabinOrb(size: 44))
+                    .accessibilityLabel(cabinText("Close", "閉じる"))
+                    .accessibilityIdentifier("widgets.close")
             }
             HStack(spacing: 9) {
                 content
@@ -69,7 +98,7 @@ struct WidgetPane: View {
         case NativeCard.timer: TimerFace()
         case NativeCard.memo: MemoFace()
         case NativeCard.player:
-            if let player = bus.player { player() }
+            if let player = bus.player { player().background(CardScrollRegionReader()) }
         default:
             if let panel = bus.widget { panel(key) }
         }
@@ -126,7 +155,7 @@ private struct TodayCard: View {
     let date: Date
 
     var body: some View {
-        ScrollView {
+        CardScrollView {
             VStack(alignment: .leading, spacing: 15) {
                 Text(date.formatted(.dateTime.month(.wide).year()))
                     .font(.title3.weight(.medium))
@@ -210,7 +239,7 @@ struct TimerStrip: View {
 private struct TimerFace: View {
     @EnvironmentObject var room: RoomController
     var body: some View {
-        ScrollView {
+        CardScrollView {
             VStack(spacing: 12) {
                 if room.expired {
                     Label(cabinText("Time’s up", "時間になりました"), systemImage: "bell.fill")
@@ -268,7 +297,7 @@ private struct MemoFace: View {
     @EnvironmentObject var bus: RoomBus
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ScrollView {
+            CardScrollView {
                 Text(bus.memo.isEmpty ? cabinText("Keep a short note here.", "ここに短いメモを残せます。") : bus.memo)
                     .font(.title3).lineSpacing(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
