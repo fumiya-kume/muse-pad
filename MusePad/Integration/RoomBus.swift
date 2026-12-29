@@ -13,10 +13,12 @@ enum LinkStatus: Equatable {
 struct RoomLinkState: Equatable {
     var status = LinkStatus.unpaired
     var vaultAccess = LinkVaultAccess.checking
+    /// A retry handle, never an authorization to begin a new removal.
+    var removalTicket: UUID?
     /// Local features share this exact test, even while a restore is
     /// publishing its fields. A retained owner name alone proves nothing.
     var registrationVerified: Bool {
-        guard vaultAccess == .ready else { return false }
+        guard vaultAccess == .ready, removalTicket == nil else { return false }
         switch status {
         case .unpaired, .enrolling, .damaged: return owner == nil
         case .ready, .offline, .reconnecting, .serviceUnavailable: return owner?.isEmpty == false
@@ -276,6 +278,17 @@ struct RoomWidget: Identifiable, Equatable {
     var stopPairing: () -> Void = {}
     var unpair: ((LinkRegistrationReview, Bool) throws -> Void)?
     var reconnect: () -> Void = {}
+    var finishRemoval: ((UUID) -> Void)?
+    func canRetryRemoval(_ ticket: UUID) -> Bool {
+        finishRemoval != nil && link.removalTicket == ticket &&
+            link.status == .unavailable && link.vaultAccess == .locked &&
+            conditions.foreground && conditions.modal && conditions.authorized &&
+            !conditions.pendingDecision && !conditions.phoneBusy && !phoneBusy
+    }
+    func retryRemoval(_ ticket: UUID) {
+        guard canRetryRemoval(ticket) else { return }
+        finishRemoval?(ticket)
+    }
     var refreshAvatar: () -> Void = {}
     var sendText: ((String) async throws -> Void)?
     var switchChat: ((String) async throws -> Void)?

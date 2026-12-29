@@ -231,16 +231,25 @@ private struct RegistrationHelp: View {
     @EnvironmentObject var bus: RoomBus
 
     var body: some View {
-        let corrupt = bus.link.vaultAccess == .corrupt
-        Label(corrupt
-              ? cabinText("The saved registration is damaged. Check again before you decide to reset it.",
-                          "登録情報が破損しています。初期化を決める前に、もう一度読み込みをお試しください。")
-              : cabinText("Saved settings are unavailable. Unlock this iPad and check again before making changes.",
-                          "登録情報を読み込めません。変更する前に、iPadのロックを解除して再読み込みしてください。"),
-              systemImage: "lock.shield")
-        Button(cabinText("Check registration again", "登録情報を再読み込み"), action: bus.reconnect)
-            .accessibilityIdentifier("setup.retryRegistration")
-        if corrupt { RegistrationRemoval(recovery: true) }
+        if let ticket = bus.link.removalTicket {
+            Label(cabinText("Removal of the registration and local data is incomplete. Unlock this iPad, free up storage and retry.",
+                            "登録と端末内データの消去が完了していません。iPadのロックを解除し、空き容量を確保して再試行してください。"),
+                  systemImage: "lock.shield")
+            Button(cabinText("Retry removal", "消去を再試行")) { bus.retryRemoval(ticket) }
+                .disabled(!bus.canRetryRemoval(ticket))
+                .accessibilityIdentifier("setup.retryRemoval")
+        } else {
+            let corrupt = bus.link.vaultAccess == .corrupt
+            Label(corrupt
+                  ? cabinText("The saved registration is damaged. Check again before you decide to reset it.",
+                              "登録情報が破損しています。初期化を決める前に、もう一度読み込みをお試しください。")
+                  : cabinText("Saved settings are unavailable. Unlock this iPad and check again before making changes.",
+                              "登録情報を読み込めません。変更する前に、iPadのロックを解除して再読み込みしてください。"),
+                  systemImage: "lock.shield")
+            Button(cabinText("Check registration again", "登録情報を再読み込み"), action: bus.reconnect)
+                .accessibilityIdentifier("setup.retryRegistration")
+            if corrupt { RegistrationRemoval(recovery: true) }
+        }
     }
 }
 

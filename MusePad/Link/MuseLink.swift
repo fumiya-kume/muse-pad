@@ -8,6 +8,7 @@ import UIKit
 @MainActor final class MuseLink {
     private(set) weak var bus: RoomBus?
     private let vault = LinkVault()
+    private lazy var erasure = LinkEraseJournal(vault.eraseStorage())
     private let registration = LinkRegistrationGate()
     let chats = LinkChats()
     private let calls = LinkCalls()
@@ -33,7 +34,8 @@ import UIKit
 
     var scope: String? { bus?.link.owner }
     var registered: LinkMultiplexer? {
-        guard active, control?.registered == true, bus?.link.status == .ready, bus?.link.registrationVerified == true,
+        guard active, erasure.pending == nil, control?.registered == true,
+              bus?.link.status == .ready, bus?.link.registrationVerified == true,
               let mux = socket?.mux, !mux.closed else { return nil }
         return mux
     }
@@ -73,6 +75,13 @@ import UIKit
             try self.remove(effect == .recover ? .recover : .remove)
         }
         bus.reconnect = { [weak self] in self?.retry() }
+        bus.finishRemoval = { [weak self, weak bus] ticket in
+            guard let self, let bus, self.active, bus.canRetryRemoval(ticket), self.erasure.pending != nil,
+                  UIApplication.shared.isProtectedDataAvailable, UIApplication.shared.applicationState == .active
+            else { return }
+            do { try self.completeErase() }
+            catch { self.blockRegistration(.locked) }
+        }
         bus.trainingDestination = { [weak self] in
             guard let self else { return nil }
             return try? self.chats.destination()
@@ -145,18 +154,9 @@ import UIKit
         watcher.start(queue: DispatchQueue(label: "MusePad.link.path"))
     }
 
-    private var pendingErase: URL {
-        get throws { try LinkVault.folder("LinkInstall").appendingPathComponent("reset") }
-    }
-
-    private func interruptedReset(_ marker: URL) throws -> LinkReset? {
-        do { return try LinkReset.decode(Data(contentsOf: marker)) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
-    }
-
-    private func readRegistration() throws -> (LinkIdentity, LinkVault.Entry) {
+    private func readRegistration() throws -> (LinkIdentity, LinkVault.Entry)? {
         guard UIApplication.shared.isProtectedDataAvailable else { throw LinkFailure.locked }
-        let (device, entry) = try vault.load()
+        guard let (device, entry) = try erasure.registration({ try vault.load() }) else { return nil }
         if let scope {
             guard let account = entry.account, try LinkOwnerStore.scope(account) == scope else {
                 throw LinkVaultIssue.corrupt
@@ -177,26 +177,27 @@ import UIKit
         // Preserve the previous owner and its files. In particular, do not
         // mount an empty offline room on an unreadable cold launch.
         guard let bus else { return }
-        bus.link.vaultAccess = access
-        bus.link.status = .unavailable
-        bus.link.tokenSuffix = nil
-        bus.link.pairingDetail = access == .corrupt
+        var blocked = bus.link
+        blocked.removalTicket = erasure.pending.map { _ in UUID() }
+        blocked.vaultAccess = blocked.removalTicket == nil ? access : .locked
+        blocked.status = .unavailable
+        blocked.tokenSuffix = nil
+        blocked.pairingDetail = access == .corrupt
             ? cabinText("The saved registration is damaged. Review recovery in Settings.",
                         "保存された登録情報が破損しています。設定で復旧方法を確認してください。")
             : cabinText("Unlock the iPad and retry to access saved settings.",
                         "iPadのロックを解除してから再度お試しください。")
+        bus.link = blocked
     }
 
     private func restore() {
         guard active, let bus else { return }
         registration.dismiss()
         do {
-            guard UIApplication.shared.isProtectedDataAvailable else { throw LinkFailure.locked }
-            let marker = try pendingErase
-            if let action = try interruptedReset(marker) {
-                try completeErase(marker, action: action)
+            guard let (device, entry) = try readRegistration() else {
+                try completeErase()
+                return
             }
-            let (device, entry) = try readRegistration()
             identity = device
             sdk = entry.sdk
             bus.link.deviceName = device.name
@@ -247,9 +248,8 @@ import UIKit
         let access = bus.link.vaultAccess
         guard access == .ready || access == .corrupt else { throw LinkFailure.locked }
         do {
-            guard try interruptedReset(pendingErase) == nil else { throw LinkFailure.locked }
-            let (device, entry) = try readRegistration()
-            guard access == .ready, identity == device, sdk == entry.sdk else { throw LinkFailure.locked }
+            guard let (device, entry) = try readRegistration(), access == .ready,
+                  identity == device, sdk == entry.sdk else { throw LinkFailure.locked }
             switch Self.tokenChange(for: bus.link, authenticated: authority != nil) {
             case .tokenOnly:
                 guard entry.account == nil, (entry.repair == true) == (bus.link.status == .damaged)
@@ -301,9 +301,8 @@ import UIKit
             guard let self, self.active, self.scope == nil, self.sdk == sdk,
                   self.pairing != nil else { throw LinkFailure.closed }
             do {
-                let (current, stored) = try self.readRegistration()
-                guard current == identity, stored.sdk == sdk, stored.account == nil, stored.repair != true,
-                      try self.interruptedReset(self.pendingErase) == nil else { throw LinkFailure.locked }
+                guard let (current, stored) = try self.readRegistration(), current == identity,
+                      stored.sdk == sdk, stored.account == nil, stored.repair != true else { throw LinkFailure.locked }
             } catch {
                 self.blockRegistration(error is LinkVaultIssue ? .corrupt : .locked)
                 throw error
@@ -327,11 +326,15 @@ import UIKit
         let owner = try LinkOwnerStore.scope(account)
         guard scope == nil || scope == owner else { throw LinkVaultIssue.corrupt }
         let authority = LinkAuthority(entry: entry) { [weak self] next in
-            guard let self, self.active, self.scope == owner else { throw LinkFailure.closed }
+            guard let self, self.active, self.scope == owner, self.erasure.pending == nil
+            else { throw LinkFailure.closed }
             try self.vault.save(next)
         }
         self.authority = authority
-        authority.revoked = { [weak self] in self?.revoke(repair: true) }
+        authority.revoked = { [weak self, weak authority] in
+            guard let self, let authority, self.authority === authority, self.scope == owner else { return }
+            self.revoke(repair: true)
+        }
         var linked = bus.link
         linked.owner = owner
         linked.status = online == false ? .offline : .reconnecting
@@ -343,54 +346,52 @@ import UIKit
         launch(first: vm)
     }
 
-    private func completeErase(_ marker: URL, action: LinkReset) throws {
-        guard let bus else { throw LinkFailure.closed }
-        registration.invalidate()
-        permissionDeadline = nil
-        pairing?.stop()
-        disconnect()
-        authority?.invalidate()
-        authority = nil
-        avatar = nil
-        sdk = nil
-        retryDate = .distantPast
-        backoff = LinkBackoff()
-        reconnect = LinkReconnect()
-        bus.discardOwner()
-        bus.link = RoomLinkState()
-        bus.link.status = .unavailable
-        try vault.erase()
-        try LinkOwnerStore.clear()
-        let device = try vault.identity(recovering: action == .recover)
-        if action == .revoked {
-            try vault.save(.init(installation: device.installation, repair: true))
+    private func completeErase() throws {
+        guard let bus, let action = erasure.pending else { throw LinkFailure.closed }
+        let device = try erasure.complete {
+            registration.invalidate()
+            permissionDeadline = nil
+            pairing?.stop()
+            authority?.invalidate()
+            authority = nil
+            sdk = nil
+            identity = nil
+            disconnect()
+            avatar = nil
+            retryDate = .distantPast
+            backoff = LinkBackoff()
+            reconnect = LinkReconnect()
+            bus.discardOwner()
+            var blocked = RoomLinkState()
+            blocked.status = .unavailable
+            blocked.vaultAccess = .locked
+            bus.link = blocked
         }
-        try FileManager.default.removeItem(at: marker)
+        // Publish a fresh registration only after both stores, the room
+        // files and the durable removal records have all been handled.
         identity = device
-        bus.link.deviceName = device.name
-        bus.link.vaultAccess = .ready
-        bus.link.status = action == .revoked ? .damaged : .unpaired
+        var fresh = RoomLinkState()
+        fresh.deviceName = device.name
+        fresh.vaultAccess = .ready
+        fresh.status = action == .revoked ? .damaged : .unpaired
+        bus.link = fresh
     }
 
     private func remove(_ action: LinkReset) throws {
-        let marker = try pendingErase
-        try Data([action.rawValue]).write(to: marker, options: [.atomic, .completeFileProtection])
-        do { try completeErase(marker, action: action) }
+        try erasure.commitLocal(action)
+        do { try completeErase() }
         catch { blockRegistration(.locked); throw error }
     }
 
     private func revoke(repair: Bool) {
-        do { try remove(repair ? .revoked : .remove) }
+        guard erasure.pending == nil, let authority else { return }
+        erasure.confirmRemote(repair: repair, installation: authority.entry.installation)
+        do { try completeErase() }
         catch {
-            disconnect()
-            authority?.invalidate()
-            authority = nil
-            sdk = nil
-            bus?.discardOwner()
-            bus?.link = RoomLinkState()
-            bus?.link.status = .unavailable
-            bus?.link.vaultAccess = .locked
-            try? vault.erase()
+            blockRegistration(.locked)
+            bus?.notify(cabinText("Removal pending. Unlock this iPad, free up storage, then retry in Settings.",
+                                  "登録解除の処理中です。iPadのロックを解除し、空き容量を確保して設定で再試行してください。"))
+            return
         }
         bus?.notify(repair ?
             cabinText("Muse needs a new pairing. Open Settings to reconnect.", "再ペアリングが必要です。設定から接続してください。") :
@@ -433,7 +434,7 @@ import UIKit
     }
 
     private func retry() {
-        guard active else { return }
+        guard active, erasure.pending == nil else { return }
         if authority == nil { restore(); return }
         guard registered == nil, online != false, let bus else { return }
         guard bus.link.registrationVerified else { blockRegistration(.locked); return }
@@ -508,8 +509,10 @@ import UIKit
                         completed(response)
                     }
                 }
-                channel.onRemoval = { [weak self] in
-                    if self?.epoch == id { self?.revoke(repair: false) }
+                channel.onRemoval = { [weak self, weak channel] in
+                    guard let self, self.epoch == id, self.authority === authority,
+                          let channel, self.control === channel else { return }
+                    self.revoke(repair: false)
                 }
                 try await channel.run(connected.mux, node: node)
             } catch {

@@ -94,8 +94,12 @@ import Security
     }
 
     func save(_ entry: Entry) throws {
+        try store(JSONEncoder().encode(entry), matching: query)
+    }
+
+    private func store(_ data: Data, matching query: [String: Any]) throws {
         let changes: [String: Any] = [
-            kSecValueData as String: try JSONEncoder().encode(entry),
+            kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         ]
         let update = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
@@ -105,9 +109,71 @@ import Security
         guard SecItemAdd(new as CFDictionary, nil) == errSecSuccess else { throw LinkFailure.storage }
     }
 
-    func erase() throws {
+    func erase() throws { try erase(matching: query) }
+
+    private func erase(matching query: [String: Any]) throws {
         let code = SecItemDelete(query as CFDictionary)
         guard code == errSecSuccess || code == errSecItemNotFound else { throw LinkFailure.storage }
+    }
+
+    private var removalQuery: [String: Any] {
+        var lookup = query
+        lookup[kSecAttrAccount as String] = "pending-removal"
+        return lookup
+    }
+
+    private func savedRemoval() throws -> LinkReset? {
+        var lookup = removalQuery
+        lookup[kSecReturnData as String] = true
+        lookup[kSecMatchLimit as String] = kSecMatchLimitOne
+        var value: CFTypeRef?
+        let status = SecItemCopyMatching(lookup as CFDictionary, &value)
+        if status == errSecItemNotFound { return nil }
+        if status == errSecDecode { throw LinkVaultIssue.corrupt }
+        guard status == errSecSuccess else { throw LinkFailure.locked }
+        guard let data = value as? Data else { throw LinkVaultIssue.corrupt }
+        let url = URL.applicationSupportDirectory.appendingPathComponent("LinkInstall", isDirectory: true)
+            .appendingPathComponent("identity")
+        let device: LinkIdentity
+        do { device = try Self.checkedIdentity(Data(contentsOf: url)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { throw LinkVaultIssue.corrupt }
+        return try LinkRemovalRecord.decode(data, installation: device.installation)
+    }
+
+    static func removeIfPresent(_ url: URL) throws {
+        do { try FileManager.default.removeItem(at: url) }
+        catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {}
+    }
+
+    func eraseStorage() -> LinkEraseJournal.Storage {
+        // Reading and removing must not require creating a directory first.
+        let marker = URL.applicationSupportDirectory.appendingPathComponent("LinkInstall", isDirectory: true)
+            .appendingPathComponent("reset")
+        return LinkEraseJournal.Storage(
+            readFile: {
+                do { return try LinkReset.decode(Data(contentsOf: marker)) }
+                catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+            },
+            markFile: { action in
+                _ = try Self.folder("LinkInstall")
+                try Data([action.rawValue]).write(to: marker, options: [.atomic, .completeFileProtection])
+            },
+            clearFile: { try Self.removeIfPresent(marker) },
+            readBackup: { try self.savedRemoval() },
+            markBackup: { action, installation in
+                let value = try LinkRemovalRecord.encode(action, installation: installation)
+                try self.store(value, matching: self.removalQuery)
+            },
+            clearBackup: { try self.erase(matching: self.removalQuery) },
+            eraseRegistration: { try self.erase() },
+            eraseOwner: { try LinkOwnerStore.clear() },
+            finish: { action in
+                let device = try self.identity(recovering: action == .recover)
+                if action == .revoked {
+                    try self.save(.init(installation: device.installation, repair: true))
+                }
+                return device
+            })
     }
 }
 
