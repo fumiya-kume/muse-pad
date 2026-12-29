@@ -15,6 +15,7 @@ struct LinkChatBook: Codable {
     private(set) var rooms = [LinkDestination]()
     private(set) var selected: UUID?
     private(set) var damaged = false
+    private var attemptedDeviceChats: Set<UUID>?
     var all: [LinkDestination] { [.main] + rooms }
 
     func active() throws -> LinkDestination {
@@ -38,6 +39,19 @@ struct LinkChatBook: Codable {
               try proposed(room.name).name == room.name else { throw LinkFailure.invalid }
         rooms.append(room)
         if select { selected = room.id; damaged = false }
+    }
+
+    /// Notices and release updates can reuse one dedicated ID for many days.
+    /// Reserve the 404 exception durably before the first attempt, including
+    /// when its eventual acknowledgement may be lost.
+    mutating func claimDeviceChat(_ id: UUID) throws -> Bool {
+        guard !damaged, !rooms.contains(where: { $0.id == id }) else { throw LinkFailure.invalid }
+        var attempts = attemptedDeviceChats ?? []
+        guard !attempts.contains(id) else { return false }
+        guard attempts.count < 512 else { throw LinkFailure.tooLarge }
+        attempts.insert(id)
+        attemptedDeviceChats = attempts
+        return true
     }
 
     mutating func choose(_ name: String) throws {
@@ -195,6 +209,16 @@ struct LinkChatEvent {
     let seq: Int?
     let session: String?
     let threaded: Bool?
+    let commentary: Bool
+
+    var assistant: Bool {
+        ["delta.message_start", "delta.text_append", "delta.message_done", "message.assistant"].contains(name)
+    }
+
+    var final: Bool {
+        name == "delta.message_done" ||
+            (name == "message.assistant" && LinkWire.bool(payload["display_text_ready"]) != false)
+    }
 
     init?(_ line: Data) {
         guard let value = try? LinkWire.object(line), value["type"] as? String == "event",
@@ -206,6 +230,7 @@ struct LinkChatEvent {
         self.threaded = LinkWire.bool(body["is_thread"] ?? value["is_thread"])
         self.name = name
         payload = body
+        commentary = LinkCaption.hidden(value) || LinkCaption.hidden(body)
         message = LinkWire.identifier(body["message_id"] ?? value["message_id"] ?? body["id"], maximum: 512)
         let reference = body["reply_to_message_id"] ?? body["parent_message_id"]
         parent = LinkWire.identifier(reference, maximum: 512).map(LinkCaption.canonical)
@@ -218,6 +243,22 @@ struct LinkChatEvent {
         if let thread = destination.thread { return session == thread && threaded != false }
         guard threaded != true else { return false }
         return session == nil || session == "" || session == "main" || session == accepted
+    }
+}
+
+/// Visibility belongs to a logical message, even if later packets omit
+/// metadata or change from the live ID to the persistent server ID.
+struct LinkChatVisibility {
+    private var hidden = Set<String>()
+
+    mutating func excludes(_ event: LinkChatEvent) throws -> Bool {
+        guard event.assistant, let server = event.message else { return false }
+        let key = LinkCaption.canonical(server)
+        if hidden.contains(key) { return true }
+        guard event.commentary else { return false }
+        guard hidden.count < 512 else { throw LinkFailure.tooLarge }
+        hidden.insert(key)
+        return true
     }
 }
 
@@ -234,7 +275,9 @@ struct LinkTurn {
     let room: LinkDestination
     let receipt: LinkReceipt
     private let retired: Set<String>
-    private var matchesUser = false
+    private var matchesUser: Bool?
+    private var visibility = LinkChatVisibility()
+    private var silentCompletion = false
     private var known: Set<String>
     private var activeTasks = Set<String>()
     private var sequences = [String: Int]()
@@ -258,21 +301,31 @@ struct LinkTurn {
         let body = event.payload
         let lane = event.name.hasPrefix("delta.") ? "live" : event.name
         if let seq = event.seq, let previous = sequences[lane], seq <= previous { return }
-        if let id, retired.contains(id) { return }
-        if let task = event.task, retired.contains(task) { return }
         if event.name == "message.user" {
-            guard let author = event.message else { matchesUser = false; return }
             sequences[lane] = event.seq ?? sequences[lane]
+            guard let author = event.message else { matchesUser = false; return }
             matchesUser = receipt.ids.contains(author)
-            if matchesUser {
+            if matchesUser == true {
                 ownerText = LinkCaption.final(body, id: author).map { LinkCaption.clean($0) }
                 changed = now
             }
             return
         }
+        if let id, retired.contains(id) { return }
+        if let task = event.task, retired.contains(task) { return }
+        let hidden = try visibility.excludes(event)
+        if hidden, let id {
+            live[id] = nil
+            rows.removeAll { $0.key == id }
+        }
+        // A dedicated subscription may omit the initial owner row. After any
+        // author change, neither an implicit side chat nor a shared task ID
+        // proves that a new parentless answer belongs to the local sender.
+        let boundary = matchesUser ?? (room.id != nil)
+        let continuation = id.map { known.contains($0) } == true
+        let relatedTask = event.task.map { known.contains($0) } == true
         let attributable = event.parent.map { known.contains($0) } ??
-            (matchesUser || room.id != nil || id.map { known.contains($0) } == true ||
-             event.task.map { known.contains($0) } == true)
+            (boundary || continuation || (relatedTask && (!event.assistant || matchesUser != false)))
         guard attributable else { return }
         if let seq = event.seq, sequences.count < 24 { sequences[lane] = seq }
         guard used.count < 512 else { throw LinkFailure.tooLarge }
@@ -295,19 +348,19 @@ struct LinkTurn {
             changed = now
             return
         }
-        guard let id, !id.isEmpty, let server = event.message,
-              ["delta.message_start", "delta.text_append", "delta.message_done", "message.assistant"].contains(event.name)
-        else { return }
+        guard let id, !id.isEmpty, let server = event.message, event.assistant else { return }
+        known.insert(id)
+        used.insert(id)
+        if hidden {
+            if event.final { silentCompletion = true; changed = now }
+            return
+        }
         let index = rows.firstIndex { $0.key == id }
         if let index, rows[index].final, event.name != "message.assistant" { return }
         if let index, rows[index].final, LinkWire.bool(body["display_text_ready"]) == false { return }
-        let final = event.name == "delta.message_done" ||
-            (event.name == "message.assistant" && LinkWire.bool(body["display_text_ready"]) != false)
-        known.insert(id)
-        used.insert(id)
+        let final = event.final
         var raw = live[id] ?? index.map { rows[$0].text } ?? ""
-        if LinkCaption.hidden(body) { raw = "" }
-        else if event.name == "delta.text_append" { raw += body["text"] as? String ?? "" }
+        if event.name == "delta.text_append" { raw += body["text"] as? String ?? "" }
         else if let text = LinkCaption.final(body, id: server) { raw = text }
         guard raw.utf8.count <= 65_536, rows.count < 128 || index != nil else { throw LinkFailure.tooLarge }
         live[id] = final ? nil : raw
@@ -317,7 +370,7 @@ struct LinkTurn {
     }
 
     var settles: Date? {
-        guard activeTasks.isEmpty, rows.allSatisfy(\.final), terminal || !rows.isEmpty else { return nil }
+        guard activeTasks.isEmpty, rows.allSatisfy(\.final), terminal || silentCompletion || !rows.isEmpty else { return nil }
         return changed.addingTimeInterval(terminal ? 0.8 : 3)
     }
 }

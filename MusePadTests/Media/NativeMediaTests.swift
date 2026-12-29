@@ -69,6 +69,34 @@ final class NativeMediaTests: XCTestCase {
         } catch { XCTAssertTrue(error is RoomFailure) }
     }
 
+    @MainActor func testNextDestinationCannotInheritCallCaptionsEvenAfterSynchronousClose() {
+        let bus = RoomBus()
+        let media = MuseMedia(bus: bus)
+        bus.lineDestination = "Main"
+        bus.lines = [RoomLine(id: "prior", speaker: .owner, text: "Main only")]
+        bus.link.selection = "Side"
+        XCTAssertTrue(bus.priorLines(in: "Side").isEmpty)
+        bus.link.activeChat = "Side"
+        let call = LiveAudioCall(origin: .tap, video: false, now: 0, chat: "Side",
+                                 previous: bus.priorLines(in: "Side"), wait: .standard)
+        media.call = call
+        call.log.owner(id: "event", text: "Side only")
+        media.updateLines(call)
+        XCTAssertEqual(bus.lineDestination, "Side")
+        XCTAssertEqual(bus.lines.map(\.text), ["Side only"])
+        bus.link.selection = "Main"
+        bus.reconcileChatLines()
+        XCTAssertEqual(bus.lines.map(\.text), ["Side only"])
+        bus.link.activeChat = nil
+        bus.reconcileChatLines()
+        media.finishCall(cue: false)
+        XCTAssertEqual(bus.lineDestination, "Main")
+        XCTAssertTrue(bus.lines.isEmpty)
+        XCTAssertTrue(bus.priorLines(in: "Main").isEmpty)
+        media.updateLines(call)
+        XCTAssertTrue(bus.lines.isEmpty)
+    }
+
     @MainActor func testSingleInvitationDecisionAndLateCallbackIsolation() async {
         let bus = RoomBus()
         let media = MuseMedia(bus: bus)

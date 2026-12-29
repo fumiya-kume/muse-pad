@@ -123,6 +123,7 @@ import UIKit
         guard active === lease else { media?.close(); return }
         active = nil
         link?.bus?.link.activeChat = nil
+        link?.bus?.reconcileChatLines()
         guard let media, admissionSent else { media?.close(); return }
         let call = lease.call
         let stamp = generation

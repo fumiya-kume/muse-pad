@@ -32,6 +32,14 @@ struct CallClock {
         idleStart = nil
     }
 
+    /// Audio can arrive before or after a caption. It establishes a real
+    /// reply without erasing a question classification from that same turn.
+    mutating func replyAudio(audible: Bool) {
+        guard audible else { return }
+        first = false
+        idleStart = nil
+    }
+
     /// Timing only. This function never filters microphone data.
     mutating func meter(level: Double, samples: Int) {
         if level < 120 { speechSamples = 0; return }

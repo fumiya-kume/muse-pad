@@ -20,6 +20,33 @@ final class VoicePolicyTests: XCTestCase {
             XCTAssertEqual(clock.check(now: 200 + normal, available: true, busy: false), .finish)
         }
     }
+    func testAudioOnlyWaitStartsAtDrainAndKeepsCaptionedQuestionsForAllPresets() {
+        for (preset, initial, normal, question) in [
+            (AnswerWait.short, 7.0, 10.0, 20.0), (.standard, 7, 15, 30), (.long, 14, 30, 60)
+        ] {
+            var silent = CallClock(now: 0, preset: preset)
+            _ = silent.check(now: 0, available: true, busy: false)
+            silent.replyAudio(audible: false)
+            XCTAssertTrue(silent.first)
+            XCTAssertEqual(silent.check(now: initial, available: true, busy: false), .finish)
+            var clock = CallClock(now: 0, preset: preset)
+            _ = clock.check(now: 0, available: true, busy: false)
+            clock.replyAudio(audible: true)
+            XCTAssertFalse(clock.first)
+            XCTAssertEqual(clock.check(now: 77, available: false, busy: true), .waiting(nil))
+            XCTAssertEqual(clock.check(now: 78, available: true, busy: false), .waiting(nil))
+            XCTAssertEqual(clock.check(now: 78 + normal - 0.1, available: true, busy: false), .waiting(1))
+            XCTAssertEqual(clock.check(now: 78 + normal, available: true, busy: false), .finish)
+            clock.activity(reply: "よろしいですか？")
+            clock.replyAudio(audible: true)
+            clock.replyAudio(audible: false)
+            XCTAssertTrue(clock.question)
+            _ = clock.check(now: 200, available: true, busy: false)
+            XCTAssertEqual(clock.check(now: 200 + question - 0.1, available: true, busy: false), .waiting(1))
+            XCTAssertEqual(clock.check(now: 200 + question, available: true, busy: false), .finish)
+        }
+    }
+
     func testQuietSpeechAndCeiling() {
         var clock = CallClock(now: 0, preset: .standard)
         _ = clock.check(now: 0, available: true, busy: false)

@@ -160,6 +160,7 @@ import Foundation
     static func follow(_ client: LinkChatClient, call: LinkAdmission,
                        emit: @escaping (LinkVoiceEvent) -> Void) async {
         var seen = [String]()
+        var visibility = LinkChatVisibility()
         for attempt in 0...5 {
             guard !Task.isCancelled, !client.mux.closed else { return }
             if attempt > 0 {
@@ -173,7 +174,7 @@ import Foundation
                 while !Task.isCancelled {
                     for line in try lines.read(bytes ?? Data(), final: bytes == nil) {
                         guard let event = LinkChatEvent(line), event.matches(call.destination),
-                              ["message.assistant", "delta.message_done"].contains(event.name),
+                              try !visibility.excludes(event), event.final,
                               let message = event.message, LinkWire.bool(event.payload["display_text_ready"]) != false,
                               let text = LinkCaption.final(event.payload, id: message), !text.isEmpty else { continue }
                         if let ms = LinkWire.integer(event.payload["created_at_ms"] ?? event.payload["timestamp_ms"]),
@@ -189,6 +190,7 @@ import Foundation
                     bytes = try await source.stream.data()
                 }
             } catch is CancellationError { return }
+            catch LinkFailure.tooLarge { return }
             catch { continue }
         }
     }

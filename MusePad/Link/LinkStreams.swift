@@ -16,6 +16,10 @@ import Foundation
     private var suspended: CheckedContinuation<LinkFrame?, Error>?
     private var failure: Error?
 
+    /// A buffered header may outlive a reset or be the entire response.
+    /// Subscriptions must still have an open response side when posting.
+    var receiving: Bool { receivedHeaders && !readEnd && failure == nil && owner?.closed == false }
+
     init(id: UInt64, service: LinkService, owner: LinkMultiplexer, capacity: Int) {
         self.id = id
         self.service = service

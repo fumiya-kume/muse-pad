@@ -94,7 +94,7 @@ extension MuseMedia {
         device.stopEffect()
         closingCueUntil = 0
         let run = LiveAudioCall(origin: origin, video: video, now: now, chat: bus.link.selection,
-                                previous: bus.lines, wait: wait)
+                                previous: bus.priorLines(in: bus.link.selection), wait: wait)
         run.allowShortcuts = origin == .wake && choices.shortcuts.enabled && !video
         run.preRoll = origin == .wake && !initial.isEmpty
         for frame in initial.prefix(50) { run.pacer.add(frame, buffered: true) }
@@ -110,7 +110,8 @@ extension MuseMedia {
         state.countdown = nil
         bus.media = state
         if !deferred && origin != .answer { bus.panel = .chat }
-        if origin != .answer { bus.lines = [] }
+        bus.lineDestination = run.chat
+        bus.lines = origin == .answer ? run.previous : []
         if cue {
             let duration = device.cue()
             run.cueEnds = now + max(0.50, duration + device.outputLatency + 0.07)
@@ -277,6 +278,7 @@ extension MuseMedia {
             finishCall(cue: false)
             return
         }
+        run.clock.replyAudio(audible: audible)
         if audible {
             run.voiced = true
             run.intentUntil = nil
@@ -408,6 +410,7 @@ extension MuseMedia {
 
     func updateLines(_ run: LiveAudioCall) {
         guard call === run, !run.waitingAnswer else { return }
+        bus.lineDestination = run.chat
         bus.lines = run.log.lines.map(convert)
     }
     func convert(_ line: ConversationLog.Line) -> RoomLine {
@@ -476,7 +479,15 @@ extension MuseMedia {
         state.countdown = nil
         bus.media = state
         let exchange = run.log.lastExchange.map(convert)
-        bus.lines = preserve || exchange.isEmpty ? run.previous : exchange
+        // close() may have synchronously switched the room to its next
+        // chat. Never restore these captions under a different destination.
+        if bus.link.selection == run.chat {
+            bus.lineDestination = run.chat
+            bus.lines = preserve || exchange.isEmpty ? run.previous : exchange
+        } else if bus.lineDestination != bus.link.selection {
+            bus.lineDestination = bus.link.selection
+            bus.lines = []
+        }
         if run.waitingAnswer { settleInvitation(.missed) }
         if cue && physicalAccess && conditions.foreground && !conditions.modal && volume > 0 {
             let duration = device.cue(ending: true)
