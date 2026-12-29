@@ -10,140 +10,231 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 }
 
 @MainActor final class RoomReleases: ObservableObject {
-    enum State { case initial, checking, unavailable, current, unpublished, newer }
-    @Published private(set) var catalog: [PublishedBuild] = []
+    enum State { case initial, checking, unavailable, cancelled, current, unpublished, newer }
+    typealias Loader = @MainActor () async throws -> [PublishedBuild]
+
     @Published private(set) var state = State.initial
     @Published private(set) var refreshOptIn = false
-    private let launched = Date()
-    private var lastCheck: Date?
-    private var check: Task<Void, Never>?
+    private var result: ReleaseReport?
+    private let launched: Date
+    private let now: () -> Date
+    private let load: Loader
+    private var lastAttempt: Date?
+    private var lastCompletion: Date?
+    private var check: Task<ReleaseReport?, Never>?
+    private var checkID = UUID()
     private var wakeup: Task<Void, Never>?
     private var refresh: Task<Void, Never>?
-    private var pending = UUID()
     private weak var bus: RoomBus?
     private var consent: Consent?
     private struct Consent: Codable { let owner: String; var last: String; let thread: UUID }
-    private let record = URL.applicationSupportDirectory.appending(path: "RoomReleaseSetting.json")
+    private let record: URL
     private var eligible = false
+    private var owner: String?
 
-    let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
-    var version: CabinVersion? { CabinVersion(current) }
-    var installedDate: String? { catalog.first { $0.version == version }?.date }
-    var newer: PublishedBuild? {
-        guard let version, let first = catalog.first, first.version > version else { return nil }
-        return first
+    let current: String
+    var installedDate: String? { result?.installedDate }
+    var catalog: [PublishedBuild] { result?.catalog ?? [] }
+
+    init(current: String? = nil, record: URL? = nil,
+         now: @escaping () -> Date = { Date() }, load: Loader? = nil) {
+        self.current = current ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
+        self.record = record ?? URL.applicationSupportDirectory.appending(path: "RoomReleaseSetting.json")
+        self.now = now
+        self.launched = now()
+        self.load = load ?? { try await RoomReleases.fetch() }
     }
+
     var message: String {
         switch state {
         case .initial: return cabinText("Not checked yet", "未確認")
         case .checking: return cabinText("Checking published releases…", "公開版を確認中…")
+        case .cancelled: return cabinText("Check interrupted. Try again.", "確認を中断しました。もう一度お試しください。")
         case .unavailable: return cabinText("Couldn’t check releases. Try again when online.",
                                             "公開版を確認できません。オンライン時に再試行してください。")
         case .current: return cabinText("You have the latest published version.", "最新の公開版です。")
         case .unpublished: return cabinText("This build is not listed in published releases.", "公開版にこのビルドはありません。")
-        case .newer: return cabinText("New release", "新しい公開版") + " " + (newer?.id ?? "")
+        case .newer: return cabinText("New release", "新しい公開版") + " " + (result?.available?.id ?? "")
         }
     }
 
     func install(in bus: RoomBus) {
         self.bus = bus
         bus.onChange { [weak self] status in self?.changed(status) }
-        bus.onReset { [weak self] in self?.clear() }
+        bus.onReset { [weak self] in self?.resetOwner() }
         bus.register(RoomCommand("muserooms.update", "Check official MusePad release notes. Installation stays with the owner.",
                                  optional: ["install": .init(.boolean, "Ask about installation options")],
                                  timeoutMS: 60_000) { [weak self] _ in
             guard let self else { throw RoomFailure("Updates unavailable") }
-            await self.lookup()
-            guard self.state != .unavailable else { throw RoomFailure("Release check unavailable") }
-            return [
-                "current": self.current, "current_date": self.installedDate ?? "unpublished",
-                "available": self.newer?.id as Any? ?? NSNull(),
-                "available_date": self.newer?.date as Any? ?? NSNull(),
-                "automatic": "off", "installing": false,
-                "note": "No in-app installer. Review releases and install a trusted signed build through its distribution channel."
-            ]
+            let report = try await self.checkedReport()
+            return report.update
         })
         bus.register(RoomCommand("muserooms.history", "Read published MusePad changes, newest version first.",
                                  optional: ["version": .init(.string, "Exact published version"),
                                             "since": .init(.string, "Only versions newer than this release")]) { [weak self] fields in
             guard let self else { throw RoomFailure("History unavailable") }
-            await self.lookup()
-            guard self.state != .unavailable else { throw RoomFailure("Release history unavailable") }
-            let builds = try ReleaseCatalog.history(self.catalog, exact: fields["version"] as? String,
+            let report = try await self.checkedReport()
+            let builds = try ReleaseCatalog.history(report.catalog, exact: fields["version"] as? String,
                                                     since: fields["since"] as? String)
             let entries: [[String: Any]] = builds.map { entry in
                 ["version": entry.id, "date": entry.date, "changes": entry.changes.map { ["what": $0] }]
             }
-            return ["current": self.current, "versions": entries]
+            return ["current": report.current, "versions": entries]
         })
+        changed(bus.conditions)
     }
 
     private func changed(_ status: RoomConditions) {
-        let active = status.foreground && status.linked && !status.inCall && !status.phoneBusy
-        if active != eligible {
-            eligible = active
-            if active { schedule() }
-            else { wakeup?.cancel() }
-        }
-        if !status.foreground {
-            pending = UUID()
-            check?.cancel()
-            check = nil
-            if state == .checking { state = .initial; lastCheck = nil }
+        let ownerChanged = owner != status.owner
+        owner = status.owner
+        if ownerChanged || !canCheck {
+            interrupt()
             refresh?.cancel()
         }
-        if let owner = status.owner, consent?.owner != owner {
-            if let data = try? Data(contentsOf: record),
-               let value = try? JSONDecoder().decode(Consent.self, from: data), value.owner == owner {
-                consent = value
-                refreshOptIn = true
-            }
+        let active = canCheck && status.linked && owner != nil
+        if active != eligible || ownerChanged {
+            eligible = active
+            schedule()
         }
-        guard active, status.ready, var choice = consent, choice.owner == status.owner,
-              choice.last != current, let send = bus?.postDevice else { return }
-        choice.last = current
-        guard (try? persist(choice)) != nil else { return }
-        consent = choice
-        let statement = "MusePad " + current
-        refresh = Task { try? await send(statement, choice.thread) }
+
+        if ownerChanged {
+            consent = nil
+            refreshOptIn = false
+        }
+        if let owner, consent == nil, let data = try? Data(contentsOf: record),
+           let value = try? JSONDecoder().decode(Consent.self, from: data), value.owner == owner {
+            consent = value
+            refreshOptIn = true
+        }
+        guard maySend else { refresh?.cancel(); return }
+        guard versionChanged else { return }
+        refresh?.cancel()
+        refresh = Task { [weak self] in
+            // Recheck the owner and permission after yielding. Until dispatch,
+            // leaving the foreground must keep the pending version unsent.
+            guard !Task.isCancelled, let self, self.maySend, self.versionChanged, var choice = self.consent,
+                  let send = self.bus?.postDevice else { return }
+            choice.last = self.current
+            // Once submitted, a lost reply does not prove non-delivery. Commit
+            // the marker first so a restart cannot post the same request twice.
+            guard (try? self.persist(choice)) != nil else { return }
+            self.consent = choice
+            try? await send("MusePad " + self.current, choice.thread)
+        }
+    }
+
+    private var canCheck: Bool {
+        guard let bus else { return false }
+        let status = bus.conditions
+        return status.foreground && !status.inCall && !status.phoneBusy && !bus.media.inCall && !bus.phoneBusy
+    }
+
+    private var versionChanged: Bool {
+        guard let choice = consent, let last = CabinVersion(choice.last),
+              let installed = CabinVersion(current) else { return false }
+        return last != installed
+    }
+
+    private var maySend: Bool {
+        guard canCheck, let bus, let choice = consent, bus.link.vaultAccess == .ready else { return false }
+        let status = bus.conditions
+        return status.linked && status.ready && status.presenceAllowed && !status.pendingDecision &&
+            !status.manualRest && status.owner == choice.owner && bus.link.owner == choice.owner &&
+            bus.link.status == .ready && bus.postDevice != nil
     }
 
     private func schedule() {
         wakeup?.cancel()
-        guard eligible else { return }
-        let deadline = lastCheck?.addingTimeInterval(6 * 3600) ?? launched.addingTimeInterval(180)
+        guard eligible, check == nil else { return }
+        let deadline = ReleaseCadence.next(launch: launched, lastAttempt: lastAttempt)
+        let delay = max(0, deadline.timeIntervalSince(now()))
         wakeup = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) } catch { return }
-            guard !Task.isCancelled else { return }
-            await self?.lookup()
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled, let self, self.eligible else { return }
+            self.wakeup = nil
+            await self.lookup()
         }
     }
 
+    /// Only the visible owner's button uses this handoff. No command or
+    /// timer can open another application or launch an installer.
+    func openReleasePage(_ open: (URL) -> Void) {
+        guard canCheck, let page = URL(string: ReleaseCatalog.page) else { return }
+        open(page)
+    }
+
     func lookup() async {
-        guard bus?.conditions.foreground == true else { return }
-        if let check { await check.value; return }
-        if let lastCheck, Date().timeIntervalSince(lastCheck) < 60 { return }
-        let id = UUID()
-        pending = id
-        state = .checking
-        let work = Task { [weak self] in
-            do {
-                let items = try await Self.fetch()
-                guard let self, self.pending == id else { return }
-                self.catalog = items
-                if self.newer != nil { self.state = .newer }
-                else if self.catalog.first?.version == self.version { self.state = .current }
-                else { self.state = .unpublished }
-            } catch {
-                guard let self, self.pending == id else { return }
-                self.state = .unavailable
+        _ = try? await checkedReport()
+    }
+
+    /// The UI and both commands share a lookup. Only a completed successful
+    /// request grants its callers a report. A stale task cannot overwrite a retry.
+    private func checkedReport() async throws -> ReleaseReport {
+        try Task.checkCancellation()
+        guard canCheck else { throw RoomFailure("Release check interrupted") }
+        if ReleaseCadence.reuse(completion: lastCompletion, now: now()) {
+            guard let result else { throw RoomFailure("Release check unavailable") }
+            return result
+        }
+        if check == nil {
+            wakeup?.cancel()
+            let id = UUID()
+            checkID = id
+            lastCompletion = nil
+            result = nil
+            state = .checking
+            check = Task { [weak self, load, current] in
+                let outcome: ReleaseReport?
+                do {
+                    try Task.checkCancellation()
+                    let catalog = try await load()
+                    try Task.checkCancellation()
+                    outcome = ReleaseReport(current: current, catalog: catalog)
+                } catch {
+                    if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                        if self?.checkID == id { self?.cancelLookup() }
+                        return nil
+                    }
+                    outcome = nil
+                }
+                guard let self, self.checkID == id else { return nil }
+                guard self.canCheck else { self.interrupt(); return nil }
+                self.check = nil
+                self.lastAttempt = self.now()
+                self.lastCompletion = self.lastAttempt
+                self.result = outcome
+                switch outcome?.status {
+                case .newer: self.state = .newer
+                case .current: self.state = .current
+                case .unpublished: self.state = .unpublished
+                case nil: self.state = .unavailable
+                }
+                self.schedule()
+                return outcome
             }
         }
-        check = work
-        await work.value
-        guard id == pending else { return }
-        lastCheck = Date()
-        check = nil
+        let id = checkID
+        let outcome = await check?.value
+        try Task.checkCancellation()
+        guard id == checkID, canCheck else { throw RoomFailure("Release check interrupted") }
+        guard let outcome else { throw RoomFailure("Release check unavailable") }
+        return outcome
+    }
+
+    private func interrupt() {
+        checkID = UUID()
+        guard let check else { return }
+        self.check = nil
+        check.cancel()
+        state = .cancelled
+    }
+
+    func cancelLookup() {
+        guard check != nil else { return }
+        interrupt()
+        // Never cache cancellation as a result. A manual retry can run now,
+        // but a timer already due must not immediately undo the user's choice.
+        lastAttempt = now()
         schedule()
     }
 
@@ -173,7 +264,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     }
 
     private func persist(_ value: Consent) throws {
-        try FileManager.default.createDirectory(at: URL.applicationSupportDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: record.deletingLastPathComponent(), withIntermediateDirectories: true)
         var file = record
         try JSONEncoder().encode(value).write(to: file, options: [.atomic, .completeFileProtection])
         var metadata = URLResourceValues()
@@ -183,7 +274,8 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     func optIn(_ enable: Bool) {
         if !enable { clear(); return }
-        guard let owner = bus?.link.owner else { return }
+        guard let owner = bus?.link.owner, owner == self.owner, CabinVersion(current) != nil,
+              bus?.conditions.foreground == true, bus?.link.vaultAccess == .ready, !refreshOptIn else { return }
         let choice = Consent(owner: owner, last: current, thread: UUID())
         do {
             try persist(choice)
@@ -192,6 +284,14 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         } catch {
             bus?.notify(cabinText("Couldn’t save update preferences.", "更新の設定を保存できませんでした。"))
         }
+    }
+
+    private func resetOwner() {
+        eligible = false
+        owner = nil
+        wakeup?.cancel()
+        interrupt()
+        clear()
     }
 
     private func clear() {
@@ -205,6 +305,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 struct VersionPage: View {
     @ObservedObject var releases: RoomReleases
     @EnvironmentObject var bus: RoomBus
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         Form {
@@ -213,15 +314,27 @@ struct VersionPage: View {
                 LabeledContent(cabinText("Release date", "公開日"),
                                value: releases.installedDate ?? cabinText("Not published or unknown", "未公開または未確認"))
                 Text(releases.message)
-                Button(cabinText("Check for updates", "アップデートを確認")) {
-                    Task { await releases.lookup() }
-                }.disabled(releases.state == .checking).accessibilityIdentifier("releases.check")
-                Link(cabinText("View MusePad releases", "MusePadの公開版を確認"), destination: URL(string: ReleaseCatalog.page)!)
+                if releases.state == .checking {
+                    Button(cabinText("Cancel check", "確認をキャンセル"), role: .cancel) {
+                        releases.cancelLookup()
+                    }.accessibilityIdentifier("releases.cancel")
+                } else {
+                    Button(cabinText("Check for updates", "アップデートを確認")) {
+                        Task { await releases.lookup() }
+                    }
+                    .disabled(bus.media.inCall || bus.phoneBusy)
+                    .accessibilityIdentifier("releases.check")
+                }
+                Button(cabinText("View MusePad releases", "MusePadの公開版を確認")) {
+                    releases.openReleasePage { openURL($0) }
+                }
+                .disabled(bus.media.inCall || bus.phoneBusy)
+                .accessibilityIdentifier("releases.open")
             } footer: {
                 Text(cabinText("Automatic installation is off. Install a signed build through your distributor or build this app in Xcode. Release checks contact GitHub without credentials.",
                                "自動インストールはオフです。配布元から署名済みのアプリを導入するか、Xcodeでビルドしてください。公開版の確認では認証情報を使わずにGitHubに接続します。"))
             }
-            if bus.link.owner != nil {
+            if bus.link.owner != nil, bus.link.vaultAccess == .ready {
                 Section {
                     Toggle(cabinText("Share new version with Muse", "新しいバージョンをMuseに知らせる"),
                            isOn: Binding(get: { releases.refreshOptIn }, set: releases.optIn))

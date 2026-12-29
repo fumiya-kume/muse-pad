@@ -23,6 +23,57 @@ struct PublishedBuild: Identifiable, Equatable {
     var id: String { version.text }
 }
 
+/// Only completed catalog reads produce a report. An empty catalog is valid, but
+/// cannot establish that a development build is the latest published version.
+struct ReleaseReport {
+    enum Status { case current, unpublished, newer }
+    let current: String
+    let catalog: [PublishedBuild]
+
+    var installedDate: String? {
+        guard let installed = CabinVersion(current) else { return nil }
+        return catalog.first { $0.version == installed }?.date
+    }
+
+    var available: PublishedBuild? {
+        guard let installed = CabinVersion(current), let latest = catalog.first,
+              latest.version > installed else { return nil }
+        return latest
+    }
+
+    var status: Status {
+        if available != nil { return .newer }
+        return installedDate == nil ? .unpublished : .current
+    }
+
+    var update: [String: Any] {
+        let note: String
+        switch status {
+        case .current: note = "This is the latest published version."
+        case .unpublished: note = "This build has no matching published release."
+        case .newer: note = "A newer version is published."
+        }
+        return [
+            "current": current, "current_date": installedDate as Any? ?? NSNull(),
+            "available": available?.id as Any? ?? NSNull(),
+            "available_date": available?.date as Any? ?? NSNull(),
+            "automatic": "off", "installing": false,
+            "note": note + " No in-app installation. Review MusePad releases in Settings and obtain a signed build from your distributor or build with Xcode."
+        ]
+    }
+}
+
+enum ReleaseCadence {
+    static func next(launch: Date, lastAttempt: Date?) -> Date {
+        lastAttempt?.addingTimeInterval(6 * 3600) ?? launch.addingTimeInterval(180)
+    }
+
+    static func reuse(completion: Date?, now: Date) -> Bool {
+        guard let completion else { return false }
+        return (0.0..<60.0).contains(now.timeIntervalSince(completion))
+    }
+}
+
 enum ReleaseCatalog {
     static let repository = "fumiya-kume/muse-pad"
     static let page = "https://github.com/" + repository + "/releases"
