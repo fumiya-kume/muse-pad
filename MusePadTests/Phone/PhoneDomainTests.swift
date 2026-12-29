@@ -1,0 +1,153 @@
+import XCTest
+@testable import MusePad
+
+final class PhoneDomainTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_700_000_000)
+    private let sample = PhonePerson(identifier: "picked", name: "架空　青葉", reading: "カクウ アオバ",
+                                     numbers: [.init(number: "０３－００００－００００", kind: .home),
+                                               .init(number: "+1 202 555 0100", kind: .work)])
+
+    func testDestinations() {
+        for invalid in ["", "+", "+1", "1 2", "1+23", "11+0", "1++23", "##002#", "*901", "11#",
+                        "110", "１１８", "１１９", "1 1 2", "9-1-1", "+999", "(000)", "+81 110",
+                        "184119", "186 110", "001911", "tel:0100", "0000", "123;44", "1*23", "123,456",
+                        "1e10", "1234567890123456", "0100\n", "(0123", "１＃３", "#31#110"] {
+            XCTAssertNil(PhoneDestination(invalid), invalid)
+        }
+        XCTAssertEqual(PhoneDestination("＋１ (２０２) ５５５－０１００")?.url?.absoluteString, "tel:+12025550100")
+        XCTAssertNotNil(PhoneDestination("345"))
+        XCTAssertNotNil(PhoneDestination("+123456789012345"))
+        XCTAssertEqual(PhoneChoice.options([sample, sample]).count, 2)
+        let invalid = PhonePerson(identifier: "x", name: "", numbers: [.init(number: "911", kind: .other)])
+        XCTAssertTrue(PhoneChoice.options([invalid]).isEmpty)
+    }
+
+    func testScopedDirectory() {
+        let notPicked = PhonePerson(identifier: "notPicked", name: "架空青葉", numbers: sample.numbers)
+        let both = [notPicked, sample]
+        XCTAssertTrue(PhonePerson.search("架空", authorized: [], among: both).isEmpty)
+        XCTAssertEqual(PhonePerson.search("あおばさん", authorized: ["picked"], among: both), [sample])
+        XCTAssertEqual(PhonePerson.search("架 空・青葉 様", authorized: ["picked"], among: both), [sample])
+        XCTAssertTrue(PhonePerson.search("555", authorized: ["picked"], among: both).isEmpty)
+        let specific = PhonePerson.search("５５５ ０１００", authorized: ["picked"], among: both)
+        XCTAssertEqual(specific.first?.numbers.map(\.kind), [.work])
+        XCTAssertTrue(PhoneDestination.matches("03 0000 0000", query: "+81 3 0000 0000"))
+        XCTAssertTrue(PhoneDestination.matches("+81 3 0000 0000", query: "03 0000 0000"))
+        XCTAssertFalse(PhoneDestination.matches("03 0000 0000", query: "0-00"))
+        let rows = Array(repeating: sample, count: 11)
+        let data = PhoneResults.contacts(rows)
+        XCTAssertEqual(data["count"] as? Int, 11)
+        XCTAssertEqual((data["contacts"] as? [RoomCommand.Object])?.count, 10)
+        XCTAssertNil((data["contacts"] as? [RoomCommand.Object])?.first?["identifier"])
+    }
+
+    func testEightCommandsValidateAndRefuseUnavailableCapabilities() throws {
+        let options = PhoneOperation.commands { _ in [:] }
+        XCTAssertEqual(Set(options.map(\.name)).count, 8)
+        XCTAssertEqual(try PhoneOperation.parse("phone.calls", [:]), .calls(kind: nil, query: nil, limit: 20))
+        XCTAssertEqual(try PhoneOperation.parse("phone.contacts", ["query": "  架空 "]), .contacts(query: "架空"))
+        for invalid: Any in [false, 0, 201, -1, 1.1, "20", NSNull()] {
+            XCTAssertThrowsError(try PhoneOperation.parse("phone.notifications", ["limit": invalid]))
+        }
+        XCTAssertThrowsError(try PhoneOperation.parse("phone.calls", ["limit": 101]))
+        XCTAssertThrowsError(try PhoneOperation.parse("phone.calls", ["kind": "unknown"]))
+        XCTAssertThrowsError(try PhoneOperation.parse("phone.calls", ["query": 1]))
+        XCTAssertThrowsError(try PhoneOperation.parse("phone.call", ["to": " "]))
+        XCTAssertThrowsError(try PhoneOperation.parse("phone.call", ["to": String(repeating: "絵", count: 41)]))
+        XCTAssertThrowsError(try PhoneOperation.parse("phone.hang_up", ["value": true]))
+        XCTAssertThrowsError(try PhoneOperation.parse("phone.auto_record", ["on": 1]))
+        XCTAssertThrowsError(try PhoneOperation.parse("phone.recording", ["call": 6]))
+        XCTAssertNotNil(try PhoneOperation.parse("phone.recording", [:]).unavailable)
+        XCTAssertNotNil(try PhoneOperation.parse("phone.delete_recording", ["all": true]).unavailable)
+        XCTAssertNotNil(try PhoneOperation.parse("phone.auto_record", ["on": false]).unavailable)
+        XCTAssertNotNil(try PhoneOperation.parse("phone.hang_up", [:]).unavailable)
+    }
+
+    func testObservedRingDismissalAndOverlappingCalls() {
+        var tracker = ObservedCalls()
+        var ring = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+        var other = PhoneObservation(id: UUID(), outgoing: true, connected: true, held: true, ended: false)
+        XCTAssertTrue(tracker.receive(ring, now: start))
+        XCTAssertFalse(tracker.receive(ring, now: start))
+        XCTAssertTrue(tracker.receive(other, now: start))
+        XCTAssertEqual(tracker.card?.id, ring.id)
+        tracker.dismiss(ring.id)
+        XCTAssertTrue(tracker.busy)
+        XCTAssertEqual(tracker.card?.id, other.id)
+        XCTAssertNil(tracker.card?.connectedSince)
+        other.ended = true
+        tracker.receive(other, now: start)
+        XCTAssertNil(tracker.card)
+        XCTAssertTrue(tracker.busy)
+        ring.ended = true
+        tracker.receive(ring, now: start)
+        XCTAssertFalse(tracker.busy)
+        ring.ended = false
+        XCTAssertFalse(tracker.receive(ring, now: start))
+    }
+
+    func testHistorySeparatesCallsFromNotesAndPreservesUnknown() throws {
+        var history = PhoneHistory()
+        let ended = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: true)
+        history.record(ended, now: start)
+        XCTAssertEqual(history.calls.first?.kind, .unknown)
+        XCTAssertTrue(history.selectedCalls(kind: .missed, query: nil).isEmpty)
+        XCTAssertTrue(history.selectedCalls(kind: nil, query: "any").isEmpty)
+        XCTAssertTrue(history.notices.isEmpty)
+        let result = PhoneResults(now: start.addingTimeInterval(65), zone: TimeZone(secondsFromGMT: 0)!)
+        let payload = result.calls(history.calls, limit: 20)
+        let item = try XCTUnwrap((payload["calls"] as? [RoomCommand.Object])?.first)
+        XCTAssertEqual(Set(item.keys), ["kind", "minutes_ago", "time"])
+        XCTAssertEqual(item["minutes_ago"] as? Int, 1)
+        XCTAssertEqual(item["time"] as? String, "2023-11-14 22:13")
+        let bytes = String(repeating: "a", count: 498) + "春"
+        XCTAssertEqual(PhoneText.capped(bytes).utf8.count, 498)
+        let long = PhoneNotice(id: UUID(), time: start, title: "test", message: bytes, bundleID: "test")
+        history.record(long, now: start)
+        history.record(long, now: start)
+        XCTAssertEqual(history.notices.count, 1)
+        let notes = result.notifications(history.notices, limit: 20)
+        XCTAssertNil(notes["calls"])
+        let content = try XCTUnwrap((notes["items"] as? [RoomCommand.Object])?.first)
+        XCTAssertEqual(content["category"] as? String, "other")
+        XCTAssertEqual(content["message"] as? String, PhoneText.capped(bytes))
+        for i in 1...501 {
+            let date = start.addingTimeInterval(Double(i))
+            history.record(PhoneNotice(id: UUID(), time: date, title: "test", message: "", bundleID: "test"), now: date)
+        }
+        XCTAssertEqual(history.notices.count + history.calls.count, 500)
+        XCTAssertTrue(history.calls.isEmpty)
+        history.purge(at: start.addingTimeInterval(501 + PhoneHistory.maximumAge))
+        XCTAssertTrue(history.notices.isEmpty)
+    }
+
+    func testPermissionAndDisplayAreIndependent() {
+        var choices = PhonePreferences()
+        XCTAssertFalse(choices.accepts("test"))
+        XCTAssertFalse(choices.requiresPhone || choices.autoConnect || choices.allowOwnerAccess)
+        XCTAssertTrue(PhoneScope.allCases.allSatisfy { choices.reads[$0] == .ask })
+        choices.receivesNotes = true
+        choices.reads[.calls] = .ongoing
+        choices.reads[.contacts] = .blocked
+        XCTAssertTrue(choices.accepts("test"))
+        XCTAssertEqual(choices.reads[.notifications], .ask)
+        choices.mutedSources.insert("test")
+        XCTAssertFalse(choices.accepts("test"))
+        XCTAssertTrue(choices.accepts("another"))
+        var stack = PhoneBannerStack()
+        let notices = (0..<3).map { i in
+            PhoneNotice(id: UUID(), time: start, title: String(i), message: "", bundleID: "test")
+        }
+        for notice in notices { stack.show(notice, now: start) }
+        XCTAssertEqual(stack.cards.map(\.title), ["1", "2"])
+        stack.show(notices[2], now: start)
+        XCTAssertEqual(stack.cards.count, 2)
+        stack.suppress(at: start)
+        stack.show(notices[0], now: start.addingTimeInterval(3))
+        XCTAssertTrue(stack.cards.isEmpty)
+        stack.show(notices[0], now: start.addingTimeInterval(5))
+        XCTAssertEqual(stack.cards.count, 1)
+        stack.expire(start.addingTimeInterval(8))
+        XCTAssertTrue(stack.cards.isEmpty)
+    }
+}

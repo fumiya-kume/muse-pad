@@ -1,0 +1,214 @@
+import Foundation
+
+/// Only the companion's own explicitly sent notes enter the generic feed.
+/// CallKit events have a disjoint representation without caller metadata.
+struct PhoneNotice: Codable, Identifiable, Equatable, Sendable {
+    let id: UUID
+    let time: Date
+    let title: String
+    let message: String
+    let bundleID: String
+
+    init(id: UUID, time: Date, title: String, message: String, bundleID: String) {
+        self.id = id
+        self.time = time
+        self.title = PhoneText.capped(title, bytes: 160)
+        self.message = PhoneText.capped(message)
+        self.bundleID = PhoneText.capped(bundleID, bytes: 180)
+    }
+}
+
+struct PhoneObservation: Identifiable, Equatable, Sendable {
+    var id: UUID
+    var outgoing: Bool
+    var connected: Bool
+    var held: Bool
+    var ended: Bool
+
+    var ringing: Bool { !ended && !connected && !outgoing && !held }
+}
+
+struct PhoneCallEntry: Codable, Identifiable, Equatable, Sendable {
+    enum Kind: String, Codable, Sendable {
+        case unknown, answered, missed, outgoing
+    }
+    var id: UUID
+    var time: Date
+    var outgoing: Bool
+    var connected: Bool
+    var ended: Bool
+
+    var kind: Kind {
+        if outgoing { return .outgoing }
+        // An ended event alone is never proof of a missed or rejected call.
+        return connected ? .answered : .unknown
+    }
+}
+
+struct PhoneHistory: Codable, Equatable, Sendable {
+    private(set) var notices: [PhoneNotice] = []
+    private(set) var calls: [PhoneCallEntry] = []
+    static let maximumAge: TimeInterval = 7 * 24 * 60 * 60
+    static let maximumItems = 500
+
+    mutating func record(_ note: PhoneNotice, now: Date) {
+        notices.removeAll { $0.id == note.id }
+        notices.insert(note, at: 0)
+        purge(at: now)
+    }
+
+    mutating func record(_ call: PhoneObservation, now: Date) {
+        if let index = calls.firstIndex(where: { $0.id == call.id }) {
+            calls[index].outgoing = calls[index].outgoing || call.outgoing
+            calls[index].connected = calls[index].connected || call.connected
+            calls[index].ended = calls[index].ended || call.ended
+        } else {
+            calls.insert(PhoneCallEntry(id: call.id, time: now, outgoing: call.outgoing,
+                                        connected: call.connected, ended: call.ended), at: 0)
+        }
+        purge(at: now)
+    }
+
+    mutating func purge(at now: Date) {
+        let first = now.addingTimeInterval(-Self.maximumAge)
+        notices.removeAll { $0.time <= first || $0.time > now }
+        calls.removeAll { $0.time <= first || $0.time > now }
+        while notices.count + calls.count > Self.maximumItems {
+            if let last = calls.last, notices.last.map({ $0.time >= last.time }) ?? true {
+                calls.removeLast()
+            } else {
+                notices.removeLast()
+            }
+        }
+    }
+
+    mutating func eraseCalls() { calls.removeAll() }
+    mutating func eraseNotices() { notices.removeAll() }
+
+    func selectedCalls(kind: PhoneCallEntry.Kind?, query: String?) -> [PhoneCallEntry] {
+        // The current observation source supplies no names, numbers or app.
+        // An identity search therefore matches nothing, even on the home iPad.
+        guard query == nil || query?.isEmpty == true else { return [] }
+        return calls.filter { kind == nil || $0.kind == kind }
+    }
+}
+
+struct PhoneBannerStack: Equatable {
+    private(set) var cards = [PhoneNotice]()
+    private var quietUntil = Date.distantPast
+
+    mutating func show(_ note: PhoneNotice, now: Date) {
+        expire(now)
+        guard now >= quietUntil, now >= note.time, now.timeIntervalSince(note.time) < 8 else { return }
+        remove(note.id)
+        cards.append(note)
+        if cards.count > 2 { cards.removeFirst() }
+    }
+
+    mutating func suppress(at now: Date) {
+        cards.removeAll()
+        quietUntil = now.addingTimeInterval(4)
+    }
+
+    mutating func expire(_ now: Date) {
+        cards.removeAll { now.timeIntervalSince($0.time) >= 8 || $0.time > now }
+    }
+
+    mutating func remove(_ id: UUID) { cards.removeAll { $0.id == id } }
+    mutating func clear() { cards.removeAll() }
+}
+
+struct ObservedCalls: Equatable {
+    struct Active: Identifiable, Equatable {
+        var event: PhoneObservation
+        var connectedSince: Date?
+        var id: UUID { event.id }
+    }
+
+    private(set) var active = [Active]()
+    private var hidden = Set<UUID>()
+    private var ended = [UUID]()
+    var busy: Bool { !active.isEmpty }
+    var card: Active? {
+        let visible = active.filter { !hidden.contains($0.id) }
+        return visible.first { $0.event.ringing } ?? visible.first
+    }
+
+    mutating func dismiss(_ id: UUID) {
+        if active.contains(where: { $0.id == id }) { hidden.insert(id) }
+    }
+
+    /// Returns false for duplicate or out-of-order terminal callbacks.
+    @discardableResult
+    mutating func receive(_ event: PhoneObservation, now: Date) -> Bool {
+        guard !ended.contains(event.id) else { return false }
+        let previous = active.first(where: { $0.id == event.id })
+        guard previous?.event != event else { return false }
+        active.removeAll { $0.id == event.id }
+        if event.ended {
+            hidden.remove(event.id)
+            ended.append(event.id)
+            if ended.count > 128 { ended.removeFirst() }
+        } else {
+            // Do not invent a start time if observation began during a call.
+            let transition = previous?.event.connected == false && event.connected
+            let since = transition ? now : previous?.connectedSince
+            active.insert(Active(event: event, connectedSince: since), at: 0)
+        }
+        return true
+    }
+
+    /// A call can disappear during suspension with no terminal callback.
+    /// Remove its card silently, leaving the historical outcome unchanged.
+    mutating func retain(_ live: Set<UUID>) {
+        active.removeAll { !live.contains($0.id) }
+        hidden.formIntersection(live)
+    }
+}
+
+enum PhoneScope: String, CaseIterable, Codable, Sendable {
+    case notifications, calls, contacts
+}
+
+enum PhoneAccess: String, Codable, Sendable {
+    case ask, ongoing, blocked
+}
+
+struct PhonePermissions: Codable, Equatable, Sendable {
+    var notifications = PhoneAccess.ask
+    var calls = PhoneAccess.ask
+    var contacts = PhoneAccess.ask
+
+    subscript(scope: PhoneScope) -> PhoneAccess {
+        get {
+            switch scope {
+            case .notifications: return notifications
+            case .calls: return calls
+            case .contacts: return contacts
+            }
+        }
+        set {
+            switch scope {
+            case .notifications: notifications = newValue
+            case .calls: calls = newValue
+            case .contacts: contacts = newValue
+            }
+        }
+    }
+}
+
+struct PhonePreferences: Codable, Equatable, Sendable {
+    var reads = PhonePermissions()
+    var selectedContacts = Set<String>()
+    var savesCalls = false
+    var receivesNotes = false
+    var knownSources = Set<String>()
+    var mutedSources = Set<String>()
+    var autoConnect = false
+    var requiresPhone = false
+    var allowOwnerAccess = false
+
+    func accepts(_ source: String) -> Bool {
+        receivesNotes && !mutedSources.contains(source)
+    }
+}
