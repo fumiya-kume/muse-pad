@@ -44,6 +44,7 @@ final class BrowserWebKitTests: XCTestCase {
         let web: WKWebView
         private var observed = "not probed"
         private var invocation: Task<RoomCommand.Object, Error>?
+        private var held: RoomReply?
         private var completed: String?
         private var action = "initialization"
         private let target = URL(string: "https://reading.example/notes")!
@@ -177,13 +178,22 @@ final class BrowserWebKitTests: XCTestCase {
             return try await descriptor.run(args)
         }
 
-        func begin(_ name: String, _ args: RoomCommand.Object = [:]) throws {
-            guard invocation == nil, service.decision == nil else { throw failure("Overlapping test action") }
+        func begin(_ name: String, _ args: RoomCommand.Object = [:], hold: Bool = false) throws {
+            guard invocation == nil, held == nil, service.decision == nil else { throw failure("Overlapping test action") }
             completed = nil
             action = name
             invocation = Task { @MainActor in
                 do {
-                    let response = try await self.command(name, args)
+                    let response: RoomCommand.Object
+                    if hold {
+                        try await self.ready("before preparing " + name)
+                        let descriptor = try XCTUnwrap(self.bus.commands[name])
+                        let reply = try await descriptor.prepare(args)
+                        self.held = reply
+                        response = reply.payload
+                    } else {
+                        response = try await self.command(name, args)
+                    }
                     self.completed = "returned"
                     return response
                 } catch {
@@ -246,12 +256,81 @@ final class BrowserWebKitTests: XCTestCase {
             return try await result()
         }
 
+        func prepare(_ name: String, _ args: RoomCommand.Object = [:], approvals: Int) async throws -> RoomReply {
+            try begin(name, args, hold: true)
+            for _ in 0..<approvals { try await approve("queued " + name) }
+            _ = try await result()
+            let reply = try XCTUnwrap(held)
+            XCTAssertTrue(reply.isProtected)
+            XCTAssertTrue(reply.authorized)
+            XCTAssertNotNil(reply.revalidate)
+            held = nil
+            return reply
+        }
+
+        /// Use the actual multiplexer's serial writer with a memory sink. Its
+        /// first write waits until the private response has entered the queue.
+        func transfer(_ reply: RoomReply, allowed: Bool,
+                      whileQueued change: @MainActor () async throws -> Void) async throws -> Data {
+            var blocked = false
+            var queued = false
+            var released = false
+            var bytes = Data()
+            let transport = LinkMultiplexer(authorizedSink: { frame, authorized in
+                guard let authorized else { return }
+                XCTAssertTrue(authorized())
+                bytes.append(frame)
+            })
+            defer {
+                released = true
+                transport.close()
+                reply.finish()
+                XCTAssertFalse(reply.authorized)
+            }
+            let stream = try await transport.open(LinkRequest("/local"), duplex: true)
+            let ahead = Task { @MainActor in
+                try await stream.write(Data([0]), revalidate: {
+                    blocked = true
+                    while !released && !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                    return true
+                })
+            }
+            defer { ahead.cancel() }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+            while !blocked { try await pause(until: deadline, stage: "queue blocker") }
+            let record = try LinkRecords.encode(["method": "link.result", "id": "review", "payload": reply.payload])
+            let sending = Task { @MainActor in
+                try await stream.write(record, revalidate: reply.revalidate, authorized: {
+                    queued = true
+                    return reply.authorized
+                })
+            }
+            defer { sending.cancel() }
+            while !queued { try await pause(until: deadline, stage: "private write enqueued") }
+            XCTAssertTrue(bytes.isEmpty)
+            try await change()
+            released = true
+            try await ahead.value
+            do {
+                try await sending.value
+                XCTAssertTrue(allowed)
+            } catch LinkFailure.refused {
+                XCTAssertFalse(allowed)
+            }
+            XCTAssertEqual(bytes.isEmpty, !allowed)
+            return bytes
+        }
+
         func finish() async {
             invocation?.cancel()
             service.decline()
             _ = service.forgetSites()
             if let pending = invocation { _ = await pending.result }
             invocation = nil
+            held?.finish()
+            held = nil
             let restore = window.isKeyWindow
             window.isHidden = true
             window.rootViewController = nil
@@ -470,6 +549,79 @@ final class BrowserWebKitTests: XCTestCase {
         try await f.expectRejection("form retargeted by input handler")
         let counts = try await f.web.evaluateJavaScript("[window.edits, window.submitted, window.enters]")
         XCTAssertEqual(counts as? [Int], [1, 0, 0])
+    }
+
+    @MainActor func testQueuedReadCannotOutliveControlButOwnerCanReviewAgain() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        let old = try await f.prepare("browser.read", approvals: 1)
+        _ = try await f.transfer(old, allowed: false) {
+            f.service.takeBack()
+        }
+        XCTAssertEqual(f.service.access.controller, .person)
+        XCTAssertTrue(f.service.access.sharing)
+        let fresh = try await f.prepare("browser.read", approvals: 1)
+        XCTAssertEqual(fresh.payload["control"] as? String, "person")
+        let sent = try await f.transfer(fresh, allowed: true) {
+            _ = try await f.web.evaluateJavaScript("document.querySelector('p').textContent = 'UNREVIEWED'")
+        }
+        XCTAssertNotNil(sent.range(of: Data("Garden book".utf8)))
+        XCTAssertNil(sent.range(of: Data("UNREVIEWED".utf8)))
+        XCTAssertNil(sent.range(of: Data("HIDDEN".utf8)))
+        XCTAssertNil(f.service.delivery)
+        let revoked = try await f.prepare("browser.read", approvals: 1)
+        _ = try await f.transfer(revoked, allowed: false) {
+            f.service.takeBack(stop: true)
+            f.service.grant(control: false)
+        }
+    }
+
+    @MainActor func testQueuedPageCannotCrossDestinationDocumentOrOwner() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        let changed = try await f.prepare("browser.read", approvals: 1)
+        _ = try await f.transfer(changed, allowed: false) {
+            f.bus.link.selectionID = UUID()
+            f.bus.link.selectionID = nil
+        }
+        f.service.grant(control: true)
+        let replaced = try await f.prepare("browser.read", approvals: 1)
+        _ = try await f.transfer(replaced, allowed: false) {
+            _ = try await f.web.evaluateJavaScript("document.body.replaceWith(document.body.cloneNode(true)); true;")
+        }
+        XCTAssertNil(f.service.latest)
+        let reset = try await f.prepare("browser.read", approvals: 1)
+        _ = try await f.transfer(reset, allowed: false) {
+            f.bus.discardOwner()
+        }
+        XCTAssertFalse(f.bus.browserVisible)
+        XCTAssertNil(f.service.web)
+    }
+
+    @MainActor func testQueuedCompactPageAndScrollRequireAVisibleCurrentSource() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        _ = try await f.read()
+        let click = try await f.prepare("browser.click", ["id": 1], approvals: 2)
+        XCTAssertNotNil(click.payload["page"] as? RoomCommand.Object)
+        _ = try await f.transfer(click, allowed: false) { f.web.isHidden = true }
+        f.web.isHidden = false
+        let count = try await f.web.evaluateJavaScript("window.presses")
+        XCTAssertEqual(count as? Int, 1)
+        let position = try await f.prepare("browser.scroll", ["direction": "down"], approvals: 0)
+        XCTAssertGreaterThan(try XCTUnwrap(position.payload["y"] as? Int), 0)
+        _ = try await f.transfer(position, allowed: false) {
+            _ = try await f.web.evaluateJavaScript("window.scrollTo({top:0,behavior:'instant'}); true;")
+        }
+        let suspended = try await f.prepare("browser.scroll", ["direction": "down"], approvals: 0)
+        _ = try await f.transfer(suspended, allowed: false) {
+            var state = f.bus.conditions
+            state.foreground = false
+            f.bus.update(state)
+            state.foreground = true
+            f.bus.update(state)
+        }
+        XCTAssertFalse(f.service.access.sharing)
     }
 
     @MainActor func testForegroundLossAndOwnerResetCancelTheVisibleDecision() async throws {

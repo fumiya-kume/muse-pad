@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import WebKit
+import Combine
 import UIKit.UIGestureRecognizerSubclass
 
 struct BrowserDecision: Identifiable {
@@ -33,7 +34,9 @@ struct BrowserDecision: Identifiable {
     private var decisionTimer: Task<Void, Never>?
     private var pending: CheckedContinuation<Bool, Never>?
     private var observations: [NSKeyValueObservation] = []
+    private var routeObservation: AnyCancellable?
     var operation: UUID?
+    var delivery: UUID?
     var latest: BrowserTargets?
     var document = UUID()
     var requested: URL?
@@ -42,7 +45,13 @@ struct BrowserDecision: Identifiable {
     var visible: Bool {
         guard let bus, bus.browserVisible, let web, let window = web.window,
               !window.isHidden, window.windowScene?.activationState == .foregroundActive,
-              !web.isHidden, web.bounds.width > 0, web.bounds.height > 0 else { return false }
+              web.bounds.width > 0, web.bounds.height > 0,
+              window.bounds.intersects(web.convert(web.bounds, to: window)) else { return false }
+        var ancestor: UIView? = web
+        while let view = ancestor {
+            if view.isHidden || view.alpha <= 0.01 { return false }
+            ancestor = view.superview
+        }
         return bus.conditions.foreground && UIApplication.shared.isProtectedDataAvailable &&
             bus.link.owner == owner && !bus.phoneBusy && !bus.phoneCardVisible
     }
@@ -50,7 +59,9 @@ struct BrowserDecision: Identifiable {
     var canShare: Bool {
         guard let bus else { return false }
         return bus.conditions.foreground && bus.conditions.ready && bus.link.status == .ready &&
-            bus.conditions.presenceAllowed && bus.presenceAllowed && bus.link.owner != nil &&
+            bus.chatAllowed && bus.link.owner != nil && bus.link.chatStorage == .ready &&
+            !bus.conditions.phoneBusy && !bus.phonePromptVisible && !bus.trainingVisible &&
+            bus.spokenPromptID == nil && !bus.conditions.pendingDecision &&
             bus.conditions.owner == bus.link.owner && !bus.phoneBusy && !bus.phoneCardVisible &&
             !bus.conditions.manualRest && !bus.conditions.autoRest && bus.media.invitation == nil &&
             UIApplication.shared.isProtectedDataAvailable
@@ -69,6 +80,13 @@ struct BrowserDecision: Identifiable {
         }
         bus.openBrowser = { [weak self] in self?.openLocally() }
         bus.closeBrowser = { [weak self] in self?.close() }
+        // Observe every route transition, including a switch away and back
+        // while the network writer is blocked. The old lease cannot revive.
+        routeObservation = bus.$link.map(BrowserRecipient.init).removeDuplicates().dropFirst()
+            .sink { [weak self] _ in
+                guard let self, self.web != nil else { return }
+                self.takeBack(stop: true)
+            }
         bus.onChange { [weak self] next in self?.changed(next) }
         bus.onReset { [weak self] in _ = self?.forgetSites() }
         installCommands(in: bus)
@@ -157,6 +175,7 @@ struct BrowserDecision: Identifiable {
     }
 
     func pageChanged() {
+        delivery = nil
         latest = nil
         document = UUID()
         decline()
@@ -204,6 +223,7 @@ struct BrowserDecision: Identifiable {
     func grant(control: Bool) {
         guard visible, canShare, decision == nil, !editing else { return }
         web?.endEditing(true)
+        delivery = nil
         latest = nil
         access.share(control: control)
         updateInput()
@@ -212,6 +232,7 @@ struct BrowserDecision: Identifiable {
     func takeBack(stop: Bool = false) {
         let wasControlled = controlled
         decline()
+        delivery = nil
         latest = nil
         operation = nil
         access.takeBack(stopSharing: stop)
@@ -229,6 +250,8 @@ struct BrowserDecision: Identifiable {
     func edit() {
         guard !controlled, decision == nil else { return }
         activity()
+        delivery = nil
+        latest = nil
         draft = location?.absoluteString.removingPercentEncoding ?? location?.absoluteString ?? ""
         web?.endEditing(true)
         editing = true

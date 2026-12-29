@@ -6,6 +6,8 @@ struct BrowserTargets {
     let lease: UUID
     let document: UUID
     let ticket: String
+    let approval: UUID
+    let expires: Date
     let items: [[String: Any]]
 }
 
@@ -16,7 +18,7 @@ extension MuseBrowser {
         func bind(_ name: String, _ description: String,
                   required: [String: RoomCommand.Field] = [:], optional: [String: RoomCommand.Field] = [:],
                   budget: Int = 10_000) {
-            bus.register(RoomCommand(name, description, required: required, optional: optional, timeoutMS: budget) {
+            bus.register(RoomCommand(protected: name, description, required: required, optional: optional, timeoutMS: budget) {
                 [weak self] arguments in
                 guard let self else { throw RoomFailure("Browser unavailable") }
                 return try await self.invoke(name, arguments)
@@ -42,18 +44,36 @@ extension MuseBrowser {
         """
     }
 
-    private func invoke(_ name: String, _ args: BrowserObject) async throws -> BrowserObject {
+    private func invoke(_ name: String, _ args: BrowserObject) async throws -> RoomReply {
         expire()
-        guard !Task.isCancelled, canShare, let descriptor = bus?.commands[name],
+        guard !Task.isCancelled, canShare, let bus, let descriptor = bus.commands[name],
               LinkCommands.accepts(descriptor, args: args) else { throw RoomFailure("Browser request unavailable") }
-        guard operation == nil, decision == nil, !editing else { throw RoomFailure("Browser busy") }
+        guard operation == nil, decision == nil, !editing,
+              delivery == nil || name == "display.close_browser" else { throw RoomFailure("Browser busy") }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(descriptor.timeoutMS))
         let id = UUID()
         operation = id
         defer { if operation == id { operation = nil } }
-        if name == "display.open_browser" { return try await openRequested(args, id: id) }
-        if name == "display.close_browser", web == nil { return ["closed": false] }
+        if name == "display.open_browser" { return RoomReply(try await openRequested(args, id: id)) }
+        if name == "display.close_browser", web == nil { return RoomReply(["closed": false]) }
         let page = try permitted(id, change: name != "browser.read")
         guard !page.isLoading || name == "display.close_browser" else { throw RoomFailure("Page is loading") }
+        let recipient = BrowserRecipient(bus.link)
+        let permission = bus.chatPermissionRevision
+        let lease = access.lease
+        let result = try await execute(name, args, in: page, id: id)
+        // A bare action receipt never contains text or geometry from a page.
+        guard name == "browser.read" || name == "browser.scroll" || result["page"] != nil else {
+            return RoomReply(result)
+        }
+        guard operation == id else { throw RoomFailure("Browser permission changed") }
+        return try BrowserDelivery(browser: self, page: page, request: id, name: name,
+                                   recipient: recipient, permission: permission, lease: lease,
+                                   deadline: deadline).reply(result)
+    }
+
+    private func execute(_ name: String, _ args: BrowserObject, in page: WKWebView,
+                         id: UUID) async throws -> BrowserObject {
         switch name {
         case "display.close_browser":
             close()
@@ -69,7 +89,8 @@ extension MuseBrowser {
             }
             activity(muse: true)
             let revision = document
-            let result = try await BrowserPage.perform(["kind": "scroll", "direction": direction], in: page)
+            let result = try await BrowserPage.perform(["kind": "scroll", "direction": direction,
+                                                        "ticket": id.uuidString], in: page)
             _ = try permitted(id)
             guard revision == document, let y = result["y"] as? Int, let height = result["height"] as? Int else {
                 throw RoomFailure("Page changed")
@@ -160,7 +181,7 @@ extension MuseBrowser {
             guard current === page, document == revision, access.lease == lease,
                   page.url == originalURL, !page.isLoading else { throw RoomFailure("Page changed") }
         }
-        let ticket = UUID().uuidString
+        let ticket = id.uuidString
         latest = nil
         let raw = try await BrowserPage.perform(["kind": "read", "ticket": ticket], in: page)
         try stillVisible()
@@ -196,7 +217,8 @@ extension MuseBrowser {
         try stillVisible()
         _ = try await BrowserPage.perform(["kind": "review", "ticket": ticket], in: page)
         try stillVisible()
-        latest = BrowserTargets(lease: lease, document: revision, ticket: ticket, items: items)
+        latest = BrowserTargets(lease: lease, document: revision, ticket: ticket,
+                                approval: prompt.id, expires: prompt.expires, items: items)
         return payload
     }
 

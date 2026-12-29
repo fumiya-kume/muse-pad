@@ -94,12 +94,21 @@ import WebKit
         height: Math.round(Math.max(body.scrollHeight,document.documentElement.scrollHeight)),
         view: Math.round(window.innerHeight)
     });
+    if (job.kind === "position") {
+        const prior = globalThis.musePadScroll;
+        const current = dimensions();
+        return {ok:!!prior && prior.document === document && prior.body === body &&
+            prior.page === location.href && prior.ticket === job.ticket &&
+            prior.y === current.y && prior.height === current.height && prior.view === current.view};
+    }
     if (job.kind === "scroll") {
         const {y, height, view} = dimensions();
         const steps = {up:y - view * 0.8, down:y + view * 0.8, top:0, bottom:height};
         if (!Object.hasOwn(steps, job.direction)) return denied;
         window.scrollTo({top:steps[job.direction],behavior:"instant"});
-        return {ok:true, ...dimensions()};
+        const position = dimensions();
+        globalThis.musePadScroll = {document,body,page:location.href,ticket:job.ticket,...position};
+        return {ok:true,...position};
     }
     const visibleText = node => {
         const p = node.parentElement;
