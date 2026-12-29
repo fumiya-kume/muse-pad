@@ -192,7 +192,14 @@ enum NativeCard {
         }
         bus.hideWidget = { [weak self] in self?.hideSpotlight() ?? false }
         bus.showPlayer = { [weak self] in _ = self?.spotlight(NativeCard.player, seconds: 15, automated: true) }
-        bus.openPlayer = { [weak self] in _ = self?.spotlight(NativeCard.player, seconds: 15) }
+        bus.requestMusic = { [weak self] seconds in
+            guard let self, seconds > 0 else { return false }
+            return self.spotlight(NativeCard.player, seconds: seconds)
+        }
+        bus.openPlayer = { [weak self] in
+            guard let self else { return }
+            _ = self.bus.requestMusic(self.bus.media.inCall ? 20 : 15)
+        }
         bus.dismissPlayer = { [weak self] in
             guard let self, self.temporary == NativeCard.player || self.secondary == NativeCard.player else { return }
             _ = self.hideSpotlight()
@@ -469,6 +476,13 @@ enum NativeCard {
 
     func finishedActivity(deferred: Bool) {
         if nextChatVisible { closeOverlay() }
+        if secondary == NativeCard.player, temporary == NativeCard.player, temporaryIsExplicit,
+           !rightOccupied, !inConversation, bus.player != nil {
+            secondary = nil
+            compactSecondary = false
+            open(NativeCard.player, deliberate: false)
+            return
+        }
         if secondary != nil { cancelSpotlight() }
         if deferred && temporary != nil { return }
         guard !rightOccupied && !inConversation else { return }

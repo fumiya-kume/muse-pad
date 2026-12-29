@@ -179,7 +179,10 @@ struct RoomWidget: Identifiable, Equatable {
     var postDevice: ((String, UUID) async throws -> Void)?
 
     // Media
+    /// Track changes request automatic focus. Explicit display and touches
+    /// receive the actual presentation decision and can renew an open player.
     var spotlightMusic: ((Int) -> Void)?
+    var requestMusic: (Int) -> Bool = { _ in false }
     @Published var spokenPromptID: UUID?
     var consumeSpokenAnswer: ((String, UUID) -> Bool)?
     var setWake: ((Bool) -> Void)?

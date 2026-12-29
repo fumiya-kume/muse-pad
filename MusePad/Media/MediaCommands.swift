@@ -101,7 +101,7 @@ extension MuseMedia {
         guard let steps = choices.shortcuts.match(phrase, widget: widgetForPhrase), !steps.isEmpty,
               canCall, pendingAction == nil else { return false }
         guard live == nil || live === call else { return false }
-        let remaining = live?.remoteSuccess.remaining(steps, now: now) ?? steps
+        var remaining = live?.remoteSuccess.remaining(steps, now: now) ?? steps
         if remaining.isEmpty {
             if live != nil { finishCall(cue: false, preserve: true) }
             return true
@@ -111,12 +111,28 @@ extension MuseMedia {
         let saved = choices.shortcuts.saved.contains { QuickBook.key($0.phrase) == QuickBook.key(phrase) }
         if !saved, let first = remaining.first {
             if first.action.transport && !music.canControl { return false }
-            if first.action == .queue && !music.canList { return false }
+            if first.action == .queue && (!music.canList || !music.authorized ||
+                !MusicDeck.Origin.shortcut.allowsQueue(control: choices.controlMusic, share: choices.shareMusic)) {
+                return false
+            }
             if [.volume, .louder, .quieter].contains(first.action) && !choices.allowVolume { return false }
             if first.name == "music_player" && bus.player == nil &&
                 !bus.widgets.contains(where: { $0.name == "music_player" }) { return false }
         }
+        // A rejected display request cannot stand in for a successful shortcut.
+        // Run the first display step synchronously while the call is still live.
+        if let first = remaining.first, [.queue, .show, .hide].contains(first.action) {
+            do { try runDisplay(first) }
+            catch {
+                live?.allowShortcuts = false
+                live?.intentUntil = nil
+                bus.notify(cabinText("That view is unavailable.", "この画面は今表示できません。"))
+                return false
+            }
+            remaining.removeFirst()
+        }
         if live != nil { finishCall(cue: false, preserve: true) }
+        if remaining.isEmpty { return true }
         let ticket = generation
         let owner = self.owner
         pendingAction = Task { @MainActor [weak self] in
@@ -141,7 +157,7 @@ extension MuseMedia {
     private func run(_ step: QuickStep) async throws {
         let unavailable = RoomFailure("Shortcut unavailable.")
         switch step.action {
-        case .play, .pause, .next, .previous, .restart, .queue:
+        case .play, .pause, .next, .previous, .restart:
             let result = try await music.perform(step.action.rawValue, input: [:], origin: .shortcut)
             if result["available"] as? Bool == false { throw unavailable }
         case .volume, .louder, .quieter:
@@ -152,16 +168,27 @@ extension MuseMedia {
             guard let change = bus.setBrightness else { throw unavailable }
             let target = step.percent ?? step.action.level(current: bus.brightnessPercent(), small: step.small ?? false)
             _ = try change(target)
+        case .show, .hide, .queue: try runDisplay(step)
+        }
+    }
+
+    private func runDisplay(_ step: QuickStep) throws {
+        let unavailable = RoomFailure("Display unavailable.")
+        switch step.action {
+        case .queue:
+            let result = try music.presentQueue(origin: .shortcut)
+            guard result["result"] as? String == "shown" else { throw unavailable }
         case .show:
             guard let name = step.name else { throw unavailable }
             let seconds = min(43_200, max(5, step.seconds ?? 60))
             if let item = bus.widgets.first(where: { $0.name == name }) {
                 guard bus.showWidget(item.id, seconds) else { throw unavailable }
             } else if name == "music_player", bus.player != nil {
-                bus.spotlightMusic?(seconds)
+                guard bus.requestMusic(seconds) else { throw unavailable }
             } else { throw unavailable }
         case .hide:
             guard bus.hideWidget() else { throw unavailable }
+        default: throw unavailable
         }
     }
 

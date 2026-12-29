@@ -32,7 +32,17 @@ struct MusicPauseReceipt {
 }
 
 @MainActor final class MusicDeck: ObservableObject {
-    enum Origin { case touch, shortcut, remote }
+    enum Origin {
+        case touch, shortcut, remote
+
+        func allowsQueue(control: Bool, share: Bool) -> Bool {
+            switch self {
+            case .touch: return true
+            case .shortcut: return control
+            case .remote: return control && share
+            }
+        }
+    }
     private weak var media: MuseMedia?
     private var player: MPMusicPlayerController?
     private var identity: MPMediaEntityPersistentID?
@@ -346,17 +356,44 @@ struct MusicPauseReceipt {
     }
 
     func spotlight(touch: Bool) {
-        guard let media, media.bus.player != nil, !media.conditions.phoneBusy else { return }
-        if showingQueue {
-            queueUntil = media.now + 60
-            media.bus.spotlightMusic?(60)
-        } else { media.bus.spotlightMusic?(media.call != nil ? (touch ? 20 : 8) : 15) }
+        guard let media, media.bus.player != nil, !media.bus.phoneBusy, !media.conditions.phoneBusy else { return }
+        let duration = showingQueue ? 60 : (media.call != nil ? (touch ? 20 : 8) : 15)
+        if touch {
+            guard media.bus.requestMusic(duration) else { return }
+            if showingQueue { queueUntil = media.now + 60 }
+        } else if !showingQueue {
+            media.bus.spotlightMusic?(duration)
+        }
     }
+
     func toggleQueue() {
         guard canList else { return }
-        showingQueue.toggle()
-        spotlight(touch: true)
+        if showingQueue { showingQueue = false; spotlight(touch: true) }
+        else { _ = try? presentQueue(origin: .touch) }
     }
+
+    func presentQueue(origin: Origin) throws -> RoomCommand.Object {
+        updateAccess()
+        guard let media, authorized else { throw RoomFailure("Connect Music in Settings.") }
+        guard !media.bus.phoneBusy, !media.conditions.phoneBusy, !media.interrupted else {
+            throw RoomFailure("Another call has audio priority.")
+        }
+        guard origin.allowsQueue(control: media.choices.controlMusic, share: media.choices.shareMusic) else {
+            throw RoomFailure("Allow Music access in Settings.")
+        }
+        refresh()
+        guard canList else {
+            var missing = queue()
+            missing["already_done"] = true
+            return missing
+        }
+        guard media.bus.player != nil, media.bus.requestMusic(60) else { throw RoomFailure("Player display busy.") }
+        showingQueue = true
+        queueUntil = media.now + 60
+        if origin == .remote { listedRevision = revision }
+        return ["result": "shown", "count": selected.count]
+    }
+
     func touch(_ command: String, index: Int? = nil) {
         let queue = revision
         Task { @MainActor [weak self] in
@@ -392,6 +429,7 @@ struct MusicPauseReceipt {
     }
 
     func perform(_ command: String, input: RoomCommand.Object, origin: Origin) async throws -> RoomCommand.Object {
+        if command == "media.show_queue" { return try presentQueue(origin: origin) }
         updateAccess()
         guard let media, authorized, let player else { throw RoomFailure("Connect Music in Settings.") }
         guard !media.bus.phoneBusy, !media.conditions.phoneBusy, !media.interrupted else { throw RoomFailure("Another call has audio priority.") }
@@ -401,18 +439,6 @@ struct MusicPauseReceipt {
         if command == "media.queue" {
             guard permittedRead else { throw RoomFailure("Allow Music metadata in Settings.") }
             return queue()
-        }
-        if command == "media.show_queue" {
-            guard permittedRead, permittedChange else { throw RoomFailure("Allow Music access in Settings.") }
-            guard canList else {
-                var missing = queue()
-                missing["already_done"] = true
-                return missing
-            }
-            showingQueue = true
-            if origin == .remote { listedRevision = revision }
-            spotlight(touch: origin == .touch)
-            return ["result": "shown", "count": selected.count]
         }
         guard let item = player.nowPlayingItem else { throw RoomFailure("No active Music item.") }
         if command == "media.now_playing" {

@@ -388,7 +388,7 @@ extension MuseMedia {
         }
         if first && run.allowShortcuts {
             if tryShortcut(phrase, live: run) { return }
-            if QuickBook.key(phrase).count <= 30 && !SpokenText.question(phrase) {
+            if run.allowShortcuts && QuickBook.key(phrase).count <= 30 && !SpokenText.question(phrase) {
                 run.intentUntil = now + 10
                 if run.remoteSuccess.hasSuccess(now: now) { finishCall(cue: false, preserve: true); return }
                 if bus.media.deferringCard { run.deferredUntil = now + 3.5 }
