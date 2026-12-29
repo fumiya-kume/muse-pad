@@ -286,12 +286,13 @@ typealias LinkVideoTicket = LinkMediaLease
         try Task.checkCancellation()
         guard let origin else { throw LinkFailure.closed }
         try origin.markAdmission(self)
+        // Once join can leave the iPad, cleanup must retain the authorized
+        // destination even if the reply never arrives or cannot be decoded.
+        thread = call.destination.thread
         admitted = true
         let response = try await session.mux.request(request, timeout: 35, cap: 65_536)
         guard !ended else { throw LinkFailure.closed }
-        let answer = try LinkAdmission.videoAnswer(response)
-        thread = call.destination.thread
-        return answer
+        return try LinkAdmission.videoAnswer(response)
     }
 
     var threadID: String? { call.destination.thread }
