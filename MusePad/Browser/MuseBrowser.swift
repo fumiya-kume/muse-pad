@@ -100,7 +100,7 @@ struct BrowserDecision: Identifiable {
     }
 
     func present() throws {
-        guard let bus, bus.conditions.foreground, !bus.phoneBusy, !bus.phoneCardVisible,
+        guard let bus, bus.conditions.foreground, !bus.phoneBusy, !bus.phoneCardVisible, !bus.trainingVisible,
               !bus.conditions.manualRest, !bus.conditions.autoRest, bus.media.invitation == nil,
               !bus.conditions.modal, bus.link.owner != nil || bus.link.status == .unpaired,
               UIApplication.shared.isProtectedDataAvailable, web == nil else {

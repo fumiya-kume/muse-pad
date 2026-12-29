@@ -205,5 +205,112 @@ extension TrainerTests {
         XCTAssertEqual(reply["deleted"] as? Int, 0)
         XCTAssertEqual(media.trainingStatus()["setup"] as? String, "none")
     }
+    @MainActor func testTrainingRejectsCompetingChoicesAndCannotAuthorizeAnotherPrompt() async throws {
+        let f = RoomFixture()
+        defer { f.close() }
+        let browser = MuseBrowser()
+        browser.bus = f.bus
+        f.bus.trainingVisible = true
+        XCTAssertThrowsError(try browser.present())
+        XCTAssertNil(browser.web)
+        XCTAssertFalse(f.bus.browserVisible)
+        f.source["card.html"] = Data("<p>Test</p>".utf8)
+        let args: RoomCommand.Object = ["name": "local", "path": "card.html", "hosts": ["weather.example.org"]]
+        _ = try await f.command(.save, args)
+        XCTAssertNil(f.model.prompt)
+        XCTAssertNil(f.bus.spokenPromptID)
+        f.bus.trainingVisible = false
+        f.model.updatePrompt()
+        let question = try XCTUnwrap(f.model.prompt)
+        f.model.promptAppeared(question)
+        f.bus.trainingVisible = true
+        XCTAssertFalse(f.bus.consumeSpokenAnswer?("Yes", question.id) ?? true)
+        f.model.updatePrompt()
+        XCTAssertNil(f.bus.spokenPromptID)
+        XCTAssertNil(f.model.prompt)
+        XCTAssertTrue(f.model.library.panel("local")?.access.allowed.isEmpty == true)
+    }
+
+    @MainActor func testTrainingInvalidRequestAndQueuedTimeoutKeepOriginalSetWithoutInput() async throws {
+        let room = TrainingRoom()
+        defer { room.clear() }
+        let media = room.media
+        let bus = room.bus
+        XCTAssertThrowsError(try media.requestEnrollment(phrase: "Invalid", reading: "bad"))
+        XCTAssertThrowsError(try media.requestEnrollment(phrase: "そらのこえ", reading: "そらのこえ"))
+        XCTAssertFalse(bus.media.capturing)
+        XCTAssertTrue(room.peer.seen.isEmpty)
+        let sample = try enrollmentFixture()
+        let previous = try room.prepare(sample.label, samples: sample.recordings)
+        media.call = LiveAudioCall(origin: .tap, video: false, now: media.now,
+                                   chat: previous.route.chatName, previous: [], wait: .standard)
+        bus.link.activeChat = previous.route.chatName
+        let flow = try media.newTraining(route: previous.route, stage: .waiting, timeout: 600)
+        media.showTraining(flow)
+        media.updateTraining(flow, now: flow.deadline - 1)
+        XCTAssertNil(flow.nextTry)
+        XCTAssertEqual(media.choices.enrollment, previous)
+        XCTAssertThrowsError(try media.requestTrainingSend())
+        XCTAssertThrowsError(try media.requestEnrollment(phrase: "そらのこえ", reading: "そらのこえ"))
+        media.updateTraining(flow, now: flow.deadline)
+        XCTAssertNil(media.training)
+        XCTAssertEqual(media.choices.enrollment, previous)
+        XCTAssertFalse(bus.media.capturing)
+        XCTAssertFalse(bus.trainingVisible)
+        media.finishCall(cue: false)
+        bus.link.activeChat = nil
+        bus.spokenPromptID = UUID()
+        XCTAssertThrowsError(try media.requestTrainingSend())
+        bus.spokenPromptID = nil
+        bus.browserVisible = true
+        XCTAssertThrowsError(try media.requestTrainingSend())
+        bus.browserVisible = false
+        bus.phonePromptVisible = true
+        XCTAssertThrowsError(try media.requestTrainingSend())
+        bus.phonePromptVisible = false
+        let pending = try media.requestTrainingSend()
+        await pending.work?.value
+        bus.link.owner = UUID().uuidString
+        media.approveTransfer(pending, decision: pending.decision, manual: false, checkedChat: false)
+        media.updateTraining(pending, now: media.now)
+        XCTAssertNil(media.training)
+        XCTAssertTrue(room.peer.seen.isEmpty)
+        media.discardOwner()
+        XCTAssertNil(media.approvedTrainer)
+        XCTAssertEqual(media.choices, MediaChoices())
+        XCTAssertEqual(try media.storage.read(owner: room.owner), MediaChoices())
+    }
+
+    @MainActor func testNativeChangeChecksModelBeforeReviewAndRetainsCurrentChoiceOnTimeout() async throws {
+        let room = TrainingRoom()
+        defer { room.clear() }
+        let sample = try enrollmentFixture()
+        let media = room.media
+        let set = try room.prepare(sample.label, samples: sample.recordings, transfer: .sent)
+        var current = media.choices
+        current.method = .text
+        current.personalText = "先の言葉"
+        XCTAssertTrue(media.save(current))
+        XCTAssertThrowsError(try media.requestTrainingResult(file: "../another.mrwake"))
+        XCTAssertThrowsError(try media.requestTrainingResult(file: "profile.js"))
+        room.bus.download = { _, _ in sample.file + Data([7]) }
+        let invalid = try media.requestTrainingResult(file: "bad.mrwake")
+        await invalid.work?.value
+        XCTAssertNil(invalid.candidate)
+        XCTAssertNil(media.training)
+        XCTAssertEqual(media.choices, current)
+        room.bus.download = { _, _ in sample.file }
+        let proposal = try media.requestTrainingResult(file: "valid.mrwake")
+        await proposal.work?.value
+        XCTAssertEqual(proposal.stage, .changeReview)
+        XCTAssertLessThanOrEqual(proposal.deadline, media.now + 60)
+        media.updateTraining(proposal, now: proposal.deadline)
+        media.approveChange(proposal, decision: proposal.decision)
+        XCTAssertNil(proposal.candidate)
+        XCTAssertEqual(media.choices.enrollment?.id, set.id)
+        XCTAssertEqual(media.choices, current)
+        XCTAssertEqual(try media.storage.read(owner: room.owner), current)
+        XCTAssertFalse(room.bus.trainingVisible)
+    }
 }
 #endif

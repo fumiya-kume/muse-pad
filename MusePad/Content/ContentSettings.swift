@@ -346,10 +346,12 @@ struct WidgetApproval: View {
     var body: some View {
         Group { approval }
             .onChange(of: bus.phonePromptVisible) { _, _ in model.updatePrompt() }
+            .onChange(of: bus.trainingVisible) { _, _ in model.updatePrompt() }
     }
 
     @ViewBuilder private var approval: some View {
-        if let prompt = model.prompt, !bus.conditions.modal, bus.conditions.foreground, !bus.phonePromptVisible {
+        if let prompt = model.prompt, !bus.conditions.modal, bus.conditions.foreground,
+           !bus.phonePromptVisible, !bus.trainingVisible {
             GeometryReader { box in
                 let width = max(0, min(460, box.size.width - 32))
                 ScrollView {

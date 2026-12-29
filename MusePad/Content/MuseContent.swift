@@ -416,6 +416,7 @@ extension MuseContent {
     private var canPrompt: Bool {
         guard let bus, owner != nil, owner == bus.link.owner, bus.conditions.foreground,
               !bus.conditions.modal, !bus.phoneBusy, !bus.phoneCardVisible, !bus.phonePromptVisible, !bus.browserVisible,
+              !bus.trainingVisible,
               !bus.conditions.manualRest, !bus.conditions.autoRest, bus.media.invitation == nil else { return false }
         return true
     }
@@ -438,7 +439,7 @@ extension MuseContent {
     }
 
     func updatePrompt() {
-        if bus?.phonePromptVisible == true { clearPrompt(); return }
+        if bus?.phonePromptVisible == true || bus?.trainingVisible == true { clearPrompt(); return }
         if let prompt {
             if valid(prompt), waitingForVerification == prompt.id {
                 bus?.spokenPromptID = nil
@@ -480,7 +481,7 @@ extension MuseContent {
             Task { [weak self] in
                 let allowed = await verify()
                 guard let self, self.waitingForVerification == question.id, self.valid(question),
-                      self.bus?.phonePromptVisible != true else { return }
+                      self.bus?.phonePromptVisible != true, self.bus?.trainingVisible != true else { return }
                 self.waitingForVerification = nil
                 if allowed { self.apply(decision, to: question) }
                 else {
