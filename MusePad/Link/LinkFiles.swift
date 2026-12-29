@@ -172,6 +172,8 @@ struct LinkRange {
 }
 
 struct LinkAvatarPlan {
+    static let variants = ["idle", "waking", "working", "making_something", "waiting_for_subagents", "milestone_level_up"]
+
     struct Asset {
         let name: String
         let path: String
@@ -210,7 +212,7 @@ struct LinkAvatarPlan {
             resultAssets.append(Asset(name: "still", path: still, video: false))
         }
         if let videos = avatar["video_variants"] as? LinkObject {
-            for key in ["idle", "waking", "working", "making_something", "waiting_for_subagents", "milestone_level_up"] {
+            for key in Self.variants {
                 if let movie = path(videos[key]) { resultAssets.append(Asset(name: key, path: movie, video: true)) }
             }
         }
