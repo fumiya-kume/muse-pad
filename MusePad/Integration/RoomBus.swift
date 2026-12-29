@@ -43,6 +43,8 @@ struct RoomMediaState: Equatable {
     var invitationDetail: String?
     var playerTitle: String?
     var announcement = false
+    var deferringCard = false
+    var noteRecording = false
     var playing = false
     var video = false
     var inCall: Bool {
