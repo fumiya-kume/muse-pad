@@ -62,6 +62,41 @@ final class LinkChatSafetyTests: XCTestCase {
         peer.mux.close()
     }
 
+    func testPrivacySurvivesOldSequenceNumbersAndNestedCommentary() throws {
+        let receipt = try LinkReceipt(["message_id": "mine"], destination: .main)
+        var turn = LinkTurn(room: .main, receipt: receipt)
+        try turn.receive(event("message.user", ["id": "mine"]))
+        try turn.receive(event("delta.message_done", ["id": "first", "seq": 9, "display_text": "allowed"]))
+        try turn.receive(event("delta.message_start", ["id": "late", "seq": 8, "recipient": "commentary"]))
+        try turn.receive(event("delta.text_append", ["id": "late", "seq": 10, "text": "private"]))
+        try turn.receive(event("delta.message_done", ["id": "late", "seq": 11]))
+        let nested: LinkObject = ["role": "assistant", "id": "nested", "metadata": ["is_commentary": true]]
+        try turn.receive(event("message.assistant", ["id": "assistant-msg-nested", "display_text": "private",
+                                                     "transcript": ["messages": [nested]]]))
+        try turn.receive(event("message.assistant", ["id": "nested", "content": "still hidden"]))
+        try turn.receive(event("delta.message_start", ["id": "other", "parent_message_id": "guest"]))
+        try turn.receive(event("delta.text_append", ["id": "other", "text": "foreign"]))
+        try turn.receive(event("delta.message_done", ["id": "other"]))
+        XCTAssertEqual(turn.rows.map(\.text), ["allowed"])
+        XCTAssertNotNil(turn.settles)
+    }
+
+    func testOlderForeignParentExcludesNewerUnaddressedFragments() throws {
+        let receipt = try LinkReceipt(["message_id": "mine"], destination: .main)
+        var turn = LinkTurn(room: .main, receipt: receipt)
+        try turn.receive(event("message.user", ["id": "mine"]))
+        try turn.receive(event("delta.message_done", ["id": "safe", "seq": 25, "content": "mine"]))
+        try turn.receive(event("delta.message_start", ["id": "guest-reply", "seq": 20,
+                                                        "reply_to_message_id": NSNull(),
+                                                        "parent_message_id": "other-user"]))
+        try turn.receive(event("delta.text_append", ["id": "guest-reply", "seq": 26, "text": "foreign"]))
+        XCTAssertEqual(turn.rows.map(\.text), ["mine"])
+        try turn.receive(event("delta.message_done", ["id": "guest-reply", "seq": 27]))
+        try turn.receive(event("message.assistant", ["id": "assistant-msg-guest-reply", "content": "foreign"]))
+        XCTAssertEqual(turn.rows.map(\.text), ["mine"])
+        XCTAssertNotNil(turn.settles)
+    }
+
     @MainActor func testStaleSpeechCannotPlayAfterSwitchRoundTripOrCancellation() async {
         for mode in 0...3 {
             let peer = LinkTestService()

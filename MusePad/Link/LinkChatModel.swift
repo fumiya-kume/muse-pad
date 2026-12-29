@@ -177,6 +177,16 @@ enum LinkCaption {
             row["channel"] as? String == "commentary" || row["to"] as? String == "commentary"
     }
 
+    static func concealed(_ row: LinkObject, id: String) -> Bool {
+        if hidden(row) { return true }
+        guard let transcript = row["transcript"] as? LinkObject,
+              let messages = transcript["messages"] as? [LinkObject] else { return false }
+        return messages.contains { message in
+            message["role"] as? String == "assistant" &&
+                canonical(message["id"] as? String ?? "") == canonical(id) && hidden(message)
+        }
+    }
+
     private static func content(_ value: Any?) -> String? {
         if let value = value as? String { return value }
         guard let array = value as? [LinkObject] else { return nil }
@@ -187,7 +197,7 @@ enum LinkCaption {
     }
 
     static func final(_ row: LinkObject, id: String) -> String? {
-        if hidden(row) { return "" }
+        if concealed(row, id: id) { return "" }
         if let text = row["display_text"] as? String { return text }
         if let text = row["transcript"] as? String { return text }
         if let transcript = row["transcript"] as? LinkObject, let rows = transcript["messages"] as? [LinkObject],
@@ -230,9 +240,12 @@ struct LinkChatEvent {
         self.threaded = LinkWire.bool(body["is_thread"] ?? value["is_thread"])
         self.name = name
         payload = body
-        commentary = LinkCaption.hidden(value) || LinkCaption.hidden(body)
-        message = LinkWire.identifier(body["message_id"] ?? value["message_id"] ?? body["id"], maximum: 512)
-        let reference = body["reply_to_message_id"] ?? body["parent_message_id"]
+        let server = LinkWire.identifier(body["message_id"] ?? value["message_id"] ?? body["id"], maximum: 512)
+        message = server
+        commentary = LinkCaption.hidden(value) || LinkCaption.concealed(body, id: server ?? "")
+        let reference: Any?
+        if let reply = body["reply_to_message_id"], !(reply is NSNull) { reference = reply }
+        else { reference = body["parent_message_id"] }
         parent = LinkWire.identifier(reference, maximum: 512).map(LinkCaption.canonical)
         if reference != nil && !(reference is NSNull) && parent == nil { return nil }
         task = LinkWire.identifier(body["task_id"], maximum: 512)
@@ -277,6 +290,7 @@ struct LinkTurn {
     private let retired: Set<String>
     private var matchesUser: Bool?
     private var visibility = LinkChatVisibility()
+    private var foreignMessages = Set<String>()
     private var silentCompletion = false
     private var known: Set<String>
     private var activeTasks = Set<String>()
@@ -299,6 +313,23 @@ struct LinkTurn {
         guard event.matches(room, accepted: receipt.session) else { return }
         let id = event.message.map(LinkCaption.canonical)
         let body = event.payload
+        if event.name != "message.user" {
+            if let id, retired.contains(id) { return }
+            if let task = event.task, retired.contains(task) { return }
+        }
+        // A late visibility or ancestry marker still applies to later
+        // fragments. Sequence numbers order the actual text and status.
+        let hidden = try visibility.excludes(event)
+        if event.assistant, let id {
+            if let parent = event.parent, !known.contains(parent) {
+                foreignMessages.insert(id)
+                guard foreignMessages.count <= 512 else { throw LinkFailure.tooLarge }
+            }
+            if hidden || foreignMessages.contains(id) {
+                live[id] = nil
+                rows.removeAll { $0.key == id }
+            }
+        }
         let lane = event.name.hasPrefix("delta.") ? "live" : event.name
         if let seq = event.seq, let previous = sequences[lane], seq <= previous { return }
         if event.name == "message.user" {
@@ -311,13 +342,6 @@ struct LinkTurn {
             }
             return
         }
-        if let id, retired.contains(id) { return }
-        if let task = event.task, retired.contains(task) { return }
-        let hidden = try visibility.excludes(event)
-        if hidden, let id {
-            live[id] = nil
-            rows.removeAll { $0.key == id }
-        }
         // A dedicated subscription may omit the initial owner row. After any
         // author change, neither an implicit side chat nor a shared task ID
         // proves that a new parentless answer belongs to the local sender.
@@ -326,6 +350,10 @@ struct LinkTurn {
         let relatedTask = event.task.map { known.contains($0) } == true
         let attributable = event.parent.map { known.contains($0) } ??
             (boundary || continuation || (relatedTask && (!event.assistant || matchesUser != false)))
+        if event.assistant, let id {
+            if event.parent == nil && foreignMessages.contains(id) { return }
+            if event.parent != nil && attributable { foreignMessages.remove(id) }
+        }
         guard attributable else { return }
         if let seq = event.seq, sequences.count < 24 { sequences[lane] = seq }
         guard used.count < 512 else { throw LinkFailure.tooLarge }
