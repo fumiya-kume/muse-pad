@@ -26,6 +26,12 @@ import XCTest
     var failRestrictionWrite = false
     var failRestrictionClear = false
     var delayFetch = false
+    var foreground = true
+    var speechPermission = PhoneSpeechPermission.allowed
+    var speechResult = PhoneSpeechPermission.allowed
+    var speechRequests = 0
+    var delaySpeech = false
+    var supportsSpeech = true
     var canDial = true
     var handoffs = [URL]()
 
@@ -79,7 +85,13 @@ import XCTest
             if self.failRestrictionClear { throw RoomFailure("Test pending change cleanup failure") }
             self.restriction = nil
         },
-           protectedData: { self.protectedData }, foreground: { true },
+           protectedData: { self.protectedData }, foreground: { self.foreground },
+           speechPermission: { self.speechPermission }, requestSpeech: {
+            self.speechRequests += 1
+            let end = ContinuousClock.now.advanced(by: .seconds(2))
+            while self.delaySpeech && ContinuousClock.now < end { await Task.yield() }
+            self.speechPermission = self.speechResult
+        }, supportsSpeech: { self.supportsSpeech },
            canDial: { _ in self.canDial }, handoff: { self.handoffs.append($0); return true },
            contacts: { self.permissionChecks += 1; return self.contactAccess }, fetch: { ids in
             self.fetches += 1
@@ -496,6 +508,190 @@ final class PhoneRegistrationTests: XCTestCase {
         catch { XCTAssertTrue(error is RoomFailure) }
     }
 
+    @MainActor func testFirstSpeechGrantOnlyUpdatesSystemAccessEvenAcrossInactivity() async throws {
+        for interrupted in [false, true] {
+            let source = RegistrationFixture()
+            source.record?.preferences.spokenDecisions = false
+            source.speechPermission = .undecided
+            source.delaySpeech = true
+            let (bus, phone) = source.make()
+            let original = bus.conditions
+            phone.enterSettings()
+            XCTAssertNil(phone.prepareSpokenDecisions())
+            XCTAssertEqual(source.speechRequests, 0)
+            phone.requestSpeechPermission()
+            phone.requestSpeechPermission()
+            await waitFor { source.speechRequests == 1 }
+            XCTAssertTrue(phone.requestingSpeech)
+            if interrupted {
+                bus.update(RoomConditions())
+                bus.update(original)
+                phone.enterSettings()
+            }
+            source.delaySpeech = false
+            await waitFor { !phone.requestingSpeech }
+            XCTAssertEqual(phone.speechPermission, .allowed)
+            XCTAssertEqual(source.speechRequests, 1)
+            XCTAssertEqual(source.saves, 0)
+            XCTAssertNil(phone.speechApproval)
+            XCTAssertEqual(phone.archive.preferences.spokenDecisions, false)
+            let approval = try XCTUnwrap(phone.prepareSpokenDecisions())
+            phone.setSpokenDecisions(true, confirming: approval)
+            XCTAssertEqual(source.record?.preferences.spokenDecisions, true)
+            XCTAssertEqual(source.saves, 1)
+            XCTAssertEqual(source.speechRequests, 1)
+            phone.leaveSettings()
+            withExtendedLifetime(bus) {}
+        }
+    }
+
+    @MainActor func testFirstSpeechDenialRemainsOffAndDoesNotAskAgain() async {
+        let source = RegistrationFixture()
+        source.record?.preferences.spokenDecisions = false
+        source.speechPermission = .undecided
+        source.speechResult = .denied
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        phone.enterSettings()
+        phone.requestSpeechPermission()
+        await waitFor { !phone.requestingSpeech }
+        XCTAssertEqual(phone.speechPermission, .denied)
+        XCTAssertNil(phone.prepareSpokenDecisions())
+        phone.requestSpeechPermission()
+        XCTAssertFalse(phone.requestingSpeech)
+        XCTAssertEqual(source.speechRequests, 1)
+        XCTAssertEqual(source.saves, 0)
+        XCTAssertEqual(source.record?.preferences.spokenDecisions, false)
+    }
+
+    @MainActor func testAlreadyAuthorizedSpeechSetupNeedsOnlyOneCurrentTouchAndNoSystemRequest() throws {
+        let source = RegistrationFixture()
+        source.record?.preferences.spokenDecisions = false
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        phone.enterSettings()
+        let cancelled = try XCTUnwrap(phone.prepareSpokenDecisions())
+        phone.cancelSpokenDecisions(cancelled)
+        phone.setSpokenDecisions(true, confirming: cancelled)
+        XCTAssertEqual(source.saves, 0)
+        let superseded = try XCTUnwrap(phone.prepareSpokenDecisions())
+        let fresh = try XCTUnwrap(phone.prepareSpokenDecisions())
+        phone.setSpokenDecisions(true, confirming: superseded)
+        XCTAssertEqual(source.saves, 0)
+        phone.setSpokenDecisions(true, confirming: fresh)
+        XCTAssertNil(phone.speechApproval)
+        XCTAssertEqual(source.record?.preferences.spokenDecisions, true)
+        phone.setSpokenDecisions(false)
+        phone.setSpokenDecisions(true, confirming: fresh)
+        XCTAssertEqual(source.record?.preferences.spokenDecisions, false)
+        XCTAssertEqual(source.saves, 2)
+        XCTAssertEqual(source.speechRequests, 0)
+    }
+
+    @MainActor func testInvalidatedSpeechSetupCannotUseAnOldConfirmation() async throws {
+        enum Change: CaseIterable {
+            case permission, support, settings, access, passcode, session, inactive, vault, call
+        }
+        for change in Change.allCases {
+            let source = RegistrationFixture()
+            source.record?.preferences.spokenDecisions = false
+            source.record?.preferences.savesCalls = false
+            let (bus, phone) = source.make()
+            defer { withExtendedLifetime(bus) {} }
+            phone.enterSettings()
+            let approval = try XCTUnwrap(phone.prepareSpokenDecisions())
+            let state = bus.conditions
+            switch change {
+            case .permission: source.speechPermission = .denied
+            case .support: source.supportsSpeech = false
+            case .settings:
+                phone.leaveSettings()
+                phone.enterSettings()
+            case .access:
+                var revoked = state
+                revoked.authorized = false
+                bus.update(revoked)
+                bus.update(state)
+                phone.enterSettings()
+            case .passcode:
+                bus.passcodeSet = true
+                bus.passcodeSet = false
+            case .session:
+                bus.update(RoomConditions())
+                bus.update(state)
+                phone.enterSettings()
+            case .inactive: source.foreground = false
+            case .vault:
+                bus.link.vaultAccess = .locked
+                bus.link.vaultAccess = .ready
+                await waitFor { phone.usable }
+                phone.enterSettings()
+            case .call:
+                var call = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+                source.changed?(call)
+                phone.dismissCall(call.id)
+                call.ended = true
+                source.changed?(call)
+            }
+            phone.setSpokenDecisions(true, confirming: approval)
+            if change == .support { XCTAssertTrue(phone.speechUnavailable) }
+            source.speechPermission = .allowed
+            source.supportsSpeech = true
+            source.foreground = true
+            phone.setSpokenDecisions(true, confirming: approval)
+            XCTAssertEqual(source.record?.preferences.spokenDecisions, false)
+            XCTAssertEqual(source.saves, 0)
+            XCTAssertEqual(source.speechRequests, 0)
+            XCTAssertNil(phone.speechApproval)
+        }
+    }
+
+    @MainActor func testLateSystemPermissionCannotOptInAReplacementOwner() async {
+        let source = RegistrationFixture()
+        source.record?.preferences.spokenDecisions = false
+        source.speechPermission = .undecided
+        source.delaySpeech = true
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        phone.enterSettings()
+        phone.requestSpeechPermission()
+        await waitFor { source.speechRequests == 1 }
+        bus.link.owner = "replacement"
+        var state = bus.conditions
+        state.owner = "replacement"
+        bus.update(state)
+        phone.enterSettings()
+        source.delaySpeech = false
+        await waitFor { !phone.requestingSpeech }
+        XCTAssertTrue(phone.usable)
+        XCTAssertEqual(phone.archive.owner, "replacement")
+        XCTAssertEqual(phone.speechPermission, .allowed)
+        XCTAssertNil(phone.speechApproval)
+        XCTAssertNotEqual(phone.archive.preferences.spokenDecisions, true)
+        XCTAssertEqual(source.saves, 0)
+    }
+
+    @MainActor func testRevokedSpeechAccessDoesNotReenableAfterSystemPermissionReturns() {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        let state = bus.conditions
+        XCTAssertEqual(phone.archive.preferences.spokenDecisions, true)
+        bus.update(RoomConditions())
+        source.speechPermission = .denied
+        bus.update(state)
+        phone.enterSettings()
+        XCTAssertEqual(source.record?.preferences.spokenDecisions, false)
+        XCTAssertNil(phone.prepareSpokenDecisions())
+        phone.requestSpeechPermission()
+        XCTAssertFalse(phone.requestingSpeech)
+        bus.update(RoomConditions())
+        source.speechPermission = .allowed
+        bus.update(state)
+        XCTAssertEqual(phone.archive.preferences.spokenDecisions, false)
+        XCTAssertEqual(source.speechRequests, 0)
+        XCTAssertEqual(source.saves, 1)
+    }
+
     @MainActor func testProtectedDataLossAndReadFailureAreRecoverableWithoutDestroyingOwnerData() async throws {
         let source = RegistrationFixture()
         let saved = source.record
@@ -567,6 +763,7 @@ final class PhoneRegistrationTests: XCTestCase {
         phone.saveCalls(true)
         phone.enableNotes(true)
         phone.allowSource("unit", enabled: true)
+        XCTAssertNil(phone.prepareSpokenDecisions())
         phone.setSpokenDecisions(true)
         phone.setAutoConnect(true)
         phone.choose(.once)

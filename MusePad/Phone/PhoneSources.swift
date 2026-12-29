@@ -2,6 +2,7 @@
 import CallKit
 @preconcurrency import Contacts
 @preconcurrency import ContactsUI
+import Speech
 import SwiftUI
 import UIKit
 
@@ -163,6 +164,18 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
     }
 }
 
+enum PhoneSpeechPermission: Equatable {
+    case undecided, denied, allowed
+
+    static var current: Self {
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .notDetermined: return .undecided
+        case .authorized: return .allowed
+        default: return .denied
+        }
+    }
+}
+
 /// Keep storage and system reads at the boundary. Tests exercise the actual
 /// admission, teardown and restoration paths with in-memory sources.
 @MainActor struct PhoneDevice {
@@ -175,6 +188,9 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
     let clearRestriction: @MainActor () throws -> Void
     let protectedData: @MainActor () -> Bool
     let foreground: @MainActor () -> Bool
+    let speechPermission: @MainActor () -> PhoneSpeechPermission
+    let requestSpeech: @MainActor () async -> Void
+    let supportsSpeech: @MainActor () -> Bool
     let canDial: @MainActor (URL) -> Bool
     let handoff: @MainActor (URL) async -> Bool
     let contacts: @MainActor () -> PhoneBook.Permission
@@ -193,6 +209,9 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
                            clearRestriction: { try storage.clearRestriction() },
                            protectedData: { UIApplication.shared.isProtectedDataAvailable },
                            foreground: { UIApplication.shared.applicationState == .active },
+                           speechPermission: { PhoneSpeechPermission.current },
+                           requestSpeech: { _ = await AppleListener.permission() },
+                           supportsSpeech: { AppleListener.supported() },
                            canDial: { UIApplication.shared.canOpenURL($0) },
                            handoff: { await UIApplication.shared.open($0, options: [:]) },
                            contacts: { PhoneBook.permission }, fetch: { try await PhoneBook.fetch($0) })

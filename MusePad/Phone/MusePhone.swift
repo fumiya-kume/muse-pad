@@ -92,6 +92,10 @@ private struct PhoneRecipient: Equatable {
     var dialInProgress = false
     var deniedDestinations: [String: ContinuousClock.Instant] = [:]
     @Published private(set) var settingsVisible = false
+    @Published private(set) var requestingSpeech = false
+    @Published private(set) var speechUnavailable = false
+    @Published private(set) var speechApproval: UUID?
+    private var passcodeObserver: AnyCancellable?
     @Published private(set) var sessionRevision = UUID()
     private(set) var epoch = UUID()
     private var refreshing: Task<Void, Never>?
@@ -155,6 +159,9 @@ private struct PhoneRecipient: Equatable {
     }
 
     private func bind() {
+        passcodeObserver = bus.$passcodeSet.removeDuplicates().dropFirst().sink { [weak self] _ in
+            self?.speechApproval = nil
+        }
         registrationObserver = bus.$link.map(PhoneRegistration.init).removeDuplicates().dropFirst().sink {
             [weak self] next in self?.registrationChanged(next)
         }
@@ -184,6 +191,10 @@ private struct PhoneRecipient: Equatable {
 
     private func bindNotifications() {
         let center = NotificationCenter.default
+        subscriptions.append(center.addObserver(forName: UIApplication.willResignActiveNotification,
+                                                 object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.speechApproval = nil }
+        })
         subscriptions.append(center.addObserver(forName: .CNContactStoreDidChange, object: nil, queue: .main) {
             [weak self] _ in MainActor.assumeIsolated { self?.contactsChanged() }
         })
@@ -351,6 +362,7 @@ private struct PhoneRecipient: Equatable {
             purge()
             guard usable else { return }
             refreshContactAuthorization()
+            checkSpeechPermission()
             guard usable else { return }
             startObserving()
         } catch {
@@ -512,6 +524,8 @@ private struct PhoneRecipient: Equatable {
 
     func invalidate() {
         epoch = UUID()
+        speechApproval = nil
+        speechUnavailable = false
         directoryGeneration = UUID()
         refreshing?.cancel()
         choosing = nil
@@ -547,13 +561,16 @@ private struct PhoneRecipient: Equatable {
         guard registrationAvailable else { return }
         if operationID != nil { invalidate() }
         settingsVisible = true
+        speechApproval = nil
         refreshContactAuthorization()
+        checkSpeechPermission()
         purge()
         refreshDirectory()
     }
 
     func leaveSettings() {
         settingsVisible = false
+        speechApproval = nil
         directory.removeAll()
         feedback = nil
         if operationID == nil { invalidate() }
@@ -779,29 +796,63 @@ extension MusePhone {
         }
     }
 
-    func setSpokenDecisions(_ enabled: Bool) {
-        guard canChangePermission(enabling: enabled) else { return }
+    var speechPermission: PhoneSpeechPermission { device.speechPermission() }
+
+    private var canSetUpSpeech: Bool {
+        canConfigure && device.foreground() && !bus.passcodeSet && review == nil && choosing == nil &&
+            !bus.phonePromptVisible && !bus.trainingVisible && bus.spokenPromptID == nil &&
+            !bus.browserVisible && bus.media.invitation == nil
+    }
+
+    private func checkSpeechPermission() {
+        guard usable, archive.preferences.spokenDecisions == true, speechPermission != .allowed else { return }
+        _ = commit { $0.preferences.spokenDecisions = false }
+    }
+
+    // System permission alone never opts into spoken decisions. An iPad
+    // permission sheet can interrupt this Settings session at any point.
+    func requestSpeechPermission() {
+        guard canSetUpSpeech, speechPermission == .undecided, !requestingSpeech else { return }
+        speechApproval = nil
+        requestingSpeech = true
+        let revision = epoch
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.requestingSpeech = false }
+            guard self.epoch == revision, self.canSetUpSpeech, self.speechPermission == .undecided else { return }
+            await self.device.requestSpeech()
+        }
+    }
+
+    func prepareSpokenDecisions() -> UUID? {
+        speechApproval = nil
+        guard canSetUpSpeech, !requestingSpeech, speechPermission == .allowed,
+              archive.preferences.spokenDecisions != true else { return nil }
+        speechUnavailable = !device.supportsSpeech()
+        guard !speechUnavailable else { return nil }
+        let id = UUID()
+        speechApproval = id
+        return id
+    }
+
+    func cancelSpokenDecisions(_ id: UUID) {
+        if speechApproval == id { speechApproval = nil }
+    }
+
+    func setSpokenDecisions(_ enabled: Bool, confirming id: UUID? = nil) {
         guard enabled else {
+            guard canReduceAccess else { return }
             invalidate()
             _ = commit { $0.preferences.spokenDecisions = false }
             return
         }
-        guard !bus.passcodeSet else { return }
-        let revision = epoch
-        // Speech permission is requested only from this explicit Settings
-        // action, never because a paired service invoked a command.
-        Task { [weak self] in
-            guard let self, self.canConfigure, self.epoch == revision, !self.bus.passcodeSet else { return }
-            let permitted = await AppleListener.permission()
-            guard self.canConfigure, self.epoch == revision, !self.bus.passcodeSet else { return }
-            guard permitted, AppleListener.supported() else {
-                self.feedback = cabinText("On-device recognition is unavailable. Check Speech Recognition and your language on this iPad. Use touch to decide.",
-                                          "端末内で認識できません。iPadの音声認識と言語を確認してください。画面での確認は利用できます。")
-                return
-            }
-            self.feedback = nil
-            _ = self.commit { $0.preferences.spokenDecisions = true }
-        }
+        guard let id, speechApproval == id else { return }
+        speechApproval = nil
+        guard canSetUpSpeech, !requestingSpeech, speechPermission == .allowed else { return }
+        speechUnavailable = !device.supportsSpeech()
+        guard !speechUnavailable else { return }
+        feedback = nil
+        _ = commit { $0.preferences.spokenDecisions = true }
     }
 
     func allowPrompts(_ scope: PhoneScope, enabled: Bool) {

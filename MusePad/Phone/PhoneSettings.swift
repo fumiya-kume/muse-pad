@@ -3,9 +3,12 @@ import SwiftUI
 import UIKit
 
 private enum PhoneAction: Identifiable {
-    case require, release, unlock, forget, enableNotes, saveCalls, voice, remove(PhoneScope), reset
+    case require, release, unlock, forget, enableNotes, saveCalls, voice(UUID), remove(PhoneScope), reset
 
-    var id: String { heading }
+    var id: String {
+        if case .voice(let id) = self { return id.uuidString }
+        return heading
+    }
     var destructive: Bool {
         switch self {
         case .remove, .forget, .reset: return true
@@ -114,6 +117,9 @@ struct PhoneSettings: View {
             number = ""
             decision = nil
         }
+        .onChange(of: phone.speechApproval) { _, approval in
+            if case .voice(let id)? = decision, approval != id { decision = nil }
+        }
         .onChange(of: phone.callInProgress) { _, busy in
             if busy {
                 number = ""
@@ -124,7 +130,9 @@ struct PhoneSettings: View {
             PhoneContactPicker { person in phone.picked(person, selection: selection) }
         }
         .alert(item: $decision) { item in
-            let cancel = Alert.Button.cancel(Text(cabinText("Cancel", "キャンセル")))
+            let cancel = Alert.Button.cancel(Text(cabinText("Cancel", "キャンセル"))) {
+                if case .voice(let id) = item { phone.cancelSpokenDecisions(id) }
+            }
             let action: Alert.Button = item.destructive ?
                 .destructive(Text(cabinText("Remove", "削除"))) { perform(item) } :
                 .default(Text(cabinText("Confirm", "確認"))) { perform(item) }
@@ -140,7 +148,7 @@ struct PhoneSettings: View {
         case .forget: phone.forget()
         case .enableNotes: phone.enableNotes(true)
         case .saveCalls: phone.saveCalls(true)
-        case .voice: phone.setSpokenDecisions(true)
+        case .voice(let id): phone.setSpokenDecisions(true, confirming: id)
         case .remove(let scope): phone.eraseHistory(scope)
         case .reset: phone.recover(erase: true)
         }
@@ -437,19 +445,41 @@ struct PhoneSettings: View {
     }
 
     private var voice: some View {
-        Section {
+        let permission = phone.speechPermission
+        let enabled = preferences.spokenDecisions == true
+        return Section {
             Toggle(cabinText("Accept a spoken yes or no", "「はい」「いいえ」を声で受け付ける"), isOn: Binding(
                 get: { preferences.spokenDecisions == true },
-                set: { if $0 { decision = .voice } else { phone.setSpokenDecisions(false) } }))
-                .disabled((phone.bus.passcodeSet || phone.callInProgress) && preferences.spokenDecisions != true)
+                set: { value in
+                    if !value { phone.setSpokenDecisions(false) }
+                    else if let id = phone.prepareSpokenDecisions() { decision = .voice(id) }
+                }))
+                .disabled(!enabled && (permission != .allowed || phone.requestingSpeech ||
+                                       phone.bus.passcodeSet || phone.callInProgress))
                 .accessibilityIdentifier("phone.spokenDecisions")
             if phone.bus.passcodeSet {
                 Text(cabinText("A settings passcode is set. Use touch for every decision.",
                                "設定用パスコードがあるため、すべての確認にタッチが必要です。"))
-            } else if !AppleListener.authorized {
-                Text(cabinText("On-device Speech Recognition permission is needed. Touch is always available.",
-                               "端末内の音声認識の許可が必要です。画面での確認はいつでも利用できます。"))
+            } else if phone.requestingSpeech {
+                Text(cabinText("Waiting for iPad permission. After allowing access, turn on the switch and confirm.",
+                               "iPadの許可を待っています。許可した後、このスイッチをオンにして確認してください。"))
+            } else if permission == .undecided {
+                Text(cabinText("Allow Speech Recognition first. Then return here, turn on the switch and confirm. Permission alone leaves spoken answers off.",
+                               "まずiPadの音声認識を許可してください。許可しただけではオンになりません。ここに戻り、スイッチをオンにして確認してください。"))
+                Button(cabinText("Allow Speech Recognition", "音声認識を許可")) { phone.requestSpeechPermission() }
+                    .disabled(!phone.canConfigure)
+                    .accessibilityIdentifier("phone.allowSpeech")
+            } else if permission == .denied {
+                Text(cabinText("Speech Recognition is off or restricted. Check iPad Settings, then return here and turn on the switch. You can still use touch.",
+                               "音声認識がオフまたは制限中です。iPadの設定を確認し、ここに戻ってスイッチをオンにしてください。タッチは引き続き使えます。"))
                 openSettings
+            } else if phone.speechUnavailable {
+                Text(cabinText("On-device recognition is unavailable. Check your language and try again, or use touch.",
+                               "端末内で認識できません。言語を確認して再試行するか、タッチを使ってください。"))
+            } else if !enabled {
+                Text(cabinText("Speech Recognition is allowed. To use spoken answers, turn on the switch and confirm.",
+                               "音声認識は許可済みです。声で返事をするには、スイッチをオンにして確認してください。"))
+                    .accessibilityIdentifier("phone.confirmSpeech")
             }
         } header: {
             Text(cabinText("During a voice conversation", "音声での会話中"))
