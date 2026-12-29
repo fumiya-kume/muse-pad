@@ -246,6 +246,17 @@ final class TrainerTests: XCTestCase {
     }
 
     #if canImport(CryptoKit) && canImport(zlib)
+    #if os(iOS)
+    // The native end-to-end approval tests use these same synthetic signals.
+    func enrollmentFixture() throws -> (label: WakeLabel, recordings: [Data], file: Data) {
+        let examples = clips()
+        var hash = SHA256()
+        try TrainerArchive.forEachWave(examples) { _, wave in hash.update(data: wave) }
+        let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        return (try label(), examples, try specimen(digest: digest))
+    }
+    #endif
+
     func testValidationRequiresReplayAndPairingWithActualRecordings() throws {
         let name = try label()
         let recordings = clips()
