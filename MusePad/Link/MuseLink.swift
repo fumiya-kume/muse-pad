@@ -8,6 +8,7 @@ import UIKit
 @MainActor final class MuseLink {
     private(set) weak var bus: RoomBus?
     private let vault = LinkVault()
+    let chats = LinkChats()
     private var identity: LinkIdentity?
     private var sdk: String?
     private(set) var authority: LinkAuthority?
@@ -37,6 +38,7 @@ import UIKit
     func install(in bus: RoomBus) {
         self.bus = bus
         bus.retain(self)
+        chats.install(self, bus: bus)
         bus.saveToken = { [weak self] raw in
             guard let self else { throw LinkFailure.closed }
             try self.save(raw)
@@ -192,6 +194,7 @@ import UIKit
         self.authority = authority
         authority.revoked = { [weak self] in self?.revoke(repair: true) }
         bus.link.owner = owner
+        chats.load(scope: owner)
         bus.link.status = online == false ? .offline : .reconnecting
         avatar = try? LinkAvatar(bus: bus, scope: owner)
         launch(first: vm)
@@ -261,7 +264,7 @@ import UIKit
         control = nil
         socket?.close()
         socket = nil
-        bus?.linkAudio.cancelSpeech()
+        chats.disconnected()
     }
 
     private func retry() {

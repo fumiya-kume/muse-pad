@@ -1,0 +1,360 @@
+import Foundation
+
+@MainActor struct LinkChatClient {
+    let mux: LinkMultiplexer
+    let node: String
+
+    struct Subscription {
+        let stream: LinkStream
+        let initial: Data
+    }
+
+    func subscribe(_ destination: LinkDestination) async throws -> Subscription {
+        var object = LinkObject()
+        object["session_id"] = destination.thread
+        let request = try LinkRequest.post("/chat/subscribe", json: object, headers: [("Accept", "application/x-ndjson")])
+        let stream = try await mux.open(request, timeout: 60, capacity: 524_288)
+        do {
+            let reply = try await stream.headers()
+            guard reply.success else { throw LinkFailure.http(reply.status, nil) }
+            stream.limit(nil)
+            return Subscription(stream: stream, initial: reply.body)
+        } catch {
+            stream.cancel()
+            throw error
+        }
+    }
+
+    /// Responses may precede their receipt. The stream retains up to 512 KiB in
+    /// order, without dispatching any events before the matching IDs are known.
+    func post(_ post: LinkPost, creating: Bool) async throws -> (LinkReceipt, Subscription?) {
+        let request = try post.request(node: node)
+        var subscription: Subscription?
+        do { subscription = try await subscribe(post.destination) }
+        catch LinkFailure.http(404, _) where creating && post.destination.id != nil {
+            subscription = nil
+        }
+        do {
+            try Task.checkCancellation()
+            let reply = try await mux.request(request, timeout: 60)
+            let receipt = try LinkReceipt(reply.checked(), destination: post.destination)
+            if subscription == nil {
+                // The post is already acknowledged. A missing reply stream must
+                // not induce a duplicate send or discard the accepted thread.
+                subscription = try? await subscribe(post.destination)
+            }
+            try Task.checkCancellation()
+            return (receipt, subscription)
+        } catch {
+            subscription?.stream.cancel()
+            if error is CancellationError { throw CancellationError() }
+            throw LinkFailure.uncertain
+        }
+    }
+
+    func replies(_ initial: LinkTurn, stream: Subscription,
+                 changed: (LinkTurn) throws -> Void) async throws -> LinkTurn {
+        var current = initial
+        var lines = LinkLines()
+        let deadline = Date().addingTimeInterval(120)
+        var next: Data? = stream.initial
+        defer { stream.stream.cancel() }
+        while true {
+            try Task.checkCancellation()
+            let ended = next == nil
+            let decoded = try lines.read(next ?? Data(), final: ended)
+            for line in decoded {
+                if let event = LinkChatEvent(line) { try current.receive(event) }
+            }
+            if !decoded.isEmpty { try changed(current) }
+            let now = Date()
+            if let ready = current.settles, now >= ready || ended { return current }
+            guard !ended else { throw LinkFailure.closed }
+            guard now < deadline else { throw LinkFailure.timeout }
+            let end = min(deadline, current.settles ?? deadline)
+            stream.stream.limit(max(0.001, end.timeIntervalSince(now)))
+            do { next = try await stream.stream.data() }
+            catch LinkFailure.timeout {
+                if let ready = current.settles, ready <= deadline, ready.timeIntervalSinceNow <= 0.05 {
+                    return current
+                }
+                throw LinkFailure.timeout
+            }
+        }
+    }
+
+    func speech(_ serverID: String) async throws -> Data {
+        let query = "?message_id=" + LinkWire.escape(serverID)
+        for path in ["/api/voice/tts-stream", "/voice/tts-stream"] {
+            try Task.checkCancellation()
+            let request = LinkRequest(path + query, headers: [("Accept", "audio/mpeg")])
+            let response = try await mux.request(request, timeout: 45, cap: 8 * 1024 * 1024)
+            if response.status == 404 && path.hasPrefix("/api/") { continue }
+            guard response.success, !response.body.isEmpty else { throw LinkFailure.refused }
+            if let mime = try response.header("Content-Type"), !mime.lowercased().hasPrefix("audio/mpeg") {
+                throw LinkFailure.invalid
+            }
+            return response.body
+        }
+        throw LinkFailure.missing
+    }
+}
+
+#if os(iOS)
+@MainActor final class LinkChats {
+    private weak var owner: MuseLink?
+    private var bus: RoomBus? { owner?.bus }
+    private var book = LinkChatBook()
+    private var stored: URL?
+    private var scope: String?
+    private var generation = UUID()
+    private var speechEpoch = UUID()
+    private var creating = false
+    private var busy = Set<String>()
+    private var retired = [String: [String]]()
+    private var visibleChat: String?
+    private var spoken: Task<Void, Never>?
+
+    private var greeting: String {
+        cabinText("This chat is for conversations on MusePad.", "このチャットはMusePadでの会話に使います。")
+    }
+
+    func install(_ owner: MuseLink, bus: RoomBus) {
+        self.owner = owner
+        bus.link.greeting = greeting
+        bus.switchChat = { [weak self] name in
+            guard let self else { throw LinkFailure.closed }
+            try self.select(name)
+        }
+        bus.createChat = { [weak self] name, select in
+            guard let self else { throw LinkFailure.closed }
+            try await self.create(name, select: select, remote: false)
+        }
+        bus.sendText = { [weak self] text in
+            guard let self else { throw LinkFailure.closed }
+            try await self.send(text: text)
+        }
+        bus.linkAudio.sendNote = { [weak self] bytes, voice in
+            guard let self else { throw LinkFailure.closed }
+            let file = LinkAttachment(file: "voice_note.wav", mime: "audio/wav", bytes: bytes)
+            try await self.send(text: "", attachment: file, voice: voice)
+        }
+        bus.postDevice = { [weak self] message, id in
+            guard let self else { throw LinkFailure.closed }
+            try await self.device(message: message, thread: id)
+        }
+        bus.onReset { [weak self] in self?.reset() }
+        bus.onChange { [weak self] value in
+            if value.muted || !value.foreground || value.phoneBusy || value.inCall { self?.stopSpeech() }
+        }
+        let label = RoomCommand.Field(.string, "Local chat name")
+        for (method, description) in [
+            ("chat.current", "Read the active and next conversation names."),
+            ("chat.list", "List local destinations including Main."),
+            ("chat.switch", "Select an existing chat for future conversations."),
+            ("chat.create", "Ask the owner to approve a first message and create a separate chat.")
+        ] {
+            var fields: [String: RoomCommand.Field] = [:]
+            if method == "chat.switch" || method == "chat.create" { fields["name"] = label }
+            if method == "chat.create" {
+                fields["select"] = .init(.boolean, "Use the new chat next")
+                fields["confirmed"] = .init(.boolean, "The owner requested creation")
+            }
+            let budget = method == "chat.create" ? 240_000 : 10_000
+            bus.register(RoomCommand(method, description, required: fields, timeoutMS: budget) { [weak self] args in
+                guard let self, let bus = self.bus else { throw LinkFailure.closed }
+                switch method {
+                case "chat.switch":
+                    guard let name = args["name"] as? String else { throw LinkFailure.invalid }
+                    try self.select(name)
+                case "chat.create":
+                    guard let name = args["name"] as? String, let select = LinkWire.bool(args["select"]),
+                          LinkWire.bool(args["confirmed"]) == true else { throw RoomFailure("Confirmation required") }
+                    try await self.create(name, select: select, remote: true)
+                default: break
+                }
+                let selected = try self.destination()
+                var result: LinkObject = ["next": selected.name]
+                if let active = bus.link.activeChat { result["active"] = active }
+                else { result["active"] = NSNull() }
+                if method == "chat.list" { result["names"] = self.book.all.map(\.name) }
+                return result
+            })
+        }
+    }
+
+    func load(scope: String) {
+        if self.scope != scope {
+            reset()
+            self.scope = scope
+        }
+        guard let file = try? LinkOwnerStore.folder(scope).appendingPathComponent("destinations.json") else {
+            stored = nil
+            return
+        }
+        stored = file
+        if FileManager.default.fileExists(atPath: file.path) {
+            book = LinkChatBook.restore((try? Data(contentsOf: file)) ?? Data())
+        }
+        publish()
+    }
+
+    func destination() throws -> LinkDestination {
+        guard stored != nil, scope != nil, scope == owner?.scope else { throw LinkFailure.closed }
+        do { return try book.active() }
+        catch {
+            throw RoomFailure(cabinText("Select a valid chat in Settings.", "設定で有効なチャットを選択してください。"))
+        }
+    }
+
+    func client() throws -> LinkChatClient {
+        guard scope != nil, owner?.scope == scope, let mux = owner?.registered,
+              let node = owner?.authority?.entry.account?.node else { throw LinkFailure.closed }
+        return LinkChatClient(mux: mux, node: node)
+    }
+
+    private func publish() {
+        bus?.link.greeting = greeting
+        bus?.link.chatNames = book.all.map(\.name)
+        bus?.link.selection = (try? book.active().name) ?? cabinText("Choose a chat", "チャットを選択")
+    }
+
+    private func persist(_ next: LinkChatBook) throws {
+        guard let stored, scope != nil, scope == owner?.scope else { throw LinkFailure.closed }
+        try JSONEncoder().encode(next).write(to: stored, options: [.atomic, .completeFileProtection])
+        book = next
+        publish()
+    }
+
+    private func select(_ name: String) throws {
+        var next = book
+        try next.choose(name)
+        try persist(next)
+        if bus?.link.activeChat == nil, visibleChat != name { bus?.lines = [] }
+    }
+
+    private func stopSpeech() {
+        speechEpoch = UUID()
+        spoken?.cancel()
+        spoken = nil
+        bus?.linkAudio.cancelSpeech()
+    }
+
+    func disconnected() {
+        generation = UUID()
+        busy.removeAll()
+        creating = false
+        bus?.link.sending = false
+        stopSpeech()
+    }
+
+    private func reset() {
+        disconnected()
+        stored = nil
+        scope = nil
+        book = LinkChatBook()
+        visibleChat = nil
+        retired.removeAll()
+    }
+
+    private func check(_ epoch: UUID, _ client: LinkChatClient) throws {
+        try Task.checkCancellation()
+        guard epoch == generation, client.mux === owner?.registered, owner?.scope == scope else {
+            throw LinkFailure.closed
+        }
+    }
+
+    private func create(_ name: String, select: Bool, remote: Bool) async throws {
+        guard !creating, let bus else { throw LinkFailure.busy }
+        let api = try client()
+        let epoch = generation
+        let room = try book.proposed(name)
+        let initial = greeting
+        creating = true
+        defer { if epoch == generation { creating = false } }
+        if remote {
+            guard await bus.confirmChat?(room.name, initial) == true else { throw RoomFailure("Not approved") }
+        }
+        try check(epoch, api)
+        let post = LinkPost(destination: room, text: initial)
+        let (_, preview) = try await api.post(post, creating: true)
+        preview?.stream.cancel()
+        try check(epoch, api)
+        var next = book
+        try next.insert(room, select: select)
+        try persist(next)
+        if select && bus.link.activeChat == nil { bus.lines = [] }
+    }
+
+    private func device(message: String, thread: UUID) async throws {
+        let api = try client()
+        let epoch = generation
+        let room = LinkDestination(name: "", id: thread)
+        let key = thread.uuidString.lowercased()
+        guard busy.insert(key).inserted else { throw LinkFailure.busy }
+        defer { if epoch == generation { busy.remove(key) } }
+        let (_, subscription) = try await api.post(LinkPost(destination: room, text: message), creating: true)
+        subscription?.stream.cancel()
+        try check(epoch, api)
+    }
+
+    private func send(text: String, attachment: LinkAttachment? = nil, voice: Bool = false) async throws {
+        guard let bus, !bus.link.sending, bus.link.activeChat == nil else { throw LinkFailure.busy }
+        let room = try destination()
+        let key = room.thread ?? "Main"
+        let api = try client()
+        let epoch = generation
+        guard busy.insert(key).inserted else { throw LinkFailure.busy }
+        defer {
+            if generation == epoch { busy.remove(key); bus.link.sending = false }
+        }
+        stopSpeech()
+        let speech = speechEpoch
+        bus.link.sending = true
+        let post = LinkPost(destination: room, text: text, voice: voice, attachment: attachment)
+        let (receipt, channel) = try await api.post(post, creating: false)
+        guard let channel else { throw LinkFailure.uncertain }
+        defer { channel.stream.cancel() }
+        try check(epoch, api)
+        let turn = LinkTurn(room: room, receipt: receipt, retired: Set(retired[key] ?? []))
+        let subject = text.isEmpty ? cabinText("Voice note", "音声メモ") : text
+        let prior = visibleChat == room.name ? bus.lines : []
+        func display(_ value: LinkTurn) throws {
+            try check(epoch, api)
+            guard bus.link.selection == room.name, bus.link.activeChat == nil else { return }
+            visibleChat = room.name
+            let user = value.ownerText?.isEmpty == false ? (value.ownerText ?? subject) : subject
+            var lines = prior + [RoomLine(id: "user-" + receipt.user, speaker: .owner, text: user)]
+            lines += value.rows.compactMap { row -> RoomLine? in
+                guard !row.text.isEmpty else { return nil }
+                return RoomLine(id: "assistant-" + row.key, speaker: .muse, text: row.text, partial: !row.final)
+            }
+            bus.lines = Array(lines.suffix(40))
+        }
+        try display(turn)
+        let final: LinkTurn
+        do { final = try await api.replies(turn, stream: channel, changed: display) }
+        catch {
+            try check(epoch, api)
+            bus.notify(cabinText("The message was sent. The reply couldn’t be confirmed.",
+                                 "送信済みです。返信を確認できませんでした。"))
+            return
+        }
+        try check(epoch, api)
+        retired[key] = Array(((retired[key] ?? []) + final.used).suffix(512))
+        guard voice, speechEpoch == speech, !bus.conditions.muted else { return }
+        let playback = Task { @MainActor [weak self] in
+            for row in final.rows where !row.text.isEmpty {
+                guard let self, self.speechEpoch == speech, self.generation == epoch,
+                      !Task.isCancelled, bus.link.selection == room.name else { return }
+                let bytes = try? await api.speech(row.server)
+                guard self.speechEpoch == speech, self.generation == epoch, !Task.isCancelled,
+                      !bus.conditions.muted, bus.conditions.foreground, bus.link.activeChat == nil else { return }
+                await bus.linkAudio.spokenReply?(bytes, row.text)
+            }
+        }
+        spoken = playback
+        await withTaskCancellationHandler(operation: { await playback.value }, onCancel: { playback.cancel() })
+    }
+}
+#endif
