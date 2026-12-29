@@ -8,22 +8,6 @@ struct PhoneSelection: Identifiable {
     let purpose: Purpose
 }
 
-struct PhoneReview: Identifiable {
-    let id = UUID()
-    let operation: PhoneOperation?
-    let choices: [PhoneChoice]
-    let created = Date.now
-    let limit = ContinuousClock.now.advanced(by: Duration.seconds(40))
-    var locked: Bool
-    var deadline: Date { created.addingTimeInterval(40) }
-    var current: Bool { ContinuousClock.now < limit && Date.now < deadline }
-    var local: Bool { operation == nil }
-}
-
-enum PhoneAnswer: Equatable {
-    case once, ongoing, dial(PhoneChoice), declined, timeout, cancelled
-}
-
 extension MusePhone {
     private var ownerCheckNeeded: Bool {
         bus.passcodeSet && !(bus.trustedDevicePresent && radio.verified)
@@ -47,14 +31,16 @@ extension MusePhone {
     private func people(_ query: String, for ticket: UUID) async throws -> [PhonePerson] {
         try check(ticket)
         let selected = archive.preferences.selectedContacts
-        guard PhoneBook.permission.canLookUp, !selected.isEmpty else {
+        let permit = PhoneLookupPermit(ticket: ticket, identifiers: selected)
+        guard permit.permits(operationID, allowed: selected, authorized: PhoneBook.permission.canLookUp) else {
             throw RoomFailure("Missing authorization. Select accessible contacts in Phone settings.")
         }
         let available: [PhonePerson]
         do { available = try await PhoneBook.fetch(selected) }
         catch { throw RoomFailure("Contact source unavailable. Check Contacts access.") }
         try check(ticket)
-        guard PhoneBook.permission.canLookUp, archive.preferences.selectedContacts == selected else {
+        guard permit.permits(operationID, allowed: archive.preferences.selectedContacts,
+                             authorized: PhoneBook.permission.canLookUp) else {
             throw RoomFailure("Contact permission changed.")
         }
         return PhonePerson.search(query, authorized: selected, among: available)
@@ -108,7 +94,7 @@ extension MusePhone {
             switch answer {
             case .once: break
             case .ongoing:
-                guard commit({ $0.preferences.reads[scope] = .ongoing }) else {
+                guard commit({ $0.preferences.reads.record(.ongoing, for: scope) }) else {
                     throw RoomFailure("Unable to save the permission.")
                 }
             default: throw failure(answer)
@@ -226,10 +212,10 @@ extension MusePhone {
     func answer(_ answer: PhoneAnswer, id: UUID) {
         guard let question = review, question.id == id, !verificationPending else { return }
         guard question.current else { finish(.timeout); return }
+        guard question.permits(answer, id: id) else { return }
         if answer == .declined { finish(.declined); return }
-        guard !question.locked else { return }
         if question.local {
-            guard canConfigure, case .dial(let choice) = answer, question.choices.contains(choice) else { return }
+            guard canConfigure, case .dial(let choice) = answer else { return }
             finish(answer)
             let ticket = epoch
             Task { [weak self] in
@@ -248,13 +234,6 @@ extension MusePhone {
             return
         }
         guard admitted else { finish(.cancelled); return }
-        switch answer {
-        case .dial(let choice):
-            guard question.choices.contains(choice) else { return }
-        case .once, .ongoing:
-            guard question.operation?.readScope != nil else { return }
-        default: return
-        }
         finish(answer)
     }
 
@@ -271,7 +250,7 @@ extension MusePhone {
         if !question.local { bus.phonePromptVisible = false }
         if result == .declined || result == .timeout {
             if let scope = question.operation?.readScope {
-                _ = commit { $0.preferences.reads[scope] = .blocked }
+                _ = commit { $0.preferences.reads.record(result, for: scope) }
             }
             if case .call(let query)? = question.operation {
                 if deniedDestinations.count >= 32 { deniedDestinations.removeAll() }

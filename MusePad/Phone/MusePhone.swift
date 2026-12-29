@@ -278,14 +278,7 @@ struct PhoneArchive: Codable, Equatable {
     }
 
     private func publishAccess() {
-        let present = usable && archive.trust != nil && radio.verified
-        let permitted = usable && (!archive.preferences.requiresPhone || present)
-        let owner = present && archive.preferences.allowOwnerAccess && bus.passcodeSet
-        if bus.trustedDevicePresent != owner { bus.trustedDevicePresent = owner }
-        if bus.presenceAllowed != permitted {
-            bus.presenceAllowed = permitted
-            if !permitted && (bus.media.inCall || bus.media.invitation != nil) { bus.endCall() }
-        }
+        PhonePriority.apply(usable ? archive : nil, liveProof: radio.verified, busy: calls.busy, to: bus)
     }
 
     private func planPurge() {
@@ -434,8 +427,8 @@ extension MusePhone {
         let visible = calls.card
         guard calls.receive(event, now: .now) else { return }
         if calls.busy && !wasBusy {
+            publishAccess()
             invalidate()
-            if bus.media.inCall || bus.media.invitation != nil || bus.media.noteRecording { bus.endCall() }
         }
         if event.ringing || calls.busy || wasBusy { banners.suppress(at: .now) }
         endedExpiry?.cancel()
@@ -458,7 +451,7 @@ extension MusePhone {
 
     private func publishCall() {
         let visible = active && (calls.card != nil || ending != nil)
-        if bus.phoneBusy != calls.busy { bus.phoneBusy = calls.busy }
+        publishAccess()
         if bus.phoneCardVisible != visible { bus.phoneCardVisible = visible }
     }
 

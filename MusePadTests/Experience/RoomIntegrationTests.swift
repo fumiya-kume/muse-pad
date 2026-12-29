@@ -10,11 +10,32 @@ final class RoomIntegrationTests: XCTestCase {
         let room = RoomController()
         room.foreground = true
         room.bus.link.owner = "local-test"
+        // This fixture does not run foreground restoration. Publish the same
+        // access decision as a loaded owner without an iPhone requirement.
+        PhonePriority.apply(PhoneArchive(owner: "local-test"), liveProof: false, busy: false, to: room.bus)
         room.bus.link.status = .ready
         room.bus.link.activeChat = "Main"
         room.bus.media.phase = .listen
         room.bus.panel = .chat
         return room
+    }
+
+
+    @MainActor func testPhoneAdmissionWaitsForMatchingPreferencesAndDefaultsOpen() throws {
+        let room = RoomController()
+        let bus = room.bus
+        room.foreground = true
+        bus.link.owner = "fixture"
+        bus.link.status = .ready
+        XCTAssertFalse(bus.presenceAllowed)
+        XCTAssertFalse(room.currentConditions().permitsConversation(existing: false))
+        PhonePriority.apply(PhoneArchive(owner: "another"), liveProof: true, busy: false, to: bus)
+        XCTAssertFalse(bus.presenceAllowed)
+        let data = try JSONEncoder().encode(PhoneArchive(owner: "fixture"))
+        let restored = try JSONDecoder().decode(PhoneArchive.self, from: data)
+        PhonePriority.apply(restored, liveProof: false, busy: false, to: bus)
+        XCTAssertTrue(room.currentConditions().permitsConversation(existing: false))
+        XCTAssertFalse(bus.trustedDevicePresent)
     }
 
     @MainActor func testSelectingNextChatAndCheckingAccessPreservesOnlyExistingSession() {
