@@ -31,15 +31,36 @@ final class BrowserWebKitTests: XCTestCase {
     </body></html>
     """
 
+    private struct Failure: LocalizedError, CustomStringConvertible {
+        let description: String
+        var errorDescription: String? { description }
+    }
+
     @MainActor private final class Fixture {
         let bus: RoomBus
         let service: MuseBrowser
         let window: UIWindow
+        private weak var previousKey: UIWindow?
         let web: WKWebView
+        private var observed = "not probed"
+        private var invocation: Task<RoomCommand.Object, Error>?
+        private var completed: String?
+        private var action = "initialization"
+        private let target = URL(string: "https://reading.example/notes")!
 
-        init() throws {
-            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            let scene = try XCTUnwrap(scenes.first(where: { $0.activationState == .foregroundActive }))
+        init() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+            var foreground: UIWindowScene?
+            repeat {
+                let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                foreground = scenes.first(where: { $0.activationState == .foregroundActive })
+                if foreground != nil && UIApplication.shared.isProtectedDataAvailable { break }
+                try await Task.sleep(for: .milliseconds(50))
+            } while ContinuousClock.now < deadline
+            guard let scene = foreground, UIApplication.shared.isProtectedDataAvailable else {
+                throw Failure(description: "D13 setup timed out waiting for a foreground, unlocked scene")
+            }
+            previousKey = scene.keyWindow
             window = UIWindow(windowScene: scene)
             let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
             let bus = RoomBus()
@@ -59,16 +80,81 @@ final class BrowserWebKitTests: XCTestCase {
             self.web = web
             let host = UIViewController()
             window.rootViewController = host
-            window.isHidden = false
             web.frame = host.view.bounds
             web.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             host.view.addSubview(web)
+            window.makeKeyAndVisible()
+            window.layoutIfNeeded()
             host.view.layoutIfNeeded()
-            web.loadHTMLString(BrowserWebKitTests.sample, baseURL: URL(string: "https://reading.example/notes"))
+        }
+
+        private func failure(_ stage: String) -> Failure {
+            // Restrict diagnostics to fixture state. Never include a URL, page
+            // contents, an owner identifier, or an arbitrary WebKit error.
+            Failure(description: """
+            D13 \(stage) [\(action)] key=\(window.isKeyWindow) attached=\(web.window === window) \
+            visible=\(service.visible) eligible=\(service.canShare) sharing=\(service.access.sharing) \
+            controller=\(service.access.controller.rawValue) local=\(web.url == target) \
+            loading=\(web.isLoading)/\(service.loading) progress=\(web.estimatedProgress) \
+            decision=\(service.decision != nil) operation=\(service.operation != nil) \
+            alert=\(service.message != nil) document=\(observed) result=\(completed ?? "pending")
+            """)
+        }
+
+        private func pause(until deadline: ContinuousClock.Instant, stage: String) async throws {
+            guard ContinuousClock.now < deadline else { throw failure("Timed out during " + stage) }
+            do { try await Task.sleep(for: .milliseconds(50)) }
+            catch { throw failure("Canceled during " + stage) }
+        }
+
+        private var attached: Bool {
+            web.window === window && window.isKeyWindow && service.visible && service.canShare
+        }
+
+        private var navigationComplete: Bool {
+            attached && web.url == target && service.location == target &&
+            !service.loading && !web.isLoading && web.estimatedProgress >= 1
+        }
+
+        /// Native loading and document visibility can transition on different
+        /// run loops. Probe in the reader's own content world before each use.
+        private func ready(_ stage: String, seconds: Int = 12) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+            while true {
+                if navigationComplete {
+                    let revision = service.document
+                    let state: Any?
+                    do {
+                        state = try await web.callAsyncJavaScript("""
+                            if (document.readyState !== "complete") return "loading";
+                            if (document.visibilityState !== "visible") return "hidden";
+                            if (!document.body || document.title !== "Garden book") return "different document";
+                            if (!innerWidth || !innerHeight) return "empty viewport";
+                            for (const id of ["erase", "lookup", "more"]) {
+                                const element = document.getElementById(id);
+                                if (!element) return "missing control";
+                                const rect = element.getBoundingClientRect();
+                                if (!rect.width || !rect.height) return "empty layout";
+                            }
+                            return "ready";
+                        """, arguments: [:], in: nil, contentWorld: BrowserPage.world)
+                    } catch {
+                        throw failure("Reader probe failed during " + stage)
+                    }
+                    observed = state as? String ?? "unknown"
+                    if observed == "ready", revision == service.document, navigationComplete { return }
+                }
+                try await pause(until: deadline, stage: stage)
+            }
         }
 
         func loaded() async throws {
-            try await wait { !self.web.isLoading && self.web.url?.host == "reading.example" && self.service.visible }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+            while !attached { try await pause(until: deadline, stage: "window presentation") }
+            guard web.loadHTMLString(BrowserWebKitTests.sample, baseURL: target) != nil else {
+                throw failure("Local navigation did not start")
+            }
+            try await ready("first local navigation", seconds: 30)
             let installed = try await web.evaluateJavaScript("""
                 window.presses = 0; window.edits = 0; window.changes = 0; window.enters = 0;
                 document.getElementById('erase').addEventListener('click', () => window.presses++);
@@ -79,47 +165,98 @@ final class BrowserWebKitTests: XCTestCase {
                 true;
             """)
             XCTAssertEqual(installed as? Bool, true)
-        }
-
-        func wait(_ ready: () -> Bool) async throws {
-            let end = ContinuousClock.now.advanced(by: .seconds(8))
-            while !ready() {
-                guard ContinuousClock.now < end else { throw RoomFailure("Local browser test timed out") }
-                try await Task.sleep(for: .milliseconds(25))
-            }
+            try await ready("event instrumentation")
         }
 
         func command(_ name: String, _ args: RoomCommand.Object = [:]) async throws -> RoomCommand.Object {
-            let action = try XCTUnwrap(bus.commands[name])
-            return try await action.run(args)
+            // Closed-session rejection is intentionally tested without a view.
+            if service.web === web && bus.browserVisible {
+                try await ready("before " + name)
+            }
+            let descriptor = try XCTUnwrap(bus.commands[name])
+            return try await descriptor.run(args)
         }
 
-        func decide(_ answer: Bool) async throws {
-            try await wait { self.service.decision != nil }
-            let current = try XCTUnwrap(service.decision)
-            XCTAssertFalse(current.detail.contains("HIDDEN"))
-            service.respond(answer, id: current.id)
+        func begin(_ name: String, _ args: RoomCommand.Object = [:]) throws {
+            guard invocation == nil, service.decision == nil else { throw failure("Overlapping test action") }
+            completed = nil
+            action = name
+            invocation = Task { @MainActor in
+                do {
+                    let response = try await self.command(name, args)
+                    self.completed = "returned"
+                    return response
+                } catch {
+                    if let refusal = error as? RoomFailure {
+                        self.completed = "refused " + refusal.reason
+                    } else if let probe = error as? Failure {
+                        self.completed = probe.description
+                    } else {
+                        self.completed = "failed " + String(describing: type(of: error))
+                    }
+                    throw error
+                }
+            }
+        }
+
+        func prompt(_ stage: String) async throws -> BrowserDecision {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+            while service.decision == nil {
+                // A request that already returned or failed can never prompt.
+                if completed != nil { throw failure("Command ended before " + stage) }
+                try await pause(until: deadline, stage: stage)
+            }
+            let request = try XCTUnwrap(service.decision)
+            XCTAssertFalse(request.detail.contains("HIDDEN"))
+            XCTAssertTrue(service.visible)
+            return request
+        }
+
+        func approve(_ stage: String) async throws {
+            let current = try await prompt(stage)
+            service.respond(true, id: current.id)
+            XCTAssertNil(service.decision)
+        }
+
+        func result() async throws -> RoomCommand.Object {
+            let pending = try XCTUnwrap(invocation)
+            defer { invocation = nil }
+            return try await pending.value
         }
 
         func read() async throws -> RoomCommand.Object {
-            let reading = Task { try await command("browser.read") }
-            defer { reading.cancel() }
-            try await decide(true)
-            return try await reading.value
+            try begin("browser.read")
+            try await approve("read review")
+            return try await result()
         }
 
-        func finish() {
-            service.close()
+        func finish() async {
+            invocation?.cancel()
+            service.decline()
+            _ = service.forgetSites()
+            if let pending = invocation { _ = await pending.result }
+            invocation = nil
+            let restore = window.isKeyWindow
             window.isHidden = true
             window.rootViewController = nil
-            _ = service.forgetSites()
+            if restore, let previousKey, !previousKey.isHidden { previousKey.makeKey() }
+            XCTAssertNil(service.decision)
+            XCTAssertNil(service.web)
+            XCTAssertNil(web.window)
+            XCTAssertFalse(bus.browserVisible)
+            XCTAssertFalse(service.access.sharing)
         }
     }
 
+    @MainActor private func readyFixture() async throws -> Fixture {
+        let fixture = try await Fixture()
+        addTeardownBlock { await fixture.finish() }
+        try await fixture.loaded()
+        return fixture
+    }
+
     @MainActor func testVisiblePageRedactionOwnerTakeoverAndClose() async throws {
-        let f = try Fixture()
-        defer { f.finish() }
-        try await f.loaded()
+        let f = try await readyFixture()
         XCTAssertFalse(f.service.access.sharing)
         do { _ = try await f.command("browser.read"); XCTFail("Private page was readable") }
         catch { XCTAssertTrue(error is RoomFailure) }
@@ -136,16 +273,14 @@ final class BrowserWebKitTests: XCTestCase {
         XCTAssertEqual(items.first?["on_screen"] as? Bool, true)
         XCTAssertEqual(items.last?["on_screen"] as? Bool, false)
         XCTAssertFalse(items.contains { $0["value"] != nil })
-        let proposed = Task { try await f.command("browser.click", ["id": 1]) }
-        defer { proposed.cancel() }
-        try await f.wait { f.service.decision != nil }
-        let firstPrompt = try XCTUnwrap(f.service.decision)
+        try f.begin("browser.click", ["id": 1])
+        let firstPrompt = try await f.prompt("takeover during click approval")
         XCTAssertTrue(firstPrompt.detail.contains("Delete garden note"))
         let before = try await f.web.evaluateJavaScript("window.presses")
         XCTAssertEqual(before as? Int, 0)
         f.service.back()
         f.service.respond(true, id: firstPrompt.id)
-        do { _ = try await proposed.value; XCTFail("An obsolete confirmation fired") }
+        do { _ = try await f.result(); XCTFail("An obsolete confirmation fired") }
         catch { XCTAssertTrue(error is RoomFailure) }
         XCTAssertTrue(f.web.isUserInteractionEnabled)
         XCTAssertFalse(f.web.accessibilityElementsHidden)
@@ -173,9 +308,7 @@ final class BrowserWebKitTests: XCTestCase {
     }
 
     @MainActor func testStaleReplacementSingleApprovedActionTypingAndScrolling() async throws {
-        let f = try Fixture()
-        defer { f.finish() }
-        try await f.loaded()
+        let f = try await readyFixture()
         f.service.grant(control: true)
         _ = try await f.read()
         _ = try await f.web.evaluateJavaScript("document.getElementById('erase').textContent = 'Delete flower note'")
@@ -183,20 +316,18 @@ final class BrowserWebKitTests: XCTestCase {
         catch { XCTAssertTrue(error is RoomFailure) }
         XCTAssertNil(f.service.decision)
         _ = try await f.read()
-        let once = Task { try await f.command("browser.click", ["id": 1]) }
-        defer { once.cancel() }
-        try await f.decide(true)
-        try await f.decide(true)
-        let clicked = try await once.value
+        try f.begin("browser.click", ["id": 1])
+        try await f.approve("click approval")
+        try await f.approve("post-click review")
+        let clicked = try await f.result()
         XCTAssertEqual(clicked["clicked"] as? Bool, true)
         XCTAssertNotNil(clicked["page"] as? RoomCommand.Object)
         let presses = try await f.web.evaluateJavaScript("window.presses")
         XCTAssertEqual(presses as? Int, 1)
-        let edit = Task { try await f.command("browser.type", ["id": 2, "text": "白い花", "submit": true]) }
-        defer { edit.cancel() }
-        try await f.decide(true)
-        try await f.decide(true)
-        let typed = try await edit.value
+        try f.begin("browser.type", ["id": 2, "text": "白い花", "submit": true])
+        try await f.approve("typing approval")
+        try await f.approve("post-submit review")
+        let typed = try await f.result()
         XCTAssertEqual(typed["typed"] as? Bool, true)
         let counts = try await f.web.evaluateJavaScript("[window.edits, window.changes, window.enters]")
         XCTAssertEqual(counts as? [Int], [1, 1, 1])
@@ -210,19 +341,16 @@ final class BrowserWebKitTests: XCTestCase {
     }
 
     @MainActor func testForegroundLossAndOwnerResetCancelTheVisibleDecision() async throws {
-        let f = try Fixture()
-        defer { f.finish() }
-        try await f.loaded()
+        let f = try await readyFixture()
         f.service.grant(control: true)
-        let read = Task { try await f.command("browser.read") }
-        defer { read.cancel() }
-        try await f.wait { f.service.decision != nil }
+        try f.begin("browser.read")
+        _ = try await f.prompt("foreground-loss review")
         var state = f.bus.conditions
         state.foreground = false
         f.bus.update(state)
         XCTAssertNil(f.service.decision)
         XCTAssertFalse(f.service.access.sharing)
-        do { _ = try await read.value; XCTFail("Background sharing succeeded") }
+        do { _ = try await f.result(); XCTFail("Background sharing succeeded") }
         catch { XCTAssertTrue(error is RoomFailure) }
         f.bus.discardOwner()
         XCTAssertNil(f.service.web)
