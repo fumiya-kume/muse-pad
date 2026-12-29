@@ -78,6 +78,7 @@ struct VideoVoiceQueue {
     var pending: Int { samples.count / Self.block }
 
     mutating func discard() { samples = Data() }
+    mutating func substituteSilence() { samples = Data(count: samples.count) }
 
     mutating func add(_ frame: Data) {
         guard !frame.isEmpty, frame.count <= 1_920, frame.count.isMultiple(of: 2) else { return }
