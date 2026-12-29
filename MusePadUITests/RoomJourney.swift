@@ -33,10 +33,86 @@ final class RoomJourney: XCTestCase {
     private func tap(_ name: String, file: StaticString = #filePath, line: UInt = #line) {
         let button = app.buttons[name]
         guard eventually(6, { button.exists && button.isEnabled && button.isHittable }) else {
+            describeButton(name)
             XCTFail("Cannot tap " + name, file: file, line: line)
             return
         }
         button.tap()
+    }
+
+    /// Log geometry for fixed app controls only. Avoid dumping text, the
+    /// accessibility hierarchy, or any fields from the enrollment sheet.
+    private func describeButton(_ name: String) {
+        let button = app.buttons.matching(identifier: name).firstMatch
+        guard button.exists else { print("MusePad button", name, "absent"); return }
+        print("MusePad button", name, "frame", button.frame, "enabled", button.isEnabled,
+              "hittable", button.isHittable, "selected", button.isSelected)
+    }
+
+    private func swipeToWidgets() {
+        let target = app.buttons["room.widgets"]
+        let close = app.buttons["widgets.close"]
+        guard eventually(6, {
+            target.exists && target.isHittable && !self.app.buttons["chat.close"].exists &&
+                !close.exists && !self.app.buttons["sheet.close"].exists
+        }) else {
+            describeButton("room.widgets")
+            XCTFail("The chat did not close to the center position")
+            return
+        }
+
+        // Start away from the screen edge and drag beyond the starting
+        // button, so the same gesture cannot also activate the character.
+        let window = app.windows.firstMatch
+        let start = target.coordinate(withNormalizedOffset: CGVector(dx: 0.60, dy: 0.50))
+        let end = window.coordinate(withNormalizedOffset: CGVector(dx: 0.82, dy: 0.50))
+        start.press(forDuration: 0.05, thenDragTo: end)
+        guard eventually(6, {
+            close.exists && close.isHittable && !target.exists && !self.app.buttons["room.pair"].exists
+        }) else {
+            print("MusePad window after swipe", window.frame)
+            for name in ["room.widgets", "sheet.close", "widgets.close", "widgets.timer", "position.-1"] {
+                describeButton(name)
+            }
+            XCTFail("One rightward swipe must open the widget pane")
+            return
+        }
+    }
+
+    private func chooseWidget(_ name: String, expecting control: String,
+                              file: StaticString = #filePath, line: UInt = #line) {
+        let window = app.windows.firstMatch
+        let button = app.buttons.matching(identifier: name).firstMatch
+        let close = app.buttons["widgets.close"]
+        guard eventually(6, {
+            guard close.exists, close.isHittable, button.exists, button.isEnabled else { return false }
+            let frame = button.frame
+            return !frame.isEmpty && window.frame.contains(frame) && !self.app.buttons["sheet.close"].exists
+        }) else {
+            print("MusePad widget window", window.frame)
+            describeButton(name)
+            describeButton("widgets.close")
+            XCTFail("Expected a visible and enabled " + name, file: file, line: line)
+            return
+        }
+        describeButton(name)
+        if button.isHittable {
+            button.tap()
+        } else {
+            // Some SwiftUI adaptive labels expose a visible frame but no
+            // accessibility activation point. Exercise the same on-screen tap.
+            let frame = button.frame
+            let origin = window.coordinate(withNormalizedOffset: .zero)
+            origin.withOffset(CGVector(dx: frame.midX - window.frame.minX,
+                                       dy: frame.midY - window.frame.minY)).tap()
+        }
+        let destination = app.buttons[control]
+        guard eventually(6, { destination.exists && destination.isEnabled && close.exists }) else {
+            describeButton(name)
+            describeButton(control)
+            XCTFail(name + " did not reveal " + control, file: file, line: line)
+            return
+        }
     }
 
     /// SwiftUI creates Form rows lazily. Scroll in the sheet, keeping the
@@ -218,9 +294,8 @@ final class RoomJourney: XCTestCase {
         checkInvalidToken()
         tap("room.chat")
         tap("chat.close")
-        XCTAssertTrue(eventually(5) { self.app.buttons["room.widgets"].exists })
-        app.swipeRight()
-        tap("widgets.timer")
+        swipeToWidgets()
+        chooseWidget("widgets.timer", expecting: "timer.plus")
         tap("timer.plus")
         tap("timer.start")
         tap("timer.pause")
@@ -229,7 +304,7 @@ final class RoomJourney: XCTestCase {
         tap("timer.start")
         tap("timer.cancel")
         XCTAssertTrue(app.buttons["timer.start"].waitForExistence(timeout: 5))
-        tap("widgets.memo")
+        chooseWidget("widgets.memo", expecting: "memo.edit")
         tap("memo.edit")
         let field = app.textViews["memo.input"]
         XCTAssertTrue(reveal(field, forTap: true), "Find memo editor")
@@ -243,7 +318,7 @@ final class RoomJourney: XCTestCase {
         app.terminate()
         launch(language: "ja", restoringMemo: true)
         if !app.buttons["widgets.memo"].exists { tap("room.widgets") }
-        tap("widgets.memo")
+        chooseWidget("widgets.memo", expecting: "memo.edit")
         checkMemo(sampleMemo)
         tap("memo.edit")
         let reopened = app.textViews["memo.input"]
