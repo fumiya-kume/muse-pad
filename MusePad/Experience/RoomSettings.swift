@@ -113,13 +113,7 @@ struct RoomSettings: View {
                                    "ロックを解除するまでマイクの使用を停止します。"))
                 }
                 Section {
-                    Picker(cabinText("Lighting", "部屋の明るさ"), selection: $room.light) {
-                        Text(cabinText("Auto", "自動")).tag(CabinLight.automatic)
-                        Text(cabinText("Day", "昼")).tag(CabinLight.day)
-                        Text(cabinText("Night", "夜")).tag(CabinLight.night)
-                    }
-                    .pickerStyle(.segmented)
-                    .accessibilityIdentifier("settings.light")
+                    RoomLightPicker()
                     setting(cabinText("Backdrops and widgets", "背景とウィジェット"), "photo.on.rectangle", bus.contentSettings)
                     Toggle(cabinText("Allow Muse and shortcuts to adjust brightness", "Museと音声操作による明るさの変更を許可"),
                            isOn: Binding(get: { room.brightnessAllowed }, set: { value in
@@ -189,6 +183,30 @@ struct RoomSettings: View {
     @ViewBuilder private func setting(_ label: String, _ symbol: String, _ page: (() -> AnyView)?) -> some View {
         if let page {
             NavigationLink { page().navigationTitle(label) } label: { Label(label, systemImage: symbol) }
+        }
+    }
+}
+
+struct RoomLightPicker: View {
+    @EnvironmentObject var room: RoomController
+    @Environment(\.dynamicTypeSize) private var typography
+    @Environment(\.horizontalSizeClass) private var widthClass
+
+    var body: some View {
+        let title = cabinText("Lighting", "部屋の明るさ")
+        let picker = Picker(title, selection: $room.light) {
+            Text(cabinText("Auto", "自動")).tag(CabinLight.automatic)
+            Text(cabinText("Day", "昼")).tag(CabinLight.day)
+            Text(cabinText("Night", "夜")).tag(CabinLight.night)
+        }
+        .accessibilityIdentifier("settings.light")
+        if typography.isAccessibilitySize || widthClass == .compact {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).accessibilityHidden(true)
+                picker.labelsHidden().pickerStyle(.menu).frame(minHeight: 44)
+            }
+        } else {
+            picker.pickerStyle(.segmented)
         }
     }
 }

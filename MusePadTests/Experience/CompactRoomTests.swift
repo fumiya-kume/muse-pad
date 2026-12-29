@@ -1,0 +1,103 @@
+#if os(iOS)
+import SwiftUI
+import UIKit
+import XCTest
+@testable import MusePad
+
+/// Measure the production controls directly, without activating a second
+/// UIWindowScene, loading a real pairing or presenting a system dialog.
+final class CompactRoomTests: XCTestCase {
+    @MainActor private func makeRoom() -> RoomController {
+        let room = RoomController(installFeatures: { _, _ in })
+        room.foreground = true
+        room.bus.passcodeSet = false
+        room.bus.link.vaultAccess = .ready
+        room.bus.link.status = .unpaired
+        return room
+    }
+
+    @MainActor private func fitted<Content: View>(_ content: Content, room: RoomController,
+                                                 width: CGFloat, height: CGFloat, type: DynamicTypeSize,
+                                                 file: StaticString = #filePath, line: UInt = #line) -> CGSize {
+        let view = content.environmentObject(room).environmentObject(room.bus)
+            .environment(\.horizontalSizeClass, .compact)
+            .environment(\.dynamicTypeSize, type)
+        let host = UIHostingController(rootView: view)
+        host.safeAreaRegions = []
+        let result = host.sizeThatFits(in: CGSize(width: width, height: height))
+        XCTAssertGreaterThan(result.width, 0, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(result.height, 44, file: file, line: line)
+        XCTAssertLessThanOrEqual(result.width, width + 0.5, file: file, line: line)
+        XCTAssertLessThanOrEqual(result.height, height + 0.5, file: file, line: line)
+        return result
+    }
+
+    @MainActor func testPairAndTourStackAtAccessibilitySizesAndShareOneRowOnWideDisplays() {
+        let room = makeRoom()
+        let wide = fitted(RoomWelcomeActions(), room: room, width: 850, height: 200, type: .large)
+        XCTAssertLessThan(wide.height, 98)
+        for type in [DynamicTypeSize.accessibility1, .accessibility3, .accessibility5] {
+            let compact = fitted(RoomWelcomeActions(), room: room, width: 320, height: 315, type: type)
+            // Both 49-point buttons plus the 12-point separation must fit.
+            XCTAssertGreaterThanOrEqual(compact.height, 110)
+            XCTAssertGreaterThan(compact.height, wide.height)
+        }
+        XCTAssertNil(room.overlay)
+    }
+
+    @MainActor func testWidgetShortcutsSettingsAndCallEndFitActualInsetsAt320Points() {
+        let room = makeRoom()
+        room.tour = .widgets
+        let panelWidth: CGFloat = 320 - 16 * 2
+        let widgetWidth = panelWidth - 21 * 2
+        let chatWidth = panelWidth - 24 * 2
+        room.bus.media.phase = .listen
+        room.bus.media.capturing = true
+        room.bus.media.countdown = 5
+        for type in [DynamicTypeSize.large, .accessibility3, .accessibility5] {
+            let controls = fitted(WidgetQuickActions(key: NativeCard.today), room: room,
+                                  width: widgetWidth, height: 84, type: type)
+            XCTAssertGreaterThanOrEqual(controls.width, 4 * 44 + 3 * 4)
+            _ = fitted(RoomLightPicker(), room: room, width: 248, height: 320, type: type)
+            let live = fitted(ConversationControls(), room: room, width: chatWidth, height: 190, type: type)
+            XCTAssertGreaterThanOrEqual(live.height, 49)
+        }
+    }
+
+    @MainActor func testRotationAndAppSwitchKeepTheDraftPrivateAndRestoreItsOwnThread() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        bus.link.owner = "local-room"
+        bus.link.status = .ready
+        PhonePriority.apply(PhoneArchive(owner: bus.link.owner), liveProof: false, busy: false, to: bus)
+        room.sync()
+        room.move(to: .chat)
+        let thread = try XCTUnwrap(room.draftDestination)
+        let text = "明日の予定は？"
+        room.editDraft(text, for: thread)
+        let view = RoomSurface().environmentObject(room).environmentObject(bus)
+            .environment(\.dynamicTypeSize, .accessibility3)
+        let host = UIHostingController(rootView: view)
+        host.safeAreaRegions = []
+        for size in [CGSize(width: 320, height: 694), CGSize(width: 694, height: 320)] {
+            host.view.frame = CGRect(origin: .zero, size: size)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            XCTAssertEqual(bus.panel, .chat)
+            XCTAssertEqual(room.draft(for: thread)?.text, text)
+        }
+        room.phaseChanged(.inactive, protectedData: true)
+        XCTAssertNil(room.draft(for: thread))
+        room.phaseChanged(.background, protectedData: true)
+        room.editDraft("Stale composition", for: thread)
+        XCTAssertNil(room.draftDestination)
+        room.phaseChanged(.active, protectedData: true)
+        XCTAssertEqual(room.draftDestination, thread)
+        XCTAssertEqual(room.draft(for: thread)?.text, text)
+        XCTAssertEqual(bus.panel, .chat)
+        bus.link.selection = "Other"
+        XCTAssertNil(room.draft(for: thread))
+    }
+}
+#endif

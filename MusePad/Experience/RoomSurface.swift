@@ -202,17 +202,59 @@ private struct DeferredConversationBar: View {
                     .accessibilityValue(String(remaining))
                     .accessibilityIdentifier("wake.countdown")
             }
-            Button(action: conversation.end) { Image(systemName: "phone.down.fill") }
-                .buttonStyle(CabinPill(warning: true))
-                .accessibilityLabel(cabinText("End conversation", "会話を終了"))
-                .accessibilityIdentifier("wake.end")
-                .keyboardShortcut(.cancelAction)
+            Button(action: conversation.end) {
+                Image(systemName: "phone.down.fill").font(.system(size: 22, weight: .semibold))
+            }
+            .buttonStyle(CabinPill(warning: true))
+            .fixedSize()
+            .layoutPriority(2)
+            .accessibilityLabel(cabinText("End conversation", "会話を終了"))
+            .accessibilityIdentifier("wake.end")
+            .keyboardShortcut(.cancelAction)
         }
         .foregroundStyle(.white)
         .padding(.leading, 18)
         .padding(.trailing, 5)
         .padding(.vertical, 5)
         .cabinGlass(radius: 32)
+    }
+}
+
+/// Preserve each button's full label and target. A compact proposal can stack
+/// the pair even when the system font is at its default size.
+struct RoomActionPair<Actions: View>: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        if typeSize.isAccessibilitySize {
+            VStack(spacing: 12) { actions() }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { actions() }.fixedSize(horizontal: true, vertical: false)
+                VStack(spacing: 12) { actions() }
+            }
+        }
+    }
+}
+
+struct RoomWelcomeActions: View {
+    @EnvironmentObject var room: RoomController
+
+    var body: some View {
+        RoomActionPair {
+            Button { room.present(.setup) } label: {
+                Label(cabinText("Pair Muse", "Museと接続"), systemImage: "iphone.gen3.radiowaves.left.and.right")
+            }
+            .buttonStyle(CabinPill())
+            .accessibilityIdentifier("room.pair")
+            Button(action: room.startTour) {
+                Text(cabinText("Take a tour", "試してみる"))
+            }
+            .buttonStyle(CabinPill(primary: false))
+            .accessibilityIdentifier("room.tour")
+        }
+        .padding(.horizontal, 12)
     }
 }
 
@@ -247,7 +289,7 @@ struct RoomSurface: View {
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
                         if bus.panel == .center {
-                            invitation(size: size, short: short)
+                            invitation
                         }
                         if !short || bus.panel == .center {
                             floorControls
@@ -275,7 +317,7 @@ struct RoomSurface: View {
     }
 
     @ViewBuilder private func liveExtras(size: CGSize, compact: Bool, short: Bool, inset: CGFloat) -> some View {
-        if !room.rightOccupied && room.deferredConversation == nil {
+        if !room.rightOccupied && room.deferredConversation == nil && !(short && bus.panel != .center) {
             VStack(alignment: .trailing, spacing: 7) {
                 if room.timer.started && !(bus.panel == .widgets && room.chosen == NativeCard.timer) {
                     TimerStrip()
@@ -431,21 +473,9 @@ struct RoomSurface: View {
         return bus.link.status.caption
     }
 
-    @ViewBuilder private func invitation(size: CGSize, short: Bool) -> some View {
+    @ViewBuilder private var invitation: some View {
         if room.local {
-            HStack(spacing: 12) {
-                Button { room.present(.setup) } label: {
-                    Label(cabinText("Pair Muse", "Museと接続"), systemImage: "iphone.gen3.radiowaves.left.and.right")
-                }
-                .buttonStyle(CabinPill())
-                .accessibilityIdentifier("room.pair")
-                Button(action: room.startTour) {
-                    Text(cabinText("Take a tour", "試してみる"))
-                }
-                .buttonStyle(CabinPill(primary: false))
-                .accessibilityIdentifier("room.tour")
-            }
-            .padding(.horizontal, 12)
+            RoomWelcomeActions()
         } else if !bus.media.inCall {
             HStack(spacing: 12) {
                 Button(action: room.tapMuse) {

@@ -54,7 +54,13 @@ struct WidgetPane: View {
             HStack(spacing: 10) {
                 Text(title).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.65)
                 if room.tour == .widgets {
-                    Text(cabinText("Tour", "体験中")).font(.subheadline.bold()).foregroundStyle(CabinPaint.honey)
+                    if typography.isAccessibilitySize {
+                        Image(systemName: "sparkles").font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(CabinPaint.honey)
+                            .accessibilityLabel(cabinText("Tour", "体験中"))
+                    } else {
+                        Text(cabinText("Tour", "体験中")).font(.subheadline.bold()).foregroundStyle(CabinPaint.honey)
+                    }
                 }
                 Spacer(minLength: 1)
                 Button(action: room.closeCard) { Image(systemName: "xmark") }
@@ -68,24 +74,7 @@ struct WidgetPane: View {
                     .id(key)
                 if room.nextCards.count > 1 && item == nil { pageControls }
             }
-            if item == nil && !typography.isAccessibilitySize {
-                HStack(spacing: 4) {
-                    shortcut(NativeCard.today, "calendar", cabinText("Today", "今日"))
-                    shortcut(NativeCard.timer, "timer", cabinText("Timer", "タイマー"))
-                    shortcut(NativeCard.memo, "square.and.pencil", cabinText("Memo", "メモ"))
-                    if room.tour == .widgets {
-                        Button(action: room.sample) {
-                            Image(systemName: "bubble.left.and.bubble.right.fill")
-                                .frame(width: 44, height: 44)
-                                .foregroundStyle(CabinPaint.pine)
-                                .background(Circle().fill(CabinPaint.honey))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(cabinText("Try a sample conversation", "サンプル会話を試す"))
-                        .accessibilityIdentifier("widgets.sample")
-                    }
-                }
-            }
+            if item == nil { WidgetQuickActions(key: key) }
         }
         .padding(.vertical, 16)
         .padding(.horizontal, 21)
@@ -107,14 +96,17 @@ struct WidgetPane: View {
     private var pageControls: some View {
         let cards = room.nextCards
         let selected = cards.firstIndex(of: key) ?? 0
+        let first = max(0, min(selected - 2, cards.count - 5))
+        let dots = first..<min(first + 5, cards.count)
         return VStack(spacing: 0) {
             Button { room.changeCard(.previous) } label: {
-                Image(systemName: "chevron.up").frame(width: 44, height: 44)
+                Image(systemName: "chevron.up").font(.system(size: 19, weight: .semibold))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .accessibilityIdentifier("widgets.previous")
             .accessibilityLabel(cabinText("Previous widget", "前のウィジェット"))
             VStack(spacing: 5) {
-                ForEach(cards.indices, id: \.self) { index in
+                ForEach(dots, id: \.self) { index in
                     Capsule()
                         .fill(index == selected ? CabinPaint.honey : Color.white.opacity(0.5))
                         .frame(width: 5, height: index == selected ? 13 : 5)
@@ -122,7 +114,8 @@ struct WidgetPane: View {
             }
             .accessibilityHidden(true)
             Button { room.changeCard(.next) } label: {
-                Image(systemName: "chevron.down").frame(width: 44, height: 44)
+                Image(systemName: "chevron.down").font(.system(size: 19, weight: .semibold))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .accessibilityIdentifier("widgets.next")
             .accessibilityLabel(cabinText("Next widget", "次のウィジェット"))
@@ -130,12 +123,37 @@ struct WidgetPane: View {
         .font(.headline)
         .buttonStyle(.plain)
     }
+}
+
+struct WidgetQuickActions: View {
+    @EnvironmentObject var room: RoomController
+    let key: String
+
+    var body: some View {
+        HStack(spacing: 4) {
+            shortcut(NativeCard.today, "calendar", cabinText("Today", "今日"))
+            shortcut(NativeCard.timer, "timer", cabinText("Timer", "タイマー"))
+            shortcut(NativeCard.memo, "square.and.pencil", cabinText("Memo", "メモ"))
+            if room.tour == .widgets {
+                Button(action: room.sample) {
+                    Image(systemName: "bubble.left.and.bubble.right.fill")
+                        .font(.system(size: 20, weight: .medium))
+                        .frame(width: 44, height: 44)
+                        .foregroundStyle(CabinPaint.pine)
+                        .background(Circle().fill(CabinPaint.honey))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(cabinText("Try a sample conversation", "サンプル会話を試す"))
+                .accessibilityIdentifier("widgets.sample")
+            }
+        }
+    }
 
     private func shortcut(_ id: String, _ symbol: String, _ label: String) -> some View {
         Button { room.open(id) } label: {
             ViewThatFits(in: .horizontal) {
                 Label(label, systemImage: symbol).fixedSize().font(.subheadline.bold())
-                Image(systemName: symbol).font(.headline)
+                Image(systemName: symbol).font(.system(size: 21, weight: .semibold))
             }
             .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
             .foregroundStyle(key == id ? CabinPaint.cream : Color.white.opacity(0.8))
@@ -258,7 +276,7 @@ private struct TimerFace: View {
                         Label(cabinText("Start", "開始"), systemImage: "play.fill")
                     }.buttonStyle(CabinPill()).accessibilityIdentifier("timer.start")
                 } else {
-                    HStack(spacing: 12) {
+                    RoomActionPair {
                         if room.expired {
                             Button(cabinText("Restart", "もう一度")) {
                                 room.timer.reset()

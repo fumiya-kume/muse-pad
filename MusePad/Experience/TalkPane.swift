@@ -36,7 +36,7 @@ struct TalkPane: View {
                 InviteCard(topic: invitation)
             } else {
                 Transcript()
-                if bus.media.inCall { liveControls }
+                if bus.media.inCall { ConversationControls() }
                 else if bus.link.chatStorage != .ready {
                     Text(cabinText("Check Chat destination in Settings before sending or calling.",
                                    "送信や通話の前に、設定で会話の保存先を確認してください。"))
@@ -74,13 +74,19 @@ struct TalkPane: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }.scrollBounceBehavior(.basedOnSize)
     }
+}
 
-    private var liveControls: some View {
+struct ConversationControls: View {
+    @EnvironmentObject var bus: RoomBus
+
+    var body: some View {
         HStack(spacing: 10) {
             Image(systemName: bus.media.capturing ? "mic.fill" : "mic.slash")
-                .font(.headline)
+                .font(.system(size: 20, weight: .semibold))
+                .accessibilityLabel(bus.media.capturing ? cabinText("Microphone on", "マイク使用中") :
+                                         cabinText("Microphone off", "マイク停止中"))
             VStack(alignment: .leading, spacing: 6) {
-                Text(bus.media.phase.title).font(.headline).lineLimit(2)
+                Text(bus.media.phase.title).font(.headline).lineLimit(2).minimumScaleFactor(0.62)
                 if bus.media.capturing {
                     ProgressView(value: min(1, max(0, bus.media.level)))
                         .accessibilityLabel(cabinText("Microphone level", "マイクレベル"))
@@ -90,11 +96,15 @@ struct TalkPane: View {
             if let left = bus.media.countdown {
                 Text("\(left)").font(.title2.monospacedDigit()).foregroundStyle(CabinPaint.honey)
             }
-            Button(action: bus.endCall) { Image(systemName: "phone.down.fill") }
-                .buttonStyle(CabinPill(warning: true))
-                .accessibilityLabel(cabinText("End conversation", "会話を終了"))
-                .accessibilityIdentifier("chat.end")
-                .keyboardShortcut(.cancelAction)
+            Button(action: bus.endCall) {
+                Image(systemName: "phone.down.fill").font(.system(size: 22, weight: .semibold))
+            }
+            .buttonStyle(CabinPill(warning: true))
+            .fixedSize()
+            .layoutPriority(2)
+            .accessibilityLabel(cabinText("End conversation", "会話を終了"))
+            .accessibilityIdentifier("chat.end")
+            .keyboardShortcut(.cancelAction)
         }
     }
 }
@@ -162,9 +172,8 @@ private struct InviteCard: View {
                 if let detail = bus.media.invitationDetail { Text(detail).font(.headline) }
             }.frame(maxWidth: .infinity)
         }
-        HStack {
+        RoomActionPair {
             Button(cabinText("Decline", "辞退")) { bus.answer?(false) }.buttonStyle(CabinPill(warning: true))
-            Spacer(minLength: 6)
             Button(cabinText("Answer", "応答")) { bus.answer?(true) }
                 .font(.headline).padding(.horizontal, 20).frame(minHeight: 49)
                 .foregroundStyle(.white).background(Color(red: 0.01, green: 0.47, blue: 0.31), in: Capsule())
