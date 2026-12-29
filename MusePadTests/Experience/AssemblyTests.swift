@@ -7,6 +7,9 @@ final class AssemblyTests: XCTestCase {
         let room = RoomController()
         let bus = room.bus
         XCTAssertFalse(bus.conditions.foreground)
+        // Inspect the actual assembly without invoking any destructive action.
+        XCTAssertEqual(bus.ownerEraseAreas, [.updates, .media, .phone, .content, .browser])
+        XCTAssertEqual(bus.ownerEraseAreas, Set(RoomBus.OwnerDataArea.allCases))
         XCTAssertFalse(bus.media.capturing)
         XCTAssertFalse(bus.media.wakeListening)
         let registered = LinkCommands.advertise(bus.commands)
