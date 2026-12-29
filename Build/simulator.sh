@@ -21,7 +21,29 @@ if not eligible:
 print(max(eligible)[-1])
 PY
 )
-xcrun simctl bootstatus "$device" -b
-xcodebuild test -project MusePad.xcodeproj -scheme MusePad -configuration Debug \
-  -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO \
-  -derivedDataPath build-artifacts/DerivedData -resultBundlePath build-artifacts/Native.xcresult
+# Compiling for the selected simulator can overlap its first boot. Keep the
+# compiler's exit status and wait for a real boot before handing off to XCTest.
+destination=(-project MusePad.xcodeproj -scheme MusePad -configuration Debug
+  -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO
+  -derivedDataPath build-artifacts/DerivedData)
+boot_log=build-artifacts/boot.log
+xcrun simctl bootstatus "$device" -b >"$boot_log" 2>&1 &
+boot=$!
+stop_boot_waiter() {
+  if [[ -n "$boot" ]]; then
+    kill "$boot" 2>/dev/null || true
+  fi
+}
+trap stop_boot_waiter EXIT
+echo "Building MusePad and its test bundles while the selected iPad starts"
+xcodebuild build-for-testing "${destination[@]}"
+echo "Simulator compilation finished after ${SECONDS}s"
+if ! wait "$boot"; then
+  boot=""
+  tail -n 15 "$boot_log"
+  echo "::error::The selected iPad simulator failed to boot"
+  exit 1
+fi
+boot=""
+echo "iPad ready after ${SECONDS}s. Running the compiled unit and UI tests"
+xcodebuild test-without-building "${destination[@]}" -resultBundlePath build-artifacts/Native.xcresult
