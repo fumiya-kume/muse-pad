@@ -10,6 +10,11 @@ enum RoomOverlay: String, Identifiable {
 enum CabinRest { case awake, automatic, manual }
 enum LocalTour { case off, widgets, sample }
 
+struct MemoAccess: Equatable {
+    let session: UUID
+    let owner: String?
+}
+
 struct DeferredConversation {
     let phase: RoomPhase
     let capturing: Bool
@@ -105,6 +110,17 @@ enum NativeCard {
     var isNight: Bool { light.night(at: now) }
     var local: Bool { bus.link.owner == nil }
     var registrationAvailable: Bool { bus.link.vaultAccess == .ready }
+    var memoAccess: MemoAccess? {
+        guard foreground, registrationAvailable, overlay == .memo else { return nil }
+        return MemoAccess(session: accessSession, owner: bus.link.owner)
+    }
+
+    func saveMemo(_ text: String, for access: MemoAccess) async throws {
+        guard !Task.isCancelled, access == memoAccess, let save = bus.saveMemo else { throw CancellationError() }
+        try await save(text)
+        guard !Task.isCancelled, access == memoAccess else { throw CancellationError() }
+        closeOverlay()
+    }
 
     /// A retained name, avatar or memo is not evidence that this launch has
     /// established who owns it. Only registration recovery is reachable until then.
@@ -130,13 +146,14 @@ enum NativeCard {
 
     func detachWindow(_ id: UUID) {
         guard displayWindow == id else { return }
+        closeOverlay()
         phaseChanged(.background)
         displayWindow = nil
     }
 
     var restingCoverVisible: Bool { resting != .awake && !bus.phoneCardVisible }
     var verifiedOwner: Bool {
-        foreground && (unlocked || (bus.trustedDevicePresent && bus.presenceAllowed))
+        foreground && (unlocked || (registrationAvailable && bus.trustedDevicePresent && bus.presenceAllowed))
     }
     var settingsAllowed: Bool { !bus.passcodeSet || verifiedOwner }
     private var otherDecision: Bool {
@@ -176,7 +193,11 @@ enum NativeCard {
     }
 
     init(display: (any BrightnessDisplay)? = nil, defaults: UserDefaults = .standard,
-         installFeatures: @MainActor (RoomBus) -> Void = { RoomFeatures.install(in: $0) }) {
+         installFeatures: @MainActor (RoomBus, RoomReleases) -> Void = { bus, releases in
+             DisplayCommands.install(in: bus)
+             releases.install(in: bus)
+             RoomFeatures.install(in: bus)
+         }) {
         self.defaults = defaults
         displayBrightness = RoomBrightness(screen: display ?? UIScreen.main)
         if let bytes = defaults.data(forKey: "room.timer"),
@@ -200,12 +221,7 @@ enum NativeCard {
                     action: cabinText("Allow once", "今回のみ許可"),
                     forPhone: self.bus.phonePromptVisible)
             }
-            let session = self.accessSession
-            let owner = self.bus.link.owner
-            let access = self.bus.link.vaultAccess
-            guard await self.protection.deviceOwner() else { return false }
-            return self.foreground && session == self.accessSession && owner == self.bus.link.owner &&
-                access == self.bus.link.vaultAccess && !Task.isCancelled
+            return await self.verifyDeviceOwner()
         }
         bus.refreshBrowserDecision = { [weak self] in
             guard let self, self.foreground, self.bus.conditions.foreground,
@@ -213,7 +229,8 @@ enum NativeCard {
             self.bus.update(self.currentConditions())
         }
         bus.leaveTrainingSettings = { [weak self] in
-            guard let self, self.foreground, self.settingsAllowed, self.overlay == .settings,
+            guard let self, self.foreground, self.registrationAvailable, self.settingsAllowed,
+                  let route = self.overlay, self.destination(for: route) == .settings,
                   !self.deciding, !self.bus.browserVisible, !self.bus.phoneBusy else { return false }
             self.closeOverlay()
             self.sync()
@@ -269,15 +286,31 @@ enum NativeCard {
             return try self.applyBrightness(percent)
         }
         bus.onReset { [weak self] in self?.clearOwner() }
-        DisplayCommands.install(in: bus)
-        releases.install(in: bus)
-        installFeatures(bus)
+        installFeatures(bus, releases)
+    }
+
+    func verifyDeviceOwner() async -> Bool {
+        guard foreground, !Task.isCancelled else { return false }
+        let session = accessSession
+        let owner = bus.link.owner
+        let access = bus.link.vaultAccess
+        guard await protection.deviceOwner() else { return false }
+        // A biometric sheet can complete before the scene returns to active.
+        // Actual backgrounding or a lock invalidates this session immediately.
+        for _ in 0..<20 {
+            guard !Task.isCancelled, session == accessSession,
+                  owner == bus.link.owner, access == bus.link.vaultAccess else { return false }
+            if foreground { return true }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+        }
+        return false
     }
 
     private func requestApproval(title: String, message: String, action: String, forPhone: Bool = false,
                                  forTraining: Bool = false) async -> Bool {
         guard let owner = bus.link.owner, foreground, registrationAvailable, bus.link.status == .ready, overlay == nil,
-              !bus.browserVisible, !bus.phoneBusy, approval == nil, bus.media.invitation == nil,
+              !bus.browserVisible, !bus.phoneBusy, !bus.phoneCardVisible, bus.presenceAllowed,
+              approval == nil, bus.media.invitation == nil,
               bus.phonePromptVisible == forPhone, bus.spokenPromptID == nil, bus.trainingVisible == forTraining,
               resting == .awake, !Task.isCancelled else { return false }
         let request = ApprovalRequest(owner: owner, title: title, message: message,
@@ -344,7 +377,10 @@ enum NativeCard {
     }
 
     func phaseChanged(_ phase: ScenePhase) {
-        let protectedData = UIApplication.shared.isProtectedDataAvailable
+        phaseChanged(phase, protectedData: UIApplication.shared.isProtectedDataAvailable)
+    }
+
+    func phaseChanged(_ phase: ScenePhase, protectedData: Bool) {
         foreground = phase == .active && protectedData
         if !foreground {
             cancelIdle()
@@ -352,6 +388,10 @@ enum NativeCard {
             UIApplication.shared.isIdleTimerDisabled = false
             restoreBrightness()
             if approval != nil { resolveApproval(false) }
+            if !protection.authenticatingDeviceOwner {
+                protection.cancel()
+                unlocked = false
+            }
             if phase == .background || !protectedData {
                 protection.cancel()
                 accessSession = UUID()
@@ -402,6 +442,12 @@ enum NativeCard {
             // Keep private storage intact. Dismiss the previous owner's views
             // and invalidate any in-flight settings authorization immediately.
             closeOverlay()
+            cancelSpotlight()
+            chosen = NativeCard.today
+            schedulePending = false
+            chosenByUser = false
+            bus.panel = .center
+            bus.selectedWidget = nil
             toast = nil
             if bus.browserVisible { bus.closeBrowser() }
             if bus.media.inCall || bus.media.noteRecording || bus.media.invitation != nil { bus.endCall() }
@@ -426,7 +472,7 @@ enum NativeCard {
             cancelSpotlight()
         }
         bus.update(currentConditions())
-        UIApplication.shared.isIdleTimerDisabled = foreground && (inConversation || bus.trainingVisible ||
+        UIApplication.shared.isIdleTimerDisabled = foreground && registrationAvailable && (inConversation || bus.trainingVisible ||
             (keepAwake && overlay == nil && !bus.browserVisible))
         if rightOccupied {
             if tour != .off { tour = .off }

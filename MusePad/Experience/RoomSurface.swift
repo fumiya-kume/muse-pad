@@ -118,7 +118,7 @@ private struct CabinArt: View {
         let edge = min(size.width, size.height) * 0.41
         VStack(spacing: 16) {
             Group {
-                if let url = bus.link.avatar, let avatar = UIImage(contentsOfFile: url.path) {
+                if bus.link.vaultAccess == .ready, let url = bus.link.avatar, let avatar = UIImage(contentsOfFile: url.path) {
                     Image(uiImage: avatar).resizable().scaledToFill()
                 } else {
                     Image(systemName: "person.crop.circle.fill")
@@ -127,7 +127,7 @@ private struct CabinArt: View {
             }
             .frame(width: edge, height: edge)
             .overlay {
-                if let clip = bus.link.avatarVideo {
+                if bus.link.vaultAccess == .ready, let clip = bus.link.avatarVideo {
                     ContentAvatarClip(url: clip, active: room.foreground && !bus.browserVisible && !reduced)
                         .id(bus.link.owner)
                 }

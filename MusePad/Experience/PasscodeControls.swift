@@ -41,7 +41,7 @@ struct AccessGate: View {
                             focused = false
                             Task {
                                 defer { waiting = false }
-                                if await room.protection.deviceOwner(), room.accessSession == session, room.overlay != nil {
+                                if await room.verifyDeviceOwner(), room.accessSession == session, room.overlay != nil {
                                     room.unlocked = true
                                 } else {
                                     warning = cabinText("iPad owner verification is unavailable or was canceled.",
@@ -59,6 +59,9 @@ struct AccessGate: View {
         }
         .navigationTitle(cabinText("Protected settings", "設定の保護"))
         .onAppear { focused = true }
+        .onChange(of: room.foreground) { _, active in
+            if !active { input = ""; focused = false }
+        }
         .onDisappear { input = "" }
     }
 
@@ -147,8 +150,10 @@ struct PasscodeEditor: View {
     private func commit() {
         guard !working, room.foreground, room.settingsAllowed else { return }
         working = true
+        let session = room.accessSession
         pending = Task {
             defer { working = false }
+            guard !Task.isCancelled, room.foreground, room.settingsAllowed, session == room.accessSession else { return }
             do {
                 if removing { try room.protection.remove() }
                 else { try await room.protection.set(code) }

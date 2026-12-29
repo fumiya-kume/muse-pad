@@ -152,7 +152,7 @@ private struct InviteCard: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 18) {
-                if let url = bus.link.avatar, let image = UIImage(contentsOfFile: url.path) {
+                if bus.link.vaultAccess == .ready, let url = bus.link.avatar, let image = UIImage(contentsOfFile: url.path) {
                     Image(uiImage: image).resizable().scaledToFill().frame(width: 88, height: 88).clipShape(Circle())
                 } else {
                     Image(systemName: "person.crop.circle.fill")

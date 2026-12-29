@@ -602,7 +602,7 @@ struct PairingSteps: View {
     @ViewBuilder private var finish: some View {
         Section {
             HStack {
-                if let url = bus.link.avatar, let image = UIImage(contentsOfFile: url.path) {
+                if bus.link.vaultAccess == .ready, let url = bus.link.avatar, let image = UIImage(contentsOfFile: url.path) {
                     Image(uiImage: image).resizable().scaledToFill().frame(width: 66, height: 66).clipShape(Circle())
                 } else {
                     Image(systemName: "person.crop.circle.fill").font(.largeTitle)

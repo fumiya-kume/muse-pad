@@ -1,0 +1,230 @@
+#if os(iOS)
+import SwiftUI
+import XCTest
+@testable import MusePad
+
+final class RoomAccessTests: XCTestCase {
+    /// Exercise the real room, sheet and decision lifecycle without mounting
+    /// an account, spawning foreground services or prompting for permissions.
+    @MainActor private func makeRoom() -> RoomController {
+        let room = RoomController(installFeatures: { _, _ in })
+        let bus = room.bus
+        bus.link.owner = "local-fixture"
+        bus.link.status = .ready
+        bus.link.vaultAccess = .ready
+        room.foreground = true
+        bus.passcodeSet = false
+        PhonePriority.apply(PhoneArchive(owner: bus.link.owner), liveProof: false, busy: false, to: bus)
+        room.sync()
+        return room
+    }
+
+    @MainActor private func request(_ room: RoomController) async throws -> (UUID, Task<Bool, Never>) {
+        let confirm = try XCTUnwrap(room.bus.confirmChat)
+        let task = Task { await confirm("Example", "Fixture") }
+        for _ in 0..<100 {
+            if let id = room.approval?.id { return (id, task) }
+            await Task.yield()
+        }
+        task.cancel()
+        throw RoomFailure("The expected consent sheet did not open")
+    }
+
+    @MainActor func testInterruptionsDiscardPendingApprovalAndCannotAnswerANewRequest() async throws {
+        enum Interrupt: CaseIterable { case inactive, background, locked, dataLost, owner, hidden }
+        for event in Interrupt.allCases {
+            let room = makeRoom()
+            defer { room.phaseChanged(.background) }
+            let (oldID, answer) = try await request(room)
+            XCTAssertEqual(room.overlay, .consent)
+            XCTAssertTrue(room.bus.conditions.pendingDecision)
+            let session = room.accessSession
+            switch event {
+            case .inactive: room.phaseChanged(.inactive, protectedData: true)
+            case .background: room.phaseChanged(.background, protectedData: true)
+            case .locked: room.phaseChanged(.active, protectedData: false)
+            case .dataLost: room.protectionLost()
+            case .owner:
+                room.bus.link.owner = "different"
+                room.sync()
+            case .hidden:
+                room.overlay = nil
+                room.resolveApproval(true, id: oldID)
+            }
+            XCTAssertNotEqual(room.accessSession, session)
+            XCTAssertNil(room.approval)
+            XCTAssertNil(room.overlay)
+            XCTAssertFalse(room.unlocked)
+            if !room.foreground { XCTAssertFalse(room.bus.conditions.authorized) }
+            let accepted = await answer.value
+            XCTAssertFalse(accepted)
+
+            room.bus.link.owner = "local-fixture"
+            room.phaseChanged(.active, protectedData: true)
+            room.bus.passcodeSet = false
+            XCTAssertNil(room.approval)
+            let (currentID, current) = try await request(room)
+            XCTAssertNotEqual(oldID, currentID)
+            room.resolveApproval(true, id: oldID)
+            XCTAssertEqual(room.approval?.id, currentID)
+            room.resolveApproval(true, id: currentID)
+            room.resolveApproval(false, id: currentID)
+            let approved = await current.value
+            XCTAssertTrue(approved)
+        }
+    }
+
+    @MainActor func testSecondWindowCannotDuplicateApprovalOrDriveFirstWindowAfterDetaching() async throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background) }
+        let first = UUID(), other = UUID()
+        room.attachWindow(first)
+        let (id, answer) = try await request(room)
+        room.attachWindow(first)
+        XCTAssertEqual(room.approval?.id, id)
+        room.attachWindow(other)
+        XCTAssertEqual(room.displayWindow, first)
+        XCTAssertNil(room.approval)
+        XCTAssertNil(room.overlay)
+        room.resolveApproval(true, id: id)
+        let accepted = await answer.value
+        XCTAssertFalse(accepted)
+        room.detachWindow(other)
+        XCTAssertTrue(room.foreground)
+        XCTAssertEqual(room.displayWindow, first)
+        room.present(.settings)
+        room.detachWindow(first)
+        XCTAssertNil(room.displayWindow)
+        XCTAssertFalse(room.foreground)
+        XCTAssertNil(room.overlay)
+        room.attachWindow(other)
+        XCTAssertEqual(room.displayWindow, other)
+        XCTAssertFalse(room.bus.conditions.foreground)
+    }
+
+    @MainActor func testUnreadableRegistrationBlocksPersonalRoutesWithoutErasingTheRoom() async throws {
+        for access in [LinkVaultAccess.checking, .locked, .corrupt] {
+            let room = makeRoom()
+            defer { room.phaseChanged(.background) }
+            let bus = room.bus
+            bus.memo = "Saved only here"
+            bus.widgets = [RoomWidget(id: "calendar", name: "calendar")]
+            var writes = 0, resets = 0
+            bus.saveMemo = { _ in writes += 1 }
+            bus.onReset { resets += 1 }
+            XCTAssertTrue(bus.showWidget("calendar", 60))
+            room.present(.memo)
+            let draft = try XCTUnwrap(room.memoAccess)
+            bus.link.vaultAccess = access
+            room.sync()
+            XCTAssertFalse(room.registrationAvailable)
+            XCTAssertFalse(bus.conditions.ready)
+            XCTAssertNil(room.overlay)
+            XCTAssertNil(bus.selectedWidget)
+            XCTAssertNil(room.temporary)
+            XCTAssertNil(room.memoAccess)
+            XCTAssertNil(room.draftDestination)
+            XCTAssertFalse(room.currentConditions().permitsConversation(existing: false))
+            for route in [RoomOverlay.settings, .setup, .memo, .nextChat, .consent, .updates, .unlock] {
+                XCTAssertEqual(room.destination(for: route), .settings)
+            }
+            room.present(.memo)
+            XCTAssertNil(room.overlay)
+            bus.passcodeSet = true
+            bus.trustedDevicePresent = true
+            room.present(.settings)
+            XCTAssertEqual(room.overlay, .unlock)
+            XCTAssertFalse(room.settingsAllowed)
+            room.unlocked = true
+            XCTAssertEqual(room.destination(for: .unlock), .settings)
+            room.closeOverlay()
+            bus.link.vaultAccess = .ready
+            room.sync()
+            room.present(.memo)
+            XCTAssertEqual(room.destination(for: .memo), .memo)
+            XCTAssertNotEqual(room.memoAccess, draft)
+            do {
+                try await room.saveMemo("Old edit", for: draft)
+                XCTFail("An earlier editor saved into a new session")
+            } catch { XCTAssertTrue(error is CancellationError) }
+            XCTAssertEqual(writes, 0)
+            XCTAssertEqual(resets, 0)
+            XCTAssertEqual(bus.memo, "Saved only here")
+        }
+    }
+
+    @MainActor func testOfflineEditCannotMoveToAPairedOwnerEvenBeforeTheSheetDismisses() async throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background) }
+        room.bus.link.owner = nil
+        room.bus.link.status = .unpaired
+        room.bus.memo = "Offline"
+        var writes = [String]()
+        room.bus.saveMemo = { writes.append($0) }
+        room.present(.memo)
+        let offline = try XCTUnwrap(room.memoAccess)
+        room.bus.link.owner = "new"
+        do {
+            try await room.saveMemo("Offline edit", for: offline)
+            XCTFail("An offline editor wrote into a paired room")
+        } catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertTrue(writes.isEmpty)
+        room.closeOverlay()
+        room.present(.memo)
+        let fresh = try XCTUnwrap(room.memoAccess)
+        try await room.saveMemo("New", for: fresh)
+        XCTAssertEqual(writes, ["New"])
+        XCTAssertNil(room.overlay)
+    }
+
+    @MainActor func testManualRestSurvivesPhoneOverlayAndLockUntilOwnerWakes() {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background) }
+        room.sleep(manual: true)
+        room.bus.phoneCardVisible = true
+        room.bus.phoneBusy = true
+        room.sync()
+        XCTAssertTrue(room.bus.conditions.manualRest)
+        room.protectionLost()
+        XCTAssertFalse(room.bus.conditions.foreground)
+        room.phaseChanged(.active, protectedData: true)
+        room.bus.phoneCardVisible = false
+        room.bus.phoneBusy = false
+        room.sync()
+        XCTAssertEqual(room.resting, .manual)
+        XCTAssertTrue(room.restingCoverVisible)
+        XCTAssertFalse(room.bus.conditions.permitsConversation(existing: false))
+        room.wake()
+        XCTAssertEqual(room.resting, .awake)
+        XCTAssertFalse(room.bus.conditions.manualRest)
+    }
+
+    @MainActor func testTrainingHandoffRequiresTheActualAuthorizedSettingsDestination() {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background) }
+        let bus = room.bus
+        bus.passcodeSet = true
+        room.present(.settings)
+        XCTAssertEqual(room.overlay, .unlock)
+        XCTAssertFalse(bus.leaveTrainingSettings())
+        room.unlocked = true
+        room.sync()
+        XCTAssertEqual(room.destination(for: .unlock), .settings)
+        XCTAssertTrue(bus.leaveTrainingSettings())
+        XCTAssertNil(room.overlay)
+        XCTAssertFalse(room.unlocked)
+        XCTAssertFalse(bus.conditions.modal)
+        XCTAssertFalse(bus.conditions.authorized)
+        room.present(.nextChat)
+        room.unlocked = true
+        XCTAssertFalse(bus.leaveTrainingSettings())
+        room.closeOverlay()
+        bus.passcodeSet = false
+        room.present(.settings)
+        XCTAssertTrue(bus.leaveTrainingSettings())
+        room.present(.settings)
+        bus.link.vaultAccess = .locked
+        XCTAssertFalse(bus.leaveTrainingSettings())
+    }
+}
+#endif

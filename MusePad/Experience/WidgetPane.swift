@@ -315,6 +315,7 @@ struct MemoEditor: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
     @State private var draft = ""
+    @State private var access: MemoAccess?
     @State private var saving = false
     @State private var failure = false
     @FocusState private var focus: Bool
@@ -341,7 +342,15 @@ struct MemoEditor: View {
                     .foregroundStyle(.red)
             }
         }
-        .onAppear { draft = bus.memo }
+        .onAppear {
+            guard let current = room.memoAccess else { return }
+            access = current
+            draft = bus.memo
+        }
+        .onDisappear {
+            draft = ""
+            access = nil
+        }
         .onChange(of: draft) { _, latest in
             if latest.count > 200 { draft = String(latest.prefix(200)) }
         }
@@ -349,18 +358,18 @@ struct MemoEditor: View {
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button(cabinText("Save", "保存")) {
-                    guard let save = bus.saveMemo else { failure = true; return }
+                    guard let access, access == room.memoAccess else { return }
                     saving = true
+                    let text = draft
                     Task {
                         do {
-                            try await save(draft)
+                            try await room.saveMemo(text, for: access)
                             focus = false
-                            room.closeOverlay()
                         } catch { failure = true }
                         saving = false
                     }
                 }
-                .disabled(saving)
+                .disabled(saving || access == nil || access != room.memoAccess)
                 .accessibilityIdentifier("memo.save")
                 .keyboardShortcut("s", modifiers: .command)
             }

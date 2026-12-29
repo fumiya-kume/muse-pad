@@ -22,6 +22,7 @@ import Security
     private var computing = false
 
     var configured: Bool { record != nil || inaccessible }
+    var authenticatingDeviceOwner: Bool { context != nil }
     func remaining(at now: Date = .now) -> Int { record?.delay.remaining(at: now) ?? 0 }
     private var query: [String: Any] {
         [
