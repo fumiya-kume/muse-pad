@@ -176,7 +176,7 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
     let fetch: @MainActor (Set<String>) async throws -> [PhonePerson]
 
     static func current() -> PhoneDevice {
-        let storage = NearbyStorage()
+        let storage = NearbyStorage(scope: .iPadOwner)
         return PhoneDevice(calls: PhoneObserver(), load: { try storage.load(PhoneArchive.self) },
                            save: { try storage.save($0) }, erase: { try storage.erase() },
                            protectedData: { UIApplication.shared.isProtectedDataAvailable },

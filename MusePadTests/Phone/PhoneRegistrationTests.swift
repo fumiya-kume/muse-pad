@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import Security
 import XCTest
 @testable import MusePad
 
@@ -13,9 +14,11 @@ import XCTest
     var erases = 0
     var starts = 0
     var permissionChecks = 0
+    var contactAccess: PhoneBook.Permission = .limited
     var fetches = 0
     var protectedData = true
     var failLoad = false
+    var failErase = false
     var delayFetch = false
 
     init() {
@@ -50,9 +53,13 @@ import XCTest
             if self.failLoad { throw RoomFailure("Test read failure") }
             return self.record
         }, save: { self.saves += 1; self.record = $0 },
-           erase: { self.erases += 1; self.record = nil },
+           erase: {
+            self.erases += 1
+            if self.failErase { throw RoomFailure("Simulated phone removal failure") }
+            self.record = nil
+        },
            protectedData: { self.protectedData }, foreground: { true },
-           contacts: { self.permissionChecks += 1; return .limited }, fetch: { ids in
+           contacts: { self.permissionChecks += 1; return self.contactAccess }, fetch: { ids in
             self.fetches += 1
             let end = ContinuousClock.now.advanced(by: .seconds(2))
             while self.delayFetch && ContinuousClock.now < end { await Task.yield() }
@@ -343,7 +350,373 @@ final class PhoneRegistrationTests: XCTestCase {
         phone.leaveSettings()
     }
 
-    @MainActor func testVerifiedUnpairedRoomStillSupportsLocalPhoneSettings() async {
+    @MainActor func testHiddenCallAllowsRevocationAndStoppingStorageButNoNewAuthorityOrDialing() async throws {
+        let source = RegistrationFixture()
+        source.record?.preferences.knownSources = ["unit"]
+        let (bus, phone) = source.make()
+        let queued = try await phone.perform(.calls(kind: nil, query: nil, limit: 1))
+        defer { queued.finish() }
+        var call = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+        source.changed?(call)
+        XCTAssertFalse(queued.authorized)
+        XCTAssertTrue(bus.phoneBusy && bus.phoneCardVisible)
+        phone.dismissCall(call.id)
+        phone.enterSettings()
+        defer { phone.leaveSettings() }
+        XCTAssertTrue(phone.callInProgress && phone.canReduceAccess)
+        XCTAssertFalse(bus.phoneCardVisible || phone.canConfigure)
+        for scope in PhoneScope.allCases {
+            phone.allowPrompts(scope, enabled: false)
+            phone.allowPrompts(scope, enabled: true)
+            XCTAssertEqual(source.record?.preferences.reads[scope], .blocked)
+        }
+        phone.saveCalls(false)
+        phone.enableNotes(false)
+        phone.allowSource("unit", enabled: false)
+        phone.setSpokenDecisions(false)
+        phone.unselect("selection")
+        phone.eraseHistory(.notifications)
+        let stopped = try XCTUnwrap(source.record)
+        XCTAssertFalse(stopped.preferences.savesCalls || stopped.preferences.receivesNotes)
+        XCTAssertEqual(stopped.preferences.spokenDecisions, false)
+        XCTAssertTrue(stopped.preferences.mutedSources.contains("unit"))
+        XCTAssertTrue(stopped.preferences.selectedContacts.isEmpty)
+        XCTAssertTrue(stopped.history.notices.isEmpty)
+        XCTAssertEqual(stopped.history.calls.count, 2)
+        XCTAssertEqual(stopped.preferences.reads.contacts, .blocked)
+        phone.saveCalls(true)
+        phone.enableNotes(true)
+        phone.allowSource("unit", enabled: true)
+        phone.setSpokenDecisions(true)
+        phone.setAutoConnect(true)
+        phone.choose(.once)
+        phone.choose(.lookup)
+        phone.localNumber("+12025550100")
+        phone.recover(erase: true)
+        XCTAssertNil(phone.choosing)
+        XCTAssertNil(phone.review)
+        XCTAssertEqual(source.erases, 0)
+        XCTAssertEqual(source.record, stopped)
+        call.connected = true
+        source.changed?(call)
+        call.ended = true
+        source.changed?(call)
+        XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible)
+        XCTAssertTrue(phone.canConfigure)
+        XCTAssertFalse(queued.authorized)
+        XCTAssertEqual(source.record, stopped)
+        phone.saveCalls(true)
+        XCTAssertEqual(source.record?.preferences.savesCalls, true)
+        phone.allowPrompts(.calls, enabled: true)
+        XCTAssertEqual(source.record?.preferences.reads.calls, .ask)
+    }
+
+    @MainActor func testHiddenActiveCallCannotRecreateErasedHistoryAtHangup() throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        var call = PhoneObservation(id: UUID(), outgoing: true, connected: true, held: false, ended: false)
+        source.changed?(call)
+        phone.dismissCall(call.id)
+        phone.enterSettings()
+        defer { phone.leaveSettings() }
+        XCTAssertTrue(bus.phoneBusy && !bus.phoneCardVisible)
+        XCTAssertEqual(source.record?.history.calls.count, 2)
+        phone.eraseHistory(.calls)
+        XCTAssertEqual(source.record?.history.calls.count, 0)
+        XCTAssertEqual(source.record?.preferences.savesCalls, true)
+        call.held = true
+        source.changed?(call)
+        call.ended = true
+        source.changed?(call)
+        source.changed?(call)
+        XCTAssertFalse(phone.callInProgress)
+        XCTAssertEqual(source.record?.history.calls.count, 0)
+        let fresh = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+        source.changed?(fresh)
+        XCTAssertEqual(source.record?.history.calls.map { $0.id }, [fresh.id])
+    }
+
+    @MainActor func testHiddenCallDoesNotLiftOwnerChecksOrTheRequiredPhoneGate() {
+        let source = RegistrationFixture()
+        source.record?.preferences.requiresPhone = true
+        let (bus, phone) = source.make()
+        let call = PhoneObservation(id: UUID(), outgoing: true, connected: true, held: false, ended: false)
+        source.changed?(call)
+        phone.dismissCall(call.id)
+        phone.enterSettings()
+        phone.setGate(false)
+        XCTAssertFalse(bus.presenceAllowed)
+        XCTAssertEqual(source.record?.preferences.requiresPhone, true)
+        var conditions = bus.conditions
+        conditions.authorized = false
+        bus.update(conditions)
+        let saved = source.record
+        phone.saveCalls(false)
+        phone.eraseHistory(.calls)
+        phone.allowPrompts(.contacts, enabled: false)
+        phone.forget()
+        XCTAssertFalse(phone.canReduceAccess)
+        XCTAssertEqual(saved, source.record)
+        conditions.authorized = true
+        bus.update(conditions)
+        phone.enterSettings()
+        phone.forget()
+        XCTAssertNil(source.record?.trust)
+        XCTAssertEqual(source.record?.preferences.requiresPhone, true)
+        XCTAssertFalse(bus.presenceAllowed)
+        XCTAssertTrue(bus.phoneBusy)
+    }
+
+    @MainActor private func addSelection(_ phone: MusePhone) async throws {
+        let person = PhonePerson(identifier: "selection", name: "Sample", numbers: [])
+        phone.choose(.lookup)
+        let selection = try XCTUnwrap(phone.choosing)
+        phone.picked(person, selection: selection)
+        await waitFor { phone.archive.preferences.selectedContacts == ["selection"] }
+    }
+
+    @MainActor func testContactRefusalNeedsExplicitResumeAfterClearOrSystemReauthorization() async throws {
+        for result in [PhoneAnswer.declined, .timeout] {
+            let source = RegistrationFixture()
+            source.record?.preferences.reads.contacts = .ask
+            let (bus, phone) = source.make()
+            defer { withExtendedLifetime(bus) {} }
+            let pending = Task { @MainActor in try await phone.perform(.contacts(query: "Sample")) }
+            defer { pending.cancel() }
+            await waitFor { phone.review != nil }
+            let question = try XCTUnwrap(phone.review)
+            if result == .declined { phone.answer(result, id: question.id) }
+            else { phone.finish(.timeout) }
+            do { _ = try await pending.value; XCTFail("Refusal disclosed contact data") }
+            catch { XCTAssertTrue(error is RoomFailure) }
+            XCTAssertEqual(source.record?.preferences.reads.contacts, .blocked)
+            phone.enterSettings()
+            phone.eraseHistory(.contacts)
+            XCTAssertEqual(source.record?.preferences.reads.contacts, .blocked)
+            try await addSelection(phone)
+            XCTAssertEqual(source.record?.preferences.reads.contacts, .blocked)
+            source.contactAccess = .denied
+            phone.contactsChanged()
+            XCTAssertTrue(phone.archive.preferences.selectedContacts.isEmpty)
+            XCTAssertEqual(source.record?.preferences.reads.contacts, .blocked)
+            source.contactAccess = .limited
+            phone.contactsChanged()
+            try await addSelection(phone)
+            phone.leaveSettings()
+            XCTAssertEqual(source.record?.preferences.reads.contacts, .blocked)
+            guard phone.archive.preferences.reads.contacts == .blocked else { return }
+            do { _ = try await phone.perform(.contacts(query: "Sample")); XCTFail("Blocked lookup succeeded") }
+            catch { XCTAssertTrue(error is RoomFailure) }
+            XCTAssertNil(phone.review)
+            phone.enterSettings()
+            phone.allowPrompts(.contacts, enabled: true)
+            XCTAssertEqual(source.record?.preferences.reads.contacts, .ask)
+            XCTAssertEqual(source.record?.preferences.reads.calls, .ongoing)
+            phone.leaveSettings()
+        }
+    }
+
+    @MainActor func testSystemRevocationDropsRecurringConsentAndQueuedResultsAfterReauthorization() async throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        let sent = try await phone.perform(.contacts(query: "Sample"))
+        defer { sent.finish() }
+        XCTAssertTrue(sent.authorized)
+        source.contactAccess = .denied
+        phone.contactsChanged()
+        XCTAssertFalse(sent.authorized)
+        XCTAssertTrue(phone.archive.preferences.selectedContacts.isEmpty)
+        XCTAssertEqual(source.record?.preferences.reads.contacts, .ask)
+        source.contactAccess = .limited
+        phone.contactsChanged()
+        phone.enterSettings()
+        try await addSelection(phone)
+        phone.leaveSettings()
+        XCTAssertFalse(sent.authorized)
+        XCTAssertEqual(source.record?.preferences.reads.contacts, .ask)
+    }
+
+    @MainActor func testLimitedContactChangeCannotReuseEarlierGrantOrLiftRefusal() async throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        let pending = try await phone.perform(.contacts(query: "Sample"))
+        defer { pending.finish() }
+        XCTAssertTrue(pending.authorized)
+        phone.contactsChanged()
+        XCTAssertFalse(pending.authorized)
+        XCTAssertEqual(source.record?.preferences.reads.contacts, .ask)
+        phone.enterSettings()
+        phone.allowPrompts(.contacts, enabled: false)
+        phone.contactsChanged()
+        XCTAssertEqual(source.record?.preferences.reads.contacts, .blocked)
+        XCTAssertEqual(source.record?.preferences.reads.notifications, .ongoing)
+        phone.leaveSettings()
+    }
+
+    @MainActor private func installOtherRemovalAreas(_ bus: RoomBus) {
+        XCTAssertEqual(bus.ownerEraseAreas, [.phone])
+        for area in RoomBus.OwnerDataArea.allCases where area != .phone {
+            bus.onOwnerErase(area) {}
+        }
+    }
+
+    @MainActor func testPhoneRemovalFailureKeepsAccessClosedUntilSuccessfulRetry() async throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        installOtherRemovalAreas(bus)
+        let pending = try await phone.perform(.notifications(limit: 1))
+        defer { pending.finish() }
+        XCTAssertTrue(pending.authorized)
+        let old = try XCTUnwrap(source.changed)
+        let saved = source.record
+        source.failErase = true
+        bus.discardOwner()
+        let cleared = phone.sessionRevision
+        bus.link.vaultAccess = .locked
+        XCTAssertThrowsError(try bus.eraseOwnerData())
+        XCTAssertFalse(pending.authorized)
+        XCTAssertEqual(source.record, saved)
+        XCTAssertEqual(source.erases, 1)
+        assertClosed(phone, bus)
+        old(.init(id: UUID(), outgoing: true, connected: true, held: false, ended: false))
+        // Even a stale ready publication must not reopen a pending removal.
+        bus.link.vaultAccess = .ready
+        await Task.yield()
+        phone.enterSettings()
+        phone.recover(erase: false)
+        assertClosed(phone, bus)
+        XCTAssertEqual(source.loads, 1)
+        XCTAssertEqual(source.record, saved)
+        bus.link.vaultAccess = .locked
+        source.failErase = false
+        source.protectedData = false
+        XCTAssertThrowsError(try bus.eraseOwnerData())
+        XCTAssertEqual(source.erases, 1)
+        source.protectedData = true
+        try bus.eraseOwnerData()
+        XCTAssertNil(source.record)
+        XCTAssertEqual(source.erases, 2)
+        try bus.eraseOwnerData()
+        XCTAssertEqual(source.erases, 3)
+        XCTAssertEqual(phone.sessionRevision, cleared)
+        XCTAssertNil(source.changed)
+        assertClosed(phone, bus)
+        XCTAssertFalse(pending.authorized)
+    }
+
+    @MainActor func testColdRemovalCanFinishWithoutReadingDamagedPhoneStorage() throws {
+        let source = RegistrationFixture()
+        source.failLoad = true
+        source.failErase = true
+        do {
+            let (bus, phone) = source.make(.checking, owner: nil)
+            installOtherRemovalAreas(bus)
+            XCTAssertThrowsError(try bus.eraseOwnerData())
+            XCTAssertEqual(source.erases, 0)
+            bus.discardOwner()
+            XCTAssertThrowsError(try bus.eraseOwnerData())
+            XCTAssertNotNil(source.record)
+            assertClosed(phone, bus)
+        }
+        source.failErase = false
+        let (bus, phone) = source.make(.checking, owner: nil)
+        installOtherRemovalAreas(bus)
+        bus.discardOwner()
+        try bus.eraseOwnerData()
+        assertClosed(phone, bus)
+        XCTAssertNil(source.record)
+        XCTAssertEqual(source.loads + source.saves + source.starts + source.permissionChecks, 0)
+        XCTAssertEqual(source.erases, 2)
+    }
+
+    @MainActor func testExplicitPhoneOnlyRecoveryDoesNotMountStaleDataOnEraseFailure() throws {
+        let source = RegistrationFixture()
+        source.failLoad = true
+        let saved = source.record
+        let (bus, phone) = source.make()
+        phone.enterSettings()
+        XCTAssertTrue(phone.damaged)
+        source.failLoad = false
+        source.failErase = true
+        phone.recover(erase: true)
+        XCTAssertTrue(phone.damaged)
+        XCTAssertFalse(phone.loaded || phone.usable || bus.presenceAllowed)
+        XCTAssertEqual(source.record, saved)
+        XCTAssertEqual(source.loads, 1)
+        source.failErase = false
+        phone.recover(erase: true)
+        XCTAssertTrue(phone.usable)
+        XCTAssertTrue(bus.presenceAllowed)
+        XCTAssertEqual(phone.archive, PhoneArchive(owner: "owner"))
+        XCTAssertNil(source.record)
+        XCTAssertEqual(source.erases, 2)
+        XCTAssertEqual(source.loads, 2)
+    }
+
+    @MainActor func testOwnerRemovalRequiresBothKeychainAndDirectoryAbsence() throws {
+        var accessible = false
+        var exists = true
+        var marked = false
+        var canMark = false
+        var keyDelete: OSStatus = errSecInteractionNotAllowed
+        var keyRead: OSStatus = errSecSuccess
+        var diskBlocked = true
+        var diskDelete = false
+        var deletes = 0
+        var diskAttempts = 0
+        func erase() throws {
+            try NearbyStorage.eraseOwner(archiveExists: {
+                if !accessible { throw NearbyWire.Problem.storage }
+                return exists
+            }, mark: {
+                guard canMark else { throw NearbyWire.Problem.storage }
+                marked = true
+            }, removeKeys: {
+                deletes += 1
+                return keyDelete
+            }, findKey: { keyRead }, removeArchive: {
+                diskAttempts += 1
+                if diskBlocked { throw NearbyWire.Problem.storage }
+                if diskDelete { exists = false }
+            })
+        }
+        XCTAssertThrowsError(try erase())
+        XCTAssertFalse(marked)
+        XCTAssertEqual(deletes, 0)
+        accessible = true
+        XCTAssertThrowsError(try erase())
+        XCTAssertEqual(deletes, 0)
+        canMark = true
+        XCTAssertThrowsError(try erase())
+        XCTAssertTrue(marked && exists)
+        keyDelete = errSecSuccess
+        XCTAssertThrowsError(try erase())
+        keyRead = errSecInteractionNotAllowed
+        XCTAssertThrowsError(try erase())
+        XCTAssertEqual(diskAttempts, 0)
+        keyRead = errSecItemNotFound
+        keyDelete = errSecItemNotFound
+        XCTAssertThrowsError(try erase())
+        diskBlocked = false
+        XCTAssertThrowsError(try erase())
+        diskDelete = true
+        try erase()
+        XCTAssertFalse(exists)
+        // Even when no files remain, an orphaned or locked key must be removed.
+        marked = false
+        keyRead = errSecSuccess
+        XCTAssertThrowsError(try erase())
+        keyDelete = errSecSuccess
+        keyRead = errSecItemNotFound
+        try erase()
+        XCTAssertFalse(marked)
+        XCTAssertEqual(deletes, 8)
+        XCTAssertEqual(diskAttempts, 3)
+    }
+
+    @MainActor func testVerifiedUnpairedRoomStillSupportsLocalPhoneSettings() async throws {
         let source = RegistrationFixture()
         source.record = nil
         let (bus, phone) = source.make(.checking, owner: nil)
@@ -357,7 +730,9 @@ final class PhoneRegistrationTests: XCTestCase {
         phone.saveCalls(true)
         XCTAssertEqual(source.record?.preferences.savesCalls, true)
         XCTAssertFalse(bus.trustedDevicePresent)
+        installOtherRemovalAreas(bus)
         bus.discardOwner()
+        try bus.eraseOwnerData()
         assertClosed(phone, bus)
         XCTAssertNil(source.record)
         XCTAssertEqual(source.erases, 1)

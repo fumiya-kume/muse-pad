@@ -82,11 +82,18 @@ struct PhoneSettings: View {
                 PhoneDecisionPanel(phone: phone, question: review).id(review.id)
             } else {
                 Form {
+                    if phone.callInProgress {
+                        Label(cabinText("During a call, you can stop saving, revoke access or delete data. Wait until the call ends to dial, grant access, pair an iPhone or change the iPhone requirement.",
+                                        "通話中も保存の停止、許可の取り消し、データの削除ができます。発信、許可の追加、iPhoneの登録、会話に必要な端末の設定変更は通話終了後に行ってください。"),
+                              systemImage: "phone.fill")
+                            .font(.callout)
+                            .accessibilityIdentifier("phone.settings.callInProgress")
+                    }
                     if let message = phone.feedback { Text(message).font(.callout) }
                     if phone.damaged || !phone.loaded {
-                        recovery
+                        recovery.disabled(phone.callInProgress)
                     } else {
-                        dialer
+                        dialer.disabled(!phone.canConfigure)
                         nearby
                         directory
                         notes
@@ -106,6 +113,12 @@ struct PhoneSettings: View {
         .onChange(of: phone.sessionRevision) { _, _ in
             number = ""
             decision = nil
+        }
+        .onChange(of: phone.callInProgress) { _, busy in
+            if busy {
+                number = ""
+                decision = nil
+            }
         }
         .sheet(item: $phone.choosing) { selection in
             PhoneContactPicker { person in phone.picked(person, selection: selection) }
@@ -147,8 +160,7 @@ struct PhoneSettings: View {
     private var dialer: some View {
         Section {
             Button {
-                phone.feedback = nil
-                phone.choosing = PhoneSelection(purpose: .once)
+                phone.choose(.once)
             } label: {
                 Label(cabinText("Choose a contact just once", "今回だけ連絡先を選択"), systemImage: "person.crop.circle")
                     .frame(minHeight: 44)
@@ -197,16 +209,19 @@ struct PhoneSettings: View {
             } else {
                 Button(trust == nil ? cabinText("Find an iPhone", "iPhoneを探す") : cabinText("Reconnect", "再接続")) {
                     phone.connect()
-                }.accessibilityIdentifier("phone.find")
+                }
+                .disabled(!phone.canConfigure)
+                .accessibilityIdentifier("phone.find")
                 if radio.needsSettings { openSettings }
             }
             if trust != nil {
                 Toggle(cabinText("Reconnect automatically", "自動再接続"), isOn: Binding(
                     get: { preferences.autoConnect }, set: { phone.setAutoConnect($0) }))
+                    .disabled(phone.callInProgress && !preferences.autoConnect)
             }
             Toggle(cabinText("Require iPhone to talk", "会話にはiPhoneが必要"), isOn: Binding(
                 get: { preferences.requiresPhone }, set: { decision = $0 ? .require : .release }))
-                .disabled(!preferences.requiresPhone && !radio.verified)
+                .disabled(phone.callInProgress || (!preferences.requiresPhone && !radio.verified))
                 .accessibilityIdentifier("phone.require")
             if preferences.requiresPhone && !radio.verified {
                 Text(cabinText("Conversation is blocked. Reconnect or turn off this restriction here.",
@@ -218,7 +233,7 @@ struct PhoneSettings: View {
                     Toggle(cabinText("Allow iPhone to unlock Settings and owner checks", "iPhoneで設定のロック解除と本人確認を許可"),
                            isOn: Binding(get: { preferences.allowOwnerAccess }, set: {
                         if $0 { decision = .unlock } else { phone.setOwnerAccess(false) }
-                    })).disabled(!preferences.allowOwnerAccess && !radio.verified)
+                    })).disabled(!preferences.allowOwnerAccess && (!radio.verified || phone.callInProgress))
                 } else {
                     Text(cabinText("Set a settings passcode before allowing an iPhone to unlock Settings.",
                                    "iPhoneで設定を開くには、先に設定用パスコードを作成してください。"))
@@ -241,16 +256,18 @@ struct PhoneSettings: View {
             }
         }
         ForEach(radio.options) { option in
-            Button { radio.select(option.id) } label: {
+            Button { if phone.canConfigure { radio.select(option.id) } } label: {
                 Label(option.name, systemImage: "iphone.gen3").frame(minHeight: 44)
             }
+            .disabled(!phone.canConfigure)
         }
         if let code = radio.comparison {
             Text(verbatim: code).font(.title3.monospaced().bold())
             if !radio.accepted {
                 Button(cabinText("Codes match · trust this iPhone", "一致を確認してこのiPhoneを登録")) {
-                    radio.confirm(code)
+                    if phone.canConfigure { radio.confirm(code) }
                 }
+                .disabled(!phone.canConfigure)
             }
         }
         Button(radio.live ? cabinText("Disconnect and stop reconnecting", "切断して自動再接続を停止") :
@@ -259,8 +276,9 @@ struct PhoneSettings: View {
 
     private var openSettings: some View {
         Button(cabinText("Open iPad Settings", "iPadの設定を開く")) {
-            if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            if phone.canConfigure, let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
         }
+        .disabled(!phone.canConfigure)
     }
 
     private var directory: some View {
@@ -268,6 +286,7 @@ struct PhoneSettings: View {
             switch phone.contactsPermission {
             case .undecided:
                 Button(cabinText("Allow selected contact lookup", "選択した連絡先の検索を許可")) { phone.requestDirectory() }
+                    .disabled(!phone.canConfigure)
                     .accessibilityIdentifier("phone.contacts.allow")
             case .restricted:
                 Text(cabinText("Contacts access is restricted on this device.", "この端末では連絡先へのアクセスが制限されています。"))
@@ -281,13 +300,12 @@ struct PhoneSettings: View {
                     openSettings
                 }
                 Button {
-                    phone.feedback = nil
-                    phone.choosing = PhoneSelection(purpose: .lookup)
+                    phone.choose(.lookup)
                 } label: {
                     Label(cabinText("Add a person for lookup", "検索対象に1人追加"), systemImage: "person.badge.plus")
                         .frame(minHeight: 44)
                 }
-                .disabled(preferences.selectedContacts.count >= 32)
+                .disabled(!phone.canConfigure || preferences.selectedContacts.count >= 32)
             }
             ForEach(phone.directory, id: \.identifier) { person in
                 HStack(alignment: .center) {
@@ -320,6 +338,7 @@ struct PhoneSettings: View {
                     get: { preferences.receivesNotes }, set: {
                         if $0 { decision = .enableNotes } else { phone.enableNotes(false) }
                     }))
+                    .disabled(phone.callInProgress && !preferences.receivesNotes)
             } else {
                 Text(cabinText("Pair the optional iPhone helper to receive notes you send from it.",
                                "自分で送ったメモを受け取るには、iPhone版MusePadを登録してください。"))
@@ -330,6 +349,7 @@ struct PhoneSettings: View {
                     Text("MusePad · iPhone")
                     Text(verbatim: id).font(.caption)
                 }
+                .disabled(phone.callInProgress && preferences.mutedSources.contains(id))
             }
             if !history.notices.isEmpty {
                 DisclosureGroup(cabinText("Note history", "メモの履歴") + " (\(history.notices.count))") {
@@ -356,7 +376,9 @@ struct PhoneSettings: View {
             Toggle(cabinText("Save observed call states", "確認できた通話の状態を保存"), isOn: Binding(
                 get: { preferences.savesCalls }, set: {
                     if $0 { decision = .saveCalls } else { phone.saveCalls(false) }
-                })).accessibilityIdentifier("phone.saveCalls")
+                }))
+                .disabled(phone.callInProgress && !preferences.savesCalls)
+                .accessibilityIdentifier("phone.saveCalls")
             if !history.calls.isEmpty {
                 DisclosureGroup(cabinText("Call activity", "通話履歴") + " (\(history.calls.count))") {
                     ForEach(history.calls) { item in
@@ -396,6 +418,7 @@ struct PhoneSettings: View {
                         Text(cabinText("Blocked", "停止中"))
                         Button(cabinText("Allow requests again", "確認を再開")) { phone.allowPrompts(scope, enabled: true) }
                             .buttonStyle(.borderless).frame(minHeight: 44)
+                            .disabled(!phone.canConfigure)
                     }
                 }
             }
@@ -412,7 +435,7 @@ struct PhoneSettings: View {
             Toggle(cabinText("Accept a spoken yes or no", "「はい」「いいえ」を声で受け付ける"), isOn: Binding(
                 get: { preferences.spokenDecisions == true },
                 set: { if $0 { decision = .voice } else { phone.setSpokenDecisions(false) } }))
-                .disabled(phone.bus.passcodeSet && preferences.spokenDecisions != true)
+                .disabled((phone.bus.passcodeSet || phone.callInProgress) && preferences.spokenDecisions != true)
                 .accessibilityIdentifier("phone.spokenDecisions")
             if phone.bus.passcodeSet {
                 Text(cabinText("A settings passcode is set. Use touch for every decision.",

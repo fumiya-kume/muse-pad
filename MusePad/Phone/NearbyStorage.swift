@@ -7,17 +7,39 @@ import Security
 /// The installation identifier lives only in an unbacked-up directory.
 /// A missing or locked key never silently replaces an existing archive.
 struct NearbyStorage {
+    enum Scope { case companion, iPadOwner }
+    private let scope: Scope
+
+    init(scope: Scope = .companion) { self.scope = scope }
+
     private let root = URL.applicationSupportDirectory.appending(path: "PrivatePhone", directoryHint: .isDirectory)
     private let manager = FileManager.default
     private var installation: URL { root.appending(path: "installation") }
     private var snapshot: URL { root.appending(path: "snapshot") }
     private var erasing: URL { root.appending(path: "erasing") }
 
-    private func item(_ id: UUID) -> [String: Any] {
+    private var service: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "MusePad") + ".nearby",
-         kSecAttrAccount as String: id.uuidString,
          kSecAttrSynchronizable as String: false]
+    }
+
+    private func item(_ id: UUID) -> [String: Any] {
+        var query = service
+        query[kSecAttrAccount as String] = id.uuidString
+        return query
+    }
+
+    private func exists(_ url: URL) throws -> Bool {
+        if scope == .companion { return manager.fileExists(atPath: url.path) }
+        // fileExists also returns false for an inaccessible path. That is
+        // not proof of absence for a registration or deletion decision.
+        do {
+            _ = try manager.attributesOfItem(atPath: url.path)
+            return true
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return false
+        }
     }
 
     private func installedID() throws -> UUID {
@@ -40,8 +62,8 @@ struct NearbyStorage {
     }
 
     func load<T: Decodable>(_ type: T.Type) throws -> T? {
-        if manager.fileExists(atPath: erasing.path) { try erase() }
-        guard manager.fileExists(atPath: root.path) else { return nil }
+        if try exists(erasing) { try erase() }
+        guard try exists(root) else { return nil }
         let key = try readKey(installedID())
         let bytes = try Data(contentsOf: snapshot)
         guard bytes.count <= 2_000_000 else { throw NearbyWire.Problem.storage }
@@ -50,11 +72,11 @@ struct NearbyStorage {
     }
 
     func save<T: Encodable>(_ value: T) throws {
-        guard !manager.fileExists(atPath: erasing.path) else { throw NearbyWire.Problem.storage }
+        guard try exists(erasing) == false else { throw NearbyWire.Problem.storage }
         let bytes = try JSONEncoder().encode(value)
         guard bytes.count <= 1_999_950 else { throw NearbyWire.Problem.storage }
         let key: SymmetricKey
-        if manager.fileExists(atPath: root.path) {
+        if try exists(root) {
             key = try readKey(installedID())
         } else {
             var directory = root
@@ -77,7 +99,42 @@ struct NearbyStorage {
         try sealed.write(to: snapshot, options: [.atomic, .completeFileProtection])
     }
 
+    /// The display can have a damaged installation file, or an orphaned
+    /// device-only key after an interrupted removal. Use only this app's
+    /// dedicated nearby service. No installation, secret or snapshot read
+    /// is needed to finish a confirmed removal.
+    static func eraseOwner(archiveExists: () throws -> Bool, mark: () throws -> Void,
+                           removeKeys: () -> OSStatus, findKey: () -> OSStatus,
+                           removeArchive: () throws -> Void) throws {
+        let present = try archiveExists()
+        if present { try mark() }
+        let result = removeKeys()
+        guard result == errSecSuccess || result == errSecItemNotFound,
+              findKey() == errSecItemNotFound else { throw NearbyWire.Problem.storage }
+        if present { try removeArchive() }
+        guard try archiveExists() == false else { throw NearbyWire.Problem.storage }
+    }
+
     func erase() throws {
+        if scope == .iPadOwner {
+            try Self.eraseOwner(archiveExists: { try exists(root) }, mark: {
+                if try exists(erasing) == false {
+                    try Data([1]).write(to: erasing, options: [.atomic, .completeFileProtection])
+                }
+            }, removeKeys: {
+                SecItemDelete(service as CFDictionary)
+            }, findKey: {
+                var query = service
+                query[kSecReturnAttributes as String] = true
+                var result: CFTypeRef?
+                return SecItemCopyMatching(query as CFDictionary, &result)
+            }, removeArchive: {
+                try manager.removeItem(at: root)
+            })
+            return
+        }
+
+        // The separate iPhone helper removes only its current pairing.
         guard manager.fileExists(atPath: root.path) else { return }
         if !manager.fileExists(atPath: erasing.path) {
             try Data([1]).write(to: erasing, options: [.atomic, .completeFileProtection])
