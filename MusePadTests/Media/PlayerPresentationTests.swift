@@ -62,7 +62,9 @@ final class PlayerPresentationTests: XCTestCase {
         media.owner = "test"
         var calls = [Int]()
         bus.requestMusic = { calls.append($0); return false }
-        for phrase in ["音楽のウィジェット見せて", "ウィジェットをしまって", "再生リストを見せて"] {
+        var attempts = 0
+        bus.setBrightness = { _ in attempts += 1; throw RoomFailure("Not permitted") }
+        for phrase in ["音楽のウィジェット見せて", "ウィジェットをしまって", "再生リストを見せて", "明るさを下げて"] {
             let call = LiveAudioCall(origin: .wake, video: false, now: media.now,
                                      chat: "Main", previous: [], wait: .standard)
             call.allowShortcuts = true
@@ -73,6 +75,7 @@ final class PlayerPresentationTests: XCTestCase {
             media.finishCall(cue: false)
         }
         XCTAssertEqual(calls, [60])
+        XCTAssertEqual(attempts, 1)
     }
 }
 #endif

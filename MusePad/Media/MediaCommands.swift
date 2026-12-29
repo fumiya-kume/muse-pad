@@ -119,14 +119,17 @@ extension MuseMedia {
             if first.name == "music_player" && bus.player == nil &&
                 !bus.widgets.contains(where: { $0.name == "music_player" }) { return false }
         }
-        // A rejected display request cannot stand in for a successful shortcut.
-        // Run the first display step synchronously while the call is still live.
-        if let first = remaining.first, [.queue, .show, .hide].contains(first.action) {
-            do { try runDisplay(first) }
+        // Immediate settings and display steps check current permissions and
+        // return actual success while the temporary call can still continue.
+        if let first = remaining.first, !first.action.transport {
+            do { try runImmediate(first) }
             catch {
                 live?.allowShortcuts = false
                 live?.intentUntil = nil
-                bus.notify(cabinText("That view is unavailable.", "この画面は今表示できません。"))
+                if saved {
+                    bus.notify(cabinText("Shortcut unavailable. Check access and display settings.",
+                                         "操作できません。アクセス権と表示設定を確認してください。"))
+                }
                 return false
             }
             remaining.removeFirst()
@@ -160,6 +163,13 @@ extension MuseMedia {
         case .play, .pause, .next, .previous, .restart:
             let result = try await music.perform(step.action.rawValue, input: [:], origin: .shortcut)
             if result["available"] as? Bool == false { throw unavailable }
+        default: try runImmediate(step)
+        }
+    }
+
+    private func runImmediate(_ step: QuickStep) throws {
+        let unavailable = RoomFailure("Shortcut unavailable.")
+        switch step.action {
         case .volume, .louder, .quieter:
             guard choices.allowVolume else { throw unavailable }
             let target = step.percent ?? step.action.level(current: volume, small: step.small ?? false)
@@ -168,13 +178,6 @@ extension MuseMedia {
             guard let change = bus.setBrightness else { throw unavailable }
             let target = step.percent ?? step.action.level(current: bus.brightnessPercent(), small: step.small ?? false)
             _ = try change(target)
-        case .show, .hide, .queue: try runDisplay(step)
-        }
-    }
-
-    private func runDisplay(_ step: QuickStep) throws {
-        let unavailable = RoomFailure("Display unavailable.")
-        switch step.action {
         case .queue:
             let result = try music.presentQueue(origin: .shortcut)
             guard result["result"] as? String == "shown" else { throw unavailable }
