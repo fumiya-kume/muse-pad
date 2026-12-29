@@ -81,7 +81,18 @@ private final class CaptureConverter {
 
     private func configure(input: Bool, duck: Bool) throws {
         var options: AVAudioSession.CategoryOptions = [.mixWithOthers]
-        if input { options.formUnion([.defaultToSpeaker, .allowBluetooth]) }
+        if input {
+            options.insert(.defaultToSpeaker)
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                options.insert(.allowBluetoothHFP)
+            } else {
+                options.insert(.allowBluetooth)
+            }
+            #else
+            options.insert(.allowBluetooth)
+            #endif
+        }
         if duck { options.insert(.duckOthers) }
         try session.setCategory(input ? .playAndRecord : .playback, mode: .default, options: options)
         try session.setActive(true)

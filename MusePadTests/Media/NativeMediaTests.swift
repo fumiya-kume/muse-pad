@@ -1,0 +1,161 @@
+#if os(iOS)
+import Foundation
+import XCTest
+@testable import MusePad
+
+@MainActor private final class RecordedSession: LinkVoiceSession {
+    var closed = 0
+    var interrupted = 0
+    var sent = [Data]()
+    func send(_ frame: Data) { sent.append(frame) }
+    func close() { closed += 1 }
+    func interrupt() { interrupted += 1 }
+}
+
+final class NativeMediaTests: XCTestCase {
+    func testProtectedPreferencesRejectCorruptionAndDifferentPairings() throws {
+        let container = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: container) }
+        let storage = MediaStorage(container: container)
+        var preferences = MediaChoices()
+        preferences.enabled = true
+        preferences.personalText = "試験用"
+        preferences.method = .text
+        preferences.controlMusic = true
+        try storage.save(preferences, owner: "first")
+        XCTAssertEqual(try storage.read(owner: "first"), preferences)
+        let root = container.appendingPathComponent("Voice")
+        let file = root.appendingPathComponent("choices")
+        let excluded = try root.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(excluded.isExcludedFromBackup, true)
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        if let protection = attributes[.protectionKey] as? FileProtectionType {
+            XCTAssertEqual(protection, .complete)
+        }
+        var corrupt = try Data(contentsOf: file)
+        corrupt[corrupt.count / 2] ^= 15
+        try corrupt.write(to: file)
+        XCTAssertThrowsError(try storage.read(owner: "first"))
+        try storage.save(preferences, owner: "first")
+        XCTAssertEqual(try storage.read(owner: "second"), MediaChoices())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @MainActor func testInstallationAvoidsPermissionRequestsAndUnsupportedCommands() async throws {
+        let bus = RoomBus()
+        MuseMedia.install(in: bus)
+        XCTAssertFalse(bus.media.wakeEnabled)
+        XCTAssertFalse(bus.media.wakeListening)
+        XCTAssertFalse(bus.media.capturing)
+        XCTAssertFalse(bus.trustedDevicePresent)
+        XCTAssertNil(bus.player)
+        XCTAssertNil(bus.videoSurface)
+        XCTAssertNotNil(bus.voiceNote)
+        XCTAssertNotNil(bus.mediaSettings)
+        XCTAssertNotNil(bus.commands["wakeword.status"])
+        XCTAssertNil(bus.commands["wakeword.record"])
+        XCTAssertNil(bus.commands["wakeword.send"])
+        XCTAssertNil(bus.commands["wakeword.add"])
+        XCTAssertNil(bus.commands["audio.volume_up"])
+        XCTAssertEqual(bus.commands["muserooms.call"]?.timeoutMS, 120_000)
+        XCTAssertEqual(bus.commands["sound.play"]?.timeoutMS, 55_000)
+        let operation = try XCTUnwrap(bus.commands["media.queue"])
+        do {
+            _ = try await operation.run([:])
+            XCTFail("Unpaired access should fail")
+        } catch { XCTAssertTrue(error is RoomFailure) }
+    }
+
+    @MainActor func testSingleInvitationDecisionAndLateCallbackIsolation() async {
+        let bus = RoomBus()
+        let media = MuseMedia(bus: bus)
+        media.volume = 0
+        let prompt = SoundOperation("muserooms.call", started: 0, chat: "Main", pairing: media.generation)
+        let reply = LiveAudioCall(origin: .answer, video: false, now: 0, chat: "Main", previous: [], wait: .standard)
+        let wire = RecordedSession()
+        reply.session = wire
+        media.sound = prompt
+        media.call = reply
+        bus.media.invitation = "Test invitation"
+        media.event(.response(id: "r", text: "Later", final: true), for: reply)
+        XCTAssertTrue(bus.lines.isEmpty)
+        media.event(.transcript(id: "first", text: "うん、どうしたの？"), for: reply)
+        XCTAssertNil(media.sound)
+        XCTAssertEqual(bus.lines.map(\.text), ["うん、どうしたの？", "Later"])
+        XCTAssertTrue(media.call === reply)
+        media.answerByTouch(false)
+        guard case let .success(value)? = prompt.result else { return XCTFail("Missing decision") }
+        XCTAssertEqual(value["answer"] as? String, "accepted")
+        media.finishCall(cue: false)
+        media.event(.transcript(id: "late", text: "stale"), for: reply)
+        XCTAssertEqual(wire.closed, 1)
+        XCTAssertEqual(bus.lines.count, 2)
+        XCTAssertNil(bus.media.invitation)
+        XCTAssertNil(media.call)
+    }
+
+    @MainActor func testDeclineCancelsOpenAnswerBeforeAnyOtherDecision() async {
+        let bus = RoomBus()
+        let media = MuseMedia(bus: bus)
+        let prompt = SoundOperation("muserooms.call", started: 0, chat: "Main", pairing: media.generation)
+        let run = LiveAudioCall(origin: .answer, video: false, now: 0, chat: "Main", previous: [], wait: .standard)
+        let wire = RecordedSession()
+        run.session = wire
+        media.call = run
+        media.sound = prompt
+        media.answerByTouch(false)
+        media.event(.transcript(id: "first", text: "yes"), for: run)
+        media.settleInvitation(.missed)
+        guard case let .success(value)? = prompt.result else { return XCTFail("Missing decision") }
+        XCTAssertEqual(value["answer"] as? String, "declined")
+        XCTAssertNil(media.call)
+        XCTAssertEqual(wire.closed, 1)
+        XCTAssertTrue(wire.sent.isEmpty)
+    }
+
+    @MainActor func testGuardedAudioAndNewOwnerAbort() async {
+        let bus = RoomBus()
+        let media = MuseMedia(bus: bus)
+        let run = LiveAudioCall(origin: .wake, video: false, now: 0, chat: "Main", previous: [], wait: .standard)
+        let session = RecordedSession()
+        run.session = session
+        media.call = run
+        media.microphone(Array(repeating: 450, count: 480), in: run)
+        XCTAssertEqual(run.pacer.count, 0)
+        run.ready = true
+        media.microphone(Array(repeating: 35, count: 480), in: run)
+        XCTAssertEqual(run.pacer.count, 1)
+        media.event(.hold(true), for: run)
+        media.microphone(Array(repeating: 700, count: 480), in: run)
+        XCTAssertEqual(run.pacer.count, 0)
+        media.invalidate()
+        XCTAssertEqual(session.closed, 1)
+        XCTAssertNil(media.call)
+        XCTAssertFalse(bus.media.capturing)
+        XCTAssertTrue(session.sent.isEmpty)
+    }
+
+    @MainActor func testNoNestedOrLateConsent() async {
+        let bus = RoomBus()
+        let media = MuseMedia(bus: bus)
+        let run = LiveAudioCall(origin: .tap, video: false, now: 0, chat: "Main", previous: [], wait: .standard)
+        run.ready = true
+        media.call = run
+        var grants = [UUID]()
+        bus.consumeSpokenAnswer = { _, ticket in grants.append(ticket); return true }
+        bus.spokenPromptID = UUID()
+        run.incomingSpeechID = "old"
+        media.event(.speechStarted, for: run)
+        let next = UUID()
+        bus.spokenPromptID = next
+        media.event(.transcript(id: "old", text: "yes"), for: run)
+        XCTAssertTrue(grants.isEmpty)
+        run.incomingSpeechID = "new"
+        media.event(.speechStarted, for: run)
+        media.event(.transcript(id: "new", text: "yes"), for: run)
+        XCTAssertEqual(grants, [next])
+        media.event(.transcript(id: "duplicate", text: "yes"), for: run)
+        XCTAssertEqual(grants, [next])
+    }
+}
+#endif

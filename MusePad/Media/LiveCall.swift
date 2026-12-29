@@ -1,0 +1,453 @@
+#if os(iOS)
+import Foundation
+
+@MainActor final class LiveAudioCall {
+    enum Origin { case tap, wake, answer, greeting }
+    let origin: Origin
+    let video: Bool
+    let start: Double
+    let chat: String
+    let previous: [RoomLine]
+    var session: (any LinkVoiceSession)?
+    var gate = PlaybackGate()
+    var pacer = FramePacer()
+    var log = ConversationLog()
+    var clock: CallClock
+    var ready = false
+    var waitingAnswer: Bool
+    var pending = false
+    var thinking = false
+    var voiced = false
+    var preRoll = false
+    var cueEnds = 0.0
+    var firstLevel = 0.0
+    var lastLevel = 0.0
+    var drainUntil: Double?
+    var transcriptIDs = [String]()
+    var speechStarts = 0
+    var spokenPromptAtStart: UUID?
+    var incomingSpeechID: String?
+    var promptItemID: String?
+    var deferredUntil: Double?
+    var intentUntil: Double?
+    var remoteSuccess = Set<String>()
+    var allowShortcuts = false
+    var bufferedAnswer: [LinkVoiceEvent] = []
+    var bufferedBytes = 0
+    var bufferedText = 0
+    var userSpeakingUntil = 0.0
+
+    init(origin: Origin, video: Bool, now: Double, chat: String, previous: [RoomLine], wait: AnswerWait) {
+        self.origin = origin
+        self.video = video
+        start = now
+        self.chat = chat
+        self.previous = previous
+        clock = CallClock(now: now, preset: wait)
+        waitingAnswer = origin == .answer
+        gate.video = video
+    }
+}
+
+extension MuseMedia {
+    func tap() {
+        if call != nil { interruptReply(); return }
+        guard sound?.invitation != true, !recordingNote, practice == nil, !testing else { return }
+        guard canCall else {
+            if !conditions.ready { bus.reconnect() }
+            bus.notify(cabinText("Check the microphone and connection, then tap again.",
+                                 "マイクと接続を確認し、もう一度タップしてください。"))
+            return
+        }
+        requestAccess(microphone: true, transcription: false) { [weak self] in
+            guard let self, self.call == nil else { return }
+            guard self.canCall else {
+                if !self.conditions.ready { self.bus.reconnect() }
+                self.bus.notify(cabinText("Voice is not ready yet. Tap again when connected.",
+                                          "接続を確認しています。接続後にもう一度タップしてください。"))
+                return
+            }
+            self.startCall(.tap, cue: true)
+        }
+    }
+
+    func startCall(_ origin: LiveAudioCall.Origin, cue: Bool, initial: [[Int16]] = []) {
+        guard canCall, DeviceAudio.microphoneGranted, call == nil, !recordingNote,
+              !testing, practice == nil, !bus.link.sending else {
+            if origin == .tap && bus.link.sending {
+                bus.notify(cabinText("Wait for the current message to finish.", "今のメッセージが完了してからお試しください。"))
+            }
+            if origin == .answer { settleInvitation(.missed) }
+            if call == nil && !recordingNote && !practicing && !testing { device.stop() }
+            return
+        }
+        let video = prefersVideo && (origin == .tap || origin == .wake)
+        if video && installedVideo?.available != true {
+            device.stop()
+            reportVideoFailure()
+            return
+        }
+        if origin == .wake { stopStandby(keepDevice: true) } else { stopStandby() }
+        if sound != nil && origin != .answer { cancelSound() }
+        stopReply()
+        device.stopEffect()
+        closingCueUntil = 0
+        let run = LiveAudioCall(origin: origin, video: video, now: now, chat: bus.link.selection,
+                                previous: bus.lines, wait: wait)
+        run.allowShortcuts = origin == .wake && choices.shortcuts.enabled && !video
+        run.preRoll = origin == .wake && !initial.isEmpty
+        for frame in initial.prefix(50) { run.pacer.add(frame, buffered: true) }
+        call = run
+        bus.activity()
+        let deferred = run.allowShortcuts && bus.panel != .chat
+        var state = bus.media
+        state.phase = origin == .answer ? .incoming : .connect
+        state.capturing = false
+        state.deferringCard = deferred
+        state.video = video
+        state.announcement = false
+        state.countdown = nil
+        bus.media = state
+        if !deferred && origin != .answer { bus.panel = .chat }
+        if origin != .answer { bus.lines = [] }
+        if cue {
+            let duration = device.cue()
+            run.cueEnds = now + max(0.50, duration + device.outputLatency + 0.07)
+        }
+        do {
+            let events: LinkAudioPort.Events = { [weak self, weak run] event in
+                guard let self, let run, self.call === run else { return }
+                self.event(event, for: run)
+            }
+            let opened: any LinkVoiceSession
+            if video, let adapter = installedVideo {
+                bus.videoSurface = { adapter.surface() }
+                opened = try adapter.open(events: events)
+            } else if let open = bus.linkAudio.openVoice {
+                opened = try open(origin == .greeting, events)
+            } else {
+                throw RoomFailure("Voice unavailable.")
+            }
+            if call === run { run.session = opened } else { opened.close() }
+        } catch {
+            if video { reportVideoFailure() }
+            else { bus.notify(cabinText("Could not open voice. Check your chat and connection.",
+                                        "通話を開始できません。チャットと接続を確認してください。")) }
+            finishCall(cue: false)
+        }
+    }
+
+    func reportVideoFailure() {
+        bus.notify(cabinText("Video unavailable. Choose Voice in Conversation settings.",
+                             "ビデオを利用できません。会話の設定で音声を選択してください。"))
+    }
+
+    func event(_ event: LinkVoiceEvent, for run: LiveAudioCall) {
+        guard call === run, run.drainUntil == nil else { return }
+        if run.waitingAnswer {
+            switch event {
+            case .audio(let bytes): run.bufferedBytes += bytes.count
+            case .response(_, let text, _), .supplemental(_, let text): run.bufferedText += text.utf8.count
+            default: break
+            }
+            if run.bufferedBytes > 240_000 || run.bufferedText > 65_536 || run.bufferedAnswer.count >= 512 {
+                finishCall(cue: false)
+                return
+            }
+            switch event {
+            case .audio, .response, .supplemental:
+                run.bufferedAnswer.append(event)
+                return
+            default: break
+            }
+        }
+        switch event {
+        case .ready:
+            guard canCall, !run.ready, DeviceAudio.microphoneGranted else { finishCall(cue: false); return }
+            do { try capture(duck: true) }
+            catch {
+                bus.notify(cabinText("Microphone unavailable. You can still type.",
+                                     "マイクを利用できません。文字で会話できます。"))
+                finishCall(cue: false)
+                return
+            }
+            run.gate.inputLatency = device.inputLatency
+            run.gate.outputLatency = device.outputLatency
+            run.ready = true
+            if run.waitingAnswer {
+                sound?.responseDue = now + 15
+                bus.media.invitationDetail = cabinText("Listening for your answer", "お返事を聞いています")
+            }
+        case .audio(let data):
+            guard run.ready else { finishCall(cue: false); return }
+            play(data, in: run)
+        case .hold(let held):
+            run.gate.held = held
+            if held { run.pacer.discard() }
+        case .speechStarted:
+            run.speechStarts += 1
+            run.spokenPromptAtStart = bus.spokenPromptID
+            run.promptItemID = run.incomingSpeechID
+            run.incomingSpeechID = nil
+            if run.speechStarts > 1 {
+                run.allowShortcuts = false
+                run.intentUntil = nil
+                expand(run)
+            }
+            run.clock.activity()
+            run.log.started()
+            if run.gate.queuedSamples > 0 { flush(run) }
+        case .transcript(let id, let text):
+            ownerCaption(text, id: id, in: run)
+        case .response(let id, let text, let final):
+            run.log.response(id: id, text: text, final: final)
+            if final { run.clock.activity(reply: text) }
+            updateLines(run)
+            scheduleCard(run)
+        case .supplemental(let id, let text):
+            if run.log.supplemental(id: id, text: text, now: now) { run.clock.activity(reply: text) }
+        case .pending(let pending): run.pending = pending
+        case .thinking(let thinking):
+            run.thinking = thinking
+            if thinking { scheduleCard(run) }
+        case .remoteStop: drain(run)
+        case .ended(let error):
+            if error == nil && run.ready { drain(run) }
+            else {
+                if run.video { reportVideoFailure() }
+                else if !run.waitingAnswer {
+                    bus.notify(cabinText("Voice disconnected. Tap to try again.", "通話が切れました。タップして再試行できます。"))
+                }
+                finishCall(cue: false)
+            }
+        }
+    }
+
+    func microphone(_ frame: [Int16], in run: LiveAudioCall) {
+        let instant = now
+        guard run.drainUntil == nil, instant >= run.cueEnds, run.gate.permits(instant) else { return }
+        if !run.ready {
+            if run.preRoll && run.pacer.count < 50 { run.pacer.add(frame, buffered: true) }
+            return
+        }
+        let level = VoicePCM.rms(frame)
+        run.clock.meter(level: level, samples: frame.count)
+        if level >= 120 {
+            if run.firstLevel == 0 { run.firstLevel = instant }
+            if instant - run.firstLevel >= 0.06 { run.userSpeakingUntil = instant + 0.20 }
+        } else { run.firstLevel = 0 }
+        if instant - run.lastLevel >= 0.08 {
+            run.lastLevel = instant
+            bus.media.level = min(1, level / 5_000)
+        }
+        run.pacer.add(frame)
+    }
+
+    func play(_ bytes: Data, in run: LiveAudioCall) {
+        guard bytes.count <= 192_000, bytes.count.isMultiple(of: 2), !bytes.isEmpty else {
+            finishCall(cue: false)
+            return
+        }
+        let pcm = VoicePCM.samples(bytes)
+        let audible = volume > 0 && VoicePCM.rms(pcm) >= 300
+        guard let id = run.gate.enqueue(samples: pcm.count, audible: audible) else {
+            finishCall(cue: false)
+            return
+        }
+        if audible {
+            run.voiced = true
+            run.intentUntil = nil
+            run.pacer.discard()
+            run.allowShortcuts = false
+            scheduleCard(run, speech: true)
+        }
+        let length = pcm.count
+        do {
+            try device.playPCM(pcm) { [weak self, weak run] in
+                guard let self, let run, self.call === run else { return }
+                run.gate.played(samples: length, audible: audible, epoch: id, now: self.now)
+            }
+        } catch {
+            bus.notify(cabinText("Voice output unavailable. Check your audio route.",
+                                 "音声を再生できません。接続先を確認してください。"))
+            finishCall(cue: false)
+        }
+    }
+
+    func advance(_ run: LiveAudioCall, now instant: Double) {
+        guard call === run else { return }
+        if let deadline = run.drainUntil {
+            if instant >= deadline || (run.gate.queuedSamples == 0 && instant >= run.gate.releaseTime) {
+                finishCall(cue: true)
+            }
+            return
+        }
+        guard canCall && DeviceAudio.microphoneGranted else { finishCall(cue: false); return }
+        if !run.ready {
+            if instant - run.start >= 88 { finishCall(cue: false) }
+            return
+        }
+        let safe = run.gate.permits(instant) && instant >= run.cueEnds
+        if safe {
+            if let frame = run.pacer.packet(now: instant) { run.session?.send(frame) }
+        } else {
+            run.pacer.discard()
+            if run.video, let silence = run.pacer.packet(now: instant, silence: true) {
+                run.session?.send(silence)
+            }
+        }
+        let speaking = run.gate.audibleSamples > 0
+        if let extra = run.log.drain(now: instant, speaking: speaking) {
+            run.clock.activity(reply: extra)
+            updateLines(run)
+            scheduleCard(run)
+        }
+        if let deadline = run.deferredUntil, instant >= deadline { expand(run) }
+        var state = bus.media
+        state.capturing = safe
+        if !safe { state.level = 0 }
+        if !run.waitingAnswer {
+            let busy = speaking || run.thinking || run.pending
+            if speaking { state.phase = .speak }
+            else if run.thinking { state.phase = .think }
+            else if !safe || run.pending { state.phase = .wait }
+            else { state.phase = .listen }
+            let available = safe && instant >= run.userSpeakingUntil
+            switch run.clock.check(now: instant, available: available, busy: busy) {
+            case .finish: finishCall(cue: true); return
+            case .waiting(let tick): state.countdown = tick
+            }
+        }
+        if state != bus.media { bus.media = state }
+    }
+
+    func ownerCaption(_ text: String, id: String, in run: LiveAudioCall) {
+        let phrase = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !phrase.isEmpty, !run.transcriptIDs.contains(id) else { return }
+        let first = run.transcriptIDs.isEmpty
+        run.transcriptIDs.append(id)
+        if run.transcriptIDs.count > 128 { run.transcriptIDs.removeFirst() }
+        if run.waitingAnswer {
+            guard SpokenText.acceptsInvitation(phrase) else { settleInvitation(.declined); return }
+            run.waitingAnswer = false
+            settleInvitation(.accepted, keepSession: true)
+            guard call === run else { return }
+            run.clock.activity()
+            run.log.owner(id: id, text: phrase)
+            updateLines(run)
+            let waiting = run.bufferedAnswer
+            run.bufferedAnswer.removeAll()
+            for event in waiting { self.event(event, for: run) }
+            return
+        }
+        if run.spokenPromptAtStart != nil || bus.spokenPromptID != nil {
+            let pending = run.spokenPromptAtStart
+            run.spokenPromptAtStart = nil
+            run.intentUntil = nil
+            run.allowShortcuts = false
+            if let pending, pending == bus.spokenPromptID, run.promptItemID == id {
+                _ = bus.consumeSpokenAnswer?(phrase, pending)
+            }
+            interruptReply()
+            return
+        }
+        if first && run.allowShortcuts {
+            if tryShortcut(phrase, live: run) { return }
+            if QuickBook.key(phrase).count <= 30 && !SpokenText.question(phrase) {
+                run.intentUntil = now + 10
+                if !run.remoteSuccess.isEmpty { finishCall(cue: false, preserve: true); return }
+                if bus.media.deferringCard { run.deferredUntil = now + 3.5 }
+            }
+        } else {
+            run.intentUntil = nil
+            if !first { expand(run) }
+        }
+        run.allowShortcuts = false
+        if SpokenText.goodbye(phrase, first: first) {
+            finishCall(cue: true)
+            return
+        }
+        run.log.owner(id: id, text: phrase)
+        run.clock.activity()
+        updateLines(run)
+        scheduleCard(run)
+    }
+
+    func updateLines(_ run: LiveAudioCall) {
+        guard call === run, !run.waitingAnswer else { return }
+        bus.lines = run.log.lines.map(convert)
+    }
+    func convert(_ line: ConversationLog.Line) -> RoomLine {
+        RoomLine(id: line.id, speaker: line.role == .owner ? .owner : .muse, text: line.text, partial: line.partial)
+    }
+    func scheduleCard(_ run: LiveAudioCall, speech: Bool = false) {
+        guard bus.media.deferringCard else { return }
+        if run.deferredUntil == nil || speech {
+            run.deferredUntil = min(run.deferredUntil ?? .infinity, now + 0.8)
+        }
+    }
+    func expand(_ run: LiveAudioCall) {
+        run.deferredUntil = nil
+        if bus.media.deferringCard {
+            bus.media.deferringCard = false
+            bus.panel = .chat
+        }
+    }
+    func flush(_ run: LiveAudioCall) {
+        run.gate.flush(now: now)
+        run.pacer.discard()
+        device.flush()
+    }
+    func interruptReply() {
+        guard let run = call, run.ready, !run.waitingAnswer, run.drainUntil == nil else { return }
+        run.session?.interrupt()
+        flush(run)
+        run.pending = false
+        run.thinking = false
+        run.log.interrupt()
+        run.clock.activity()
+        run.intentUntil = nil
+        updateLines(run)
+    }
+    func drain(_ run: LiveAudioCall) {
+        guard run.ready, !run.waitingAnswer else { finishCall(cue: false); return }
+        run.drainUntil = now + 5.2 + device.outputLatency
+        run.pacer.discard()
+        device.stopInput()
+        bus.media.capturing = false
+    }
+    func endTapped() {
+        if sound?.invitation == true { settleInvitation(.declined); return }
+        if call != nil { finishCall(cue: true) }
+        else if recordingNote { stopNote(send: false) }
+        else { stopReply() }
+    }
+
+    func finishCall(cue: Bool, preserve: Bool = false) {
+        guard let run = call else { return }
+        call = nil
+        blockedUntil = now + 1
+        run.pacer.discard()
+        run.bufferedAnswer.removeAll()
+        device.stop()
+        run.session?.close()
+        run.session = nil
+        bus.videoSurface = nil
+        var state = bus.media
+        state.phase = .idle
+        state.capturing = false
+        state.level = 0
+        state.video = false
+        state.deferringCard = false
+        state.countdown = nil
+        bus.media = state
+        let exchange = run.log.lastExchange.map(convert)
+        bus.lines = preserve || exchange.isEmpty ? run.previous : exchange
+        if run.waitingAnswer { settleInvitation(.missed) }
+        if cue && physicalAccess && conditions.foreground && !conditions.modal && volume > 0 {
+            let duration = device.cue(ending: true)
+            closingCueUntil = now + duration + device.outputLatency + 0.1
+        }
+    }
+}
+#endif

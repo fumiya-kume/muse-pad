@@ -1,0 +1,342 @@
+#if os(iOS)
+import Foundation
+
+extension MuseMedia {
+    func requestAccess(microphone: Bool, transcription: Bool,
+                       then action: @escaping @MainActor () -> Void) {
+        guard !permissionWaiting, let scope = owner, scope == conditions.owner else { return }
+        let ticket = UUID()
+        permissionID = ticket
+        permissionWaiting = true
+        stopStandby()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if self.permissionID == ticket { self.permissionWaiting = false } }
+            if microphone {
+                let granted = await DeviceAudio.requestMicrophone()
+                guard permissionID == ticket, self.owner == scope else { return }
+                guard granted else {
+                    self.permissionError(cabinText("Allow Microphone in iPad Settings. You can still type.",
+                                                   "iPadの設定でマイクを許可してください。文字での会話は利用できます。"))
+                    return
+                }
+            }
+            if transcription {
+                let granted = await AppleListener.permission()
+                guard permissionID == ticket, self.owner == scope else { return }
+                guard granted else {
+                    self.permissionError(cabinText("Allow Speech Recognition in Settings or try local practice.",
+                                                   "設定で音声認識を許可するか、このiPadだけで練習できます。"))
+                    return
+                }
+            }
+            // A system permission sheet briefly deactivates a scene. A real
+            // background transition separately invalidates the ticket.
+            for _ in 0..<20 where !conditions.foreground {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard permissionID == ticket, self.owner == scope, conditions.owner == scope,
+                  conditions.foreground, !interrupted, !conditions.phoneBusy else { return }
+            permissionWaiting = false
+            warning = nil
+            action()
+        }
+    }
+
+    func permissionError(_ message: String) {
+        warning = message
+        bus.notify(message)
+    }
+
+    func setWake(_ enabled: Bool) {
+        guard enabled else {
+            permissionID = UUID()
+            permissionWaiting = false
+            stopStandby()
+            if sound?.invitation == true { cancelSound() }
+            edit { $0.enabled = false }
+            if choices.enabled { choices.enabled = false; bus.media.wakeEnabled = false }
+            return
+        }
+        guard !damaged, choices.method != .paused else {
+            warning = cabinText("Choose a working wake method first.", "呼びかけ方法を選択してください。")
+            return
+        }
+        let local = choices.method == .practice
+        requestAccess(microphone: true, transcription: !local) { [weak self] in
+            guard let self else { return }
+            if local {
+                guard self.choices.profile?.valid == true else { self.damaged = true; return }
+            } else {
+                let custom = self.choices.method == .text ? self.choices.personalText : nil
+                guard AppleListener.supported(personal: custom) else {
+                    self.permissionError(cabinText("On-device recognition unavailable. Tap to talk or use local practice.",
+                                                   "端末内の音声認識を利用できません。タップか端末内の練習をご利用ください。"))
+                    return
+                }
+            }
+            self.recognitionFailures = 0
+            self.edit { $0.enabled = true }
+            self.refreshStandby()
+        }
+    }
+
+    func chooseText(_ personal: String?) {
+        let name = personal?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let name {
+            guard (1...20).contains(name.count), !SpokenText.key(name).isEmpty,
+                  name.rangeOfCharacter(from: .controlCharacters.union(.init(charactersIn: "<>|"))) == nil else {
+                warning = cabinText("Choose a phrase of 1–20 characters.", "1〜20文字の言葉を選んでください。")
+                return
+            }
+        }
+        requestAccess(microphone: false, transcription: true) { [weak self] in
+            guard let self, self.conditions.authorized else { return }
+            guard AppleListener.supported(personal: name) else {
+                self.warning = cabinText("On-device recognition unavailable. Tap to talk or try local practice.",
+                                         "端末内の音声認識が利用できません。タップか端末内の練習をご利用ください。")
+                return
+            }
+            var replacement = self.choices
+            replacement.method = name == nil ? .standard : .text
+            replacement.personalText = name ?? ""
+            if self.save(replacement, recover: true) {
+                self.stopStandby()
+                self.recognitionFailures = 0
+                self.warning = nil
+                self.refreshStandby()
+            }
+        }
+    }
+
+    func deleteProfile() {
+        stopStandby()
+        cancelPractice()
+        var next = choices
+        if next.method == .practice || damaged { next.method = .paused; next.enabled = false }
+        next.profile = nil
+        if save(next, recover: true) { warning = nil }
+    }
+
+    func refreshStandby() {
+        if !canListen {
+            if bus.media.wakeListening || bridge != nil { stopStandby() }
+            return
+        }
+        guard !bus.media.wakeListening, bridge == nil else { return }
+        do {
+            switch choices.method {
+            case .paused: return
+            case .practice:
+                guard let profile = choices.profile, profile.valid else { damaged = true; return }
+                scanner = OfflineListener(profile: profile, sensitivity: sensitivity)
+            case .standard, .text:
+                let custom = choices.method == .text ? choices.personalText : nil
+                guard AppleListener.supported(personal: custom) else {
+                    recognitionFailures = 5
+                    warning = cabinText("On-device speech unavailable. Tap to talk or practice a phrase.",
+                                        "音声認識が利用できません。タップか端末内の練習をご利用ください。")
+                    return
+                }
+                try speech.begin(personal: custom) { [weak self] in self?.heard($0) }
+            }
+            try capture(duck: false)
+            listeningStarted = now
+            bus.media.wakeListening = true
+        } catch {
+            speech.stop()
+            device.stop()
+            scanner = nil
+            recognitionFailed()
+        }
+    }
+
+    func stopStandby(keepDevice: Bool = false) {
+        let owned = bus.media.wakeListening || bridge != nil || speech.active
+        if bridge != nil { bus.media.capturing = false }
+        bridge = nil
+        speech.stop()
+        if !testing { scanner = nil }
+        if owned && !keepDevice { device.stop() }
+        if bus.media.wakeListening { bus.media.wakeListening = false }
+    }
+
+    private func recognitionFailed() {
+        recognitionFailures += 1
+        blockedUntil = now + min(60, pow(2.0, Double(recognitionFailures)))
+        if recognitionFailures >= 5 {
+            permissionError(cabinText("Listening paused. Check permissions and microphone, then retry.",
+                                      "待ち受けを停止しました。マイクと権限を確認して再試行してください。"))
+        }
+    }
+
+    func heard(_ event: AppleListener.Result) {
+        guard canListen, bus.media.wakeListening else { stopStandby(); return }
+        switch event {
+        case .matched(let bridge): detected(bridge)
+        case .request(let text):
+            stopStandby()
+            guard canCall else { return }
+            blockedUntil = now + 1
+            if !tryShortcut(text, live: nil) {
+                guard !SpokenText.goodbye(text, first: true), let send = bus.sendText else { return }
+                bus.panel = .chat
+                let id = generation
+                pendingAction = Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { if self.generation == id { self.pendingAction = nil } }
+                    guard self.generation == id, self.canCall, !Task.isCancelled else { return }
+                    do { try await send(text) }
+                    catch {
+                        guard self.generation == id, !Task.isCancelled else { return }
+                        self.bus.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
+                                                  "送信を確認できません。再試行前にチャットを確認してください。"))
+                    }
+                }
+            }
+        case .expired:
+            stopStandby()
+            if now - listeningStarted >= 30 {
+                recognitionFailures = 0
+                blockedUntil = now + 1
+            } else { recognitionFailed() }
+        case .failed:
+            stopStandby()
+            recognitionFailed()
+        }
+    }
+
+    func detected(_ context: WakeBridge) {
+        guard canListen else { stopStandby(); return }
+        bus.activity()
+        recognitionFailures = 0
+        stopStandby(keepDevice: true)
+        bridge = context
+        bus.media.capturing = true
+        admitWakeIfDecided()
+    }
+
+    func admitWakeIfDecided() {
+        guard var opening = bridge, opening.decision != .waiting else { return }
+        bridge = nil
+        bus.media.capturing = false
+        guard canCall && choices.enabled else { device.stop(); return }
+        let cue = opening.decision == .cue
+        startCall(.wake, cue: cue, initial: opening.take())
+    }
+
+    func startPractice(_ label: WakeLabel) {
+        guard canPractice, !practicing, call == nil, !recordingNote, !testing else {
+            practiceHint = cabinText("Unlock the microphone and return to Settings.",
+                                     "マイクのロックを解除して設定に戻ってください。")
+            return
+        }
+        requestAccess(microphone: true, transcription: false) { [weak self] in
+            guard let self, self.canPractice else { return }
+            self.stopStandby()
+            self.practice = LocalPractice(label: label)
+            self.practiceDeadline = self.now + 90
+            self.practiceHint = cabinText("When ready, record one example at a time.",
+                                          "準備ができたら、1回ずつ録音してください。")
+        }
+    }
+
+    func nextExample() {
+        guard canPractice, practice?.finished == false, DeviceAudio.microphoneGranted,
+              !practicing, !testing else { return }
+        practiceSample = VoiceSample()
+        do {
+            try capture(duck: false)
+            practicing = true
+            sampleStarts = now + 0.55
+            practiceHint = cabinText("A moment of quiet…", "少し静かにしてください…")
+        } catch {
+            device.stop()
+            practiceHint = cabinText("Check your microphone and try again.", "マイクを確認して再試行してください。")
+        }
+    }
+    func processPractice(_ block: [Int16]) {
+        guard canPractice else { cancelPractice(); return }
+        if now < sampleStarts {
+            practiceSample.measureNoise(block)
+            return
+        }
+        if sampleStarts > 0 {
+            practiceHint = cabinText("Speak now", "話してください")
+            sampleStarts = 0
+        }
+        let outcome = practiceSample.append(block)
+        if case .waiting = outcome { return }
+        device.stop()
+        practicing = false
+        practiceSample = VoiceSample()
+        switch outcome {
+        case .waiting: break
+        case .rejected(let reason):
+            switch reason {
+            case .short: practiceHint = cabinText("Too short. Say the full phrase naturally.", "短すぎます。最後まで自然に話してください。")
+            case .long: practiceHint = cabinText("Too long. Pause after the phrase.", "長すぎます。言葉のあとに間を空けてください。")
+            case .clipped: practiceHint = cabinText("Too loud. Move back a little.", "音が大きすぎます。少し離れてください。")
+            }
+        case .accepted(let samples):
+            practice?.submitRecording(samples, sensitivity: sensitivity)
+            practiceDeadline = now + 90
+            if let correct = practice?.lastCorrect {
+                practiceHint = correct ? cabinText("Correct result", "正しく判定しました")
+                                       : cabinText("Unexpected match or miss", "誤反応または聞き逃し")
+            } else {
+                practiceHint = cabinText("Example accepted", "録音できました")
+            }
+        }
+    }
+
+    func usePractice() {
+        guard canPractice, let profile = practice?.usable, profile.valid else { return }
+        var update = choices
+        update.method = .practice
+        update.profile = profile
+        if save(update, recover: true) {
+            warning = nil
+            recognitionFailures = 0
+            cancelPractice()
+        }
+    }
+    func tryOffline() {
+        guard canPractice, practice == nil, let profile = choices.profile, profile.valid else { return }
+        requestAccess(microphone: true, transcription: false) { [weak self] in
+            guard let self, self.canPractice else { return }
+            do {
+                self.scanner = OfflineListener(profile: profile, sensitivity: self.sensitivity)
+                try self.capture(duck: false)
+                self.testing = true
+                self.testDeadline = self.now + 15
+                self.practiceHint = cabinText("Testing locally. Say your phrase.", "端末内でテスト中です。呼びかけてください。")
+            } catch {
+                self.scanner = nil
+                self.device.stop()
+                self.practiceHint = cabinText("Microphone unavailable", "マイクを利用できません")
+            }
+        }
+    }
+    func endTest(matched: Bool) {
+        if testing {
+            device.stop()
+            scanner = nil
+            testing = false
+            practiceHint = matched ? cabinText("Matched locally", "端末内で一致しました")
+                                   : cabinText("No match", "一致しませんでした")
+        }
+    }
+
+    func cancelPractice() {
+        guard practice != nil || testing else { return }
+        if practicing || testing { device.stop() }
+        practice = nil
+        practicing = false
+        testing = false
+        scanner = nil
+        practiceSample = VoiceSample()
+        practiceHint = ""
+    }
+}
+#endif
