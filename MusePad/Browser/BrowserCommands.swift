@@ -85,6 +85,7 @@ extension MuseBrowser {
             activity(muse: true)
             guard await ask(prompt), revision == document else { throw RoomFailure("Back declined or expired") }
             _ = try permitted(id)
+            activity(muse: true)
             guard page.goBack() != nil else { return ["went_back": false] }
             latest = nil
             return try await afterAction("went_back", id: id)
@@ -114,7 +115,7 @@ extension MuseBrowser {
         let account = bus.link.owner
         if initial {
             guard !bus.conditions.modal else { throw RoomFailure("Display busy") }
-            if bus.passcodeSet && !bus.trustedDevicePresent {
+            if bus.passcodeSet && !bus.conditions.authorized {
                 guard await bus.authorizeOwner?() == true else { throw RoomFailure("Owner verification required") }
                 for _ in 0..<20 where bus.conditions.modal { try await Task.sleep(for: .milliseconds(25)) }
             }
@@ -142,6 +143,7 @@ extension MuseBrowser {
         }
         if initial { grant(control: true) }
         guard controlled else { throw RoomFailure("Person controls browser") }
+        activity(muse: true)
         navigate(target)
         opened = true
         return ["opened": BrowserPrivacy.address(target), "note": "Visible browser. Each disclosure and action needs approval."]
@@ -230,6 +232,7 @@ extension MuseBrowser {
         }
         let page = try permitted(id)
         latest = nil
+        activity(muse: true)
         _ = try await BrowserPage.perform(job, in: page)
         if typing && !submit { return ["typed": true] }
         return try await afterAction(typing ? "typed" : "clicked", id: id)

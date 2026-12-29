@@ -32,19 +32,20 @@ final class BrowserWebKitTests: XCTestCase {
     """
 
     @MainActor private final class Fixture {
-        let bus = RoomBus()
+        let bus: RoomBus
         let service: MuseBrowser
         let window: UIWindow
         let web: WKWebView
-        let folder: URL
 
         init() throws {
             let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             let scene = try XCTUnwrap(scenes.first(where: { $0.activationState == .foregroundActive }))
             window = UIWindow(windowScene: scene)
             let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-            folder = directory
-            service = MuseBrowser(stores: BrowserStores(directory: directory))
+            let bus = RoomBus()
+            self.bus = bus
+            let service = MuseBrowser(stores: BrowserStores(directory: directory))
+            self.service = service
             service.install(in: bus)
             bus.link.owner = "fixture"
             bus.link.status = .ready
@@ -54,7 +55,8 @@ final class BrowserWebKitTests: XCTestCase {
             conditions.owner = bus.link.owner
             bus.update(conditions)
             try service.present()
-            web = try XCTUnwrap(service.web)
+            let web = try XCTUnwrap(service.web)
+            self.web = web
             let host = UIViewController()
             window.rootViewController = host
             window.isHidden = false

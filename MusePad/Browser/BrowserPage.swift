@@ -31,10 +31,12 @@ import WebKit
     const hints = el => ["name","id","placeholder","aria-label","autocomplete","title"].map(k => el.getAttribute(k) || "").join(" ");
     const privateInput = el => {
         const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+        const associated = Array.from(el.labels || [], label => label.innerText || "").join(" ");
+        const semantic = hints(el) + " " + associated;
         return !["","off","on"].includes(ac) ||
             !["text","search","textarea","button","submit"].includes(el.type) ||
-            sensitive(hints(el)) ||
-            /mail|tel|phone|address|name|contact|card|code|account|payment|billing|social|iban|bank|postal|zip|tax|wallet|user|personal|recipient|birth|date|名前|番号|連絡先|姓|名義|支払|送付|本人|受取|郵便|振込|鍵|カード/iu.test(plain(hints(el)));
+            sensitive(semantic) ||
+            /mail|tel|phone|address|name|contact|card|code|account|payment|billing|social|iban|bank|postal|zip|tax|wallet|user|personal|recipient|birth|date|名前|番号|連絡先|姓|名義|支払|送付|本人|受取|郵便|振込|鍵|カード/iu.test(plain(semantic));
     };
     const forbidden = "script,style,noscript,template,object,iframe,video,audio,canvas,svg,textarea,input,select,option,[hidden],[inert],[aria-hidden='true'],[contenteditable],[role='textbox'],[data-private],[data-sensitive]";
     const guardedForms = new Set();
@@ -43,6 +45,7 @@ import WebKit
         if (field.type === "hidden") continue;
         if (privateInput(field)) {
             if (field.form) guardedForms.add(field.form);
+            for (const label of field.labels || []) guardedBlocks.add(label);
             const block = field.closest("fieldset,section,article,[role=dialog]");
             if (block) guardedBlocks.add(block);
         }
@@ -108,7 +111,7 @@ import WebKit
     const describe = el => {
         const tag = el.localName;
         const input = tag === "input" || tag === "textarea";
-        if (el.matches(":disabled,[readonly],[aria-disabled=true],[download],[hidden],[inert],[aria-hidden=true]") ||
+        if (el.matches(":disabled,[readonly],[aria-disabled=true],[download],[hidden],[inert],[aria-hidden=true],[data-private],[data-sensitive]") ||
             getComputedStyle(el).pointerEvents === "none" || forbiddenContext(input ? el.parentElement : el) ||
             (el.form && guardedForms.has(el.form)) || (input && privateInput(el))) return null;
         const r = el.getBoundingClientRect();
@@ -134,12 +137,23 @@ import WebKit
         if (input || tag === "button") info.type = el.type;
         return info;
     };
-    const valid = () => state && state.document === document && state.page === location.href &&
-        state.ticket === job.ticket && state.dirty !== true && state.observer.takeRecords().length === 0;
+    const valid = () => {
+        if (!state || state.document !== document || state.page !== location.href ||
+            state.ticket !== job.ticket || state.dirty) return false;
+        if (state.observer.takeRecords().length) state.dirty = true;
+        return !state.dirty;
+    };
     if (job.kind === "check") return {ok:!!valid()};
     if (job.kind === "read") {
         if (state) state.observer.disconnect();
         const rows = [], lines = [];
+        // Suppress the complete semantic group when a private label and its
+        // adjacent value were placed in different text nodes.
+        const groups = body.querySelectorAll("p,label,li,tr,dl,pre,blockquote,button,[role=group]");
+        if (groups.length > 20000) return denied;
+        for (const group of groups) {
+            if (sensitive(group.innerText)) guardedBlocks.add(group);
+        }
         const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
         let total = 0, visited = 0;
         for (let n = walker.nextNode(); n; n = walker.nextNode()) {
