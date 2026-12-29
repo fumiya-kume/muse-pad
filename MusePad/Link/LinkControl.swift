@@ -91,6 +91,7 @@ enum LinkCommands {
     /// received after an asynchronous command cannot attach to a newer call.
     var onAction: (String, LinkObject) -> ((LinkObject) -> Void)? = { _, _ in nil }
     var onRemoval: () -> Void = {}
+    var onCooldown: ((TimeInterval) -> Void)?
 
     init(commands: [String: RoomCommand], availableTraining: @escaping () -> Set<String> = { [] }) {
         self.commands = LinkCommands.advertise(commands)
@@ -109,11 +110,26 @@ enum LinkCommands {
     }
 
     func run(_ mux: LinkMultiplexer, node: String) async throws {
+        let rejection = LinkRejection()
+        rejection.onCooldown = onCooldown
+        do {
+            try await register(mux, node: node, rejection: rejection)
+        } catch {
+            // A reset can interrupt open/write or clear buffered headers,
+            // but never cancels an authenticated server deadline.
+            if let cooldown = rejection.cooldown { throw cooldown }
+            throw error
+        }
+    }
+
+    private func register(_ mux: LinkMultiplexer, node: String, rejection: LinkRejection) async throws {
         let request = LinkRequest("/api/gadget/control", service: .gadget, method: "POST")
-        let channel = try await mux.open(request, duplex: true, timeout: 20, capacity: 4_194_308)
+        let channel = try await mux.open(request, duplex: true, timeout: 20, capacity: 4_194_308,
+                                         rejection: rejection)
         guard valid else { channel.cancel(); throw LinkFailure.closed }
         stream = channel
         defer { stop() }
+        if let cooldown = rejection.cooldown { throw cooldown }
         // Snapshot the menu immediately before encoding. A subsequent grant
         // cannot admit anything missing from this authenticated registration.
         let available = availableTraining()
@@ -137,20 +153,35 @@ enum LinkCommands {
         stream = nil
     }
 
-    private func process(_ bytes: Data) throws {
+    private func records(_ bytes: Data) throws -> [LinkObject] {
+        guard valid else { throw LinkFailure.closed }
+        let values = try decoder.read(bytes)
+        // A coalesced registration outcome must never hide an authenticated
+        // removal or briefly grant access when the same batch revokes it.
         let removals = ["link.unpaired", "node.unpaired"]
-        for object in try decoder.read(bytes) {
+        if values.contains(where: { record in
+            removals.contains(record["method"] as? String ?? "") ||
+            removals.contains(record["event"] as? String ?? "")
+        }) {
+            stop()
+            onRemoval()
+            throw LinkFailure.revoked
+        }
+        return values
+    }
+
+    private func process(_ bytes: Data) throws {
+        for object in try records(bytes) {
             guard valid else { throw LinkFailure.closed }
             let method = object["method"] as? String
-            let event = object["event"] as? String
-            if removals.contains(method ?? "") || removals.contains(event ?? "") {
-                stop()
-                onRemoval()
-                throw LinkFailure.revoked
-            }
             if !registered {
                 if object["id"] as? String == registrationID, object["method"] == nil {
-                    guard LinkWire.validReply(object) else { throw LinkFailure.refused }
+                    guard LinkWire.validReply(object) else {
+                        // Only terminal removals matter once registration
+                        // fails. Buffered commands can never run on this path.
+                        while let received = stream?.takeBufferedData() { _ = try records(received) }
+                        throw LinkFailure.refused
+                    }
                     stream?.limit(nil)
                     registered = true
                     onReady()

@@ -4,6 +4,9 @@ import Foundation
 /// It survives loss of the response body. It cannot establish success.
 @MainActor final class LinkRejection {
     fileprivate(set) var status: Int?
+    // Keep throttling independent of the 4xx-only stop rule for call cleanup.
+    fileprivate(set) var cooldown: LinkFailure?
+    var onCooldown: ((TimeInterval) -> Void)?
 }
 
 /// Protocol consumers read headers and body independently. A finished upload does
@@ -111,6 +114,11 @@ import Foundation
         switch frame {
         case .reply(let reply, let end) where !receivedHeaders:
             if (400..<500).contains(reply.status) { rejection?.status = reply.status }
+            if let rejection, reply.status == 429 || reply.status == 503,
+               let interval = LinkRetryAfter.parse(try? reply.header("Retry-After")) {
+                rejection.cooldown = .http(reply.status, interval)
+                rejection.onCooldown?(interval)
+            }
             receivedHeaders = true
             readEnd = end
         case .chunk(_, let end) where receivedHeaders:
@@ -156,6 +164,15 @@ import Foundation
     func headers() async throws -> LinkReply {
         guard let frame = try await next(), case .reply(let reply, _) = frame else { throw LinkFailure.invalid }
         return reply
+    }
+
+    /// A rejected registration must still inspect any following records
+    /// already received on this response. Never wait for another packet.
+    func takeBufferedData() -> Data? {
+        guard let frame = queue.first, case .chunk(let bytes, _) = frame else { return nil }
+        queue.removeFirst()
+        buffered -= bytes.count
+        return bytes
     }
 
     func data() async throws -> Data? {
