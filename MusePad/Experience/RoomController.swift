@@ -10,6 +10,13 @@ enum RoomOverlay: String, Identifiable {
 enum CabinRest { case awake, automatic, manual }
 enum LocalTour { case off, widgets, sample }
 
+struct DeferredConversation {
+    let phase: RoomPhase
+    let capturing: Bool
+    let countdown: Int?
+    let end: () -> Void
+}
+
 struct ApprovalRequest: Identifiable {
     let id = UUID()
     let owner: String
@@ -100,6 +107,14 @@ enum NativeCard {
         bus.phoneCardVisible || bus.media.invitation != nil ||
             (bus.media.inCall && !bus.media.deferringCard)
     }
+    var deferredConversation: DeferredConversation? {
+        let media = bus.media
+        guard resting == .awake, media.inCall, media.deferringCard, !rightOccupied else { return nil }
+        let remaining = media.countdown.flatMap { (1...5).contains($0) ? $0 : nil }
+        return DeferredConversation(phase: media.phase, capturing: media.capturing,
+                                    countdown: remaining, end: bus.endCall)
+    }
+
     var protecting: Bool {
         inConversation || bus.media.noteRecording || rightOccupied || bus.browserVisible ||
             overlay != nil || bus.phoneBusy || bus.link.sending || deciding
@@ -306,6 +321,17 @@ enum NativeCard {
         handleIdle()
     }
 
+    /// The Media service has already admitted the wake. A shortcut can
+    /// arrive before SwiftUI observes the change to the conversation phase.
+    func revealAutomaticWake() {
+        guard resting == .automatic, inConversation, bus.media.wakeEnabled,
+              !deciding, !bus.phoneCardVisible, !bus.browserVisible, overlay == nil,
+              currentConditions().permitsConversation(existing: true) else { return }
+        resting = .awake
+        now = Date()
+        touch()
+    }
+
     func sync() {
         // A note can finish microphone authorization after the user has left
         // its controls. Never record or auto-send from a hidden composer.
@@ -319,7 +345,8 @@ enum NativeCard {
             resolveApproval(false)
         }
         if bus.phonePromptVisible && overlay != nil && overlay != .consent { closeOverlay() }
-        if rightOccupied && resting != .awake { resting = .awake }
+        if bus.phoneCardVisible && resting != .awake { resting = .awake }
+        revealAutomaticWake()
         if bus.phoneCardVisible && (secondary != nil || overlay != nil || bus.browserVisible) {
             if bus.browserVisible { bus.closeBrowser() }
             if overlay != nil { closeOverlay() }
@@ -599,6 +626,7 @@ enum NativeCard {
     }
 
     private func spotlight(_ item: String, seconds: Int, automated: Bool = false) -> Bool {
+        revealAutomaticWake()
         guard nextCards.contains(item), !bus.phoneBusy, !bus.phoneCardVisible, !bus.browserVisible,
               !bus.media.noteRecording,
               bus.media.invitation == nil, !deciding, overlay == nil, resting == .awake,

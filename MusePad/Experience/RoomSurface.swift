@@ -183,6 +183,39 @@ private struct CabinClock: View, Equatable {
     }
 }
 
+private struct DeferredConversationBar: View {
+    let conversation: DeferredConversation
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Label(conversation.phase.title, systemImage: conversation.capturing ? "mic.fill" : "mic.slash")
+                .font(.headline)
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+                .accessibilityIdentifier("wake.status")
+            if let remaining = conversation.countdown {
+                Text(String(remaining))
+                    .font(.title2.bold().monospacedDigit())
+                    .foregroundStyle(CabinPaint.honey)
+                    .fixedSize()
+                    .accessibilityLabel(cabinText("Seconds until the call ends", "会話終了までの秒数"))
+                    .accessibilityValue(String(remaining))
+                    .accessibilityIdentifier("wake.countdown")
+            }
+            Button(action: conversation.end) { Image(systemName: "phone.down.fill") }
+                .buttonStyle(CabinPill(warning: true))
+                .accessibilityLabel(cabinText("End conversation", "会話を終了"))
+                .accessibilityIdentifier("wake.end")
+                .keyboardShortcut(.cancelAction)
+        }
+        .foregroundStyle(.white)
+        .padding(.leading, 18)
+        .padding(.trailing, 5)
+        .padding(.vertical, 5)
+        .cabinGlass(radius: 32)
+    }
+}
+
 struct RoomSurface: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
@@ -199,14 +232,14 @@ struct RoomSurface: View {
             let short = size.height < 580
             ZStack {
                 roomTargets(size: size, compact: compact)
-                if !room.rightOccupied {
+                if !room.rightOccupied && room.deferredConversation == nil {
                     header(size: size, compact: compact, short: short, inset: inset)
                 }
                 if bus.panel != .center || room.rightOccupied {
                     pane(size: size, compact: compact, short: short, inset: inset)
                         .transition(.opacity)
                 }
-                if !room.rightOccupied {
+                if !room.rightOccupied && room.deferredConversation == nil {
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
                         if bus.panel == .center {
@@ -238,7 +271,7 @@ struct RoomSurface: View {
     }
 
     @ViewBuilder private func liveExtras(size: CGSize, compact: Bool, short: Bool, inset: CGFloat) -> some View {
-        if !room.rightOccupied {
+        if !room.rightOccupied && room.deferredConversation == nil {
             VStack(alignment: .trailing, spacing: 7) {
                 if room.showRestore {
                     Button(action: room.restoreBrightness) {
@@ -265,14 +298,11 @@ struct RoomSurface: View {
             .padding(.trailing, inset)
             .padding(.top, short ? 64 : min(size.height * 0.044, 45) + 62)
         }
-        if bus.media.inCall && bus.media.deferringCard {
-            Button(action: bus.endCall) {
-                Label(bus.media.phase.title, systemImage: "phone.down.fill")
-            }
-            .buttonStyle(CabinPill(warning: true))
-            .accessibilityLabel(cabinText("End conversation", "会話を終了"))
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-            .padding(inset)
+        if let conversation = room.deferredConversation {
+            DeferredConversationBar(conversation: conversation)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .padding(.horizontal, inset)
+                .padding(.bottom, short ? 6 : 16)
         }
         if room.rightOccupied, !bus.phoneCardVisible, let item = room.secondary {
             if compact {
@@ -470,7 +500,7 @@ struct RoomSurface: View {
         let rightWidget = room.rightWidget
         let tall = chat || room.shownWidget?.full == true || narrowText
         let width = compact ? size.width - inset * 2 : min(538, size.width * 0.447)
-        let reserved: CGFloat = room.rightOccupied || short ? 0 : 53
+        let reserved: CGFloat = room.deferredConversation != nil ? 84 : (room.rightOccupied || short ? 0 : 53)
         let roomHeight = size.height - reserved
         let ratio: CGFloat = compact ? (tall ? 0.55 : 0.48) : (tall ? 0.78 : 0.56)
         let controlClearance: CGFloat = room.rightOccupied ? 28 : 90
