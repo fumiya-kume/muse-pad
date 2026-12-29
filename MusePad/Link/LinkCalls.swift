@@ -1,5 +1,110 @@
-#if os(iOS)
 import Foundation
+
+/// Keep an unreadable directory distinct from an actual outstanding call.
+/// No call, thread, voice or timing data is stored in the pause marker.
+@MainActor final class LinkWakeArchive {
+    private let endings: LinkEndOperations
+    private let folder: @MainActor (String) throws -> URL
+    private var scope: String?
+    private var marker: URL?
+    private var stored = false
+
+    init(endings: LinkEndOperations, folder: @escaping @MainActor (String) throws -> URL) {
+        self.endings = endings
+        self.folder = folder
+    }
+
+    var paused: Bool { endings.paused || (scope != nil && marker == nil) }
+
+    func reset() {
+        scope = nil
+        marker = nil
+        stored = false
+        endings.reset()
+    }
+
+    private static func exists(_ url: URL) throws -> Bool {
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else { throw LinkFailure.storage }
+            return true
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            return false
+        }
+    }
+
+    func load(_ owner: String) {
+        let changed = scope != owner
+        guard changed || marker == nil else { return }
+        if changed {
+            scope = owner
+            marker = nil
+            stored = false
+        }
+        var priorPause = false
+        do {
+            let location = try folder(owner).appendingPathComponent("wake-pause")
+            let present = try Self.exists(location)
+            priorPause = present && !stored
+            stored = present
+            marker = location
+        } catch {
+            // Retry this same owner on reconnection or explicit admission.
+            // The absent URL continues to block unattended listening.
+            marker = nil
+        }
+        if changed {
+            endings.load(owner, restorePause: priorPause)
+        } else if marker != nil {
+            // Preserve in-flight cleanup and immutable retries for this VM.
+            if priorPause { endings.restorePause() }
+            endings.onChange()
+        }
+    }
+
+    func prepare(_ owner: String) throws {
+        guard scope == owner else { throw LinkFailure.closed }
+        load(owner)
+        guard marker != nil else { throw LinkFailure.locked }
+    }
+
+    func markAdmission(_ owner: String) throws {
+        try prepare(owner)
+        guard let marker else { throw LinkFailure.locked }
+        do {
+            #if os(iOS)
+            try Data([1]).write(to: marker, options: [.atomic, .completeFileProtection])
+            #else
+            try Data([1]).write(to: marker, options: .atomic)
+            #endif
+            stored = true
+        } catch {
+            self.marker = nil
+            endings.onChange()
+            throw LinkFailure.storage
+        }
+    }
+
+    func explicitResume(_ owner: String) {
+        do { try prepare(owner) } catch { return }
+        endings.explicitResume()
+    }
+
+    func clearIfResolved(active: Bool) {
+        guard !active, !endings.closing, !endings.paused, stored, let marker else { return }
+        do {
+            try FileManager.default.removeItem(at: marker)
+            stored = false
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            stored = false
+        } catch {
+            self.marker = nil
+            endings.restorePause()
+        }
+    }
+}
+
+#if os(iOS)
 import AVFAudio
 import UIKit
 
@@ -16,8 +121,7 @@ import UIKit
     private var notifiedPause = false
     private var notifiedClosing = false
     private var expiry: Task<Void, Never>?
-    private var loaded: String?
-    private var marker: URL?
+    private lazy var wake = LinkWakeArchive(endings: endings, folder: LinkOwnerStore.folder)
 
     func install(_ owner: MuseLink, bus: RoomBus) {
         link = owner
@@ -33,8 +137,8 @@ import UIKit
             return try self.reserve(video: true, events: events)
         }
         bus.linkAudio.resumeWake = { [weak self] in
-            guard let self, self.active == nil else { return }
-            self.endings.explicitResume()
+            guard let self, self.active == nil, let scope = self.link?.scope else { return }
+            self.wake.explicitResume(scope)
         }
         bus.onReset { [weak self] in self?.reset() }
         bus.onChange { [weak self] state in
@@ -44,34 +148,19 @@ import UIKit
         }
     }
 
-    /// Only a pause marker survives termination. No call, thread, voice or
-    /// timing data is written to disk. Retries exist solely in volatile memory.
-    func load(scope: String) {
-        guard loaded != scope else { return }
-        loaded = scope
-        marker = try? LinkOwnerStore.folder(scope).appendingPathComponent("wake-pause")
-        let paused = marker.map { FileManager.default.fileExists(atPath: $0.path) } ?? true
-        endings.load(scope, restorePause: paused)
-    }
+    func load(scope: String) { wake.load(scope) }
 
     fileprivate func markAdmission(_ lease: LinkMediaLease) throws {
-        guard let marker, active === lease, link?.scope == lease.call.scope else { throw LinkFailure.closed }
-        try Data([1]).write(to: marker, options: [.atomic, .completeFileProtection])
-    }
-
-    private func storeState() {
-        guard !endings.paused, !endings.closing, active == nil, let marker else { return }
-        do {
-            if FileManager.default.fileExists(atPath: marker.path) { try FileManager.default.removeItem(at: marker) }
-        } catch { endings.restorePause() }
+        guard active === lease, link?.scope == lease.call.scope else { throw LinkFailure.closed }
+        try wake.markAdmission(lease.call.scope)
     }
 
     private func publishEndState() {
-        storeState()
+        wake.clearIfResolved(active: active != nil)
         // On failure establish the durable pause before lifting the temporary
         // one. This leaves no window for unattended microphone activation.
-        if notifiedPause != endings.paused {
-            notifiedPause = endings.paused
+        if notifiedPause != wake.paused {
+            notifiedPause = wake.paused
             link?.bus?.linkAudio.wakePaused(notifiedPause)
         }
         if notifiedClosing != endings.closing {
@@ -88,6 +177,7 @@ import UIKit
               !bus.conditions.muted, !bus.conditions.phoneBusy,
               AVAudioApplication.shared.recordPermission == .granted else { throw LinkFailure.unavailable }
         let destination = try link.chats.destination()
+        try wake.prepare(scope)
         let call = LinkAdmission(scope: scope, node: account.node, destination: destination)
         let lease = LinkMediaLease(origin: self, call: call, video: video, events: events)
         active = lease
@@ -124,9 +214,7 @@ import UIKit
         for task in cleanups.values { task.cancel() }
         cleanups.removeAll()
         expiry?.cancel()
-        endings.reset()
-        marker = nil
-        loaded = nil
+        wake.reset()
         notifiedPause = false
         notifiedClosing = false
         link?.bus?.linkAudio.wakePaused(false)
@@ -198,6 +286,7 @@ import UIKit
 
     func authorized(_ mux: LinkMultiplexer) {
         guard let scope = link?.scope else { return }
+        wake.load(scope)
         endings.retry(mux, scope: scope) { [weak self, weak mux] in
             mux != nil && self?.link?.scope == scope && self?.link?.registered === mux
         }

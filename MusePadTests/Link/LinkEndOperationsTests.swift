@@ -15,6 +15,125 @@ final class LinkEndOperationsTests: XCTestCase {
         LinkReply(status: 200, headers: [], body: try LinkWire.encode(["ok": true, "result": ["ok": true]]))
     }
 
+    @MainActor func testSameOwnerCanMarkCallsAfterStorageRecoveryWithoutForgettingOldPause() async throws {
+        for prior in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let marker = root.appendingPathComponent("wake-pause")
+            if prior { try Data([1]).write(to: marker) }
+            let ends = LinkEndOperations(now: { self.wall })
+            var locked = true
+            let archive = LinkWakeArchive(endings: ends) { owner in
+                XCTAssertEqual(owner, "owner+vm")
+                guard !locked else { throw LinkFailure.locked }
+                return root
+            }
+            var observed = [Bool]()
+            var active = false
+            ends.onChange = { [weak archive] in
+                guard let archive else { return }
+                archive.clearIfResolved(active: active)
+                observed.append(archive.paused)
+            }
+            archive.load("owner+vm")
+            XCTAssertEqual(observed, [true])
+            XCTAssertThrowsError(try archive.prepare("owner+vm"))
+            XCTAssertThrowsError(try archive.markAdmission("owner+vm"))
+            archive.explicitResume("owner+vm")
+            XCTAssertTrue(archive.paused)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: marker.path), prior)
+            locked = false
+            try archive.prepare("owner+vm")
+            XCTAssertEqual(archive.paused, prior)
+            XCTAssertEqual(observed.last, prior)
+            let first = try notice()
+            active = true
+            try archive.markAdmission(first.scope)
+            XCTAssertEqual(try Data(contentsOf: marker), Data([1]))
+            archive.load(first.scope)
+            active = false
+            XCTAssertTrue(ends.begin(first))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+            ends.finish(first, reply: try success())
+            // A later acknowledged call cannot clear a previous unknown end.
+            XCTAssertEqual(archive.paused, prior)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: marker.path), prior)
+            archive.explicitResume("other")
+            XCTAssertEqual(archive.paused, prior)
+            archive.explicitResume(first.scope)
+            XCTAssertFalse(archive.paused)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+            XCTAssertEqual(observed.last, false)
+        }
+    }
+
+    @MainActor func testLostFolderRetriesAdmissionAndKeepsExactOwnerCleanupIsolated() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = root.appendingPathComponent("owner+vm")
+        let oldMarker = first.appendingPathComponent("wake-pause")
+        let ends = LinkEndOperations(now: { self.wall })
+        var locked = Set<String>()
+        let archive = LinkWakeArchive(endings: ends) { owner in
+            guard !locked.contains(owner) else { throw LinkFailure.locked }
+            let folder = root.appendingPathComponent(owner)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            return folder
+        }
+        ends.onChange = { [weak archive] in archive?.clearIfResolved(active: false) }
+        let item = try notice()
+        archive.load(item.scope)
+        try FileManager.default.removeItem(at: first)
+        XCTAssertThrowsError(try archive.markAdmission(item.scope))
+        XCTAssertTrue(archive.paused)
+        try archive.markAdmission(item.scope)
+        XCTAssertFalse(archive.paused)
+        XCTAssertTrue(ends.begin(item))
+        ends.finish(item, reply: nil)
+        XCTAssertTrue(archive.paused)
+        XCTAssertEqual(ends.queue.pending, [item])
+        archive.load(item.scope)
+        XCTAssertEqual(ends.queue.pending, [item])
+        XCTAssertEqual(try Data(contentsOf: oldMarker), Data([1]))
+        locked.insert("other")
+        archive.load("other")
+        XCTAssertTrue(archive.paused)
+        XCTAssertTrue(ends.queue.pending.isEmpty)
+        XCTAssertThrowsError(try archive.markAdmission(item.scope))
+        archive.explicitResume(item.scope)
+        XCTAssertTrue(archive.paused)
+        locked.remove("other")
+        archive.load("other")
+        XCTAssertFalse(archive.paused)
+        try archive.markAdmission("other")
+        XCTAssertEqual(try Data(contentsOf: oldMarker), Data([1]))
+        archive.reset()
+        XCTAssertThrowsError(try archive.prepare("other"))
+        archive.load(item.scope)
+        XCTAssertTrue(archive.paused)
+        XCTAssertTrue(ends.queue.pending.isEmpty)
+    }
+
+    @MainActor func testAnUnreadablePauseMarkerIsNeverTreatedAsAnAbsentOne() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let marker = root.appendingPathComponent("wake-pause")
+        try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true)
+        let archive = LinkWakeArchive(endings: LinkEndOperations()) { _ in root }
+        archive.load("owner")
+        archive.explicitResume("owner")
+        XCTAssertTrue(archive.paused)
+        XCTAssertThrowsError(try archive.markAdmission("owner"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        try FileManager.default.removeItem(at: marker)
+        try Data([1]).write(to: marker)
+        try archive.prepare("owner")
+        XCTAssertTrue(archive.paused)
+        try archive.markAdmission("owner")
+        XCTAssertTrue(archive.paused)
+    }
+
     @MainActor func testFourSlowRetriesAndFirstEndUseOneAbsoluteLocalDeadline() async throws {
         let base = ContinuousClock().now
         var instant = base
