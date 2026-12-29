@@ -115,7 +115,7 @@ struct PhoneRingCard: View {
                             Text(cabinText("Observed since connection", "接続を確認してからの時間")).font(.footnote)
                             if ended, let finish = phone.endedAt {
                                 let interval = max(0, Int(finish.timeIntervalSince(connected)))
-                                Text(Duration.seconds(interval).formatted(.time(pattern: .minuteSecond())))
+                                Text(Duration.seconds(interval).formatted(.time(pattern: .minuteSecond(padMinuteToLength: 2))))
                                     .monospacedDigit()
                             } else {
                                 Text(connected, style: .timer).monospacedDigit().font(.title2)

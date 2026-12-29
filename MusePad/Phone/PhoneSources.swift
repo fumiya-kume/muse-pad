@@ -1,5 +1,5 @@
 #if os(iOS)
-@preconcurrency import CallKit
+import CallKit
 @preconcurrency import Contacts
 @preconcurrency import ContactsUI
 import SwiftUI
@@ -122,7 +122,8 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
     }
 }
 
-@MainActor final class PhoneObserver: NSObject, CXCallObserverDelegate {
+/// CallKit delivers this delegate on the main queue passed to setDelegate.
+@MainActor final class PhoneObserver: NSObject, @preconcurrency CXCallObserverDelegate {
     private let observer = CXCallObserver()
     var changed: (PhoneObservation) -> Void = { _ in }
 

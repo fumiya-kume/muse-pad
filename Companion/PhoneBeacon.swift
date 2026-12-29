@@ -1,12 +1,14 @@
 #if os(iOS)
-@preconcurrency import CoreBluetooth
+import CoreBluetooth
 import Foundation
 import SwiftUI
 import UIKit
 
 /// A foreground-only GATT peripheral. A visible, manually started session is
 /// required even after pairing. A central must prove its key on every poll.
-@MainActor final class PhoneBeacon: NSObject, ObservableObject, CBPeripheralManagerDelegate {
+/// The peripheral manager delivers every delegate callback on its explicit
+/// main queue. The conformance checks that isolation at runtime.
+@MainActor final class PhoneBeacon: NSObject, ObservableObject, @preconcurrency CBPeripheralManagerDelegate {
     @Published private(set) var identity: NearbyIdentity?
     @Published private(set) var comparison: String?
     @Published private(set) var status = ""

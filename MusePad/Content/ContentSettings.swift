@@ -199,34 +199,43 @@ struct ContentSettings: View {
                     .foregroundStyle(.secondary)
             }
             ForEach(model.library.panels) { panel in
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Text(panel.name).font(.headline)
-                        Spacer()
-                        removeButton(.panel(panel.name, panel.access.revision))
-                    }
-                    Text((panel.window?.description ?? cabinText("Manual", "手動")) + " · " +
-                         (panel.layout.side == "left" ? cabinText("Left", "左") : cabinText("Right", "右")) +
-                         " · " + panel.layout.canvas)
-                        .foregroundStyle(.secondary).font(.footnote)
-                    if !panel.words.isEmpty {
-                        Label(panel.words.joined(separator: " · "), systemImage: "waveform").font(.subheadline)
-                    }
-                    if panel.access.hosts.isEmpty {
-                        Label(cabinText("Offline", "通信なし"), systemImage: "lock.fill")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    ForEach(panel.access.hosts, id: \.self) { host in
-                        Divider()
-                        HostPermission(model: model, panel: panel, host: host, failure: $failure)
-                    }
-                }
+                panelRow(panel)
             }
         } header: {
             Text(cabinText("Widgets and access", "ウィジェットと通信許可"))
         } footer: {
             Text(cabinText("Only small public HTTPS data requests to approved hosts are available. No sign-in, redirects or WebSockets. Removing a widget forgets all its choices and keeps its preparation schedule.",
                            "許可したホストから少量の公開データをHTTPSで取得できます。ログイン・転送・WebSocketには対応しません。ウィジェットの削除時は通信設定だけを消去し、更新予約は残します。"))
+        }
+    }
+
+    private func panelDescription(_ panel: SavedPanel) -> String {
+        let schedule: String = panel.window?.description ?? cabinText("Manual", "手動")
+        let side: String = panel.layout.side == "left" ? cabinText("Left", "左") : cabinText("Right", "右")
+        let canvas: String = panel.layout.canvas
+        return [schedule, side, canvas].joined(separator: " · ")
+    }
+
+    private func panelRow(_ panel: SavedPanel) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(panel.name).font(.headline)
+                Spacer()
+                removeButton(.panel(panel.name, panel.access.revision))
+            }
+            Text(verbatim: panelDescription(panel))
+                .foregroundStyle(.secondary).font(.footnote)
+            if !panel.words.isEmpty {
+                Label(panel.words.joined(separator: " · "), systemImage: "waveform").font(.subheadline)
+            }
+            if panel.access.hosts.isEmpty {
+                Label(cabinText("Offline", "通信なし"), systemImage: "lock.fill")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            ForEach(panel.access.hosts, id: \.self) { host in
+                Divider()
+                HostPermission(model: model, panel: panel, host: host, failure: $failure)
+            }
         }
     }
 

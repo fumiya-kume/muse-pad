@@ -1,5 +1,5 @@
 #if os(iOS)
-@preconcurrency import CoreBluetooth
+import CoreBluetooth
 import Foundation
 import SwiftUI
 import UIKit
@@ -12,7 +12,9 @@ struct PhoneTrust: Codable, Equatable {
 
 /// Foreground central. Discovery names and identifiers help find a candidate,
 /// but can never satisfy either the conversation gate or owner verification.
-@MainActor final class PhoneRadio: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+/// The central is initialized on the main queue. Its discovered peripherals
+/// use the same delegate queue, including reads, writes and invalidations.
+@MainActor final class PhoneRadio: NSObject, ObservableObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
     struct Option: Identifiable, Equatable {
         let id: UUID
         let name: String
