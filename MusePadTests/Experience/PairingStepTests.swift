@@ -11,6 +11,36 @@ final class PairingStepTests: XCTestCase {
         return link
     }
 
+    func testPhoneAndBrowserNoticeAppearsBeforeEveryStartButNotDuringOrAfterPairing() throws {
+        var link = savedToken()
+        let step = PairingStep.token.continued(in: link)
+        XCTAssertNil(PairingStep.token.startNotice(in: link, waiting: false))
+        let notice = try XCTUnwrap(step.startNotice(in: link, waiting: false))
+        XCTAssertTrue(notice.contains(cabinText("iPhone link", "iPhone連携")))
+        XCTAssertTrue(notice.contains(cabinText("phone data in MusePad", "MusePad内の電話データ")))
+        XCTAssertTrue(notice.contains(cabinText("Shared browser sign-ins", "共有ブラウザのログイン状態")))
+        XCTAssertTrue(notice.contains(cabinText("iPhone helper after pairing", "ペアリング後に登録")))
+        XCTAssertFalse(notice.contains("demo"))
+
+        XCTAssertNil(step.startNotice(in: link, waiting: true))
+        link.status = .enrolling
+        XCTAssertNil(step.startNotice(in: link, waiting: false))
+        link.status = .unpaired
+        XCTAssertEqual(step.startNotice(in: link, waiting: false), notice)
+        link.vaultAccess = .locked
+        XCTAssertNil(step.startNotice(in: link, waiting: false))
+        link.vaultAccess = .ready
+        link.tokenSuffix = nil
+        XCTAssertNil(step.startNotice(in: link, waiting: false))
+        link = savedToken()
+        link.owner = "new"
+        for status in [LinkStatus.offline, .reconnecting, .serviceUnavailable, .ready] {
+            link.status = status
+            XCTAssertEqual(step.resolved(in: link), .controls("new"))
+            XCTAssertNil(step.startNotice(in: link, waiting: false))
+        }
+    }
+
     func testStoppedPairingAndRetryDoNotAdvanceUntilRegistrationIsVerified() {
         var link = savedToken()
         let discovery = PairingStep.token.continued(in: link)

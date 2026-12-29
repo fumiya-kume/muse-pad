@@ -127,6 +127,37 @@ final class PairingReviewTests: XCTestCase {
         XCTAssertFalse(review.request(in: bus))
     }
 
+    @MainActor func testRegistrationTimingIsShownEvenWhenNoErasureDialogIsNeeded() throws {
+        let bus = RoomBus()
+        bus.link.vaultAccess = .ready
+        bus.link.tokenSuffix = "demo"
+        bus.update(RoomConditions(foreground: true, modal: true, authorized: true))
+        bus.startPairing = { _ in XCTFail("Showing the notice must never start pairing") }
+        let review = PairingReview()
+        let step = PairingStep.token.continued(in: bus.link)
+        for contents in [OfflineRoomContents.empty, .memo, .media, .memoAndMedia, .unknown] {
+            bus.offlineContents = { contents }
+            let notice = try XCTUnwrap(step.startNotice(in: bus.link, waiting: false))
+            XCTAssertNil(review.id)
+            XCTAssertTrue(review.request(in: bus))
+            XCTAssertEqual(review.needsConfirmation, contents != .empty)
+            XCTAssertEqual(review.warning.isEmpty, contents == .empty)
+            let messages = contents == .empty ? [notice] : [notice, review.warning]
+            for message in messages {
+                XCTAssertTrue(message.contains(cabinText("room changes owners when this iPad saves", "登録を保存すると、部屋の所有者")))
+                XCTAssertTrue(message.contains(cabinText("before your phone confirms pairing or Muse reconnects", "完了表示や通信の復旧より前")))
+                XCTAssertTrue(message.contains(cabinText("cancellation or failure before that save", "登録を保存する前だけ")))
+            }
+            XCTAssertEqual(review.warning.contains(cabinText("copy the memo", "メモを控える")),
+                           contents == .memo || contents == .memoAndMedia || contents == .unknown)
+            XCTAssertEqual(review.warning.contains(cabinText("Original files", "元のファイル")),
+                           contents == .media || contents == .memoAndMedia || contents == .unknown)
+            XCTAssertEqual(review.warning.contains(cabinText("couldn’t verify", "保存内容を確認できません")),
+                           contents == .unknown)
+            review.cancel()
+        }
+    }
+
     @MainActor func testOnlyVerifiedEmptyOfflineContentStartsWithoutAnErasureDialog() async throws {
         let room = RoomFixture(local: true)
         defer { room.close() }

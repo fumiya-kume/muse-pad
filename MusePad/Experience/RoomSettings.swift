@@ -335,6 +335,11 @@ private struct RegistrationRemoval: View {
     }
 }
 
+private var registrationTiming: String {
+    cabinText("The room changes owners when this iPad saves your Muse registration. That can happen before your phone confirms pairing or Muse reconnects. Only a cancellation or failure before that save leaves the data intact.",
+              "このiPadにMuseの登録を保存すると、部屋の所有者が切り替わります。スマートフォンの完了表示や通信の復旧より前の場合もあります。中止や失敗でデータが残るのは、登録を保存する前だけです。")
+}
+
 /// The confirmation is single-use, including failed starts. No local media is
 /// removed here. Content replaces its private archive only on owner admission.
 @MainActor final class PairingReview {
@@ -347,24 +352,25 @@ private struct RegistrationRemoval: View {
         let scope: String
         switch contents {
         case .memo:
-            scope = cabinText("Pairing removes this room’s offline memo.",
-                              "接続が完了すると、オフラインのメモを消去します。")
+            scope = cabinText("Switching owners erases this room’s offline memo.",
+                              "所有者が切り替わると、オフラインのメモを消去します。")
         case .media:
-            scope = cabinText("Pairing removes this room’s private copies of imported photos and videos. Original files stay where you saved them.",
-                              "接続が完了すると、この部屋に取り込んだ写真・動画のコピーを消去します。元のファイルは残ります。")
+            scope = cabinText("Switching owners erases this room’s copies of imported photos and videos. Original files stay where you saved them.",
+                              "所有者が切り替わると、この部屋に取り込んだ写真・動画のコピーを消去します。元のファイルは残ります。")
         case .memoAndMedia:
-            scope = cabinText("Pairing removes this room’s offline memo and private copies of imported photos and videos. Original files stay where you saved them.",
-                              "接続が完了すると、オフラインのメモと、この部屋に取り込んだ写真・動画のコピーを消去します。元のファイルは残ります。")
+            scope = cabinText("Switching owners erases this room’s offline memo and copies of imported photos and videos. Original files stay where you saved them.",
+                              "所有者が切り替わると、オフラインのメモと、この部屋に取り込んだ写真・動画のコピーを消去します。元のファイルは残ります。")
         case .unknown:
-            scope = cabinText("We couldn’t verify this room’s contents. Pairing removes any offline data, including the memo and copies of imported photos and videos.",
-                              "部屋の保存内容を確認できません。接続が完了すると、メモや取り込んだ写真・動画のコピーを含むオフラインのデータを消去します。")
+            scope = cabinText("We couldn’t verify this room’s contents. Switching owners erases any offline room data, including the memo and copies of imported photos and videos. Original files stay where you saved them.",
+                              "部屋の保存内容を確認できません。所有者が切り替わると、メモや写真・動画のコピーを含むオフラインのデータを消去します。元のファイルは残ります。")
         case .empty: return ""
         }
-        let outcome = cabinText("Offline data won’t transfer to the account. Canceling or a failed attempt keeps it.",
-                                "アカウントには引き継ぎません。中止や失敗の場合は残ります。")
-        let copy = cabinText("To copy the memo first, cancel, close setup and open Widgets → Memo → Edit.",
-                             "メモを控えるには、キャンセルして設定を閉じ、ウィジェットの「メモ」から「編集」を開いてください。")
-        return (contents == .media ? [scope, outcome] : [scope, outcome, copy]).joined(separator: "\n\n")
+        var paragraphs = [scope, registrationTiming]
+        if contents != .media {
+            paragraphs.append(cabinText("To copy the memo first, cancel, close setup and open Widgets → Memo → Edit.",
+                                        "メモを控えるには、キャンセルして設定を閉じ、ウィジェットの「メモ」から「編集」を開いてください。"))
+        }
+        return paragraphs.joined(separator: "\n\n")
     }
 
     private func available(_ bus: RoomBus) -> Bool {
@@ -437,6 +443,15 @@ enum PairingStep: Equatable {
         case .controls(let owner): return Self.complete(owner).resolved(in: link)
         default: return resolved(in: link)
         }
+    }
+
+    // Phone and browser state are separate from the offline memo and media.
+    // Even an empty room needs this notice before each new attempt.
+    func startNotice(in link: RoomLinkState, waiting: Bool) -> String? {
+        guard !waiting, link.status == .unpaired, resolved(in: link) == .bluetooth else { return nil }
+        let transfer = cabinText("Your existing iPhone link, phone data in MusePad and Shared browser sign-ins won’t carry over. Set up the optional MusePad iPhone helper after pairing with Muse.",
+                                 "未接続時のiPhone連携、MusePad内の電話データ、共有ブラウザのログイン状態は引き継がれません。補助アプリのiPhone版MusePadは、Museとのペアリング後に登録することをおすすめします。")
+        return transfer + "\n\n" + registrationTiming
     }
 }
 
@@ -544,14 +559,14 @@ struct PairingSteps: View {
             }.accessibilityIdentifier("setup.confirmReplacement")
         } message: {
             Text(tokenReview?.effect.erasesData == false
-                 ? cabinText("This replaces only the saved token. Your offline memo and backdrops stay on this iPad until pairing succeeds.",
-                             "保存したトークンだけを差し替えます。接続が完了するまで、オフラインのメモと背景はこのiPadに残ります。")
+                 ? cabinText("This replaces only the saved token. Your offline memo and backdrops stay on this iPad until it saves a new Muse registration.",
+                             "保存したトークンだけを差し替えます。このiPadに新しいMuseの登録を保存するまで、オフラインのメモと背景は残ります。")
                  : eraseWarning)
         }
-        .alert(cabinText("Erase the offline room when pairing succeeds?", "接続が完了したらオフラインの内容を消去しますか？"),
+        .alert(cabinText("Erase offline room data on registration?", "登録時にオフラインの部屋のデータを消去しますか？"),
                isPresented: $confirmingPairing) {
             Button(cabinText("Cancel", "キャンセル"), role: .cancel) { review.cancel() }
-            Button(cabinText("Pair and erase on success", "接続を開始し、完了時に消去"), role: .destructive) {
+            Button(cabinText("Pair and erase on registration", "登録時の消去を許可して開始"), role: .destructive) {
                 beginPairing(eraseApproved: true)
             }.accessibilityIdentifier("setup.confirmPairing")
         } message: {
@@ -723,13 +738,17 @@ struct PairingSteps: View {
                 Text(timerInterval: Date.now...max(Date.now, end), countsDown: true)
                     .font(.title.monospacedDigit())
             }
-            if bus.link.status == .enrolling || waiting {
-                Button(cabinText("Stop pairing", "ペアリングを停止"), role: .destructive) {
-                    review.cancel()
-                    waiting = false
-                    bus.stopPairing()
+            if let notice = step.startNotice(in: bus.link, waiting: waiting) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(cabinText("Before you start", "開始前にご確認ください"), systemImage: "info.circle")
+                        .font(.headline)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(notice)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("setup.beforePairing")
                 }
-            } else {
+                .accessibilityElement(children: .contain)
                 Button(cabinText("Start pairing", "ペアリングを開始")) {
                     error = nil
                     guard review.request(in: bus) else {
@@ -741,6 +760,12 @@ struct PairingSteps: View {
                 }
                 .disabled(bus.startPairing == nil)
                 .accessibilityIdentifier("setup.startPairing")
+            } else {
+                Button(cabinText("Stop pairing", "ペアリングを停止"), role: .destructive) {
+                    review.cancel()
+                    waiting = false
+                    bus.stopPairing()
+                }
             }
             Button(cabinText("Edit token", "トークンを編集")) { review.cancel(); bus.stopPairing(); selection = .token; error = nil }
         }
