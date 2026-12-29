@@ -69,7 +69,7 @@ struct LinkAttachment {
     func item() throws -> LinkObject {
         guard (1...2_097_152).contains(bytes.count) else { throw LinkFailure.tooLarge }
         let image = ["image/png", "image/jpeg", "image/webp", "image/gif"].contains(mime)
-        guard image || mime == "audio/wav" || mime == "application/zip" || mime == "audio/mp4" else {
+        guard LinkTransferFile.validType(mime) else {
             throw LinkFailure.invalid
         }
         var object: LinkObject = ["type": image ? "image" : "file", "mime_type": mime,

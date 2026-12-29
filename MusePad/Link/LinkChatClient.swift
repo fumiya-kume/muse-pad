@@ -48,6 +48,7 @@ import Foundation
         } catch {
             subscription?.stream.cancel()
             if error is CancellationError { throw CancellationError() }
+            if case LinkFailure.http(let status, _) = error, [404, 410].contains(status) { throw error }
             throw LinkFailure.uncertain
         }
     }
@@ -298,7 +299,7 @@ import Foundation
         try check(epoch, api)
     }
 
-    private func send(text: String, attachment: LinkAttachment? = nil, voice: Bool = false) async throws {
+    func send(text: String, attachment: LinkAttachment? = nil, voice: Bool = false) async throws {
         guard let bus, !bus.link.sending, bus.link.activeChat == nil else { throw LinkFailure.busy }
         let room = try destination()
         let key = room.thread ?? "Main"
@@ -317,7 +318,7 @@ import Foundation
         defer { channel.stream.cancel() }
         try check(epoch, api)
         let turn = LinkTurn(room: room, receipt: receipt, retired: Set(retired[key] ?? []))
-        let subject = text.isEmpty ? cabinText("Voice note", "音声メモ") : text
+        let subject = text.isEmpty ? (attachment?.file == "voice_note.wav" ? cabinText("Voice note", "音声メモ") : attachment?.file ?? "") : text
         let prior = visibleChat == room.name ? bus.lines : []
         func display(_ value: LinkTurn) throws {
             try check(epoch, api)

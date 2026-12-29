@@ -64,11 +64,11 @@ import Foundation
         completeIfNeeded()
     }
 
-    func write(_ data: Data, end: Bool = false) async throws {
+    func write(_ data: Data, end: Bool = false, valid: (() -> Bool)? = nil) async throws {
         guard failure == nil, !writeEnd, let owner else { throw failure ?? LinkFailure.closed }
         try Task.checkCancellation()
         if end { writeEnd = true }
-        try await owner.send(self, kind: 4, payload: LinkFrame.chunk(data, end: end))
+        try await owner.send(self, kind: 4, payload: LinkFrame.chunk(data, end: end), valid: valid)
         completeIfNeeded()
     }
 
@@ -151,6 +151,7 @@ import Foundation
         let stream: UInt64
         let envelope: Data
         let reset: Bool
+        let valid: (() -> Bool)?
         var done: CheckedContinuation<Void, Error>?
     }
     private let sink: Sink
@@ -174,7 +175,9 @@ import Foundation
     private func drain() async {
         defer { sender = nil }
         while !closed, let pending = outgoing.first {
-            if streams[pending.stream] == nil && !pending.reset {
+            if pending.valid?() == false {
+                pending.done?.resume()
+            } else if streams[pending.stream] == nil && !pending.reset {
                 pending.done?.resume(throwing: LinkFailure.closed)
             } else {
                 do { try await sink(pending.envelope) }
@@ -220,13 +223,13 @@ import Foundation
             let bytes = LinkFrame.wrap(service: stream.service, stream: stream.id, kind: 5,
                                        data: LinkProto.number(1, reset))
             guard outgoing.count < 1024 else { close(LinkFailure.tooLarge); return }
-            outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: true, done: nil))
+            outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: true, valid: nil, done: nil))
             queuedBytes += bytes.count
             schedule()
         }
     }
 
-    func send(_ stream: LinkStream, kind: Int, payload: Data) async throws {
+    func send(_ stream: LinkStream, kind: Int, payload: Data, valid: (() -> Bool)? = nil) async throws {
         guard streams[stream.id] === stream, !closed else { throw LinkFailure.closed }
         let bytes = LinkFrame.wrap(service: stream.service, stream: stream.id, kind: kind, data: payload)
         guard outgoing.count < 1024, queuedBytes + bytes.count <= 8 * 1024 * 1024 else {
@@ -234,7 +237,7 @@ import Foundation
         }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { result in
-                outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: false, done: result))
+                outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: false, valid: valid, done: result))
                 queuedBytes += bytes.count
                 schedule()
             }

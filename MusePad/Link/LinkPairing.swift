@@ -54,6 +54,8 @@ struct LinkPeer {
         type: CBUUID(string: "D75DC4CA-7B2B-4E9C-8F0A-1D2E3F4A5B6C"),
         properties: [.read, .notify], value: nil, permissions: [.readable])
     private var added = false
+    private var requestingAuthorization = false
+    var permissionDeadline: Date? { requestingAuthorization && !added && !closing ? expires : nil }
     private var peer = LinkPeer()
     private var central: CBCentral?
     private var status = Data("idle".utf8)
@@ -81,6 +83,7 @@ struct LinkPeer {
 
     func start() {
         guard manager == nil else { return }
+        requestingAuthorization = CBManager.authorization == .notDetermined
         cutoff = Date().addingTimeInterval(480)
         limit(180, cabinText("Checking Bluetooth…", "Bluetoothを確認中です…"))
         manager = CBPeripheralManager(delegate: self, queue: .main,
