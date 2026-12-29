@@ -1,0 +1,112 @@
+import XCTest
+@testable import MusePad
+
+final class RoomLibraryTests: XCTestCase {
+    func testInputValidationAndTextPinning() throws {
+        XCTAssertEqual(try SpaceInput.name("  ONE_5-z  "), "one_5-z")
+        for invalid in ["", "../bad", "😀", ".player", "mailto:", "café", String(repeating: "w", count: 33)] {
+            XCTAssertThrowsError(try SpaceInput.name(invalid))
+        }
+        XCTAssertEqual(SpaceInput.memo(" \r\n雨\u{7} <木>\r\n花\u{202e}  "), "雨 <木>\n花")
+        XCTAssertEqual(SpaceInput.memo(" \n\t "), "")
+        XCTAssertEqual(SpaceInput.memo(String(repeating: "日", count: 220)).count, 200)
+        XCTAssertEqual(try SpaceInput.words(["  花", "", "花", "a", "b", "c", "d", "e"]), ["花", "a", "b", "c", "d"])
+        XCTAssertThrowsError(try SpaceInput.words(["a", 3] as [Any]))
+        XCTAssertEqual(try SpaceInput.duration([:], call: true), 30)
+        XCTAssertEqual(try SpaceInput.duration([:], call: false), 600)
+        XCTAssertEqual(try SpaceInput.duration(["seconds": -1, "minutes": 14], call: false), 5)
+        XCTAssertEqual(try SpaceInput.duration(["seconds": 800], call: true), 600)
+        XCTAssertEqual(try SpaceInput.duration(["minutes": Int.max], call: false), 43_200)
+        XCTAssertThrowsError(try SpaceInput.duration(["seconds": false], call: false))
+        XCTAssertThrowsError(try SpaceInput.duration(["minutes": 2.5], call: false))
+        XCTAssertEqual(try SpaceInput.suffix("sandbox://workspace/art/風景.PNG"), "png")
+        XCTAssertThrowsError(try SpaceInput.suffix("/../art/room.png"))
+        XCTAssertThrowsError(try SpaceInput.limit(for: "html", widget: false))
+        XCTAssertThrowsError(try SpaceInput.limit(for: "png", widget: false, action: true))
+        XCTAssertThrowsError(try SpaceInput.validateJSON(Data("null".utf8)))
+        try SpaceInput.validateJSON(Data("[1,2]".utf8))
+        try SpaceInput.validateHTML(Data("<p>雨</p>".utf8))
+        XCTAssertThrowsError(try SpaceInput.validateHTML(Data("empty".utf8)))
+    }
+
+    func testPictureLimitsAndMotion() throws {
+        _ = try SpacePixels(1440, 480, panorama: true)
+        _ = try SpacePixels(2047, 1024, panorama: true)
+        XCTAssertThrowsError(try SpacePixels(720, 720, panorama: true))
+        XCTAssertThrowsError(try SpacePixels(16_000, 8000, panorama: true))
+        XCTAssertThrowsError(try SpacePixels(Int.max, 7, panorama: true))
+        XCTAssertFalse(SpacePixels.showsMotion([[3, 3, 3], [3, 3, 3], [3, 4, 3]]))
+        XCTAssertTrue(SpacePixels.showsMotion([[1, 2], [2, 1], [1, 2]]))
+    }
+
+    func testNightSelectionAndActionMigration() throws {
+        var library = RoomLibrary()
+        let first = RoomAsset(.image, bytes: 17)
+        let later = RoomAsset(.video, bytes: 40)
+        let canonical = RoomAsset(.video, bytes: 80)
+        library.setBackground(first, nightOnly: true)
+        XCTAssertEqual(library.background(dark: false), first)
+        library.setBackground(later, nightOnly: false)
+        XCTAssertNil(library.night)
+        XCTAssertEqual(library.background(dark: true), later)
+        library.setBackground(first, nightOnly: true)
+        XCTAssertEqual(library.background(dark: true), first)
+        XCTAssertEqual(library.background(dark: false), later)
+        library.actions = ["think": canonical, "working": later, "THINKING-night": later]
+        library.migrateNames()
+        XCTAssertEqual(library.actions, ["think": canonical, "think-night": later])
+        XCTAssertEqual(try SpaceInput.action("WaKiNg-night"), "connect-night")
+        XCTAssertEqual(try SpaceInput.action("SLEEPING"), "sleep")
+        XCTAssertEqual(library.loop(phase: .think, dark: false), canonical)
+        XCTAssertEqual(library.loop(phase: .think, dark: true), later)
+        XCTAssertEqual(library.loop(phase: .music, dark: true), first)
+        library.clearBackground("all")
+        XCTAssertNil(library.loop(phase: .think, dark: true))
+        XCTAssertEqual(library.actions.count, 2)
+    }
+
+    func testIndependentLimitsAndScheduling() throws {
+        var library = RoomLibrary()
+        let span = try RoomSpan(from: RoomMinute("7:00"), to: RoomMinute("8:00"))
+        let asset = RoomAsset(.video, bytes: 40)
+        func card(_ name: String) throws -> SavedPanel {
+            try SavedPanel(name: name, asset: RoomAsset(.html, bytes: 20), layout: CardLayout([:]),
+                           window: span, words: [], access: WidgetAccess(requesting: []))
+        }
+        for i in 0..<16 { try library.putAction(asset, as: "a\(i)") }
+        for i in (0..<12).reversed() { try library.put(card("b\(i)")) }
+        try library.putAction(asset, as: "a8")
+        try library.put(card("b9"))
+        XCTAssertThrowsError(try library.putAction(asset, as: "new"))
+        XCTAssertThrowsError(try library.put(card("new")))
+        XCTAssertEqual(library.panels.count, 12)
+        XCTAssertEqual(library.actions.count, 16)
+        XCTAssertEqual(library.scheduled(at: try RoomMinute("7:00")), "b0")
+        XCTAssertNil(library.scheduled(at: try RoomMinute("8:00")))
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(try card("gold").entry))
+    }
+
+    func testAtomicIndexRestartAndReplacementOwner() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let archive = RoomArchive(root: root, scope: "first")
+        defer { try? archive.erase() }
+        var library = try archive.load()
+        let asset = RoomAsset(.image, bytes: 3)
+        let path = try archive.stage(Data([1, 3, 5]), as: asset.id)
+        library.setBackground(asset, nightOnly: false)
+        library.memo = SpaceInput.memo("朝\n<花>")
+        try archive.publish(library)
+        let interrupted = try archive.stage(Data([2, 4, 8]), as: UUID())
+        try archive.publish(library)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: interrupted.path))
+        var invalid = library
+        invalid.day = RoomAsset(.image, bytes: 99)
+        XCTAssertThrowsError(try archive.publish(invalid))
+        let again = RoomArchive(root: root, scope: "first")
+        XCTAssertEqual(try again.load(), library)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: interrupted.path))
+        XCTAssertEqual(try Data(contentsOf: path), Data([1, 3, 5]))
+        XCTAssertEqual(try RoomArchive(root: root, scope: "second").load(), RoomLibrary())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path.path))
+    }
+}
