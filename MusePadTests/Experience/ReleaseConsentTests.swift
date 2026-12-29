@@ -8,13 +8,15 @@ import XCTest
 @MainActor private final class ConsentSandbox {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     var record: URL { directory.appending(path: "consent.json") }
-    let suite = "ReleaseConsentTests." + UUID().uuidString
+    let suite: String
     let preferences: UserDefaults
     let owner = "local-test-owner"
     var posts = [UUID]()
     var notices = [String]()
 
     init() throws {
+        let suite = "ReleaseConsentTests." + UUID().uuidString
+        self.suite = suite
         preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
     }
 
