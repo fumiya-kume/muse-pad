@@ -54,10 +54,10 @@ private final class CaptureConverter {
     private var shortPlayer: AVAudioPlayer?
     private var configured = false
     private var captureID = UUID()
-    private var allowFrom = 0.0
+    private var boundary = CaptureBoundary()
     /// Reject delayed buffers whose hardware interval began before the gate
     /// reopened. A partial block held by the converter is excluded as well.
-    func discardCaptured(before instant: Double) { allowFrom = max(allowFrom, instant) }
+    func discardCaptured(before instant: Double) { boundary.discard(before: instant) }
     private(set) var ducking = false
     private(set) var installed = false
     private(set) var lastInput = 0.0
@@ -135,15 +135,16 @@ private final class CaptureConverter {
         playbackFormat = mix
         let id = UUID()
         captureID = id
-        allowFrom = 0
+        boundary = CaptureBoundary()
         let latency = inputLatency
         let stream = AsyncStream<(Double, [Int16])>.makeStream(bufferingPolicy: .bufferingNewest(10))
         let sink = stream.continuation
         source.installTap(onBus: 0, bufferSize: AVAudioFrameCount(format.sampleRate * 0.02),
                           format: format) { input, timestamp in
-            let earliest = ProcessInfo.processInfo.systemUptime - Double(input.frameLength) / format.sampleRate - latency
-            let hardware = timestamp.isHostTimeValid ? AVAudioTime.seconds(forHostTime: timestamp.hostTime) : earliest
-            let start = min(hardware, earliest) - 0.020
+            let hardware: Double? = timestamp.isHostTimeValid ? AVAudioTime.seconds(forHostTime: timestamp.hostTime) : nil
+            let start = CaptureBoundary.firstBlock(delivered: ProcessInfo.processInfo.systemUptime,
+                                                   duration: Double(input.frameLength) / format.sampleRate,
+                                                   inputLatency: latency, hardware: hardware)
             for (index, block) in conversion.convert(input).enumerated() {
                 sink.yield((start + Double(index) * 0.020, block))
             }
@@ -156,7 +157,7 @@ private final class CaptureConverter {
             for await (began, block) in items {
                 guard !Task.isCancelled, let self, captureID == id else { break }
                 lastInput = ProcessInfo.processInfo.systemUptime
-                if began >= allowFrom { receive(block) }
+                if boundary.permits(start: began) { receive(block) }
             }
         }
     }

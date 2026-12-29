@@ -24,14 +24,17 @@ struct ConversationLog {
         turnStart = lines.count
         lastWasOwner = false
     }
-    mutating func owner(id: String, text: String) {
+    @discardableResult
+    mutating func owner(id: String, text: String) -> Bool {
         let key = "u/" + id
-        guard !lines.contains(where: { $0.id == key }) else { return }
+        guard !lines.contains(where: { $0.id == key }) else { return false }
         let position = min(lines.count, turnStart ?? lines.count)
+        let late = lines[position...].contains { $0.role == .muse && !$0.partial }
         lines.insert(Line(id: key, role: .owner, text: text), at: position)
         turnStart = nil
-        lastWasOwner = true
+        lastWasOwner = !late
         trim()
+        return late
     }
     mutating func response(id: String, text: String, final: Bool) {
         let key = "a/" + id

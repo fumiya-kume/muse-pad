@@ -144,7 +144,12 @@ struct LocalPractice {
         for i in stride(from: 0, to: samples.count, by: 480) where i + 480 <= samples.count {
             if detector.feed(Array(samples[i..<(i + 480)])) { matched = true; break }
         }
-        if !matched { matched = detector.feed(Array(repeating: 0, count: 480)) }
+        if !matched {
+            let quiet = [Int16](repeating: 0, count: 480)
+            for _ in 0..<OfflineListener.quietTailBlocks {
+                if detector.feed(quiet) { matched = true; break }
+            }
+        }
         submit(shape, streamingMatch: matched)
     }
 

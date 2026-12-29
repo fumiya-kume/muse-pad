@@ -114,7 +114,8 @@ extension MuseMedia {
         bus.lines = origin == .answer ? run.previous : []
         if cue {
             let duration = device.cue()
-            run.cueEnds = now + max(0.50, duration + device.outputLatency + 0.07)
+            run.cueEnds = PlaybackGate.cueRelease(now: now, duration: duration, outputLatency: device.outputLatency)
+            device.discardCaptured(before: run.cueEnds)
         }
         do {
             let events: LinkAudioPort.Events = { [weak self, weak run] event in
@@ -173,6 +174,9 @@ extension MuseMedia {
                 finishCall(cue: false)
                 return
             }
+            // A newly installed tap has a fresh capture timeline. Reapply
+            // the cue boundary even when admission took longer than the cue.
+            device.discardCaptured(before: run.cueEnds)
             run.gate.inputLatency = device.inputLatency
             run.gate.outputLatency = device.outputLatency
             run.ready = true
@@ -272,8 +276,11 @@ extension MuseMedia {
             finishCall(cue: false)
             return
         }
+        // Never enqueue a muted waveform. A later gain change must not
+        // expose old buffered speech outside the half-duplex gate.
+        guard volume > 0, device.gain > 0 else { return }
         let pcm = VoicePCM.samples(bytes)
-        let audible = volume > 0 && VoicePCM.rms(pcm) >= 300
+        let audible = VoicePCM.rms(pcm) >= 300
         guard let id = run.gate.enqueue(samples: pcm.count, audible: audible) else {
             finishCall(cue: false)
             return
@@ -402,8 +409,8 @@ extension MuseMedia {
             finishCall(cue: true)
             return
         }
-        run.log.owner(id: id, text: phrase)
-        run.clock.activity()
+        let late = run.log.owner(id: id, text: phrase)
+        run.clock.ownerTranscript(beforeFinalAnswer: late)
         updateLines(run)
         scheduleCard(run)
     }

@@ -32,6 +32,12 @@ struct CallClock {
         idleStart = nil
     }
 
+    /// A transcript arriving behind a final answer describes speech that
+    /// already occurred. It cannot replace the answer's question deadline.
+    mutating func ownerTranscript(beforeFinalAnswer: Bool) {
+        if !beforeFinalAnswer { activity() }
+    }
+
     /// Audio can arrive before or after a caption. It establishes a real
     /// reply without erasing a question classification from that same turn.
     mutating func replyAudio(audible: Bool) {
@@ -63,6 +69,22 @@ struct CallClock {
     }
 }
 
+/// Compare an input buffer's conservative capture time, never its later
+/// callback time, to a cue or playback boundary. Account for a possible
+/// partially converted 20 ms block from the preceding hardware buffer.
+struct CaptureBoundary {
+    private var cutoff = 0.0
+    mutating func discard(before instant: Double) { cutoff = max(cutoff, instant) }
+    func permits(start: Double) -> Bool { start.isFinite && start >= cutoff }
+
+    static func firstBlock(delivered: Double, duration: Double, inputLatency: Double,
+                           hardware: Double?) -> Double {
+        let estimate = delivered - duration - PlaybackGate.latency(inputLatency)
+        let source = hardware.flatMap { $0.isFinite ? $0 : nil } ?? estimate
+        return min(source, estimate) - 0.020
+    }
+}
+
 /// All times use one local monotonic clock. Retiring a superseded playback
 /// epoch cannot reopen the microphone during a newer reply.
 struct PlaybackGate {
@@ -77,6 +99,9 @@ struct PlaybackGate {
 
     static func latency(_ x: Double) -> Double {
         x.isFinite ? max(0, min(x, 2)) : 0
+    }
+    static func cueRelease(now: Double, duration: Double, outputLatency: Double) -> Double {
+        now + max(0.50, duration + latency(outputLatency) + 0.07)
     }
     var tail: Double {
         (video ? 0.3 : 0.2 + Self.latency(outputLatency)) + Self.latency(inputLatency)
@@ -132,6 +157,7 @@ struct WakeBridge {
     private var quiet = 0
     private var active = 0
     private var pause = false
+    private var shortRequest = false
     private var age = 0
     private(set) var decision = Decision.waiting
     private var interval = [[Int16]]()
@@ -141,7 +167,21 @@ struct WakeBridge {
         quiet = interval.reversed().prefix(while: { VoicePCM.rms($0) < 120 }).count
     }
 
+    /// Only exact, timing-confirmed post-phrase frames may be replayed.
+    /// Inspect the entire history before considering a cue. At most 280 ms
+    /// of existing quiet contributes to the 700 ms live silence deadline.
+    init(history: [[Int16]], afterPhrase blocks: Int) {
+        guard (1...64).contains(blocks), history.count >= blocks else { return }
+        for frame in history.suffix(blocks) { inspect(frame, replaying: true) }
+        quiet = min(14, quiet)
+        age = min(14, age)
+    }
+
     mutating func add(_ block: [Int16]) {
+        inspect(block, replaying: false)
+    }
+
+    private mutating func inspect(_ block: [Int16], replaying: Bool) {
         guard block.count == 480 && decision != .cue else { return }
         if buffered.count < 50 { buffered.append(block) }
         guard decision == .waiting else { return }
@@ -149,6 +189,7 @@ struct WakeBridge {
         if VoicePCM.rms(block) >= 120 {
             active += 1
             quiet = 0
+            if active >= 4 { shortRequest = true }
             if active >= (pause ? 4 : 20) {
                 if !pause && age <= 25 && !interval.isEmpty {
                     // Include the overlapping interval only after at least
@@ -164,11 +205,17 @@ struct WakeBridge {
             if quiet >= 6 {
                 pause = true
                 interval.removeAll()
+                // A short word may finish before the continuous 400 ms
+                // threshold. Keep it when a 120 ms pause confirms its end.
+                if shortRequest {
+                    decision = .speech
+                    return
+                }
                 if buffered.count > 7 { buffered.removeFirst(buffered.count - 7) }
             }
-            if quiet >= 35 { decision = .cue; buffered.removeAll() }
+            if !replaying && quiet >= 35 { decision = .cue; buffered.removeAll() }
         }
-        if decision == .waiting && age >= 50 {
+        if !replaying && decision == .waiting && age >= 50 {
             // A noisy or softly spoken onset should never get a cue over it.
             interval.removeAll()
             decision = .speech

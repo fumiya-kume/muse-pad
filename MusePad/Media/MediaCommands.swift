@@ -58,6 +58,7 @@ extension MuseMedia {
         device.gain = Float(volume) / 100
         UserDefaults.standard.set(volume, forKey: "voice.gain")
         if volume == 0 {
+            if let call { flush(call) }
             if sound != nil { cancelSound(error: RoomFailure("Audio muted.")) }
             stopReply()
             device.stopEffect()
