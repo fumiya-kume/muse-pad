@@ -174,6 +174,7 @@ struct LinkAccount: Codable {
     var refresh: String
     var saved: Date
     var rotation: Date?
+    private(set) var lastWake: Date?
     var boundVM: String?
 
     init(provision: LinkObject, node: String, now: Date = Date()) throws {
@@ -197,6 +198,14 @@ struct LinkAccount: Codable {
         self.api = (provision["api_url_v2"] as? String) == LinkRules.alternate ?
             LinkRules.alternate : LinkRules.primary
         self.preferred = LinkRules.vmID(provision["preferred_vm_id"])
+    }
+
+    /// Store the attempt with the paired account so foreground restoration and
+    /// access-token rotation cannot reset the account-wide wake interval.
+    mutating func reserveWake(_ vm: String, at now: Date) -> Bool {
+        guard boundVM == vm, now.timeIntervalSince(lastWake ?? .distantPast) >= 30 else { return false }
+        lastWake = now
+        return true
     }
 
     var refreshAuthorization: String {

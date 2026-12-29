@@ -201,7 +201,6 @@ struct LinkAPI {
     private let save: (LinkVault.Entry) throws -> Void
     private let api: LinkAPI
     private let now: () -> Date
-    private var lastWake: Date?
     private var refreshTask: Task<Void, Error>?
     private var valid = true
     var revoked: (() -> Void)?
@@ -258,10 +257,11 @@ struct LinkAPI {
     }
 
     func wakeIfNeeded(_ vm: String) async {
-        guard let current = try? account(), current.boundVM == vm,
-              now().timeIntervalSince(lastWake ?? .distantPast) >= 30 else { return }
-        lastWake = now()
-        _ = try? await api.send(api.request(.wake(vm), for: current))
+        guard !Task.isCancelled, var current = try? account(), current.reserveWake(vm, at: now()),
+              let request = try? api.request(.wake(vm), for: current) else { return }
+        // A lost response or suspension may follow a successful wake command.
+        do { try commit(current) } catch { return }
+        _ = try? await api.send(request)
     }
 
     func rotate() async throws {
