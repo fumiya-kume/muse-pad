@@ -61,7 +61,7 @@ extension MuseBrowser {
         let recipient = BrowserRecipient(bus.link)
         let permission = bus.chatPermissionRevision
         let lease = access.lease
-        let result = try await execute(name, args, in: page, id: id)
+        let result = try await execute(name, args, in: page, id: id, deadline: deadline)
         // A bare action receipt never contains text or geometry from a page.
         guard name == "browser.read" || name == "browser.scroll" || result["page"] != nil else {
             return RoomReply(result)
@@ -73,7 +73,7 @@ extension MuseBrowser {
     }
 
     private func execute(_ name: String, _ args: BrowserObject, in page: WKWebView,
-                         id: UUID) async throws -> BrowserObject {
+                         id: UUID, deadline: ContinuousClock.Instant) async throws -> BrowserObject {
         switch name {
         case "display.close_browser":
             close()
@@ -87,15 +87,7 @@ extension MuseBrowser {
                   ["up", "down", "top", "bottom"].contains(direction) else {
                 throw RoomFailure("Invalid scroll direction")
             }
-            activity(muse: true)
-            let revision = document
-            let result = try await BrowserPage.perform(["kind": "scroll", "direction": direction,
-                                                        "ticket": id.uuidString], in: page)
-            _ = try permitted(id)
-            guard revision == document, let y = result["y"] as? Int, let height = result["height"] as? Int else {
-                throw RoomFailure("Page changed")
-            }
-            return ["y": y, "height": height]
+            return try await scroll(direction, in: page, id: id, deadline: deadline)
         case "browser.back":
             guard page.canGoBack else { return ["went_back": false] }
             let revision = document
@@ -114,6 +106,48 @@ extension MuseBrowser {
         case "browser.click", "browser.type":
             return try await activate(args, typing: name == "browser.type", id: id)
         default: throw RoomFailure("Browser command unavailable")
+        }
+    }
+
+    private func scroll(_ direction: String, in page: WKWebView, id: UUID,
+                        deadline: ContinuousClock.Instant) async throws -> BrowserObject {
+        guard let bus, let window = page.window, let url = page.url else {
+            throw RoomFailure("Visible browser required")
+        }
+        let revision = document
+        let lease = access.lease
+        let recipient = BrowserRecipient(bus.link)
+        let permission = bus.chatPermissionRevision
+        let end = min(deadline, ContinuousClock.now.advanced(by: .seconds(2)))
+        func validate() throws {
+            let current = try permitted(id)
+            guard ContinuousClock.now < end else { throw RoomFailure("Scroll did not settle") }
+            guard current === page, page.window === window, !page.isLoading, !loading,
+                  page.url == url, location == url, document == revision, access.lease == lease,
+                  BrowserRecipient(bus.link) == recipient, bus.chatPermissionRevision == permission,
+                  decision == nil, !bus.browserDecisionVisible else {
+                throw RoomFailure("Scroll source or permission changed")
+            }
+        }
+
+        try validate()
+        activity(muse: true)
+        _ = try await BrowserPage.perform(["kind": "scroll", "direction": direction,
+                                           "ticket": id.uuidString], in: page)
+        // Never retry the scroll. The bounded probes require distinct rendered
+        // frames, and stop on cancellation, takeover or loss of the source.
+        while true {
+            try validate()
+            do { try await Task.sleep(for: .milliseconds(32)) }
+            catch { throw RoomFailure("Scroll canceled") }
+            try validate()
+            let result = try await BrowserPage.perform(["kind": "settle", "ticket": id.uuidString], in: page)
+            try validate()
+            guard let settled = result["settled"] as? Bool else { throw RoomFailure("Page changed") }
+            if !settled { continue }
+            guard let y = result["y"] as? Int, y >= 0,
+                  let height = result["height"] as? Int, height > 0 else { throw RoomFailure("Page changed") }
+            return ["y": y, "height": height]
         }
     }
 

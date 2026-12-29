@@ -170,24 +170,37 @@ final class BrowserWebKitTests: XCTestCase {
             try await ready("event instrumentation")
         }
 
+        private func operationLabel(_ name: String, _ args: RoomCommand.Object) -> String {
+            guard name == "browser.scroll", let direction = args["direction"] as? String,
+                  ["up", "down", "top", "bottom"].contains(direction) else { return name }
+            return name + "." + direction
+        }
+
         func command(_ name: String, _ args: RoomCommand.Object = [:]) async throws -> RoomCommand.Object {
+            action = operationLabel(name, args)
+            completed = nil
             // Closed-session rejection is intentionally tested without a view.
             if service.web === web && bus.browserVisible {
-                try await ready("before " + name)
+                try await ready("before " + action)
             }
             let descriptor = try XCTUnwrap(bus.commands[name])
-            return try await descriptor.run(args)
+            do {
+                return try await descriptor.run(args)
+            } catch let issue as RoomFailure {
+                if issue.reason == "Result unavailable" { throw failure("result revalidation") }
+                throw RoomFailure("D13 " + action + " execution failed (" + issue.reason + ")")
+            }
         }
 
         func begin(_ name: String, _ args: RoomCommand.Object = [:], hold: Bool = false) throws {
             guard invocation == nil, held == nil, service.decision == nil else { throw failure("Overlapping test action") }
             completed = nil
-            action = name
+            action = operationLabel(name, args)
             invocation = Task { @MainActor in
                 do {
                     let response: RoomCommand.Object
                     if hold {
-                        try await self.ready("before preparing " + name)
+                        try await self.ready("before preparing " + self.action)
                         let descriptor = try XCTUnwrap(self.bus.commands[name])
                         let reply = try await descriptor.prepare(args)
                         self.held = reply
@@ -235,7 +248,7 @@ final class BrowserWebKitTests: XCTestCase {
             return try await pending.value
         }
 
-        func expectRejection(_ stage: String) async throws {
+        func expectRejection(_ stage: String, reason: String? = nil) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(20))
             while completed == nil && service.decision == nil {
                 try await pause(until: deadline, stage: stage)
@@ -248,6 +261,7 @@ final class BrowserWebKitTests: XCTestCase {
                 XCTFail("Invalid browser action succeeded during " + stage)
             } catch {
                 XCTAssertTrue(error is RoomFailure, "Expected a browser refusal during " + stage)
+                if let reason { XCTAssertEqual((error as? RoomFailure)?.reason, reason) }
             }
         }
 
@@ -323,6 +337,54 @@ final class BrowserWebKitTests: XCTestCase {
             XCTAssertEqual(bytes.isEmpty, !allowed)
             return bytes
         }
+
+        /// Instrument just this synthetic document in the reader's world.
+        /// Forward the real scroll unchanged and count every invocation, even
+        /// when a second call would not move the page or emit a scroll event.
+        func monitorScroll(continuous: Bool = false) async throws {
+            let installed = try await web.callAsyncJavaScript("""
+                const original = window.scrollTo.bind(window);
+                const info = {calls:0, layouts:0};
+                const stop = performance.now() + 20000;
+                globalThis.fixtureScroll = info;
+                const changeLayout = () => {
+                    const spacer = document.querySelector("div");
+                    spacer.style.height = (3500 + ++info.layouts * 5) + "px";
+                    if ((continuous && performance.now() < stop) || info.layouts < 2) {
+                        requestAnimationFrame(changeLayout);
+                    }
+                };
+                window.scrollTo = options => {
+                    info.calls++;
+                    original(options);
+                    if (info.calls === 1) requestAnimationFrame(changeLayout);
+                };
+                return true;
+                """, arguments: ["continuous": continuous], in: nil, contentWorld: BrowserPage.world)
+            XCTAssertEqual(installed as? Bool, true)
+        }
+
+        func scrollState() async throws -> [Int] {
+            let state = try await web.callAsyncJavaScript("""
+                const info = globalThis.fixtureScroll;
+                return [info.calls,info.layouts,Math.max(0,Math.round(window.scrollY)),
+                        Math.round(Math.max(document.body.scrollHeight,document.documentElement.scrollHeight))];
+                """, arguments: [:], in: nil, contentWorld: BrowserPage.world)
+            guard let values = state as? [Int], values.count == 4 else { throw failure("scroll observation") }
+            return values
+        }
+
+        func waitForMovement(_ count: Int) async throws {
+            let end = ContinuousClock.now.advanced(by: .seconds(8))
+            while true {
+                let sample = try await scrollState()
+                guard sample[0] <= count, completed == nil else { throw failure("waiting for movement") }
+                if sample[0] == count { return }
+                try await pause(until: end, stage: "waiting for movement")
+            }
+        }
+
+        func cancelCommand() { invocation?.cancel() }
 
         func finish() async {
             invocation?.cancel()
@@ -633,6 +695,73 @@ final class BrowserWebKitTests: XCTestCase {
             f.bus.update(state)
         }
         XCTAssertFalse(f.service.access.sharing)
+    }
+
+    @MainActor func testScrollFreezesOnlyRenderedPositionAfterDelayedLayoutAndMovesOnce() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        try await f.monitorScroll()
+        let down = try await f.command("browser.scroll", ["direction": "down"])
+        let rendered = try await f.scrollState()
+        XCTAssertEqual(rendered[0], 1)
+        XCTAssertEqual(rendered[1], 2)
+        XCTAssertGreaterThan(rendered[2], 0)
+        XCTAssertEqual(down["y"] as? Int, rendered[2])
+        XCTAssertEqual(down["height"] as? Int, rendered[3])
+        let top = try await f.command("browser.scroll", ["direction": "top"])
+        let returned = try await f.scrollState()
+        XCTAssertEqual(returned[0], 2)
+        XCTAssertEqual(returned[2], 0)
+        XCTAssertEqual(top["y"] as? Int, returned[2])
+        XCTAssertEqual(top["height"] as? Int, returned[3])
+    }
+
+    @MainActor func testSettledScrollCannotCrossDocumentReplacementOrControlHandback() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        try await f.monitorScroll()
+        let first = try await f.prepare("browser.scroll", ["direction": "down"], approvals: 0)
+        _ = try await f.transfer(first, allowed: false) {
+            _ = try await f.web.evaluateJavaScript("document.body.replaceWith(document.body.cloneNode(true)); true;")
+        }
+        let second = try await f.prepare("browser.scroll", ["direction": "top"], approvals: 0)
+        _ = try await f.transfer(second, allowed: false) {
+            f.service.takeBack()
+            f.service.grant(control: true)
+        }
+        let rendered = try await f.scrollState()
+        XCTAssertEqual(rendered[0], 2)
+        XCTAssertNil(f.service.delivery)
+    }
+
+    @MainActor func testMovingLayoutTimesOutAndCannotPublishAfterCancelOrTakeover() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        try await f.monitorScroll(continuous: true)
+        try f.begin("browser.scroll", ["direction": "down"], hold: true)
+        try await f.waitForMovement(1)
+        try await f.expectRejection("continuous layout", reason: "Scroll did not settle")
+        XCTAssertNil(f.service.delivery)
+        let moving = try await f.scrollState()
+        XCTAssertEqual(moving[0], 1)
+        XCTAssertGreaterThan(moving[1], 2)
+
+        try f.begin("browser.scroll", ["direction": "top"], hold: true)
+        try await f.waitForMovement(2)
+        f.cancelCommand()
+        try await f.expectRejection("cancel during settlement")
+        XCTAssertNil(f.service.delivery)
+        XCTAssertTrue(f.service.controlled)
+
+        try f.begin("browser.scroll", ["direction": "down"], hold: true)
+        try await f.waitForMovement(3)
+        f.service.takeBack()
+        try await f.expectRejection("takeover during settlement")
+        let stopped = try await f.scrollState()
+        XCTAssertEqual(stopped[0], 3)
+        XCTAssertNil(f.service.delivery)
+        XCTAssertFalse(f.service.controlled)
+        XCTAssertTrue(f.web.isUserInteractionEnabled)
     }
 
     @MainActor func testBrowserApprovalDuringACallSurvivesItsOwnPendingFlagAndDelayedRelease() async throws {
