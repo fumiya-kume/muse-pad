@@ -206,6 +206,32 @@ private var eraseWarning: String {
 /// removed here. Content replaces its private archive only on owner admission.
 @MainActor final class PairingReview {
     private(set) var id: UUID?
+    private(set) var contents = OfflineRoomContents.unknown
+    var needsConfirmation: Bool { contents != .empty }
+
+    var warning: String {
+        let scope: String
+        switch contents {
+        case .memo:
+            scope = cabinText("Pairing removes this room’s offline memo.",
+                              "接続が完了すると、オフラインのメモを消去します。")
+        case .media:
+            scope = cabinText("Pairing removes this room’s private copies of imported photos and videos. Original files stay where you saved them.",
+                              "接続が完了すると、この部屋に取り込んだ写真・動画のコピーを消去します。元のファイルは残ります。")
+        case .memoAndMedia:
+            scope = cabinText("Pairing removes this room’s offline memo and private copies of imported photos and videos. Original files stay where you saved them.",
+                              "接続が完了すると、オフラインのメモと、この部屋に取り込んだ写真・動画のコピーを消去します。元のファイルは残ります。")
+        case .unknown:
+            scope = cabinText("We couldn’t verify this room’s contents. Pairing removes any offline data, including the memo and copies of imported photos and videos.",
+                              "部屋の保存内容を確認できません。接続が完了すると、メモや取り込んだ写真・動画のコピーを含むオフラインのデータを消去します。")
+        case .empty: return ""
+        }
+        let outcome = cabinText("Offline data won’t transfer to the account. Canceling or a failed attempt keeps it.",
+                                "アカウントには引き継ぎません。中止や失敗の場合は残ります。")
+        let copy = cabinText("To copy the memo first, cancel, close setup and open Widgets → Memo → Edit.",
+                             "メモを控えるには、キャンセルして設定を閉じ、ウィジェットの「メモ」から「編集」を開いてください。")
+        return (contents == .media ? [scope, outcome] : [scope, outcome, copy]).joined(separator: "\n\n")
+    }
 
     private func available(_ bus: RoomBus) -> Bool {
         bus.conditions.foreground && bus.conditions.modal && bus.conditions.authorized &&
@@ -215,15 +241,19 @@ private var eraseWarning: String {
 
     func request(in bus: RoomBus) -> Bool {
         id = available(bus) ? UUID() : nil
+        contents = id == nil ? .unknown : bus.offlineContents()
         return id != nil
     }
 
     func cancel() { id = nil }
 
-    func confirm(_ decision: UUID, in bus: RoomBus) async throws {
+    func confirm(_ decision: UUID, in bus: RoomBus, eraseApproved: Bool) async throws {
         guard id == decision else { throw CancellationError() }
         id = nil
-        guard !Task.isCancelled, available(bus), let start = bus.startPairing else { throw CancellationError() }
+        guard !Task.isCancelled, available(bus), let start = bus.startPairing,
+              bus.offlineContents() == contents, !needsConfirmation || eraseApproved else {
+            throw CancellationError()
+        }
         try await start()
     }
 }
@@ -280,11 +310,10 @@ struct PairingSteps: View {
                isPresented: $confirmingPairing) {
             Button(cabinText("Cancel", "キャンセル"), role: .cancel) { review.cancel() }
             Button(cabinText("Pair and erase on success", "接続を開始し、完了時に消去"), role: .destructive) {
-                beginPairing()
+                beginPairing(eraseApproved: true)
             }.accessibilityIdentifier("setup.confirmPairing")
         } message: {
-            Text(cabinText("Pairing removes this room’s offline memo and private copies of backdrop photos and videos. They won’t transfer to the account. Canceling or a failed attempt keeps them. To copy the memo first, cancel, close setup and open Widgets → Memo → Edit.",
-                           "接続が完了すると、オフラインのメモと、この部屋に保存した背景の写真・動画のコピーを消去します。アカウントには引き継ぎません。中止や失敗の場合は残ります。メモを控えるには、キャンセルして設定を閉じ、ウィジェットの「メモ」から「編集」を開いてください。"))
+            Text(review.warning)
         }
         .onChange(of: bus.conditions.foreground) { _, active in
             if !active { review.cancel(); confirmingPairing = false }
@@ -370,12 +399,12 @@ struct PairingSteps: View {
         }
     }
 
-    private func beginPairing() {
+    private func beginPairing(eraseApproved: Bool) {
         guard let decision = review.id, stage == 2 else { return }
         waiting = true
         Task {
             defer { waiting = false }
-            do { try await review.confirm(decision, in: bus) }
+            do { try await review.confirm(decision, in: bus, eraseApproved: eraseApproved) }
             catch is CancellationError { return }
             catch {
                 self.error = bus.link.pairingDetail ?? cabinText("Pairing stopped. Check Bluetooth and retry.",
@@ -405,10 +434,12 @@ struct PairingSteps: View {
             } else {
                 Button(cabinText("Start pairing", "ペアリングを開始")) {
                     error = nil
-                    confirmingPairing = review.request(in: bus)
-                    if !confirmingPairing {
+                    guard review.request(in: bus) else {
                         error = cabinText("Check the saved token and try again.", "保存済みトークンを確認してもう一度お試しください。")
+                        return
                     }
+                    if review.needsConfirmation { confirmingPairing = true }
+                    else { beginPairing(eraseApproved: false) }
                 }
                 .disabled(bus.startPairing == nil)
                 .accessibilityIdentifier("setup.startPairing")

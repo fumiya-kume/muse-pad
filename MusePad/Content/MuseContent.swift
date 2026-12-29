@@ -64,6 +64,18 @@ import UIKit
         bus.guides["scene"] = RoomDesign.brief(half: half)
         bus.guides["widgets"] = RoomDesign.widgets
         bus.guides["notices"] = RoomDesign.notices
+        bus.offlineContents = { [weak self] in
+            guard let self, let bus = self.bus, bus.conditions.foreground,
+                  bus.link.owner == nil, bus.link.status == .unpaired, self.owner == nil,
+                  self.archive != nil, !self.problem, self.transfer == nil,
+                  !self.defaults.bool(forKey: self.resetKey) else { return .unknown }
+            let room = self.library
+            if room == RoomLibrary() { return .empty }
+            guard room.panels.isEmpty, room.notices.isEmpty, room.deviceChat == nil,
+                  room.attempted.isEmpty else { return .unknown }
+            if !room.assets.isEmpty { return room.memo.isEmpty ? .media : .memoAndMedia }
+            return room.memo.isEmpty ? .unknown : .memo
+        }
         bus.saveMemo = { [weak self] input in
             guard let self else { throw RoomFailure("Memo unavailable") }
             try self.pin(input)

@@ -84,6 +84,9 @@ struct RoomConditions: Equatable {
     }
 }
 
+/// A category, never the actual memo or the names of imported files.
+enum OfflineRoomContents: Equatable { case unknown, empty, memo, media, memoAndMedia }
+
 struct RoomWidget: Identifiable, Equatable {
     var id: String
     var name: String
@@ -200,6 +203,7 @@ struct RoomWidget: Identifiable, Equatable {
     var saveMemo: ((String) async throws -> Void)?
     var scene: ((CGSize, RoomPanel, RoomPhase, Bool) -> AnyView)?
     var widget: ((String) -> AnyView)?
+    var offlineContents: () -> OfflineRoomContents = { .unknown }
     var contentSettings: (() -> AnyView)?
     var contentOverlay: (() -> AnyView)?
     var resolveWidget: ((String) -> String?)?
