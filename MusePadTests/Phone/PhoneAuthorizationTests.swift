@@ -91,6 +91,8 @@ final class PhoneAuthorizationTests: XCTestCase {
     @MainActor func testOneImmediateStopOnRequiredPeerLossAndOnIndependentCall() throws {
         let bus = RoomBus()
         bus.link.owner = "fixture"
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
         bus.passcodeSet = true
         var archive = PhoneArchive(owner: "fixture")
         archive.preferences.requiresPhone = true

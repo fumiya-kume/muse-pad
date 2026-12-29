@@ -16,7 +16,7 @@ extension MusePhone {
     private var admitted: Bool {
         guard usable, bus.link.status == .ready, archive.owner != nil,
               bus.conditions.owner == archive.owner, bus.conditions.ready,
-              UIApplication.shared.applicationState == .active, bus.chatAllowed,
+              device.foreground(), bus.chatAllowed,
               bus.link.chatStorage == .ready, bus.link.selectionID != nil, !bus.link.chatCreating,
               bus.link.vaultAccess == .ready, !archive.preferences.requiresPhone || radio.verified,
               operationID == nil || (operationRecipient == recipient && operationGate == bus.chatPermissionRevision),
@@ -37,15 +37,15 @@ extension MusePhone {
         try check(ticket)
         let selected = archive.preferences.selectedContacts
         let permit = PhoneLookupPermit(ticket: ticket, identifiers: selected)
-        guard permit.permits(operationID, allowed: selected, authorized: PhoneBook.permission.canLookUp) else {
+        guard permit.permits(operationID, allowed: selected, authorized: device.contacts().canLookUp) else {
             throw RoomFailure("Missing authorization. Select accessible contacts in Phone settings.")
         }
         let available: [PhonePerson]
-        do { available = try await PhoneBook.fetch(selected) }
+        do { available = try await device.fetch(selected) }
         catch { throw RoomFailure("Contact source unavailable. Check Contacts access.") }
         try check(ticket)
         guard permit.permits(operationID, allowed: archive.preferences.selectedContacts,
-                             authorized: PhoneBook.permission.canLookUp) else {
+                             authorized: device.contacts().canLookUp) else {
             throw RoomFailure("Contact permission changed.")
         }
         return PhonePerson.search(query, authorized: selected, among: available)
@@ -92,7 +92,7 @@ extension MusePhone {
         }
         switch scope {
         case .contacts:
-            guard PhoneBook.permission.canLookUp, !preferences.selectedContacts.isEmpty else {
+            guard device.contacts().canLookUp, !preferences.selectedContacts.isEmpty else {
                 throw RoomFailure("No authorized contacts selected on this iPad.")
             }
         case .notifications:
@@ -151,7 +151,7 @@ extension MusePhone {
             guard let self, self.admitted, !self.settingsVisible, self.review == nil,
                   !self.bus.phonePromptVisible else { return false }
             return permit.permits(self.readState, admitted: self.admitted,
-                                  contactsAllowed: scope != .contacts || PhoneBook.permission.canLookUp)
+                                  contactsAllowed: scope != .contacts || self.device.contacts().canLookUp)
         }, revalidate: revalidate, retire: { [weak self] in self?.retire(ticket) })
         guard reply.authorized else { throw RoomFailure("Phone authorization changed.") }
         queued = true
@@ -182,7 +182,7 @@ extension MusePhone {
         try check(ticket)
         guard case .dial(let choice) = answer, choices.contains(choice) else { throw failure(answer) }
         if let id = choice.contact {
-            guard archive.preferences.selectedContacts.contains(id), PhoneBook.permission.canLookUp else {
+            guard archive.preferences.selectedContacts.contains(id), device.contacts().canLookUp else {
                 throw RoomFailure("Contact authorization changed.")
             }
             let available = try await people(target, for: ticket)
@@ -344,10 +344,11 @@ extension MusePhone {
             }
         }
         pending?.resume(returning: result)
-        bus.activity()
+        if result != .cancelled { bus.activity() }
     }
 
     func localNumber(_ text: String) {
+        guard canConfigure else { return }
         guard let destination = PhoneDestination(text) else {
             feedback = cabinText("Use 3–15 digits, an optional leading + and up to 40 characters in all. Check the separators. Emergency and service numbers are blocked.",
                                  "数字3〜15桁、先頭の＋と区切りを含めて40文字以内です。区切り方を確認してください。緊急通報や特殊番号は扱えません。")

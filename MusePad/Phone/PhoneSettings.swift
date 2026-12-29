@@ -74,7 +74,11 @@ struct PhoneSettings: View {
 
     var body: some View {
         Group {
-            if let review = phone.review, review.local {
+            if !phone.registrationAvailable || !phone.settingsVisible {
+                Text(cabinText("Phone data is unavailable until this iPad is unlocked and registration is verified. Reopen Phone settings after verification.",
+                               "iPadのロック解除と登録情報の確認が終わるまで、電話データを表示できません。確認後に「スマートフォン」設定を開き直してください。"))
+                    .padding()
+            } else if let review = phone.review, review.local {
                 PhoneDecisionPanel(phone: phone, question: review).id(review.id)
             } else {
                 Form {
@@ -99,8 +103,9 @@ struct PhoneSettings: View {
         .accessibilityIdentifier("phone.settings")
         .onAppear { phone.enterSettings() }
         .onDisappear { if phone.choosing == nil { phone.leaveSettings() } }
-        .onChange(of: phone.loaded) { _, ready in
-            if !ready { number = ""; decision = nil }
+        .onChange(of: phone.sessionRevision) { _, _ in
+            number = ""
+            decision = nil
         }
         .sheet(item: $phone.choosing) { selection in
             PhoneContactPicker { person in phone.picked(person, selection: selection) }

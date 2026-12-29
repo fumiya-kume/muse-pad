@@ -37,7 +37,7 @@ struct PhoneOverlay: View {
     @ObservedObject var phone: MusePhone
 
     var body: some View {
-        if let review = phone.review, !review.local {
+        if phone.usable, let review = phone.review, !review.local {
             ZStack {
                 Color.black.opacity(0.48).ignoresSafeArea()
                 PhoneDecisionPanel(phone: phone, question: review)
@@ -53,7 +53,7 @@ struct PhoneOverlay: View {
             }
             .accessibilityAddTraits(.isModal)
             .privacySensitive()
-        } else if !phone.banners.cards.isEmpty {
+        } else if phone.usable, !phone.banners.cards.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(phone.banners.cards) { card in
                     banner(card)
@@ -101,7 +101,7 @@ struct PhoneOverlay: View {
 struct PhoneRingCard: View {
     @ObservedObject var phone: MusePhone
     var body: some View {
-        if let event = phone.calls.card ?? phone.ending {
+        if phone.usable, let event = phone.calls.card ?? phone.ending {
             let ended = phone.ending?.id == event.id
             ScrollView {
                 VStack(spacing: 18) {

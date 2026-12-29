@@ -122,18 +122,38 @@ extension PhonePermissions {
 }
 
 #if os(iOS)
+/// An old owner string may legitimately survive a failed vault read. Only a
+/// verified registration with a settled owner/status pair can mount an archive.
+enum PhoneRegistration: Equatable {
+    case unavailable
+    case verified(String?)
+
+    init(_ link: RoomLinkState) {
+        guard link.vaultAccess == .ready else { self = .unavailable; return }
+        switch link.status {
+        case .unavailable: self = .unavailable
+        case .unpaired, .enrolling, .damaged:
+            self = link.owner == nil ? .verified(nil) : .unavailable
+        case .offline, .reconnecting, .ready:
+            if let owner = link.owner, !owner.isEmpty { self = .verified(owner) }
+            else { self = .unavailable }
+        }
+    }
+}
+
 /// Notify media only at the first blocking edge. Further observations from the
 /// same call (including duplicates and hold transitions) do not mean hang-up.
 @MainActor enum PhonePriority {
     static func apply(_ archive: PhoneArchive?, liveProof: Bool, busy: Bool, to bus: RoomBus) {
-        let ready = archive?.owner == bus.link.owner ? archive : nil
+        let ready = PhoneRegistration(bus.link) == .verified(archive?.owner) ? archive : nil
         let next = PhoneAdmission(preferences: ready?.preferences, pinned: ready?.trust != nil,
                                   liveProof: liveProof, passcode: bus.passcodeSet)
+        let observable = ready != nil && busy
         let previouslyClear = bus.presenceAllowed && !bus.phoneBusy
         if bus.trustedDevicePresent != next.ownerVerified { bus.trustedDevicePresent = next.ownerVerified }
         if bus.presenceAllowed != next.conversationAllowed { bus.presenceAllowed = next.conversationAllowed }
-        if bus.phoneBusy != busy { bus.phoneBusy = busy }
-        if previouslyClear && (busy || !next.conversationAllowed) { bus.enforcePhonePriority() }
+        if bus.phoneBusy != observable { bus.phoneBusy = observable }
+        if previouslyClear && (observable || !next.conversationAllowed) { bus.enforcePhonePriority() }
     }
 }
 #endif

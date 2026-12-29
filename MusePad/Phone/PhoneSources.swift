@@ -123,13 +123,34 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
     }
 }
 
-/// CallKit delivers this delegate on the main queue passed to setDelegate.
-@MainActor final class PhoneObserver: NSObject, @preconcurrency CXCallObserverDelegate {
-    private let observer = CXCallObserver()
-    var changed: (PhoneObservation) -> Void = { _ in }
+@MainActor protocol PhoneCallSource: AnyObject {
+    var current: [PhoneObservation] { get }
+    func start(_ changed: @escaping (PhoneObservation) -> Void)
+    func stop()
+}
 
-    func start() { observer.setDelegate(self, queue: .main) }
-    var current: [PhoneObservation] { observer.calls.map(Self.read) }
+/// A new observer per verified foreground interval keeps a late callback
+/// from an old account out of the next account's call history.
+@MainActor final class PhoneObserver: NSObject, PhoneCallSource, @preconcurrency CXCallObserverDelegate {
+    private var observer: CXCallObserver?
+    private var changed: ((PhoneObservation) -> Void)?
+
+    func start(_ changed: @escaping (PhoneObservation) -> Void) {
+        stop()
+        self.changed = changed
+        let next = CXCallObserver()
+        observer = next
+        next.setDelegate(self, queue: .main)
+    }
+
+    func stop() {
+        let old = observer
+        observer = nil
+        changed = nil
+        old?.setDelegate(nil, queue: .main)
+    }
+
+    var current: [PhoneObservation] { observer?.calls.map(Self.read) ?? [] }
 
     private static func read(_ call: CXCall) -> PhoneObservation {
         PhoneObservation(id: call.uuid, outgoing: call.isOutgoing, connected: call.hasConnected,
@@ -138,7 +159,29 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
 
     func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
         guard callObserver === observer else { return }
-        changed(Self.read(call))
+        changed?(Self.read(call))
+    }
+}
+
+/// Keep storage and system reads at the boundary. Tests exercise the actual
+/// admission, teardown and restoration paths with in-memory sources.
+@MainActor struct PhoneDevice {
+    let calls: any PhoneCallSource
+    let load: @MainActor () throws -> PhoneArchive?
+    let save: @MainActor (PhoneArchive) throws -> Void
+    let erase: @MainActor () throws -> Void
+    let protectedData: @MainActor () -> Bool
+    let foreground: @MainActor () -> Bool
+    let contacts: @MainActor () -> PhoneBook.Permission
+    let fetch: @MainActor (Set<String>) async throws -> [PhonePerson]
+
+    static func current() -> PhoneDevice {
+        let storage = NearbyStorage()
+        return PhoneDevice(calls: PhoneObserver(), load: { try storage.load(PhoneArchive.self) },
+                           save: { try storage.save($0) }, erase: { try storage.erase() },
+                           protectedData: { UIApplication.shared.isProtectedDataAvailable },
+                           foreground: { UIApplication.shared.applicationState == .active },
+                           contacts: { PhoneBook.permission }, fetch: { try await PhoneBook.fetch($0) })
     }
 }
 #endif
