@@ -184,7 +184,7 @@ struct RoomWidget: Identifiable, Equatable {
     var consumeSpokenAnswer: ((String, UUID) -> Bool)?
     var setWake: ((Bool) -> Void)?
     var voiceNote: (() -> AnyView)?
-    var remoteAction: (String) -> Void = { _ in }
+    var remoteAction: (String, RoomCommand.Object) -> ((RoomCommand.Object) -> Void)? = { _, _ in nil }
     var startCall: (() -> Void)?
     var endCall: () -> Void = {}
     var interrupt: () -> Void = {}

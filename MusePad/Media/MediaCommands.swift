@@ -100,14 +100,16 @@ extension MuseMedia {
     func tryShortcut(_ phrase: String, live: LiveAudioCall?) -> Bool {
         guard let steps = choices.shortcuts.match(phrase, widget: widgetForPhrase), !steps.isEmpty,
               canCall, pendingAction == nil else { return false }
-        if let active = live, steps.contains(where: { active.remoteSuccess.contains($0.action.rawValue) }) {
-            finishCall(cue: false, preserve: true)
+        guard live == nil || live === call else { return false }
+        let remaining = live?.remoteSuccess.remaining(steps, now: now) ?? steps
+        if remaining.isEmpty {
+            if live != nil { finishCall(cue: false, preserve: true) }
             return true
         }
         // Disabled or missing built-ins remain conversation. A saved sequence
         // revalidates each individual step at the point where it is performed.
         let saved = choices.shortcuts.saved.contains { QuickBook.key($0.phrase) == QuickBook.key(phrase) }
-        if !saved, let first = steps.first {
+        if !saved, let first = remaining.first {
             if first.action.transport && !music.canControl { return false }
             if first.action == .queue && !music.canList { return false }
             if [.volume, .louder, .quieter].contains(first.action) && !choices.allowVolume { return false }
@@ -120,7 +122,7 @@ extension MuseMedia {
         pendingAction = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { if self.generation == ticket { self.pendingAction = nil } }
-            for step in steps {
+            for step in remaining {
                 guard self.generation == ticket, self.owner == owner, self.canCall, self.call == nil,
                       !Task.isCancelled, self.choices.shortcuts.enabled else { return }
                 do { try await self.run(step) }
@@ -163,13 +165,30 @@ extension MuseMedia {
         }
     }
 
-    func remoteAction(_ command: String) {
-        guard !bus.trainingVisible, let run = call, run.origin == .wake && !run.video && !run.voiced,
-              choices.shortcuts.enabled, run.speechStarts <= 1 && run.transcriptIDs.count <= 1,
-              SpokenAction(rawValue: command) != nil || command == "media.play_item" else { return }
-        run.remoteSuccess.insert(command)
-        if let deadline = run.intentUntil, now <= deadline {
-            finishCall(cue: false, preserve: true)
+    private func acceptsRemoteAction(_ run: LiveAudioCall) -> Bool {
+        call === run && run.origin == .wake && !run.video && !run.voiced &&
+        run.drainUntil == nil && !run.privacyHeld && !bus.trainingVisible &&
+        bus.spokenPromptID == nil && run.spokenPromptAtStart == nil &&
+        choices.shortcuts.enabled && (run.allowShortcuts || run.intentUntil != nil) &&
+        run.speechStarts <= 1 && run.transcriptIDs.count <= 1 &&
+        (run.speechStarts == 1 || !run.transcriptIDs.isEmpty) &&
+        (bus.link.activeChat == nil || bus.link.activeChat == run.chat) && canCall
+    }
+
+    func observeRemoteAction(_ name: String, input: RoomCommand.Object) -> ((RoomCommand.Object) -> Void)? {
+        guard SpokenAction(rawValue: name) != nil || name == "media.play_item",
+              let run = call, let owner, acceptsRemoteAction(run) else { return nil }
+        let epoch = generation
+        return { [weak self, weak run] result in
+            guard let self, let run, self.generation == epoch, self.owner == owner, self.bus.link.owner == owner,
+                  self.acceptsRemoteAction(run),
+                  let success = ShortcutCompletion(name, arguments: input, result: result) else { return }
+            let time = self.now
+            if let deadline = run.intentUntil {
+                if time <= deadline { self.finishCall(cue: false, preserve: true) }
+            } else {
+                run.remoteSuccess.add(success, now: time)
+            }
         }
     }
 }

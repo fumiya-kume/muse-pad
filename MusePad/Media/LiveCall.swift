@@ -31,7 +31,7 @@ import Foundation
     var promptItemID: String?
     var deferredUntil: Double?
     var intentUntil: Double?
-    var remoteSuccess = Set<String>()
+    var remoteSuccess = ExecutedShortcuts()
     var allowShortcuts = false
     var bufferedAnswer: [LinkVoiceEvent] = []
     var bufferedBytes = 0
@@ -390,7 +390,7 @@ extension MuseMedia {
             if tryShortcut(phrase, live: run) { return }
             if QuickBook.key(phrase).count <= 30 && !SpokenText.question(phrase) {
                 run.intentUntil = now + 10
-                if !run.remoteSuccess.isEmpty { finishCall(cue: false, preserve: true); return }
+                if run.remoteSuccess.hasSuccess(now: now) { finishCall(cue: false, preserve: true); return }
                 if bus.media.deferringCard { run.deferredUntil = now + 3.5 }
             }
         } else {

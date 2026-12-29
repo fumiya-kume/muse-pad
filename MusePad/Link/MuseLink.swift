@@ -347,7 +347,14 @@ import UIKit
                     bus.link.status = .ready
                     self.ready(connected.mux, authority: authority)
                 }
-                channel.onAction = { [weak bus] in bus?.remoteAction($0) }
+                channel.onAction = { [weak self, weak bus] name, arguments in
+                    guard let self, self.epoch == id, let bus,
+                          let completed = bus.remoteAction(name, arguments) else { return nil }
+                    return { [weak self] response in
+                        guard self?.epoch == id else { return }
+                        completed(response)
+                    }
+                }
                 channel.onRemoval = { [weak self] in
                     if self?.epoch == id { self?.revoke(repair: false) }
                 }

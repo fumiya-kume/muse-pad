@@ -84,7 +84,9 @@ enum LinkCommands {
     private(set) var registered = false
     private var valid = true
     var onReady: () -> Void = {}
-    var onAction: (String) -> Void = { _ in }
+    /// Capture the interested call when the invocation arrives. A completion
+    /// received after an asynchronous command cannot attach to a newer call.
+    var onAction: (String, LinkObject) -> ((LinkObject) -> Void)? = { _, _ in nil }
     var onRemoval: () -> Void = {}
 
     init(commands: [String: RoomCommand]) { self.commands = LinkCommands.advertise(commands) }
@@ -162,13 +164,14 @@ enum LinkCommands {
             return
         }
         let duration = min(budget, command.timeoutMS)
+        let completion = onAction(name, args)
         let work = Task { @MainActor [weak self] in
             guard let self, self.valid, !Task.isCancelled else { return }
             do {
                 let answer = try await command.run(args)
                 guard !Task.isCancelled, self.valid, let active = self.running.removeValue(forKey: key) else { return }
                 active.expiry.cancel()
-                if LinkWire.bool(answer["already_done"]) != true { self.onAction(name) }
+                if LinkWire.bool(answer["already_done"]) != true { completion?(answer) }
                 self.send(id, payload: answer)
             } catch {
                 guard !Task.isCancelled, self.valid, let active = self.running.removeValue(forKey: key) else { return }

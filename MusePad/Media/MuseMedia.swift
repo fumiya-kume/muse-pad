@@ -111,7 +111,7 @@ import UIKit
         bus.shortcutSettings = { [unowned self] in AnyView(QuickSettings(media: self)) }
         bus.musicSettings = { [unowned self] in AnyView(MusicSettings(media: self, deck: music)) }
         bus.voiceNote = { [unowned self] in AnyView(NoteButtons(media: self)) }
-        bus.remoteAction = { [weak self] action in self?.remoteAction(action) }
+        bus.remoteAction = { [weak self] name, input in self?.observeRemoteAction(name, input: input) }
         bus.linkAudio.speechItemBegan = { [weak self] id in self?.call?.incomingSpeechID = id }
         bus.linkAudio.cancelSpeech = { [weak self] in self?.stopReply() }
         bus.linkAudio.spokenReply = { [weak self] data, text in await self?.playReply(data, text: text) }

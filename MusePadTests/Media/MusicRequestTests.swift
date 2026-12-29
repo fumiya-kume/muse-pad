@@ -17,7 +17,8 @@ final class MusicRequestTests: XCTestCase {
             }
             return echoes.consume(action, scope: context, now: 6)
         }
-        for value: Any in [0, 76, true, 3.25, "1", NSNull()] { XCTAssertThrowsError(try request(["index": value])) }
+        let invalid: [Any] = [0, 76, true, 3.25, "1", NSNull()]
+        for value in invalid { XCTAssertThrowsError(try request(["index": value])) }
         XCTAssertThrowsError(try request([:]))
         XCTAssertThrowsError(try request(["index": 40, "unused": 0]))
         XCTAssertThrowsError(try request(["index": 40], permitted: false))
