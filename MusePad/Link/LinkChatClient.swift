@@ -462,7 +462,9 @@ extension RoomBus {
         try check(epoch, api)
     }
 
-    func send(text: String, attachment: LinkAttachment? = nil, voice: Bool = false) async throws {
+    func send(text: String, attachment: LinkAttachment? = nil, voice: Bool = false,
+              authorized: (() -> Bool)? = nil) async throws {
+        guard authorized?() != false else { throw LinkFailure.refused }
         guard let bus, !bus.link.sending, bus.link.activeChat == nil, storage?.creating != true else {
             throw LinkFailure.busy
         }
@@ -480,7 +482,7 @@ extension RoomBus {
         let revision = selectionRevision
         let current = { [weak self, weak bus] in
             guard let self, let bus else { return false }
-            return permission() && self.generation == epoch && self.selectionRevision == revision &&
+            return authorized?() != false && permission() && self.generation == epoch && self.selectionRevision == revision &&
                 self.owner?.registered === api.mux && self.owner?.scope == self.scope &&
                 bus.link.selection == room.name && bus.link.activeChat == nil &&
                 (try? self.destination()) == room
