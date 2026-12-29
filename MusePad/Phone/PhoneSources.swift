@@ -172,6 +172,8 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
     let erase: @MainActor () throws -> Void
     let protectedData: @MainActor () -> Bool
     let foreground: @MainActor () -> Bool
+    let canDial: @MainActor (URL) -> Bool
+    let handoff: @MainActor (URL) async -> Bool
     let contacts: @MainActor () -> PhoneBook.Permission
     let fetch: @MainActor (Set<String>) async throws -> [PhonePerson]
 
@@ -181,6 +183,8 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
                            save: { try storage.save($0) }, erase: { try storage.erase() },
                            protectedData: { UIApplication.shared.isProtectedDataAvailable },
                            foreground: { UIApplication.shared.applicationState == .active },
+                           canDial: { UIApplication.shared.canOpenURL($0) },
+                           handoff: { await UIApplication.shared.open($0, options: [:]) },
                            contacts: { PhoneBook.permission }, fetch: { try await PhoneBook.fetch($0) })
     }
 }

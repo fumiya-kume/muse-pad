@@ -31,7 +31,23 @@ private struct PhoneRecipient: Equatable {
         active = link.activeChat
         generation = link.chatGeneration
         storage = link.chatStorage
-        ready = link.vaultAccess == .ready && !link.sending && !link.chatCreating
+        ready = link.vaultAccess == .ready && !link.sending && !link.chatCreating &&
+            link.chatStorage == .ready && Self.coherent(link)
+    }
+
+    // Main intentionally has no thread UUID. A future selection can differ
+    // from the active call, but both names must still be in this workspace.
+    private static func coherent(_ link: RoomLinkState) -> Bool {
+        let main = LinkDestination.main.name
+        let names = Set(link.chatNames)
+        guard link.chatNames.first == main, names.count == link.chatNames.count,
+              names.contains(link.selection), (link.selection == main) == (link.selectionID == nil),
+              link.activeChat.map({ names.contains($0) }) ?? true else { return false }
+        return link.chatNames.dropFirst().allSatisfy { name in
+            (1...32).contains(name.count) && !LinkDestination.isMain(name) &&
+                name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
+                name.rangeOfCharacter(from: .controlCharacters) == nil
+        }
     }
 }
 
@@ -70,6 +86,7 @@ private struct PhoneRecipient: Equatable {
     var operationRecipient: UUID?
     var operationGate: UInt64?
     private(set) var recipient = UUID()
+    private(set) var recipientReady = false
     private var destinationObserver: AnyCancellable?
     var dialInProgress = false
     var deniedDestinations: [String: ContinuousClock.Instant] = [:]
@@ -139,11 +156,12 @@ private struct PhoneRecipient: Equatable {
         registrationObserver = bus.$link.map(PhoneRegistration.init).removeDuplicates().dropFirst().sink {
             [weak self] next in self?.registrationChanged(next)
         }
-        destinationObserver = bus.$link.map(PhoneRecipient.init).removeDuplicates().dropFirst().sink { [weak self] _ in
+        destinationObserver = bus.$link.map(PhoneRecipient.init).removeDuplicates().sink { [weak self] next in
             // RoomBus publishes from the main actor. Invalidate the revision
             // synchronously. Dismiss the UI after @Published finishes willSet.
             guard let self else { return }
             self.recipient = UUID()
+            self.recipientReady = next.ready
             guard let ticket = self.operationID else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.operationID == ticket else { return }

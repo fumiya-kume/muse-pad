@@ -20,6 +20,8 @@ import XCTest
     var failLoad = false
     var failErase = false
     var delayFetch = false
+    var canDial = true
+    var handoffs = [URL]()
 
     init() {
         let now = Date.now.addingTimeInterval(-30)
@@ -46,7 +48,6 @@ import XCTest
         let bus = RoomBus()
         bus.link.owner = owner
         bus.link.status = owner == nil ? .unpaired : .ready
-        bus.link.selectionID = UUID()
         bus.link.vaultAccess = access
         let device = PhoneDevice(calls: self, load: {
             self.loads += 1
@@ -59,6 +60,7 @@ import XCTest
             self.record = nil
         },
            protectedData: { self.protectedData }, foreground: { true },
+           canDial: { _ in self.canDial }, handoff: { self.handoffs.append($0); return true },
            contacts: { self.permissionChecks += 1; return self.contactAccess }, fetch: { ids in
             self.fetches += 1
             let end = ContinuousClock.now.advanced(by: .seconds(2))
@@ -103,6 +105,164 @@ final class PhoneRegistrationTests: XCTestCase {
         XCTAssertFalse(phone.calls.busy || phone.radio.running || phone.radio.verified)
         XCTAssertFalse(bus.presenceAllowed || bus.trustedDevicePresent || bus.phoneBusy)
         XCTAssertFalse(bus.phoneCardVisible || bus.phonePromptVisible)
+    }
+
+    @MainActor private func selectSideChat(_ bus: RoomBus) throws {
+        var book = LinkChatBook()
+        let room = try book.proposed("Side")
+        try book.insert(room, select: true)
+        let selection = try book.active()
+        var next = bus.link
+        next.chatNames = book.all.map { $0.name }
+        next.selection = selection.name
+        next.selectionID = selection.id
+        bus.link = next
+    }
+
+    @MainActor func testMainAndSelectedSideChatAllowReviewedContactReadAndOnlyAConfirmedHandoff() async throws {
+        for side in [false, true] {
+            let source = RegistrationFixture()
+            source.record?.preferences.reads.contacts = .ask
+            let (bus, phone) = source.make()
+            defer { withExtendedLifetime(bus) {} }
+            if side { try selectSideChat(bus) }
+            XCTAssertEqual(bus.link.selection, side ? "Side" : "Main")
+            XCTAssertEqual(bus.link.selectionID != nil, side)
+            let request = Task { @MainActor in try await phone.perform(.contacts(query: "Sample")) }
+            defer { request.cancel() }
+            await waitFor { phone.review != nil }
+            let read = try XCTUnwrap(phone.review)
+            XCTAssertEqual(read.operation, .contacts(query: "Sample"))
+            XCTAssertTrue(bus.phonePromptVisible)
+            phone.answer(.once, id: read.id)
+            let reply = try await request.value
+            XCTAssertTrue(reply.authorized)
+            let revalidated = await reply.revalidate?()
+            XCTAssertEqual(revalidated, true)
+            XCTAssertEqual(reply.payload["count"] as? Int, 1)
+            reply.finish()
+            XCTAssertEqual(source.record?.preferences.reads.contacts, .ask)
+
+            let dial = Task { @MainActor in try await phone.perform(.call(to: "Sample")) }
+            defer { dial.cancel() }
+            await waitFor { phone.review != nil }
+            let question = try XCTUnwrap(phone.review)
+            let choice = try XCTUnwrap(question.choices.first)
+            XCTAssertEqual(choice.contact, "selection")
+            XCTAssertTrue(source.handoffs.isEmpty)
+            phone.answer(.dial(choice), id: question.id)
+            do { _ = try await dial.value; XCTFail("System handoff claimed to place a call") }
+            catch let failure as RoomFailure { XCTAssertTrue(failure.reason.hasPrefix("System handoff only.")) }
+            XCTAssertEqual(source.handoffs.map { $0.absoluteString }, ["tel:+12025550100"])
+            XCTAssertNil(phone.operationID)
+            XCTAssertFalse(bus.phonePromptVisible)
+        }
+    }
+
+    @MainActor func testIncompleteOrInconsistentChatCannotReadOrRequestAHandoff() async throws {
+        let source = RegistrationFixture()
+        source.canDial = false
+        let (bus, phone) = source.make()
+        let main = bus.link
+        var invalid = [RoomLinkState]()
+        for state in [LinkChatStorage.State.unavailable, .missing, .damaged, .unknownSelection] {
+            var value = main
+            value.chatStorage = state
+            invalid.append(value)
+        }
+        var creating = main
+        creating.chatCreating = true
+        invalid.append(creating)
+        var preparing = main
+        preparing.status = .reconnecting
+        invalid.append(preparing)
+        var wrongMain = main
+        wrongMain.selectionID = UUID()
+        invalid.append(wrongMain)
+        var side = main
+        side.chatNames = ["Main", "Side"]
+        side.selection = "Side"
+        invalid.append(side)
+        side.selectionID = UUID()
+        side.chatNames = ["Main"]
+        invalid.append(side)
+        var unknown = main
+        unknown.activeChat = "Unknown"
+        invalid.append(unknown)
+        for names in [[], ["Main", "Main"], ["Side", "Main"], ["Main", " main "], ["Main", "メイン"]] {
+            var value = main
+            value.chatNames = names
+            invalid.append(value)
+        }
+        for state in invalid {
+            bus.link = state
+            for operation in [PhoneOperation.contacts(query: "Sample"), .call(to: "Sample")] {
+                do {
+                    let reply = try await phone.perform(operation)
+                    reply.finish()
+                    XCTFail("Unexpected authorization with inconsistent chat metadata")
+                } catch let failure as RoomFailure {
+                    XCTAssertTrue(failure.reason.hasPrefix("busy:"))
+                }
+            }
+            XCTAssertNil(phone.review)
+            XCTAssertNil(phone.operationID)
+        }
+        XCTAssertEqual(source.fetches, 0)
+        XCTAssertTrue(source.handoffs.isEmpty)
+        bus.link = main
+        let ready = try await phone.perform(.contacts(query: "Sample"))
+        XCTAssertTrue(ready.authorized)
+        ready.finish()
+    }
+
+    @MainActor func testMainDisclosureCannotSurviveRebindingOrRevocation() async throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        let main = bus.link
+        XCTAssertNil(main.selectionID)
+        for mutation in 0..<3 {
+            let reply = try await phone.perform(.contacts(query: "Sample"))
+            XCTAssertTrue(reply.authorized)
+            switch mutation {
+            case 0: try selectSideChat(bus)
+            case 1: bus.link.chatNames = []
+            default: bus.link.chatCreating = true
+            }
+            bus.link = main
+            XCTAssertFalse(reply.authorized)
+            let revalidated = await reply.revalidate?()
+            XCTAssertEqual(revalidated, false)
+            reply.finish()
+        }
+        let queued = try await phone.perform(.notifications(limit: 1))
+        XCTAssertTrue(queued.authorized)
+        phone.enterSettings()
+        phone.allowPrompts(.notifications, enabled: false)
+        phone.leaveSettings()
+        XCTAssertFalse(queued.authorized)
+        queued.finish()
+        XCTAssertEqual(source.record?.preferences.reads.notifications, .blocked)
+    }
+
+    @MainActor func testLateDialDecisionCannotFollowSelectionAwayFromMainAndBack() async throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        let main = bus.link
+        let dial = Task { @MainActor in try await phone.perform(.call(to: "Sample")) }
+        defer { dial.cancel() }
+        await waitFor { phone.review != nil }
+        let question = try XCTUnwrap(phone.review)
+        let choice = try XCTUnwrap(question.choices.first)
+        try selectSideChat(bus)
+        bus.link = main
+        phone.answer(.dial(choice), id: question.id)
+        do { _ = try await dial.value; XCTFail("Late decision disclosed a result") }
+        catch { XCTAssertTrue(error is RoomFailure) }
+        XCTAssertTrue(source.handoffs.isEmpty)
+        XCTAssertFalse(bus.phonePromptVisible)
+        XCTAssertNil(phone.operationID)
     }
 
     @MainActor func testUnverifiedStartupDoesNotMountOrEraseEvenWithAnOwnerStillPresent() async throws {

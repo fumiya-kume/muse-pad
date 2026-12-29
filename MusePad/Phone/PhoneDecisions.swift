@@ -17,7 +17,7 @@ extension MusePhone {
         guard usable, bus.link.status == .ready, archive.owner != nil,
               bus.conditions.owner == archive.owner, bus.conditions.ready,
               device.foreground(), bus.chatAllowed,
-              bus.link.chatStorage == .ready, bus.link.selectionID != nil, !bus.link.chatCreating,
+              recipientReady, bus.link.chatStorage == .ready, !bus.link.chatCreating,
               bus.link.vaultAccess == .ready, !archive.preferences.requiresPhone || radio.verified,
               operationID == nil || (operationRecipient == recipient && operationGate == bus.chatPermissionRevision),
               approvedByVoice == nil || (!bus.passcodeSet && approvedByVoice == bus.phoneVoiceInput?.id &&
@@ -378,19 +378,19 @@ extension MusePhone {
 
     func available(_ choice: PhoneChoice) -> Bool {
         guard let safe = PhoneDestination(choice.destination.number), let url = safe.url else { return false }
-        return UIApplication.shared.canOpenURL(url)
+        return device.canDial(url)
     }
 
     private func open(_ choice: PhoneChoice) async throws -> Bool {
         guard usable, !bus.phoneBusy, !calls.busy, !dialInProgress, !Task.isCancelled,
               let safe = PhoneDestination(choice.destination.number), let url = safe.url,
-              UIApplication.shared.applicationState == .active, UIApplication.shared.canOpenURL(url) else {
+              device.foreground(), device.canDial(url) else {
             throw RoomFailure("No authorized system dialing handoff is available here.")
         }
         dialInProgress = true
         defer { dialInProgress = false }
         if bus.media.inCall || bus.media.invitation != nil { bus.endCall() }
-        return await UIApplication.shared.open(url, options: [:])
+        return await device.handoff(url)
     }
 }
 #endif
