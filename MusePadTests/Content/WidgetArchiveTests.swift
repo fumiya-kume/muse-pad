@@ -170,3 +170,54 @@ final class WidgetArchiveTests: XCTestCase {
     }
     #endif
 }
+
+#if os(iOS)
+import WebKit
+
+extension WidgetArchiveTests {
+    @MainActor
+    func testOfflineWebKitPage() async throws {
+        let html = """
+        <html><head><link rel="stylesheet" href="color.css"></head>
+        <body><p id="slot">wait</p><img id="shape" src="dot.svg"><script src="paint.js"></script></body></html>
+        """
+        let script = """
+        fetch('data.json').then(response => response.json()).then(items => {
+          document.querySelector('#slot').textContent = items[0];
+        }).catch(() => { document.querySelector('#slot').textContent = 'blocked'; });
+        """
+        let site = try WidgetSite(zip: ArchiveMember.zip([
+            ArchiveMember("index.html", html), ArchiveMember("paint.js", script),
+            ArchiveMember("color.css", "#slot{color:rgb(90,120,150)}"), ArchiveMember("data.json", "[\"空\"]"),
+            ArchiveMember("dot.svg", "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><circle r='2'/></svg>")
+        ]))
+        let layout = try CardLayout([:])
+        let panel = SavedPanel(name: "cloud", asset: RoomAsset(.zip, bytes: 150), layout: layout,
+                               window: nil, words: [], access: WidgetAccess(requesting: []))
+        var interrupted = false
+        let sandbox = WidgetSandbox(page: WidgetPage(site, layout: layout), panel: panel,
+                                    network: WidgetNetwork(), current: { true }, failure: { interrupted = true })
+        let view = sandbox.open()
+        defer { sandbox.stop() }
+        let probe = """
+        (() => {
+          const node = document.querySelector('#slot'), image = document.querySelector('#shape');
+          if (!node || !image?.complete) return '';
+          return [node.textContent, getComputedStyle(node).color, image.naturalWidth,
+                  typeof window.WebSocket, typeof window.RTCPeerConnection, typeof window.open].join('|');
+        })()
+        """
+        let deadline = Date().addingTimeInterval(10)
+        var result = ""
+        while Date() < deadline && !interrupted {
+            try await Task.sleep(for: .milliseconds(100))
+            result = (try? await view.evaluateJavaScript(probe)) as? String ?? ""
+            if result.hasPrefix("空|") { break }
+        }
+        XCTAssertFalse(interrupted)
+        XCTAssertEqual(result, "空|rgb(90, 120, 150)|8|undefined|undefined|undefined")
+        XCTAssertFalse(view.configuration.websiteDataStore.isPersistent)
+        XCTAssertFalse(view.isUserInteractionEnabled)
+    }
+}
+#endif
