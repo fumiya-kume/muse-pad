@@ -9,6 +9,9 @@ fi
 mkdir -p build-artifacts
 xcodebuild -version
 xcrun --sdk iphonesimulator --show-sdk-version >build-artifacts/sdk.txt
+printf 'Runner architecture %s, iOS Simulator SDK %s\n' "$(uname -m)" "$(<build-artifacts/sdk.txt)"
+printf 'Device SDK '
+xcrun --sdk iphoneos --show-sdk-version
 xcrun simctl list devices available -j >build-artifacts/devices.json
 device=$(python3 -I -B - "$model" <<'PY'
 import json, re, sys
