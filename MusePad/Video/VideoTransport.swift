@@ -275,9 +275,14 @@ final class VideoTransport: VideoStream {
         var candidate = secure
         guard let packet = candidate.receive(data) else { return }
         if packet.source == 200 {
-            guard let pcm = try? codec.decode(packet.payload) else { return }
+            let decoded: Data?
+            do { decoded = try codec.decode(packet.payload) }
+            catch { return }
+            // Priming may consume a valid packet without producing a complete
+            // playout block. Retire that packet so a replay cannot fill it.
             secure = candidate
             consent.receivedRTP(on: socket.path, now: instant)
+            guard let pcm = decoded else { return }
             let audible = VoicePCM.rms(VoicePCM.samples(pcm)) >= 300
             guard talkspurt.play(now: instant, marked: packet.marked, audible: audible) else { return }
             if audible { speech.substituteSilence() }
