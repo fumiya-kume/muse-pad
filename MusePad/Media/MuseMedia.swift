@@ -25,6 +25,7 @@ import UIKit
     @Published var warning: String?
     @Published var damaged = false
     @Published var cleanupPending = false
+    private(set) var waitingForClose = false
     @Published var owner: String?
     @Published var training: TrainingFlow?
     @Published var approvedTrainer: ApprovedTrainer?
@@ -113,6 +114,12 @@ import UIKit
         bus.linkAudio.speechItemBegan = { [weak self] id in self?.call?.incomingSpeechID = id }
         bus.linkAudio.cancelSpeech = { [weak self] in self?.stopReply() }
         bus.linkAudio.spokenReply = { [weak self] data, text in await self?.playReply(data, text: text) }
+        bus.linkAudio.wakeClosing = { [weak self] closing in
+            guard let self else { return }
+            self.waitingForClose = closing
+            if closing { self.stopStandby() }
+            else { self.refreshStandby() }
+        }
         bus.linkAudio.wakePaused = { [weak self] pending in
             guard let self else { return }
             self.cleanupPending = pending
@@ -181,7 +188,7 @@ import UIKit
         conditions.foreground && !conditions.muted && !conditions.manualRest &&
         !interrupted && !conditions.phoneBusy && !bus.phoneBusy &&
         conditions.presenceAllowed && bus.presenceAllowed &&
-        owner != nil && conditions.owner == owner && UIApplication.shared.isProtectedDataAvailable
+        owner != nil && conditions.owner == owner && bus.link.owner == owner && UIApplication.shared.isProtectedDataAvailable
     }
     var canCall: Bool {
         physicalAccess && (training == nil || call != nil) &&
@@ -192,7 +199,7 @@ import UIKit
             !conditions.preserveCall && !bus.browserVisible && call == nil
     }
     var canListen: Bool {
-        canCall && choices.enabled && choices.method != .paused && !cleanupPending && !damaged &&
+        canCall && choices.enabled && choices.method != .paused && !waitingForClose && !cleanupPending && !damaged &&
         recognitionFailures < 5 && !permissionWaiting && DeviceAudio.microphoneGranted &&
         now >= blockedUntil && now >= closingCueUntil && call == nil && speechID == nil &&
         practice == nil && !testing && sound == nil && !recordingNote && pendingAction == nil &&
@@ -257,6 +264,7 @@ import UIKit
         owner = nil
         localMusicUntil = 0
         cleanupPending = false
+        waitingForClose = false
         damaged = false
         warning = nil
         practiceHint = ""

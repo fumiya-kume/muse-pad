@@ -59,6 +59,9 @@ extension LinkVoiceSession {
     var spokenReply: ((Data?, String) async -> Void)?
     var cancelSpeech: () -> Void = {}
     var wakePaused: (Bool) -> Void = { _ in }
+    /// Hold unattended listening while the first acknowledgement is in flight.
+    /// A normal end does not need a failure warning or a settings change.
+    var wakeClosing: (Bool) -> Void = { _ in }
 }
 @MainActor protocol MediaVideoAdapter: AnyObject {
     var available: Bool { get }

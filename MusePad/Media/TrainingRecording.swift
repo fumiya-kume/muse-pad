@@ -39,7 +39,7 @@ extension MuseMedia {
 
     func beginEnrollmentRecording(_ run: TrainingFlow) {
         guard trainingAllowed(run), run.stage == .waiting, now < run.deadline, bus.trainingVisible,
-              call == nil, bus.link.activeChat == nil, !bus.media.inCall, !cleanupPending else { return }
+              call == nil, bus.link.activeChat == nil, !bus.media.inCall, !waitingForClose, !cleanupPending else { return }
         guard (try? currentPreflight(for: run.route)) != nil else { cancelTraining(run, error: .expired); return }
         guard DeviceAudio.microphoneGranted else { cancelTraining(run, error: .unavailable); return }
         do {
@@ -79,9 +79,9 @@ extension MuseMedia {
         guard trainingAllowed(run), run.stage == .recording, run.moving, run.decision == decision,
               now < run.deadline, run.capture?.waitingToMove == true else { return }
         let length = enrollmentCue()
-        run.capture?.moved(now: now, cueLength: length)
+        run.capture?.moved(now: now + 5, cueLength: length)
         run.moving = false
-        run.hint = cabinText("Hold still for the next line…", "次の行まで少しお待ちください…")
+        run.hint = cabinText("Step back now. Wait for the microphone symbol.", "離れてからマイクの表示をお待ちください。")
         bus.activity()
     }
 

@@ -1,0 +1,178 @@
+import Foundation
+import XCTest
+@testable import MusePad
+
+final class LinkEndOperationsTests: XCTestCase {
+    private let wall = Date(timeIntervalSince1970: 1_790_000_000)
+
+    private func notice(scope: String = "owner+vm") throws -> LinkEndNotice {
+        let side = LinkDestination(name: "Study", id: UUID())
+        let call = LinkAdmission(scope: scope, node: "unit", destination: side, now: wall.addingTimeInterval(-9))
+        return try LinkEndNotice(call: call, thread: side.thread, now: wall)
+    }
+
+    private func success() throws -> LinkReply {
+        LinkReply(status: 200, headers: [], body: try LinkWire.encode(["ok": true, "result": ["ok": true]]))
+    }
+
+    @MainActor func testFourSlowRetriesAndFirstEndUseOneAbsoluteLocalDeadline() async throws {
+        let base = ContinuousClock().now
+        var instant = base
+        var deadlines = [ContinuousClock.Instant]()
+        let ends = LinkEndOperations(now: { self.wall }, instant: { instant }, sleep: { target in
+            deadlines.append(target)
+            instant = target
+        })
+        ends.load("owner+vm", restorePause: false)
+        let peer = LinkTestService()
+        defer { ends.reset(); peer.mux.close() }
+        let retries = try (0..<4).map { _ in try notice() }
+        for item in retries {
+            XCTAssertTrue(ends.begin(item))
+            ends.finish(item, reply: nil)
+        }
+        let latest = try notice()
+        XCTAssertTrue(ends.begin(latest))
+        let issued = expectation(description: "all four requests issued without waiting for each other")
+        issued.expectedFulfillmentCount = retries.count
+        peer.handle = { request in
+            guard request.kind == 2 else { return }
+            XCTAssertEqual(request.path, "/voice/end-call")
+            XCTAssertTrue(retries.contains { $0.body == request.body })
+            issued.fulfill()
+        }
+        instant = base.advanced(by: .seconds(2))
+        try await ends.prepare(peer.mux, scope: latest.scope) { true }
+        await fulfillment(of: [issued], timeout: 2)
+        XCTAssertEqual(deadlines, [base.advanced(by: .seconds(8))])
+        XCTAssertEqual(ends.retryCount, 4)
+        XCTAssertTrue(ends.closing)
+        XCTAssertTrue(ends.paused)
+        try await ends.prepare(peer.mux, scope: latest.scope) { true }
+        XCTAssertEqual(deadlines.count, 1)
+        XCTAssertEqual(peer.seen.filter { $0.kind == 2 }.count, 4)
+        XCTAssertEqual(ends.queue.pending.map(\.retries), [1, 1, 1, 1])
+
+        let done = expectation(description: "old acknowledgements processed")
+        ends.onChange = { [weak ends] in
+            if ends?.retryCount == 0 { done.fulfill() }
+        }
+        let reply = try success()
+        for request in peer.seen.reversed() where request.kind == 2 {
+            try peer.send(request.stream, status: 200, body: reply.body, end: true)
+        }
+        await fulfillment(of: [done], timeout: 2)
+        ends.onChange = {}
+        XCTAssertTrue(ends.queue.pending.isEmpty)
+        XCTAssertFalse(ends.paused)
+        XCTAssertTrue(ends.closing)
+        ends.finish(latest, reply: nil)
+        XCTAssertTrue(ends.paused)
+        XCTAssertFalse(ends.closing)
+        ends.finish(latest, reply: reply)
+        XCTAssertTrue(ends.paused)
+        XCTAssertEqual(ends.queue.pending, [latest])
+    }
+
+    @MainActor func testCancellationReleasesOnlyLocalWaitAndLateResultCannotReleaseNewCall() async throws {
+        let entered = expectation(description: "waiting for end")
+        let ends = LinkEndOperations(now: { self.wall }, sleep: { deadline in
+            entered.fulfill()
+            try await Task.sleep(until: deadline, clock: .continuous)
+        })
+        let peer = LinkTestService()
+        defer { ends.reset(); peer.mux.close() }
+        ends.load("owner+vm", restorePause: false)
+        let first = try notice()
+        XCTAssertTrue(ends.begin(first))
+        let worker = Task { @MainActor in
+            try await ends.prepare(peer.mux, scope: first.scope) { true }
+        }
+        await fulfillment(of: [entered], timeout: 2)
+        worker.cancel()
+        do { try await worker.value; XCTFail() } catch is CancellationError {}
+        XCTAssertTrue(ends.inProgress(first))
+        let current = try notice()
+        XCTAssertTrue(ends.begin(current))
+        ends.finish(first, reply: try success())
+        XCTAssertTrue(ends.closing)
+        XCTAssertTrue(ends.inProgress(current))
+        ends.finish(first, reply: nil)
+        XCTAssertFalse(ends.paused)
+        ends.finish(current, reply: nil)
+        XCTAssertTrue(ends.paused)
+        XCTAssertEqual(ends.queue.pending, [current])
+    }
+
+    @MainActor func testReconnectReusesBodyAndIgnoresStaleTransportAcknowledgement() async throws {
+        let ends = LinkEndOperations(now: { self.wall })
+        let prior = LinkTestService()
+        let next = LinkTestService()
+        defer { ends.reset(); prior.mux.close(); next.mux.close() }
+        let original = try notice()
+        ends.load(original.scope, restorePause: false)
+        XCTAssertTrue(ends.begin(original))
+        ends.finish(original, reply: nil)
+        ends.retry(prior.mux, scope: "different") { true }
+        ends.retry(prior.mux, scope: original.scope) { false }
+        XCTAssertEqual(ends.retryCount, 0)
+        let initial = expectation(description: "prior registration")
+        prior.handle = { if $0.kind == 2 { initial.fulfill() } }
+        ends.retry(prior.mux, scope: original.scope) { true }
+        await fulfillment(of: [initial], timeout: 2)
+        ends.disconnectRetries()
+        let restarted = expectation(description: "new registration")
+        next.handle = { if $0.kind == 2 { restarted.fulfill() } }
+        ends.retry(next.mux, scope: original.scope) { true }
+        await fulfillment(of: [restarted], timeout: 2)
+        let old = try XCTUnwrap(prior.seen.first)
+        let fresh = try XCTUnwrap(next.seen.first)
+        XCTAssertEqual(old.body, original.body)
+        XCTAssertEqual(fresh.body, original.body)
+        let valid = try success()
+        try prior.send(old.stream, status: 200, body: valid.body, end: true)
+        await Task.yield()
+        XCTAssertTrue(ends.paused)
+        XCTAssertEqual(ends.retryCount, 1)
+        let completed = expectation(description: "only current transport accepted")
+        ends.onChange = { completed.fulfill() }
+        try next.send(fresh.stream, status: 200, body: valid.body, end: true)
+        await fulfillment(of: [completed], timeout: 2)
+        ends.onChange = {}
+        XCTAssertFalse(ends.paused)
+        XCTAssertEqual(ends.retryCount, 0)
+    }
+
+    @MainActor func testOwnerResetAndExplicitWakeDecisionRejectStaleResults() async throws {
+        let ends = LinkEndOperations(now: { self.wall })
+        let old = try notice()
+        let replacement = try notice(scope: "other")
+        ends.load(old.scope, restorePause: false)
+        XCTAssertTrue(ends.begin(old))
+        ends.load(replacement.scope, restorePause: true)
+        XCTAssertFalse(ends.begin(old))
+        ends.finish(old, reply: try success())
+        XCTAssertTrue(ends.paused)
+        XCTAssertTrue(ends.queue.pending.isEmpty)
+        let peer = LinkTestService()
+        defer { ends.reset(); peer.mux.close() }
+        do { try await ends.prepare(peer.mux, scope: old.scope) { true }; XCTFail() } catch LinkFailure.closed {}
+        XCTAssertTrue(peer.seen.isEmpty)
+        ends.explicitResume()
+        XCTAssertTrue(ends.begin(replacement))
+        ends.finish(replacement, reply: nil)
+        let sent = expectation(description: "retry dispatched")
+        peer.handle = { if $0.kind == 2 { sent.fulfill() } }
+        ends.retry(peer.mux, scope: replacement.scope) { true }
+        await fulfillment(of: [sent], timeout: 2)
+        ends.explicitResume()
+        XCTAssertFalse(ends.paused)
+        let completed = expectation(description: "failure processed")
+        ends.onChange = { completed.fulfill() }
+        try peer.send(XCTUnwrap(peer.seen.first).stream, status: 403, end: true)
+        await fulfillment(of: [completed], timeout: 2)
+        ends.onChange = {}
+        XCTAssertTrue(ends.queue.pending.isEmpty)
+        XCTAssertFalse(ends.paused)
+    }
+}

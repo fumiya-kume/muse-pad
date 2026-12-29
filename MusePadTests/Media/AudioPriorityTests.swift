@@ -61,6 +61,33 @@ final class AudioPriorityTests: XCTestCase {
         }
     }
 
+    @MainActor func testClosingGuardDoesNotReportFailureOrPreventAnExplicitCall() {
+        let bus = RoomBus()
+        let media = MuseMedia(bus: bus)
+        bus.link.owner = "scope"
+        bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "scope"))
+        media.owner = "scope"
+        media.bind()
+        var warnings = [String]()
+        bus.notify = { warnings.append($0) }
+        bus.linkAudio.wakeClosing(true)
+        XCTAssertTrue(media.waitingForClose)
+        XCTAssertFalse(media.cleanupPending)
+        XCTAssertTrue(media.canCall)
+        XCTAssertTrue(warnings.isEmpty)
+        bus.linkAudio.wakeClosing(false)
+        XCTAssertFalse(media.waitingForClose)
+        XCTAssertTrue(warnings.isEmpty)
+        bus.linkAudio.wakeClosing(true)
+        bus.linkAudio.wakePaused(true)
+        bus.linkAudio.wakeClosing(false)
+        XCTAssertTrue(media.cleanupPending)
+        XCTAssertTrue(media.canCall)
+        XCTAssertEqual(warnings.count, 1)
+        bus.link.owner = "different"
+        XCTAssertFalse(media.canCall)
+    }
+
     @MainActor func testPhoneRevokesBeforeViewRefresh() async {
         let bus = RoomBus()
         let media = MuseMedia(bus: bus)

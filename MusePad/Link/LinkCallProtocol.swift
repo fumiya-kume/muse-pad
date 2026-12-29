@@ -50,7 +50,7 @@ struct LinkAdmission {
 struct LinkEndNotice: Equatable {
     // Copies used for retransmission retain this token. A different immutable
     // request, even with a reused call ID, cannot unblock this notice.
-    fileprivate let token = UUID()
+    let token = UUID()
     let id: String
     let scope: String
     let body: Data
@@ -94,9 +94,17 @@ struct LinkEndQueue {
     var paused: Bool { manual || !blocked.isEmpty }
 
     mutating func failed(_ notice: LinkEndNotice, status: Int?) {
+        let retryable = notice.retries < 3 && !(400..<500).contains(status ?? 0)
+        if notice.retries > 0 {
+            // Keep retries in their original slots. An old response cannot
+            // restore an evicted call, replace a newer attempt or revoke a
+            // subsequent explicit choice to resume wake listening.
+            if !retryable { pending.removeAll { $0 == notice } }
+            return
+        }
         blocked[notice.id] = notice.token
         pending.removeAll { $0.id == notice.id }
-        if notice.retries < 3 && !(400..<500).contains(status ?? 0) { pending.append(notice) }
+        if retryable { pending.append(notice) }
         if pending.count > 4 { pending.removeFirst() }
         if blocked.count > 4 {
             manual = true
@@ -105,17 +113,18 @@ struct LinkEndQueue {
     }
 
     mutating func next(scope: String, now: Date, skipping: Set<String> = []) -> LinkEndNotice? {
-        pending.removeAll { now.timeIntervalSince($0.end) >= 600 || $0.retries >= 3 }
-        guard let index = pending.firstIndex(where: { $0.scope == scope && !skipping.contains($0.id) }) else {
-            return nil
-        }
-        var notice = pending.remove(at: index)
-        notice.retries += 1
-        return notice
+        expire(at: now)
+        guard let index = pending.firstIndex(where: {
+            $0.scope == scope && $0.retries < 3 && !skipping.contains($0.id)
+        }) else { return nil }
+        pending[index].retries += 1
+        return pending[index]
     }
 
     mutating func confirmed(_ notice: LinkEndNotice) {
-        pending.removeAll { $0.id == notice.id && $0.scope == notice.scope && $0.body == notice.body }
+        if let pendingAttempt = pending.first(where: { $0.token == notice.token }),
+           pendingAttempt != notice { return }
+        pending.removeAll { $0 == notice }
         if blocked[notice.id] == notice.token { blocked[notice.id] = nil }
     }
 

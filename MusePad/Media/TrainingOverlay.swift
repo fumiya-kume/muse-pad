@@ -93,7 +93,8 @@ private struct TrainingStep: View {
             if flow.stage != .completion {
                 Button(cancelTitle, role: .cancel) {
                     guard flow.decision == decision else { return }
-                    media.cancelTraining(flow, error: .interrupted)
+                    let declined = flow.stage == .changeReview && flow.verified
+                    media.cancelTraining(flow, error: declined ? .declined : .interrupted)
                 }
                 .buttonStyle(.bordered)
                 .accessibilityIdentifier("training.cancel")
@@ -177,8 +178,8 @@ private struct TrainingStep: View {
         if flow.moving {
             Label(cabinText("Move about two meters away", "約2メートル離れてください"),
                   systemImage: "figure.walk").font(.title2.bold())
-            Text(cabinText("Tap when ready. Leave space to step back after tapping.",
-                           "準備ができたらタップしてください。少し離れてから話してください。"))
+            Text(cabinText("Tap Continue, then take five seconds to step back.",
+                           "「続ける」をタップした後、5秒ほどで離れてください。"))
             Button(cabinText("Continue", "続ける")) { media.movedForRecording(flow, decision: decision) }
                 .buttonStyle(.borderedProminent).accessibilityIdentifier("training.move")
         } else if TrainerLine.plan.indices.contains(flow.progress) {
