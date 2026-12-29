@@ -314,11 +314,25 @@ final class LinkEraseJournalTests: XCTestCase {
             XCTAssertEqual(store.file, action)
             let restored = store.boot()
             XCTAssertNil(try store.read(restored))
+            var checkedReentry = false
             let result = try restored.complete {
-                XCTAssertThrowsError(try store.read(restored))
-                XCTAssertThrowsError(try restored.commitLocal(.remove))
-                XCTAssertThrowsError(try store.complete(restored))
+                checkedReentry = true
+                do {
+                    _ = try store.read(restored)
+                    XCTFail("A registration read reentered cleanup")
+                } catch { XCTAssertEqual(error as? LinkFailure, .busy) }
+                do {
+                    try restored.commitLocal(.remove)
+                    XCTFail("A nested removal replaced the active decision")
+                } catch { XCTAssertEqual(error as? LinkFailure, .refused) }
+                do {
+                    try store.complete(restored)
+                    XCTFail("Cleanup ran recursively")
+                } catch { XCTAssertEqual(error as? LinkFailure, .refused) }
             }
+            XCTAssertTrue(checkedReentry)
+            XCTAssertEqual(store.loads, 0)
+            XCTAssertEqual(store.discards, 0)
             XCTAssertEqual(result, store.device)
             XCTAssertNil(store.file)
             XCTAssertTrue(store.files.isEmpty)
