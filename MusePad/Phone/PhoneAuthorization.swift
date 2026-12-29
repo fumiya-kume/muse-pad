@@ -30,11 +30,11 @@ struct PhoneReview: Identifiable {
     let limit: ContinuousClock.Instant
     var locked: Bool
     var deadline: Date { created.addingTimeInterval(40) }
-    var current: Bool { .now < limit && Date.now < deadline }
+    var current: Bool { ContinuousClock.now < limit && Date.now < deadline }
     var local: Bool { operation == nil }
 
     init(operation: PhoneOperation?, choices: [PhoneChoice], locked: Bool,
-         created: Date = .now, instant: ContinuousClock.Instant = .now) {
+         created: Date = .now, instant: ContinuousClock.Instant = ContinuousClock.now) {
         self.operation = operation
         self.choices = choices
         self.locked = locked
@@ -43,7 +43,7 @@ struct PhoneReview: Identifiable {
     }
 
     func permits(_ answer: PhoneAnswer, id: UUID, date: Date = .now,
-                 instant: ContinuousClock.Instant = .now) -> Bool {
+                 instant: ContinuousClock.Instant = ContinuousClock.now) -> Bool {
         guard self.id == id, instant < limit, date < deadline else { return false }
         if answer == .declined { return true }
         guard !locked else { return false }

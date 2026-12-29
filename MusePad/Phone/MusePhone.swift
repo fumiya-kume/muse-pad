@@ -108,7 +108,7 @@ struct PhoneArchive: Codable, Equatable {
     }
 
     private func updateGuide() {
-        var text = "Phone: phone.contacts searches only selected iPad contacts. phone.calls can read saved, observed call states, no caller identities. phone.notifications covers only manually shared MusePad iPhone notes. Separate permissions apply. phone.call requests a reviewed dialer handoff, never a confirmed call. Never retry it. No answering, hang-up, recording, transfer or system audio access."
+        var text = "On this iPad, phone.contacts searches only selected iPad contacts. phone.calls can read saved, observed call states, no caller identities. phone.notifications covers only manually shared MusePad iPhone notes. Separate permissions apply. phone.call requests a reviewed dialer handoff, never a confirmed call. Never retry it. No answering, hang-up, recording, transfer or system audio access."
         if loaded && !damaged {
             text += archive.trust != nil && radio.verified ? " Nearby helper verified." : " No live helper."
         }
@@ -221,6 +221,11 @@ struct PhoneArchive: Codable, Equatable {
 
     func recover(erase: Bool) {
         guard active, settingsVisible, bus.conditions.authorized, !bus.phoneBusy else { return }
+        guard bus.link.owner != nil || bus.link.status != .unavailable else {
+            feedback = cabinText("Unlock the iPad and restore the account before retrying.",
+                                 "iPadのロックを解除し、アカウントを復旧してから再試行してください。")
+            return
+        }
         if erase { reset() }
         feedback = nil
         restore(for: bus.link.owner)
@@ -363,6 +368,8 @@ extension MusePhone {
     }
 
     private func lostPhone() {
+        // Close any required gate before persistence or a UI notification.
+        publishAccess()
         if usable, let seen = radio.lastSeen, archive.trust != nil {
             _ = commit { $0.trust?.lastProof = seen }
         }

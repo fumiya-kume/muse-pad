@@ -161,6 +161,10 @@ struct ObservedCalls: Equatable {
     /// A call can disappear during suspension with no terminal callback.
     /// Remove its card silently, leaving the historical outcome unchanged.
     mutating func retain(_ live: Set<UUID>) {
+        for previous in active where !live.contains(previous.id) {
+            ended.append(previous.id)
+        }
+        if ended.count > 128 { ended.removeFirst(ended.count - 128) }
         active.removeAll { !live.contains($0.id) }
         hidden.formIntersection(live)
     }

@@ -9,7 +9,7 @@ final class PhoneDomainTests: XCTestCase {
 
     func testDestinations() {
         for invalid in ["", "+", "+1", "1 2", "1+23", "11+0", "1++23", "##002#", "*901", "11#",
-                        "110", "１１８", "１１９", "1 1 2", "9-1-1", "+999", "(000)", "+81 110",
+                        "110", "１１８", "１１９", "1 1 2", "9-1-1", "9-8-8", "+999", "(000)", "+81 110",
                         "184119", "186 110", "001911", "tel:0100", "0000", "123;44", "1*23", "123,456",
                         "1e10", "1234567890123456", "0100\n", "(0123", "１＃３", "#31#110"] {
             XCTAssertNil(PhoneDestination(invalid), invalid)
@@ -84,6 +84,11 @@ final class PhoneDomainTests: XCTestCase {
         XCTAssertFalse(tracker.busy)
         ring.ended = false
         XCTAssertFalse(tracker.receive(ring, now: start))
+        let stale = PhoneObservation(id: UUID(), outgoing: false, connected: true, held: false, ended: false)
+        tracker.receive(stale, now: start)
+        tracker.retain([])
+        XCTAssertFalse(tracker.receive(stale, now: start))
+        XCTAssertFalse(tracker.busy)
     }
 
     func testHistorySeparatesCallsFromNotesAndPreservesUnknown() throws {
