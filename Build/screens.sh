@@ -1,0 +1,35 @@
+#!/bin/bash
+set -euo pipefail
+# Export only deliberately named synthetic scenes. Never publish a result bundle,
+# inspector hierarchy, crash log, system snapshot, or automatic failure capture.
+xcrun xcresulttool export attachments --path build-artifacts/Native.xcresult \
+  --output-path build-artifacts/attachments
+python3 - <<'PY'
+import json, re, shutil
+from pathlib import Path
+source = Path("build-artifacts/attachments")
+target = Path("build-artifacts/screens")
+target.mkdir(exist_ok=True)
+
+def visit(value):
+    if isinstance(value, list):
+        for child in value:
+            visit(child)
+    if not isinstance(value, dict):
+        return
+    name = value.get("suggestedHumanReadableName", "")
+    match = re.match(r"^(MusePad-(?:landscape|portrait)-(?:room|widgets|sample|settings|setup))(?=[_. -]|$)", name)
+    if match and "exportedFileName" in value:
+        path = source / Path(value["exportedFileName"]).name
+        if path.is_file() and path.read_bytes()[:8] == bytes.fromhex("89504e470d0a1a0a"):
+            shutil.copyfile(path, target / (match[1] + ".png"))
+    for child in value.values():
+        visit(child)
+
+visit(json.loads((source / "manifest.json").read_text()))
+expected = {"MusePad-" + orientation + "-" + scene for orientation in ("portrait","landscape") for scene in ("room","widgets","sample")}
+actual = {p.stem for p in target.glob("*.png")}
+print("Exported MusePad screens", sorted(actual))
+if expected - actual:
+    raise SystemExit("Missing expected sample captures " + str(sorted(expected - actual)))
+PY

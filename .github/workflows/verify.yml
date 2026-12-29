@@ -1,0 +1,71 @@
+name: MusePad verification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipad-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test platform-independent behavior
+        run: swift test --jobs 4
+  apple-package:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run Swift package with Apple frameworks
+        run: swift test --jobs 4
+  ipad:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check whether native app and UI test sources are present
+        id: native
+        run: |
+          if [[ -f MusePad/Experience/MusePadApp.swift && -f MusePadUITests/RoomJourney.swift ]]; then
+            echo "ready=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Native tests and device build skipped until app and UI tests are committed"
+          fi
+      - name: Run native tests on an available iPad
+        if: steps.native.outputs.ready == 'yes'
+        run: bash Build/simulator.sh
+      - name: Export the offline sample screens
+        if: always() && steps.native.outputs.ready == 'yes'
+        run: |
+          if [[ -d build-artifacts/Native.xcresult ]]; then
+            bash Build/screens.sh
+          fi
+      - uses: actions/upload-artifact@v6
+        if: always() && steps.native.outputs.ready == 'yes'
+        with:
+          name: MusePad-iPad
+          path: build-artifacts/screens/*.png
+          if-no-files-found: warn
+          retention-days: 5
+      - name: Compile unsigned device app
+        if: always() && steps.native.outputs.ready == 'yes'
+        run: |
+          xcodebuild -project MusePad.xcodeproj -scheme MusePad -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build-artifacts/DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build

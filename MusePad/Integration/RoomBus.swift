@@ -31,10 +31,6 @@ struct RoomLine: Identifiable, Equatable {
     var partial = false
 }
 
-enum RoomPhase: String {
-    case idle, connect, listen, think, speak, wait, incoming, music, sleep
-}
-
 struct RoomMediaState: Equatable {
     var phase = RoomPhase.idle
     var wakeEnabled = false
@@ -45,9 +41,11 @@ struct RoomMediaState: Equatable {
     var invitation: String?
     var invitationDetail: String?
     var playerTitle: String?
+    var announcement = false
     var playing = false
     var video = false
     var inCall: Bool {
+        guard !announcement else { return false }
         switch phase {
         case .connect, .listen, .think, .speak, .wait: return true
         default: return false
@@ -77,11 +75,6 @@ struct RoomWidget: Identifiable, Equatable {
     var name: String
     var full = false
     var right = false
-}
-
-enum RoomPanel: Int, CaseIterable, Identifiable {
-    case widgets = -1, center = 0, chat = 1
-    var id: Int { rawValue }
 }
 
 /// One instance per process. Modules install callbacks before the foreground
@@ -155,6 +148,8 @@ enum RoomPanel: Int, CaseIterable, Identifiable {
     var postDevice: ((String, UUID) async throws -> Void)?
 
     // Media
+    var spotlightMusic: ((Int) -> Void)?
+    var consumeSpokenAnswer: ((String) -> Bool)?
     var setWake: ((Bool) -> Void)?
     var voiceNote: (() -> AnyView)?
     var remoteAction: (String) -> Void = { _ in }
