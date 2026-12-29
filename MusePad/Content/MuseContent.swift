@@ -113,7 +113,17 @@ import UIKit
             guard let self else { return AnyView(EmptyView()) }
             return AnyView(WidgetApproval(model: self))
         }
-        bus.consumeSpokenAnswer = { [weak self] text, token in self?.spoken(text, token: token) ?? false }
+        bus.prepareWidgetAnswer = { [weak self] token in
+            let start = self?.authority(forSpeech: token)
+            return { [weak self] text in self?.spoken(text, token: token, started: start) ?? false }
+        }
+        bus.consumeSpokenAnswer = { [weak self] text, token in
+            // A direct answer has no evidence from the start of speech.
+            // It must never approve a protected room.
+            guard let self else { return false }
+            let access = self.bus?.passcodeSet == false ? self.authority(forSpeech: token) : nil
+            return self.spoken(text, token: token, started: access)
+        }
         for operation in SpaceOperation.allCases {
             bus.register(operation.protectedCommand { [weak self] fields in
                 guard let self else { throw RoomFailure("Content unavailable") }
@@ -489,9 +499,11 @@ extension MuseContent {
         return true
     }
 
-    private var verificationNeeded: Bool {
-        guard let bus else { return true }
-        return bus.passcodeSet && !bus.conditions.authorized && !bus.trustedDevicePresent
+    private func authority(forSpeech token: UUID) -> WidgetAuthority? {
+        guard let bus, canPrompt, let prompt, prompt.id == token, bus.spokenPromptID == token,
+              valid(prompt), !bus.conditions.muted, !bus.conditions.holdInput,
+              bus.link.status == .ready, bus.chatAllowed else { return nil }
+        return WidgetAuthority(bus, on: .prompt)
     }
 
     private func clearPrompt() {
@@ -543,25 +555,35 @@ extension MuseContent {
     }
 
     func choose(_ decision: WidgetAccess.Choice, for question: Prompt) {
-        guard valid(question), canPrompt, bus?.spokenPromptID == question.id else { return }
-        if decision != .decline && verificationNeeded {
-            guard waitingForVerification == nil, let verify = bus?.authorizeOwner else { return }
-            waitingForVerification = question.id
-            bus?.spokenPromptID = nil
-            verification = Task { [weak self] in
-                guard !Task.isCancelled, self?.valid(question) == true else { return }
-                let allowed = await verify()
-                guard !Task.isCancelled, let self, self.waitingForVerification == question.id, self.valid(question),
-                      self.bus?.phonePromptVisible != true, self.bus?.trainingVisible != true else { return }
-                self.verification = nil
-                self.waitingForVerification = nil
-                if allowed { self.apply(decision, to: question) }
-                else {
-                    self.clearPrompt()
-                    self.updatePrompt()
-                }
+        // A second tap can arrive before the local verification sheet opens.
+        // A refusal on that same visible question cancels the queued request.
+        let cancelling = decision == .decline && waitingForVerification == question.id
+        guard let bus, valid(question), canPrompt, bus.spokenPromptID == question.id || cancelling,
+              let access = WidgetAuthority(bus, on: .prompt) else { return }
+        if decision == .decline || access.canGrant {
+            apply(decision, to: question)
+            return
+        }
+        guard waitingForVerification == nil, let verify = bus.authorizeOwner else { return }
+        waitingForVerification = question.id
+        bus.spokenPromptID = nil
+        verification = Task { [weak self, weak bus] in
+            guard let bus, !Task.isCancelled, self?.valid(question) == true else { return }
+            // Do not turn an intervening reconnection into an implicit
+            // approval. A local owner can explicitly confirm this one choice.
+            let allowed: Bool
+            if WidgetAuthority(bus, on: .prompt) == access { allowed = await verify() }
+            else { allowed = false }
+            guard !Task.isCancelled, let self, self.waitingForVerification == question.id else { return }
+            self.verification = nil
+            self.waitingForVerification = nil
+            if allowed, self.valid(question), WidgetAuthority(bus, on: .prompt) == access {
+                self.apply(decision, to: question)
+            } else {
+                self.clearPrompt()
+                self.updatePrompt()
             }
-        } else { apply(decision, to: question) }
+        }
     }
 
     private func apply(_ choice: WidgetAccess.Choice, to question: Prompt) {
@@ -579,19 +601,27 @@ extension MuseContent {
         }
     }
 
+    var settingsAuthority: WidgetAuthority? {
+        guard let bus, available else { return nil }
+        return WidgetAuthority(bus, on: .settings)
+    }
+
     func setAccess(_ choice: WidgetAccess.Choice, panel: SavedPanel, host: String) async throws {
+        try setAccess(choice, panel: panel, host: host, displayed: settingsAuthority)
+    }
+
+    /// Commit synchronously with the owner's tap. An old menu cannot transfer
+    /// its grant to a reopened sheet or to a newly trusted phone.
+    func setAccess(_ choice: WidgetAccess.Choice, panel: SavedPanel, host: String,
+                   displayed: WidgetAuthority?) throws {
         _ = try requireActive(remote: false)
-        guard library.panel(panel.name)?.access.revision == panel.access.revision else {
-            throw RoomFailure("Permission request changed")
+        guard let displayed, let current = settingsAuthority, current.sameWindow(as: displayed),
+              choice == .decline || (displayed.canGrant && current == displayed) else {
+            throw RoomFailure("Owner verification required")
         }
-        let captured = epoch
-        if choice != .decline, verificationNeeded {
-            guard await bus?.authorizeOwner?() == true else { throw RoomFailure("Owner verification required") }
-        }
-        guard captured == epoch else { throw RoomFailure("Owner changed") }
         try commit { library in
             try library.edit(panel.name, revision: panel.access.revision) { current in
-                guard current.access.choices[host] == panel.access.choices[host] else {
+                guard choice == .decline || current.access.choices[host] == panel.access.choices[host] else {
                     throw RoomFailure("Permission already changed")
                 }
                 try current.access.decide(choice, hosts: [host], revision: panel.access.revision)
@@ -599,9 +629,9 @@ extension MuseContent {
         }
     }
 
-    private func spoken(_ input: String, token: UUID) -> Bool {
+    private func spoken(_ input: String, token: UUID, started: WidgetAuthority?) -> Bool {
         guard let prompt, token == prompt.id, token == bus?.spokenPromptID, canPrompt,
-              valid(prompt), !SpokenText.question(input) else { return false }
+              valid(prompt) else { return false }
         let key = SpokenText.key(input)
         let negative = ["no", "deny", "decline", "dontallow", "いいえ", "拒否", "許可しない", "だめ"]
         let words = SpokenText.normalized(input).split(whereSeparator: { !$0.isLetter })
@@ -610,15 +640,17 @@ extension MuseContent {
             choose(.decline, for: prompt)
             return true
         }
-        if ["yes", "allowonce", "allow", "はい", "今回だけ", "今回のみ許可", "許可"].contains(key) {
-            if !verificationNeeded { choose(.revision, for: prompt) }
-            return true
+        guard !SpokenText.question(input), !input.contains("？") else { return false }
+        let choice: WidgetAccess.Choice
+        if ["yes", "allowonce", "allow", "はい", "今回だけ", "今回のみ許可", "この版だけ許可", "許可"].contains(key) {
+            choice = .revision
+        } else if ["alwaysallow", "remember", "いつも許可", "常に許可"].contains(key) {
+            choice = .remember
+        } else { return false }
+        if let started, started.canGrant, started == authority(forSpeech: token) {
+            apply(choice, to: prompt)
         }
-        if ["alwaysallow", "remember", "いつも許可", "常に許可"].contains(key) {
-            if !verificationNeeded { choose(.remember, for: prompt) }
-            return true
-        }
-        return false
+        return true
     }
 }
 #endif

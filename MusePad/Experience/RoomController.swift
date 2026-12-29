@@ -76,9 +76,16 @@ enum NativeCard {
     @Published var muted = false {
         didSet { defaults.set(muted, forKey: "room.muted"); sync() }
     }
+    private var widgetUnlock = UUID()
+    private var widgetReview = UUID()
     @Published var overlay: RoomOverlay? {
         didSet {
-            if oldValue != overlay { accessSession = UUID() }
+            guard oldValue != overlay else { return }
+            accessSession = UUID()
+            // The widget can briefly hand off to its own local confirmation.
+            // Opening Settings or any other sheet retires that review.
+            let confirming = (oldValue == nil && overlay == .consent) || (oldValue == .consent && overlay == nil)
+            if !confirming { widgetReview = UUID() }
         }
     }
     @Published private(set) var accessSession = UUID() {
@@ -95,6 +102,7 @@ enum NativeCard {
     @Published var foreground = false
     @Published var unlocked = false {
         didSet {
+            if oldValue != unlocked { widgetUnlock = UUID() }
             if oldValue && !unlocked && bus.passcodeSet { bus.pairingAccess.dismiss() }
         }
     }
@@ -245,6 +253,21 @@ enum NativeCard {
         light = CabinLight(rawValue: defaults.string(forKey: "room.light") ?? "") ?? .automatic
         brightnessAllowed = defaults.bool(forKey: "room.brightnessAllowed")
         bus.passcodeSet = protection.configured
+        bus.widgetWindow = { [weak self] surface in
+            guard let self, self.foreground, self.registrationAvailable, self.resting == .awake,
+                  self.approval == nil, self.bus.media.invitation == nil else { return nil }
+            let session: UUID
+            switch surface {
+            case .settings:
+                guard self.overlay == .settings ||
+                        (self.overlay == .unlock && self.expectedOverlay == .settings) else { return nil }
+                session = self.accessSession
+            case .prompt:
+                guard self.overlay == nil else { return nil }
+                session = self.widgetReview
+            }
+            return WidgetWindow(session: session, localUnlock: self.unlocked ? self.widgetUnlock : nil)
+        }
         bus.authorizeOwner = { [weak self] in
             guard let self, self.foreground else { return false }
             if self.verifiedOwner { return true }

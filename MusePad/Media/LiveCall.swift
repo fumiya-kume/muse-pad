@@ -35,6 +35,7 @@ import Foundation
             (firstAcceptedAtStart == nil || firstAcceptedAtStart == speechStarts)
     }
     var spokenPromptAtStart: UUID?
+    var widgetReply: WidgetSpeechReply?
     var incomingSpeechID: String?
     var promptItemID: String?
     var deferredUntil: Double?
@@ -210,6 +211,12 @@ extension MuseMedia {
         case .speechStarted:
             run.speechStarts += 1
             run.spokenPromptAtStart = bus.spokenPromptID
+            run.widgetReply = nil
+            if let token = run.spokenPromptAtStart, run.ready, !run.waitingAnswer,
+               !run.video, !run.privacyHeld, !bus.trainingVisible, !bus.phonePromptVisible,
+               bus.prepareWidgetAnswer == nil || canCall {
+                run.widgetReply = bus.beginWidgetAnswer(token)
+            }
             run.promptItemID = run.incomingSpeechID
             run.incomingSpeechID = nil
             if !run.openingUtterance {
@@ -299,6 +306,7 @@ extension MuseMedia {
         run.preRoll = false
         run.incomingSpeechID = nil
         run.promptItemID = nil
+        run.widgetReply = nil
         device.discardCaptured(before: now)
         if held {
             bus.media.capturing = false
@@ -468,11 +476,14 @@ extension MuseMedia {
         }
         if run.spokenPromptAtStart != nil || bus.spokenPromptID != nil {
             let pending = run.spokenPromptAtStart
+            let answer = run.widgetReply
             run.spokenPromptAtStart = nil
+            run.widgetReply = nil
             run.intentUntil = nil
             run.allowShortcuts = false
-            if let pending, pending == bus.spokenPromptID, run.promptItemID == id {
-                _ = bus.consumeSpokenAnswer?(phrase, pending)
+            if let pending, pending == bus.spokenPromptID, run.promptItemID == id,
+               bus.prepareWidgetAnswer == nil || canCall {
+                _ = answer?(phrase)
             }
             interruptReply()
             return

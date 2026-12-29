@@ -320,21 +320,26 @@ private struct HostPermission: View {
     let panel: SavedPanel
     let host: String
     @Binding var failure: Bool
+    @State private var appearance: UUID?
 
     var body: some View {
+        let shown = appearance
+        let access = model.settingsAuthority
         VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: host).font(.system(.body, design: .monospaced))
                 .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
             Menu {
-                Button(cabinText("Deny and stop access", "拒否して通信を停止")) { set(.decline) }
-                Button(cabinText("Allow this version", "この版だけ許可")) { set(.revision) }
-                Button(cabinText("Always allow", "常に許可")) { set(.remember) }
+                Button(cabinText("Deny and stop access", "拒否して通信を停止")) { set(.decline, shown: shown, access: access) }
+                Button(cabinText("Allow this version", "この版だけ許可")) { set(.revision, shown: shown, access: access) }
+                Button(cabinText("Always allow", "常に許可")) { set(.remember, shown: shown, access: access) }
             } label: {
                 Label(label, systemImage: panel.access.allowed.contains(host) ? "checkmark.shield" : "lock.shield")
                     .frame(minHeight: 44)
             }
             .accessibilityIdentifier("content.host")
         }
+        .onAppear { appearance = UUID() }
+        .onDisappear { appearance = nil }
     }
 
     private var label: String {
@@ -346,12 +351,10 @@ private struct HostPermission: View {
         }
     }
 
-    private func set(_ choice: WidgetAccess.Choice) {
-        Task {
-            guard model.epoch == session else { return }
-            do { try await model.setAccess(choice, panel: panel, host: host) }
-            catch { failure = true }
-        }
+    private func set(_ choice: WidgetAccess.Choice, shown: UUID?, access: WidgetAuthority?) {
+        guard let shown, appearance == shown, model.epoch == session else { return }
+        do { try model.setAccess(choice, panel: panel, host: host, displayed: access) }
+        catch { failure = true }
     }
 }
 

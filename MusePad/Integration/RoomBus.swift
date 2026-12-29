@@ -159,14 +159,15 @@ struct RoomWidget: Identifiable, Equatable {
             }
             if !conditions.foreground || conditions.muted || !conditions.presenceAllowed ||
                 conditions.phoneBusy || conditions.manualRest || conditions.autoRest {
+                retireWidgetSpeech()
                 phoneVoiceInput?.cancel()
-            }
+            } else if conditions.modal || conditions.holdInput { retireWidgetSpeech() }
         }
     }
     @Published var presenceAllowed = true {
         didSet {
             if oldValue != presenceAllowed { chatPermissionRevision &+= 1 }
-            if !presenceAllowed { retireWakeRequest(); phoneVoiceInput?.cancel() }
+            if !presenceAllowed { holdVoiceInput() }
         }
     }
     // Contact and notification permissions are separate from conversation access.
@@ -182,22 +183,22 @@ struct RoomWidget: Identifiable, Equatable {
         }
     }
     @Published var phoneBusy = false {
-        didSet { if phoneBusy { retireWakeRequest(); phoneVoiceInput?.cancel() } }
+        didSet { if phoneBusy { holdVoiceInput() } }
     }
     @Published var phoneCardVisible = false {
-        didSet { if phoneCardVisible { retireWakeRequest(); phoneVoiceInput?.cancel() } }
+        didSet { if phoneCardVisible { holdVoiceInput() } }
     }
     /// Owned by the current call. The visible phone sheet closes the remote
     /// microphone path synchronously, including before SwiftUI reconciliation.
     weak var phoneVoiceInput: PhoneVoiceInput?
     @Published var phonePromptVisible = false {
         didSet {
-            if phonePromptVisible { retireWakeRequest() }
+            if phonePromptVisible { retireWakeRequest(); retireWidgetSpeech() }
             if oldValue != phonePromptVisible { phoneVoiceInput?.visibility(phonePromptVisible) }
         }
     }
     @Published var trainingVisible = false {
-        didSet { if trainingVisible { retireWakeRequest(); phoneVoiceInput?.cancel() } }
+        didSet { if trainingVisible { holdVoiceInput() } }
     }
     var browserVideoFailure: (() -> Void)?
     var refreshBrowserDecision: (() -> Void)?
@@ -216,7 +217,7 @@ struct RoomWidget: Identifiable, Equatable {
     }
     @Published var browserVisible = false {
         didSet {
-            if browserVisible { retireWakeRequest(); phoneVoiceInput?.cancel() }
+            if browserVisible { holdVoiceInput() }
             else if browserDecisionVisible { browserDecisionVisible = false }
         }
     }
@@ -364,6 +365,11 @@ struct RoomWidget: Identifiable, Equatable {
     var wakeRoomActive: () -> Bool = { false }
     private(set) var wakeRequestRevision: UInt64 = 0
     var stopTextListener: (() -> Void)?
+    private func holdVoiceInput() {
+        retireWakeRequest()
+        retireWidgetSpeech()
+        phoneVoiceInput?.cancel()
+    }
     private func retireWakeRequest() {
         wakeRequestRevision &+= 1
         stopTextListener?()
@@ -372,9 +378,19 @@ struct RoomWidget: Identifiable, Equatable {
     /// receive the actual presentation decision and can renew an open player.
     var spotlightMusic: ((Int) -> Void)?
     var requestMusic: (Int) -> Bool = { _ in false }
-    @Published var spokenPromptID: UUID? {
-        didSet { if spokenPromptID != nil { retireWakeRequest(); phoneVoiceInput?.cancel() } }
+    var widgetWindow: ((WidgetSurface) -> WidgetWindow?)?
+    private(set) var widgetPromptRevision: UInt64 = 0
+    private func retireWidgetSpeech() {
+        // A brief interruption may begin and end before SwiftUI redraws.
+        if spokenPromptID != nil { widgetPromptRevision &+= 1 }
     }
+    @Published var spokenPromptID: UUID? {
+        didSet {
+            if oldValue != spokenPromptID { widgetPromptRevision &+= 1 }
+            if spokenPromptID != nil { retireWakeRequest(); phoneVoiceInput?.cancel() }
+        }
+    }
+    var prepareWidgetAnswer: ((UUID) -> WidgetSpeechReply)?
     var consumeSpokenAnswer: ((String, UUID) -> Bool)?
     var setWake: ((Bool) -> Void)?
     var voiceNote: (() -> AnyView)?
