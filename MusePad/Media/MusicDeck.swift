@@ -485,36 +485,31 @@ struct MusicPauseReceipt {
         }
         guard switching == nil || origin == .touch else { throw RoomFailure("Previous Music change pending.") }
         cancelResume()
-        let before = item.persistentID
-        let beforeIndex = player.indexOfNowPlayingItem
         let token = media.generation
-        var output: RoomCommand.Object = ["source": source, "result": "sent"]
-        var changesItem = false
-        switch action {
-        case .play, .pause:
-            let start = action == .play
-            if (start && playing) || (!start && (state == "paused" || state == "stopped")) {
-                output["result"] = "already in requested state"
-            } else if start { player.play() } else { player.pause() }
-            if start { showingQueue = false; pausedSince = nil }
-        case .next: player.skipToNextItem(); changesItem = true
-        case .previous: player.skipToPreviousItem(); changesItem = true
-        case .restart:
-            if let position, position < 3 { output["result"] = "already at the start" }
-            else { player.currentPlaybackTime = 0 }
-        case .item(let index):
-            player.nowPlayingItem = selected[index - 1]
-            player.play()
-            changesItem = beforeIndex != index - 1
-            output["index"] = index
-            showingQueue = false
+        let selectedID: UInt64?
+        if case .item(let index) = action { selectedID = selected[index - 1].persistentID }
+        else { selectedID = nil }
+        let dispatch = MusicDispatch(request: action, state: state, position: player.currentPlaybackTime,
+                                     before: Self.track(item), selectedID: selectedID) { request in
+            switch request {
+            case .play: player.play()
+            case .pause: player.pause()
+            case .next: player.skipToNextItem()
+            case .previous: player.skipToPreviousItem()
+            case .restart: player.currentPlaybackTime = 0
+            case .item(let index):
+                player.nowPlayingItem = selected[index - 1]
+                player.play()
+            }
         }
-        if origin != .remote && output["result"] as? String == "sent" {
+        if action == .play { showingQueue = false; pausedSince = nil }
+        if selectedID != nil { showingQueue = false }
+        if origin != .remote && dispatch.outcome == .sent {
             echoes.dispatchedLocally(action, scope: context, now: media.now)
         }
         if command == "media.pause" && origin != .touch { media.bus.dismissPlayer() }
         else { spotlight(touch: origin == .touch) }
-        if changesItem && origin != .touch {
+        if dispatch.changesItem && origin != .touch {
             let pending = PendingChange(request: action, scope: context, remote: origin == .remote)
             switching = pending
             defer { if switching?.id == pending.id { switching = nil } }
@@ -524,15 +519,17 @@ struct MusicPauseReceipt {
                       origin != .remote || media.choices.controlMusic else {
                     throw RoomFailure("Music permission or session changed.")
                 }
-                if let new = player.nowPlayingItem, new.persistentID != before { break }
+                if dispatch.confirmed(player.nowPlayingItem.map { Self.track($0) }) != nil { break }
             }
         }
         refresh()
-        if permittedRead && (origin != .remote || media.choices.shareMusic),
-           let updated = player.nowPlayingItem, !changesItem || updated.persistentID != before {
-            output.merge(metadata()) { old, _ in old }
-        }
-        return output
+        let includeMetadata = permittedRead && (origin != .remote || media.choices.shareMusic)
+        let observed = includeMetadata ? player.nowPlayingItem.map { Self.track($0) } : nil
+        return dispatch.response(source: source, observed: observed)
+    }
+
+    private static func track(_ item: MPMediaItem) -> MusicTrack {
+        MusicTrack(id: item.persistentID, title: item.title, artist: item.artist)
     }
 }
 #endif
