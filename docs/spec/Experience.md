@@ -22,8 +22,32 @@ A local timer should support selecting minutes, starting, pausing, resuming, can
 
 ## Quality and acceptance
 
-1. A fresh clone opens in Xcode with a shared scheme, builds natively for iPad and runs unit tests without a token. Make keyboard navigation, safe areas, privacy usage descriptions, Japanese and English, an opaque icon and appropriate privacy manifest part of the deliverable.
-2. The application and tests must be buildable without an unpublished service, developer machine paths, network-only SDK, secrets or imported app source. The app identifier is independently named and configurable in Xcode. Do not embed a Team ID. Support debug, unsigned device release and simulator tests. Do not sign or distribute on behalf of the owner.
-3. Verify offline user journeys with native simulator tests, including first launch, panel movement, a memo edit, timer start, cancellation of setup, settings, compact or portrait content, rotation, and persistence. Capture the actual rendered screens from an iPad simulator in both orientations. Device-dependent authorization, Bluetooth pairing and a live personal conversation remain separate acceptance items.
-4. Use a small portable test target for protocol and domain behavior. Exercise correct and rejected data, reconnects, schedules, media validation, consent, account changes, gesture transitions, timeouts and unavailable features. Release builds never include test credentials, mocked responses that pose as live data or hidden debug controls.
-5. The same shared SwiftUI room and interaction model should support a limited visual preview where possible. A browser build may lack asset catalogs, Apple hardware, Keychain, AVFoundation, speech, links and observation macros. A graceful offline fallback is permitted in that environment. An alternative web implementation must not be substituted for the app. Native correctness and a meaningful iPad experience take precedence.
+1. **E01** A fresh clone opens in Xcode with a shared scheme, builds natively for iPad and runs unit tests without a token. Make keyboard navigation, safe areas, privacy usage descriptions, Japanese and English, an opaque icon and appropriate privacy manifest part of the deliverable.
+2. **E02** The application and tests must be buildable without an unpublished service, developer machine paths, network-only SDK, secrets or imported app source. The app identifier is independently named and configurable in Xcode. Do not embed a Team ID. Support debug, unsigned device release and simulator tests. Do not sign or distribute on behalf of the owner.
+3. **E03** Verify offline user journeys with native simulator tests, including first launch, panel movement, a memo edit, timer start, cancellation of setup, settings, compact or portrait content, rotation, and persistence. Capture the actual rendered screens from an iPad simulator in both orientations. Device-dependent authorization, Bluetooth pairing and a live personal conversation remain separate acceptance items.
+4. **E04** Use a small portable test target for protocol and domain behavior. Exercise correct and rejected data, reconnects, schedules, media validation, consent, account changes, gesture transitions, timeouts and unavailable features. Release builds never include test credentials, mocked responses that pose as live data or hidden debug controls.
+5. **E05** The same shared SwiftUI room and interaction model should support a limited visual preview where possible. A browser build may lack asset catalogs, Apple hardware, Keychain, AVFoundation, speech, links and observation macros. A graceful offline fallback is permitted in that environment. An alternative web implementation must not be substituted for the app. Native correctness and a meaningful iPad experience take precedence.
+
+## Requirement and evidence index
+
+This index identifies acceptance criteria. It does not record test results. Each ID refers to the observable check in the named brief. A product report should identify which checks passed, which failed and which require an unavailable capability or an authorized device. Where a capability is unavailable, check its explanation, fallback and refusal of unsupported requests separately from live operation.
+
+| User journey | Acceptance IDs | Detailed requirements |
+| --- | --- | --- |
+| First room, native delivery, localization, accessibility, rotation, offline memo, timer and optional preview | E01–E05, D01, D03, S01, S06–S07 | Experience.md governs the first launch, controls and bundled art. Display.md covers navigation and setup after the owner chooses them. Space.md covers personalized content. |
+| Pairing, secure credentials, revocation, reconnect and active account | D01–D02, L01–L03, L08 | Display.md and Link.md |
+| Control transport, supported command discovery, consent and rejection | L04–L05, L11 | Link.md and each feature's command table |
+| Chat destinations, text messaging, voice notes, transcripts and speech output | D05, D07, L06, L09, A10–A11 | Link.md, Audio.md and Display.md |
+| VM files, protected user media and current avatar | L07, L10, L12, S01, S05 | Link.md and Space.md |
+| Rest, mic lock, privacy and interruptible calls | D04–D06, D15, A01–A09, RT1, RT2A–RT2C, RT3–RT4 | Display.md and Audio.md cover owner controls. Realtime.md governs media messages and teardown. |
+| Incoming live avatar video with two-way voice | A12, RT5–RT7 | Realtime.md describes the endpoint, transport and codec profiles. Audio.md covers fallback. |
+| Sound effects, announcements and invitations | D08, A13–A16, RT1 | Audio.md, Display.md and Realtime.md |
+| On-device wake, private practice and optional enrollment with an approved trainer | A01–A03, A17–A21, A32–A35 | Audio.md |
+| Music, queue, volume, brightness and spoken shortcuts | A22–A31, S12 | Audio.md and Space.md |
+| Personalized scenes and day or night reactions | S01–S06 | Space.md |
+| Widgets, offline resources, aliases, memo, host decisions and schedules | S04, S06–S15, A31 | Space.md |
+| Trusted nearby presence, contact selection, phone observations and conditional call controls | C01–C05, D09–D12 | Companion.md defines public platform limits. Display.md defines actions only when a real authorized source supports them. |
+| Shared browser, takeover and site privacy | D13 | Display.md |
+| Passcode, dedicated display, updates, history and safe recovery | D02, D14–D15 | Display.md |
+
+For privacy and safety checks a blocked action can be the successful outcome. An unavailable optional live operation remains unverified even if its fallback passes. Simulated tests, observed iPad simulator behavior, device-only behavior and service interoperability are separate forms of evidence. Document the environment, date, tested build, exercised ID and observed result without including any personal content.

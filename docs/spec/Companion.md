@@ -13,8 +13,8 @@ The owner must be able to tell what this iPad can do, which actions require a ne
 
 ## Acceptance checks
 
-- On an iPad with no configured phone service, contact selection remains independently usable with permission. Dialing fails gracefully or offers a genuine system action. No synthetic call outcome enters history.
-- With a permitted system handoff, cancellation leaves no claim of a placed call. An observed call interrupts Muse once, and ending that call never reopens a microphone against the owner's wishes.
-- A selected contact outside an authorized set stays private. Removing access immediately prevents subsequent lookup, including a pending request that has yet to share its result.
-- Without a verified live peer, the display cannot label a generic connected speaker as the trusted phone. A suspended or revoked peer loses its authorized presence state. Removing trust invalidates pending approvals.
-- A phone-only event outside the app's visibility produces no fabricated caller details, notification record or recording. A missing companion never appears as a connected service.
+- **C01** On an iPad with no configured phone service, contact selection remains independently usable with permission. Dialing fails gracefully or offers a genuine system action. No synthetic call outcome enters history.
+- **C02** With a permitted system handoff, cancellation leaves no claim of a placed call. An observed call interrupts Muse once, and ending that call never reopens a microphone against the owner's wishes.
+- **C03** A selected contact outside an authorized set stays private. Removing access immediately prevents subsequent lookup, including a pending request that has yet to share its result.
+- **C04** Without a verified live peer, the display cannot label a generic connected speaker as the trusted phone. A suspended or revoked peer loses its authorized presence state. Removing trust invalidates pending approvals.
+- **C05** A phone-only event outside the app's visibility produces no fabricated caller details, notification record or recording. A missing companion never appears as a connected service.
