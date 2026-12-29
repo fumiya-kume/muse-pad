@@ -40,11 +40,11 @@ struct ContentSettings: View {
     }
 
     var body: some View {
-        if model.epoch == session {
+        if model.epoch == session, model.archive != nil || model.problem {
             editor
         } else {
-            ContentUnavailableView(cabinText("Reopen room settings", "部屋の設定を開き直してください"),
-                                   systemImage: "lock.shield")
+            Label(cabinText("Reopen room settings", "部屋の設定を開き直してください"),
+                  systemImage: "lock.shield").padding()
         }
     }
 

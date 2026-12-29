@@ -156,6 +156,34 @@ final class ContentVaultTests: XCTestCase {
     }
 
     @MainActor
+    func testOfflineMemoRemainsPrivateUntilLocalRegistrationIsVerifiedAgain() async throws {
+        let room = RoomFixture(local: true)
+        defer { room.close() }
+        let bus = room.bus
+        try room.model.pin("on this iPad")
+        XCTAssertEqual(bus.offlineContents(), .memo)
+        let save = try XCTUnwrap(bus.saveMemo)
+        bus.link.vaultAccess = .locked
+        XCTAssertTrue(bus.memo.isEmpty)
+        XCTAssertEqual(bus.offlineContents(), .unknown)
+        XCTAssertThrowsError(try room.model.pin("must not overwrite"))
+        room.model.retry()
+        XCTAssertNil(room.model.archive)
+        XCTAssertEqual(try RoomArchive(root: room.root, scope: nil).load().memo, "on this iPad")
+        bus.link.vaultAccess = .ready
+        try await settle { room.model.available }
+        XCTAssertEqual(bus.memo, "on this iPad")
+        XCTAssertEqual(bus.offlineContents(), .memo)
+        do {
+            try await save("old edit")
+            XCTFail("An offline editor survived a loss of registration access")
+        } catch is RoomFailure {}
+        let current = try XCTUnwrap(bus.saveMemo)
+        try await current("updated locally")
+        XCTAssertEqual(bus.memo, "updated locally")
+    }
+
+    @MainActor
     func testUnknownOwnerSwitchDefersDeletionUntilVerified() async throws {
         let room = RoomFixture()
         defer { room.close() }

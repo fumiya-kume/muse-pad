@@ -109,7 +109,7 @@ import UIKit
         bus.widget = { [weak self] name in self?.widget(name) ?? AnyView(EmptyView()) }
         bus.contentSettings = { [weak self] in
             guard let self else { return AnyView(EmptyView()) }
-            return AnyView(ContentSettings(model: self, session: self.epoch))
+            return AnyView(ContentSettings(model: self, session: self.epoch).id(self.epoch))
         }
         bus.contentOverlay = { [weak self] in
             guard let self else { return AnyView(EmptyView()) }
@@ -156,7 +156,7 @@ import UIKit
     }
 
     var available: Bool {
-        verified && archive != nil && !problem && owner == bus?.link.owner
+        archive != nil && !problem && verified && owner == bus?.link.owner
     }
 
     private func bindMemo() {
@@ -194,6 +194,7 @@ import UIKit
         postponed.removeAll()
         sceneWarnings.removeAll()
         library = RoomLibrary()
+        problem = false
         guard let bus else { return }
         bindMemo()
         bus.memo = ""
@@ -432,7 +433,7 @@ import UIKit
     private func widget(_ name: String) -> AnyView {
         guard let archive, let panel = library.panel(name), mayServe(panel) else { return AnyView(EmptyView()) }
         let captured = epoch
-        let renderID = panel.asset.id.uuidString + ":" + panel.access.allowed.joined(separator: ",")
+        let renderID = [captured.uuidString, panel.asset.id.uuidString, panel.access.allowed.joined(separator: ",")]
         let view = WidgetCanvas(panel: panel, url: archive.file(panel.asset), network: network) { [weak self] in
             guard let self, self.epoch == captured else { return false }
             return self.mayServe(panel)

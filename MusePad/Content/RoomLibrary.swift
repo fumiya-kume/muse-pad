@@ -205,7 +205,12 @@ final class RoomArchive {
 
     func load() throws -> RoomLibrary {
         try prepare()
-        guard manager.fileExists(atPath: index.path) else {
+        // A failed access check can look just like a missing file. Only a
+        // successful directory read is evidence for pruning a missing entry.
+        let contents: Set<String>
+        do { contents = Set(try manager.contentsOfDirectory(atPath: root.path)) }
+        catch { throw Self.storage }
+        guard contents.contains(index.lastPathComponent) else {
             prune(keeping: [])
             return RoomLibrary()
         }
@@ -220,10 +225,11 @@ final class RoomArchive {
         }
         var saved = envelope.library
         saved.migrateNames()
-        saved.panels.removeAll { !exists($0.asset) }
-        saved.actions = saved.actions.filter { exists($0.value) }
-        if let day = saved.day, !exists(day) { saved.day = nil }
-        if let night = saved.night, !exists(night) { saved.night = nil }
+        func present(_ asset: RoomAsset) -> Bool { contents.contains(file(asset).lastPathComponent) }
+        saved.panels.removeAll { !present($0.asset) }
+        saved.actions = saved.actions.filter { present($0.value) }
+        if let day = saved.day, !present(day) { saved.day = nil }
+        if let night = saved.night, !present(night) { saved.night = nil }
         if saved != envelope.library { try publish(saved) }
         else { prune(keeping: saved.assets) }
         return saved

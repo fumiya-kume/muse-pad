@@ -110,6 +110,32 @@ final class RoomLibraryTests: XCTestCase {
         XCTAssertEqual(try RoomArchive(root: root, scope: "one").load(), library)
     }
 
+    func testUnreadableIndexDoesNotPruneOrReplaceAnExistingLibrary() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let owner = RoomArchive(root: root, scope: "stored")
+        defer { try? owner.erase() }
+        var library = try owner.load()
+        let asset = RoomAsset(.image, bytes: 3)
+        let bytes = Data([1, 5, 7])
+        let picture = try owner.stage(bytes, as: asset.id)
+        library.day = asset
+        library.memo = "saved"
+        try owner.publish(library)
+        let index = root.appendingPathComponent("Library.plist")
+        let saved = try Data(contentsOf: index)
+        let incomplete = Data([0, 4])
+        try incomplete.write(to: index, options: .atomic)
+        XCTAssertThrowsError(try RoomArchive(root: root, scope: nil).load())
+        XCTAssertThrowsError(try RoomArchive(root: root, scope: "other").load())
+        XCTAssertEqual(try Data(contentsOf: index), incomplete)
+        XCTAssertEqual(try Data(contentsOf: picture), bytes)
+        try saved.write(to: index, options: .atomic)
+        XCTAssertEqual(try owner.load(), library)
+        try FileManager.default.removeItem(at: picture)
+        library.day = nil
+        XCTAssertEqual(try owner.load(), library)
+    }
+
     func testAtomicIndexRestartAndReplacementOwner() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let archive = RoomArchive(root: root, scope: "first")
