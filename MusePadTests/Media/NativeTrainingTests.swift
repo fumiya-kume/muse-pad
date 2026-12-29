@@ -53,6 +53,36 @@ import XCTest
         try? FileManager.default.removeItem(at: directory)
     }
 
+    func queuedDuringCall(_ route: LinkTrainingRoute) throws -> TrainingFlow {
+        let conversation = LiveAudioCall(origin: .tap, video: false, now: media.now,
+                                         chat: route.chatName, previous: [], wait: .standard)
+        conversation.ready = true
+        media.call = conversation
+        bus.link.activeChat = route.chatName
+        bus.media.phase = .listen
+        bus.conditions.inCall = true
+        // Waiting is a transition of an existing review, never a new command.
+        XCTAssertThrowsError(try media.newTraining(route: route, stage: .waiting, timeout: 600))
+        let flow = try media.newTraining(route: route, stage: .recordReview, timeout: 120)
+        flow.verified = !bus.passcodeSet
+        media.showTraining(flow)
+        XCTAssertTrue(bus.trainingVisible)
+        XCTAssertTrue(conversation.privacyHeld)
+        XCTAssertTrue(media.validPress(flow, decision: flow.decision, stage: .recordReview))
+        _ = try media.currentPreflight(for: route)
+        if DeviceAudio.microphoneGranted {
+            media.approveRecording(flow, decision: flow.decision)
+        } else {
+            // Exercise the post-approval queue without requesting simulator
+            // microphone permission or changing the real capture checks.
+            flow.enter(.waiting, until: media.now + 600)
+            bus.trainingVisible = false
+        }
+        XCTAssertEqual(flow.stage, .waiting)
+        XCTAssertFalse(bus.trainingVisible)
+        return flow
+    }
+
     func prepare(_ label: WakeLabel, samples: [Data], destination: TrainerDestination = .pairedVM,
                  transfer: WakeEnrollment.Transfer = .recorded) throws -> WakeEnrollment {
         let report = try LinkWire.encode([
@@ -304,11 +334,8 @@ extension TrainerTests {
         XCTAssertTrue(room.peer.seen.isEmpty)
         let sample = try enrollmentFixture()
         let previous = try room.prepare(sample.label, samples: sample.recordings)
-        media.call = LiveAudioCall(origin: .tap, video: false, now: media.now,
-                                   chat: previous.route.chatName, previous: [], wait: .standard)
-        bus.link.activeChat = previous.route.chatName
-        let flow = try media.newTraining(route: previous.route, stage: .waiting, timeout: 600)
-        media.showTraining(flow)
+        let flow = try room.queuedDuringCall(previous.route)
+        XCTAssertEqual(media.trainingStatus()["setup"] as? String, "waiting")
         media.updateTraining(flow, now: flow.deadline - 1)
         XCTAssertNil(flow.nextTry)
         XCTAssertEqual(media.choices.enrollment, previous)
@@ -321,6 +348,7 @@ extension TrainerTests {
         XCTAssertFalse(bus.trainingVisible)
         media.finishCall(cue: false)
         bus.link.activeChat = nil
+        bus.conditions.inCall = false
         bus.spokenPromptID = UUID()
         XCTAssertThrowsError(try media.requestTrainingSend())
         bus.spokenPromptID = nil
@@ -341,6 +369,34 @@ extension TrainerTests {
         XCTAssertNil(media.approvedTrainer)
         XCTAssertEqual(media.choices, MediaChoices())
         XCTAssertEqual(try media.storage.read(owner: room.owner), MediaChoices())
+    }
+
+    @MainActor func testQueuedRecordingWaitsForReleaseAndRechecksTheOriginalThreadBeforeCapture() async throws {
+        let room = TrainingRoom()
+        defer { room.clear() }
+        let sample = try enrollmentFixture()
+        let previous = try room.prepare(sample.label, samples: sample.recordings)
+        let media = room.media
+        let bus = room.bus
+        let flow = try room.queuedDuringCall(previous.route)
+        let release = media.now
+        media.finishCall(cue: false)
+        bus.conditions.inCall = false
+        media.updateTraining(flow, now: release)
+        XCTAssertNil(flow.nextTry)
+        XCTAssertFalse(bus.trainingVisible)
+        bus.link.activeChat = nil
+        media.updateTraining(flow, now: release + 1)
+        XCTAssertEqual(try XCTUnwrap(flow.nextTry), release + 3, accuracy: 0.001)
+        XCTAssertTrue(bus.trainingVisible)
+        XCTAssertFalse(bus.media.capturing)
+        room.chat = LinkDestination(name: previous.route.chatName, id: UUID())
+        media.updateTraining(flow, now: release + 3)
+        XCTAssertNil(media.training)
+        XCTAssertEqual(media.choices.enrollment, previous)
+        XCTAssertFalse(bus.media.capturing)
+        XCTAssertFalse(bus.trainingVisible)
+        XCTAssertTrue(room.peer.seen.isEmpty)
     }
 
     @MainActor func testNativeChangeChecksModelBeforeReviewAndRetainsCurrentChoiceOnTimeout() async throws {
