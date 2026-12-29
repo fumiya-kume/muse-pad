@@ -1,0 +1,172 @@
+import XCTest
+@testable import MusePad
+#if canImport(Compression)
+import Compression
+#endif
+
+private extension Data {
+    mutating func zip16(_ number: Int) {
+        append(UInt8(truncatingIfNeeded: number))
+        append(UInt8(truncatingIfNeeded: number >> 8))
+    }
+
+    mutating func zip32(_ number: Int) {
+        zip16(number)
+        zip16(number >> 16)
+    }
+}
+
+private struct ArchiveMember {
+    let path: String
+    let body: Data
+    var mode = 0x81a4
+    var flags = 0
+    var corrupted = false
+    var payload: Data?
+    var length: Int?
+    init(_ name: String, _ text: String) {
+        path = name
+        body = Data(text.utf8)
+    }
+
+    // Build the IEEE checksum by a separate byte lookup table for the synthetic records.
+    private var crc: Int {
+        let table = (0...255).map { byte -> Int in
+            var value = byte
+            for _ in 0..<8 {
+                if value.isMultiple(of: 2) { value >>= 1 } else { value = (value >> 1) ^ 0xedb88320 }
+            }
+            return value
+        }
+        var result = 0xffffffff
+        for byte in body { result = table[(result ^ Int(byte)) & 255] ^ (result >> 8) }
+        return result ^ 0xffffffff ^ (corrupted ? 2 : 0)
+    }
+
+    static func zip(_ values: [Self]) -> Data {
+        var result = Data()
+        var index = Data()
+        for item in values {
+            let file = item.payload ?? item.body
+            let title = Data(item.path.utf8)
+            var header = Data()
+            header.zip16(20)
+            header.zip16(item.flags)
+            header.zip16(item.payload == nil ? 0 : 8)
+            header.zip32(0)
+            var sizes = Data()
+            sizes.zip32(item.crc)
+            sizes.zip32(file.count)
+            sizes.zip32(item.length ?? item.body.count)
+            header += sizes
+            header.zip16(title.count)
+            header.zip16(0)
+            index.zip32(0x02014b50)
+            index.zip16(0x0314)
+            index += header
+            index.zip32(0)
+            index.zip16(0)
+            index.zip32(item.mode << 16)
+            index.zip32(result.count)
+            index += title
+            result.zip32(0x04034b50)
+            result += header
+            result += title
+            result += file
+            if item.flags & 8 != 0 {
+                result.zip32(0x08074b50)
+                result += sizes
+            }
+        }
+        let offset = result.count
+        result += index
+        result.zip32(0x06054b50)
+        result.zip32(0)
+        result.zip16(values.count)
+        result.zip16(values.count)
+        result.zip32(index.count)
+        result.zip32(offset)
+        result.zip16(0)
+        return result
+    }
+}
+
+final class WidgetArchiveTests: XCTestCase {
+    private let home = ArchiveMember("index.html", "<section>朝の予定</section>")
+
+    func testOneRootAndDataOnlyRevision() throws {
+        let members = [ArchiveMember("card/index.html", "<p>朝</p><script src='plan.js'></script>"),
+                       ArchiveMember("card/plan.js", "fetch('data.json')"),
+                       ArchiveMember("card/css/plan.css", "p { color:white }"),
+                       ArchiveMember("card/data.json", "[1]")]
+        let site = try WidgetSite(zip: ArchiveMember.zip(members))
+        let updated = try site.replacingData(Data("[2,3]".utf8))
+        XCTAssertEqual(updated.files["plan.js"], site.files["plan.js"])
+        XCTAssertEqual(updated.files["css/plan.css"], members[2].body)
+        XCTAssertEqual(updated.files["data.json"], Data("[2,3]".utf8))
+        XCTAssertEqual(site.files["data.json"], Data("[1]".utf8))
+        XCTAssertThrowsError(try site.replacingData(Data("hello".utf8)))
+        XCTAssertThrowsError(try site.replacingData(Data(repeating: 0, count: 262_145)))
+        let restored = try PropertyListDecoder().decode(WidgetSite.self, from: updated.payload())
+        XCTAssertEqual(restored, updated)
+    }
+
+    func testMalformedInputsAndLimits() throws {
+        var symlink = ArchiveMember("lib/icon", "other")
+        symlink.mode = 0xa1ff
+        var damaged = home
+        damaged.corrupted = true
+        var encrypted = home
+        encrypted.flags = 1
+        var expansion = home
+        expansion.payload = Data([0, 1])
+        expansion.length = 12 * 1_048_576 + 1
+        var descriptor = home
+        descriptor.flags = 8
+        XCTAssertEqual(try WidgetSite(zip: ArchiveMember.zip([descriptor])).files.count, 1)
+        for invalid in [[home, symlink], [damaged], [encrypted], [expansion], [home, home],
+                        [home, ArchiveMember("INDEX.html", "")], [ArchiveMember("missing.html", "<p>a")],
+                        [home, ArchiveMember("lib", "x"), ArchiveMember("lib/icon.png", "x")],
+                        [ArchiveMember("x/sub/index.html", "<p>a")], [home, ArchiveMember("data.json", "null")]] {
+            XCTAssertThrowsError(try WidgetSite(zip: ArchiveMember.zip(invalid)))
+        }
+        for path in ["..", "a//b", "/index.html", "www/../x", "x%2Fy", "x\\y", "a:", "a/#b", "path/./name"] {
+            XCTAssertThrowsError(try WidgetSite(zip: ArchiveMember.zip([home, ArchiveMember(path, "xx")])))
+        }
+        let full = [home] + (0..<99).map { ArchiveMember("entry\($0)", ".") }
+        let site = try WidgetSite(zip: ArchiveMember.zip(full))
+        XCTAssertEqual(site.files.count, 100)
+        XCTAssertThrowsError(try site.replacingData(Data("[]".utf8)))
+        XCTAssertThrowsError(try WidgetSite(zip: ArchiveMember.zip(full + [ArchiveMember("excess", "")])))
+        let complete = ArchiveMember.zip([home])
+        for count in 0..<complete.count { XCTAssertThrowsError(try WidgetSite(zip: complete.prefix(count))) }
+        var mismatch = complete
+        mismatch[30] ^= 1
+        XCTAssertThrowsError(try WidgetSite(zip: mismatch))
+        var truncated = complete
+        truncated[18] ^= 1
+        XCTAssertThrowsError(try WidgetSite(zip: truncated))
+    }
+
+    #if canImport(Compression)
+    func testRawDeflateAndTrailingBytes() throws {
+        var compressed = ArchiveMember("index.html", String(repeating: "<h1>Evening</h1>", count: 48))
+        var payload = Data(repeating: 0, count: 1024)
+        let size = payload.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) -> Int in
+            compressed.body.withUnsafeBytes { (src: UnsafeRawBufferPointer) -> Int in
+                compression_encode_buffer(dst.bindMemory(to: UInt8.self).baseAddress!, dst.count,
+                                          src.bindMemory(to: UInt8.self).baseAddress!, src.count,
+                                          nil, COMPRESSION_ZLIB)
+            }
+        }
+        XCTAssertGreaterThan(size, 0)
+        XCTAssertLessThan(size, compressed.body.count)
+        compressed.payload = payload.prefix(size)
+        XCTAssertEqual(try WidgetSite(zip: ArchiveMember.zip([compressed])).files["index.html"], compressed.body)
+        compressed.payload?.append(0)
+        XCTAssertThrowsError(try WidgetSite(zip: ArchiveMember.zip([compressed])))
+        compressed.payload = payload.prefix(max(0, size - 1))
+        XCTAssertThrowsError(try WidgetSite(zip: ArchiveMember.zip([compressed])))
+    }
+    #endif
+}
