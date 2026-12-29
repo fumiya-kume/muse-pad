@@ -1,0 +1,286 @@
+import Foundation
+
+/// Protocol consumers read headers and body independently. A finished upload does
+/// not end the download side and a remote finish does not close a pending upload.
+@MainActor final class LinkStream {
+    let id: UInt64
+    let service: LinkService
+    private weak var owner: LinkMultiplexer?
+    private var timeout: Task<Void, Never>?
+    private var buffered = 0
+    private let capacity: Int
+    private var receivedHeaders = false
+    private var readEnd = false
+    private var writeEnd = false
+    private var queue: [LinkFrame] = []
+    private var suspended: CheckedContinuation<LinkFrame?, Error>?
+    private var failure: Error?
+
+    init(id: UInt64, service: LinkService, owner: LinkMultiplexer, capacity: Int) {
+        self.id = id
+        self.service = service
+        self.owner = owner
+        self.capacity = capacity
+    }
+
+    func limit(_ seconds: Double?) {
+        timeout?.cancel()
+        timeout = nil
+        guard let seconds else { return }
+        timeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            self?.abort(LinkFailure.timeout, code: 2)
+        }
+    }
+
+    private func completeIfNeeded() {
+        if readEnd && writeEnd {
+            limit(nil)
+            owner?.retire(self)
+        }
+    }
+
+    func fail(_ error: Error) {
+        guard failure == nil else { return }
+        failure = error
+        limit(nil)
+        queue.removeAll()
+        buffered = 0
+        let waiter = suspended
+        suspended = nil
+        waiter?.resume(throwing: error)
+    }
+
+    private func abort(_ error: Error, code: UInt64) {
+        guard failure == nil, !readEnd || !writeEnd else { return }
+        owner?.retire(self, reset: code)
+        fail(error)
+    }
+
+    func cancel() { abort(CancellationError(), code: 1) }
+
+    func uploadFinished() {
+        writeEnd = true
+        completeIfNeeded()
+    }
+
+    func write(_ data: Data, end: Bool = false) async throws {
+        guard failure == nil, !writeEnd, let owner else { throw failure ?? LinkFailure.closed }
+        try Task.checkCancellation()
+        if end { writeEnd = true }
+        try await owner.send(self, kind: 4, payload: LinkFrame.chunk(data, end: end))
+        completeIfNeeded()
+    }
+
+    private static func weight(_ frame: LinkFrame) -> Int {
+        switch frame {
+        case .reply(let response, _): return response.body.count
+        case .chunk(let data, _): return data.count
+        case .reset: return 0
+        }
+    }
+
+    func receive(_ frame: LinkFrame) {
+        guard failure == nil else { return }
+        if case .reset = frame {
+            owner?.retire(self)
+            fail(LinkFailure.closed)
+            return
+        }
+        guard !readEnd else { return }
+        switch frame {
+        case .reply(_, let end) where !receivedHeaders:
+            receivedHeaders = true
+            readEnd = end
+        case .chunk(_, let end) where receivedHeaders:
+            readEnd = end
+        default:
+            abort(LinkFailure.invalid, code: 3)
+            return
+        }
+        let size = Self.weight(frame)
+        guard size + buffered <= capacity, queue.count < 512 else {
+            // A complete response may already carry both end flags.
+            owner?.retire(self, reset: 3)
+            fail(LinkFailure.tooLarge)
+            return
+        }
+        if let waiter = suspended {
+            suspended = nil
+            waiter.resume(returning: frame)
+        } else {
+            queue.append(frame)
+            buffered += size
+        }
+        completeIfNeeded()
+    }
+
+    func next() async throws -> LinkFrame? {
+        try Task.checkCancellation()
+        if let failure { throw failure }
+        if !queue.isEmpty {
+            let result = queue.removeFirst()
+            buffered -= Self.weight(result)
+            return result
+        }
+        guard !readEnd else { return nil }
+        guard suspended == nil else { throw LinkFailure.busy }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { suspended = $0 }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancel() }
+        }
+    }
+
+    func headers() async throws -> LinkReply {
+        guard let frame = try await next(), case .reply(let reply, _) = frame else { throw LinkFailure.invalid }
+        return reply
+    }
+
+    func data() async throws -> Data? {
+        guard let frame = try await next() else { return nil }
+        guard case .chunk(let bytes, _) = frame else { throw LinkFailure.invalid }
+        return bytes
+    }
+}
+
+@MainActor final class LinkMultiplexer {
+    /// The sink receives exactly one complete service envelope at a time.
+    typealias Sink = @MainActor (Data) async throws -> Void
+    private struct Pending {
+        let stream: UInt64
+        let envelope: Data
+        let reset: Bool
+        var done: CheckedContinuation<Void, Error>?
+    }
+    private let sink: Sink
+    private var counter: UInt64 = 0
+    private var streams = [UInt64: LinkStream]()
+    private var outgoing: [Pending] = []
+    private var queuedBytes = 0
+    private var sender: Task<Void, Never>?
+    private(set) var closed = false
+    var shutdown: (() -> Void)?
+
+    init(sink: @escaping Sink) { self.sink = sink }
+
+    private func schedule() {
+        guard sender == nil else { return }
+        sender = Task { [weak self] in await self?.drain() }
+    }
+
+    /// The front item remains queued while writing. Thus close() can resume every
+    /// caller immediately without waiting for a blocked system send to complete.
+    private func drain() async {
+        defer { sender = nil }
+        while !closed, let pending = outgoing.first {
+            if streams[pending.stream] == nil && !pending.reset {
+                pending.done?.resume(throwing: LinkFailure.closed)
+            } else {
+                do { try await sink(pending.envelope) }
+                catch { close(error); return }
+                guard !closed else { return }
+                outgoing[0].done?.resume()
+            }
+            queuedBytes -= pending.envelope.count
+            outgoing.removeFirst()
+        }
+    }
+
+    func close(_ error: Error = LinkFailure.closed) {
+        guard !closed else { return }
+        closed = true
+        sender?.cancel()
+        for item in outgoing { item.done?.resume(throwing: error) }
+        outgoing.removeAll()
+        queuedBytes = 0
+        for stream in streams.values { stream.fail(error) }
+        streams.removeAll()
+        shutdown?()
+        shutdown = nil
+    }
+
+    func receive(_ envelope: Data) throws {
+        guard !closed else { throw LinkFailure.closed }
+        let (id, frame) = try LinkFrame.read(envelope)
+        streams[id]?.receive(frame)
+    }
+
+    func retire(_ stream: LinkStream, reset: UInt64? = nil) {
+        guard streams[stream.id] === stream else { return }
+        streams.removeValue(forKey: stream.id)
+        if let reset, !closed {
+            // Release a cancelled waiter now. The writer still owns any frame
+            // already sealed, and must finish that frame before the reset.
+            for i in outgoing.indices where outgoing[i].stream == stream.id {
+                let result = outgoing[i].done
+                outgoing[i].done = nil
+                result?.resume(throwing: reset == 2 ? LinkFailure.timeout : LinkFailure.closed)
+            }
+            let bytes = LinkFrame.wrap(service: stream.service, stream: stream.id, kind: 5,
+                                       data: LinkProto.number(1, reset))
+            guard outgoing.count < 1024 else { close(LinkFailure.tooLarge); return }
+            outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: true, done: nil))
+            queuedBytes += bytes.count
+            schedule()
+        }
+    }
+
+    func send(_ stream: LinkStream, kind: Int, payload: Data) async throws {
+        guard streams[stream.id] === stream, !closed else { throw LinkFailure.closed }
+        let bytes = LinkFrame.wrap(service: stream.service, stream: stream.id, kind: kind, data: payload)
+        guard outgoing.count < 1024, queuedBytes + bytes.count <= 8 * 1024 * 1024 else {
+            throw LinkFailure.tooLarge
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { result in
+                outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: false, done: result))
+                queuedBytes += bytes.count
+                schedule()
+            }
+        } onCancel: {
+            Task { @MainActor [weak stream] in stream?.cancel() }
+        }
+        try Task.checkCancellation()
+    }
+
+    func open(_ request: LinkRequest, duplex: Bool = false, timeout: Double? = 30,
+              capacity: Int = 1_048_576) async throws -> LinkStream {
+        try Task.checkCancellation()
+        guard !closed, counter < UInt64(Int64.max) else { throw LinkFailure.closed }
+        guard streams.count < 64 else { throw LinkFailure.busy }
+        counter += 1
+        let stream = LinkStream(id: counter, service: request.service, owner: self, capacity: capacity)
+        streams[counter] = stream
+        stream.limit(timeout)
+        do {
+            var prepared = request
+            let chunked = request.body.count > 65_536
+            if chunked { prepared.body = Data() }
+            let complete = !duplex && !chunked
+            if complete { stream.uploadFinished() }
+            try await send(stream, kind: 2, payload: prepared.payload(complete: complete))
+            if chunked {
+                var offset = request.body.startIndex
+                while offset < request.body.endIndex {
+                    let end = min(offset + 16_384, request.body.endIndex)
+                    try await stream.write(request.body[offset..<end], end: !duplex && end == request.body.endIndex)
+                    offset = end
+                }
+            }
+            return stream
+        } catch { stream.cancel(); throw error }
+    }
+
+    func request(_ request: LinkRequest, timeout: Double = 30, cap: Int = 1_048_576) async throws -> LinkReply {
+        let stream = try await open(request, timeout: timeout, capacity: cap)
+        defer { stream.cancel() }
+        var reply = try await stream.headers()
+        guard reply.body.count <= cap else { throw LinkFailure.tooLarge }
+        while let bytes = try await stream.data() {
+            guard reply.body.count + bytes.count <= cap else { throw LinkFailure.tooLarge }
+            reply.body.append(bytes)
+        }
+        return reply
+    }
+}

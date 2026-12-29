@@ -1,0 +1,141 @@
+import Foundation
+import XCTest
+@testable import MusePad
+
+/// In-memory service peer used by all application-protocol tests.
+@MainActor final class LinkTestService {
+    struct Request {
+        let stream: UInt64
+        let service: UInt64
+        let kind: Int
+        let path: String
+        let body: Data
+        let closed: Bool
+    }
+    private(set) var seen = [Request]()
+    var handle: ((Request) throws -> Void)?
+    lazy var mux = LinkMultiplexer { [weak self] envelope in
+        guard let self else { throw LinkFailure.closed }
+        let outer = try LinkProto(envelope)
+        let frame = try LinkProto(outer.bytes(2))
+        let kind = try XCTUnwrap(frame.fields.first(where: { (2...5).contains($0.0) })?.0)
+        let payload = try LinkProto(frame.bytes(kind))
+        let request = Request(stream: try frame.number(1), service: try outer.number(1), kind: kind,
+                              path: kind == 2 ? try payload.text(2) : "",
+                              body: kind == 5 ? Data() : try payload.bytes(kind == 2 ? 4 : 1),
+                              closed: kind == 5 ? true : try payload.number(kind == 2 ? 5 : 2) != 0)
+        self.seen.append(request)
+        try self.handle?(request)
+    }
+
+    func send(_ stream: UInt64, status: Int? = nil, body: Data = Data(),
+              headers: [(String, String)] = [], end: Bool = false) throws {
+        var data = Data()
+        if let status {
+            data += LinkProto.number(1, UInt64(status))
+            for header in headers {
+                data += LinkProto.bytes(2, LinkProto.text(1, header.0) + LinkProto.text(2, header.1))
+            }
+        }
+        data += LinkProto.bytes(status == nil ? 1 : 3, body)
+        if end { data += LinkProto.number(status == nil ? 2 : 4, 1) }
+        let frame = LinkProto.number(1, stream) + LinkProto.bytes(status == nil ? 4 : 3, data)
+        try mux.receive(LinkProto.bytes(1, frame))
+    }
+}
+
+final class LinkStreamTests: XCTestCase {
+    @MainActor func testMultiplexAndHalfClose() async throws {
+        let peer = LinkTestService()
+        let one = try await peer.mux.open(LinkRequest("/a"), duplex: true)
+        let two = try await peer.mux.open(LinkRequest("/b", service: .gadget))
+        try await one.write(Data([8]), end: true)
+        XCTAssertEqual(peer.seen.map(\.closed), [false, true, true])
+        try peer.send(two.id, status: 206, body: Data([9]), end: true)
+        try peer.send(one.id, status: 200, body: Data([10]))
+        try peer.send(one.id, body: Data([11]), end: true)
+        try peer.send(two.id, body: Data([42]), end: true)
+        let headerA = try await one.headers()
+        let headerB = try await two.headers()
+        let chunk = try await one.data()
+        let last = try await two.data()
+        XCTAssertEqual(headerA.body, Data([10]))
+        XCTAssertEqual(headerB.status, 206)
+        XCTAssertEqual(chunk, Data([11]))
+        XCTAssertNil(last)
+        peer.mux.close()
+    }
+
+    @MainActor func testUploadPacingAndLimits() async throws {
+        let peer = LinkTestService()
+        peer.handle = { [weak peer] request in
+            if request.closed { try peer?.send(request.stream, status: 204, end: true) }
+        }
+        let bytes = Data(repeating: 1, count: 65_537)
+        let request = LinkRequest("/upload", method: "POST", body: bytes)
+        _ = try await peer.mux.request(request)
+        XCTAssertEqual(peer.seen.map { $0.body.count }, [0, 16_384, 16_384, 16_384, 16_384, 1])
+        XCTAssertEqual(peer.seen.filter(\.closed).count, 1)
+        peer.handle = nil
+        let small = try await peer.mux.open(LinkRequest("/limit"), capacity: 8)
+        try peer.send(small.id, status: 200, body: Data(count: 9), end: true)
+        do { _ = try await small.headers(); XCTFail() } catch LinkFailure.tooLarge {}
+        let deadline = try await peer.mux.open(LinkRequest("/missing"), timeout: 0.02)
+        do { _ = try await deadline.headers(); XCTFail() } catch LinkFailure.timeout {}
+        let waiting = try await peer.mux.open(LinkRequest("/bye"))
+        let worker = Task { try await waiting.headers() }
+        await Task.yield()
+        peer.mux.close()
+        do { _ = try await worker.value; XCTFail() } catch LinkFailure.closed {}
+    }
+
+    @MainActor func testRegistrationAndDeduplicatedInvoke() async throws {
+        let peer = LinkTestService()
+        var calls = 0
+        var removed = false
+        let command = RoomCommand("chat.switch", "Select the next conversation",
+                                  required: ["name": .init(.string, "An existing chat")]) { _ in
+            calls += 1
+            return ["next": "Main"]
+        }
+        XCTAssertFalse(LinkCommands.accepts(command, args: ["name": 1]))
+        let control = LinkControl(commands: [command.name: command])
+        control.onRemoval = { removed = true }
+        peer.handle = { [weak peer] req in
+            guard let peer, req.kind == 4 else { return }
+            var decoder = LinkRecords()
+            let record = try XCTUnwrap(decoder.read(req.body).first)
+            if record["method"] as? String == "link.register" {
+                XCTAssertEqual(req.service, 6)
+                XCTAssertEqual(peer.seen.first?.path, "/api/gadget/control")
+                let id = try XCTUnwrap(record["id"] as? String)
+                let ack = try LinkRecords.encode(["id": id, "ok": true])
+                let request = try LinkRecords.encode(["method": "link.invoke", "id": "1",
+                                                      "command": command.name, "params": ["name": "Main"]])
+                try peer.send(req.stream, status: 200, body: ack + request + request)
+            } else {
+                XCTAssertEqual(record["method"] as? String, "link.result")
+                XCTAssertEqual(LinkWire.bool(record["ok"]), true)
+                try peer.send(req.stream, body: LinkRecords.encode(["event": "node.unpaired"]))
+            }
+        }
+        do { try await control.run(peer.mux, node: "unit"); XCTFail() } catch LinkFailure.revoked {}
+        XCTAssertEqual(calls, 1)
+        XCTAssertTrue(removed)
+        XCTAssertFalse(control.registered)
+        peer.mux.close()
+    }
+
+    @MainActor func testRegistrationRefusedAndBrokenSend() async throws {
+        let peer = LinkTestService()
+        let control = LinkControl(commands: [:])
+        peer.handle = { [weak peer] request in
+            if request.kind == 4 { try peer?.send(request.stream, status: 401, end: true) }
+        }
+        do { try await control.run(peer.mux, node: "unit"); XCTFail() } catch LinkFailure.http(401, _) {}
+        XCTAssertFalse(control.registered)
+        peer.handle = { _ in throw LinkFailure.closed }
+        do { _ = try await peer.mux.request(LinkRequest("/loss")); XCTFail() } catch {}
+        XCTAssertTrue(peer.mux.closed)
+    }
+}
