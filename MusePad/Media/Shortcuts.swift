@@ -1,0 +1,213 @@
+import Foundation
+import CoreFoundation
+
+enum AudioInput {
+    static func integer(_ input: Any?) -> Int? {
+        guard let numeric = input as? NSNumber, CFGetTypeID(numeric) != CFBooleanGetTypeID() else { return nil }
+        return Int(exactly: numeric.doubleValue)
+    }
+    static func bool(_ input: Any?) -> Bool? {
+        guard let value = input as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+        return value.boolValue
+    }
+    static func path(_ input: String) throws -> String {
+        let raw = input.trimmingCharacters(in: .whitespaces)
+        let path = String(raw.drop(while: { $0 == "/" }))
+        let disallowed = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "\\:?#%"))
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard !raw.hasPrefix("//"), (1...255).contains(path.utf8.count),
+              path.rangeOfCharacter(from: disallowed) == nil,
+              !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." })
+        else { throw RoomFailure("Invalid workspace audio path.") }
+        return path
+    }
+}
+
+enum SpokenAction: String, Codable, CaseIterable {
+    case next = "media.next", previous = "media.previous"
+    case play = "media.play", pause = "media.pause", restart = "media.restart"
+    case queue = "media.show_queue", show = "widget.show", hide = "widget.hide"
+    case louder = "audio.volume_up", quieter = "audio.volume_down"
+    case brighter = "display.brightness_up", dimmer = "display.brightness_down"
+    case volume = "audio.set_volume", brightness = "display.set_brightness"
+
+    var transport: Bool { [.next, .previous, .play, .pause, .restart].contains(self) }
+
+    func level(current: Int, small: Bool) -> Int {
+        let screen = self == .brighter || self == .dimmer
+        let change = small ? 10 : (screen ? 25 : 20)
+        let rising = self == .brighter || self == .louder
+        return max(screen ? 1 : 0, min(100, current + (rising ? change : -change)))
+    }
+
+    var example: String {
+        switch self {
+        case .next: return cabinText("Skip this song", "次の曲にして")
+        case .previous: return cabinText("Go back a track", "前の曲にして")
+        case .play: return cabinText("Resume music", "曲をかけて")
+        case .pause: return cabinText("Pause the music", "音楽を止めて")
+        case .restart: return cabinText("Start over", "最初から")
+        case .queue: return cabinText("Open the playlist", "再生リストを見せて")
+        case .show: return cabinText("Show my widget", "ウィジェットを開いて")
+        case .hide: return cabinText("Hide the widget", "ウィジェットをしまって")
+        case .louder: return cabinText("Turn the volume up", "ボリュームを上げて")
+        case .quieter: return cabinText("Turn the volume down", "音量を下げて")
+        case .brighter: return cabinText("Brighten the screen", "画面を明るくして")
+        case .dimmer: return cabinText("Dim the screen", "画面を暗くして")
+        case .volume: return cabinText("Set MusePad volume", "MusePad の音量を指定")
+        case .brightness: return cabinText("Set brightness", "画面の明るさを指定")
+        }
+    }
+}
+
+struct QuickStep: Codable, Equatable {
+    let action: SpokenAction
+    var small: Bool?
+    var name: String?
+    var seconds: Int?
+    var percent: Int?
+
+    var object: [String: Any] {
+        var p = [String: Any]()
+        p["small"] = small
+        p["name"] = name
+        p["seconds"] = seconds
+        p["percent"] = percent
+        return ["command": action.rawValue, "params": p]
+    }
+
+    static func parse(_ fields: [String: Any], widgets: Set<String>) throws -> QuickStep {
+        let bad = RoomFailure("Use a supported shortcut with valid parameters.")
+        guard Set(fields.keys).isSubset(of: ["command", "params"]),
+              let command = fields["command"] as? String, let action = SpokenAction(rawValue: command),
+              let params = (fields["params"] ?? [String: Any]()) as? [String: Any] else { throw bad }
+        var result = QuickStep(action: action)
+        switch action {
+        case .volume, .brightness:
+            guard params.count == 1, let p = AudioInput.integer(params["percent"]),
+                  (0...100).contains(p) else { throw bad }
+            result.percent = p
+        case .louder, .quieter, .brighter, .dimmer:
+            if !params.isEmpty {
+                guard params.count == 1, let b = AudioInput.bool(params["small"]) else { throw bad }
+                result.small = b
+            }
+        case .show:
+            guard Set(params.keys).isSubset(of: ["name", "seconds"]),
+                  let name = params["name"] as? String,
+                  name == "music_player" || widgets.contains(name) else { throw bad }
+            result.name = name
+            if params["seconds"] != nil {
+                guard let s = AudioInput.integer(params["seconds"]) else { throw bad }
+                result.seconds = min(43_200, max(5, s))
+            }
+        default:
+            guard params.isEmpty else { throw bad }
+        }
+        return result
+    }
+}
+
+struct SavedQuick: Codable, Equatable {
+    let phrase: String
+    let steps: [QuickStep]
+    var object: [String: Any] { ["phrase": phrase, "steps": steps.map(\.object)] }
+}
+
+struct QuickBook: Codable, Equatable {
+    var enabled = true
+    var disabled: Set<SpokenAction> = []
+    var disabledWidgets: Set<String> = []
+    private(set) var saved = [SavedQuick]()
+
+    static func key(_ phrase: String) -> String {
+        var text = SpokenText.key(phrase)
+        for prefix in ["heymuse", "へいみゅーず", "ねえみゅーず", "みゅーず", "muse", "please"] {
+            if text.hasPrefix(prefix) { text.removeFirst(prefix.count) }
+        }
+        for suffix in ["お願いします", "おねがいします", "くださいね", "ください", "お願い", "please"] {
+            if text.hasSuffix(suffix) { text.removeLast(suffix.count); break }
+        }
+        return text
+    }
+
+    mutating func register(_ phrase: String, rules: [[String: Any]], widgets: Set<String>) throws -> SavedQuick {
+        let display = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = Self.key(display)
+        guard !key.isEmpty, display.count <= 24, display.rangeOfCharacter(from: .controlCharacters) == nil,
+              (1...5).contains(rules.count) else { throw RoomFailure("Choose a short phrase and 1 to 5 steps.") }
+        let new = SavedQuick(phrase: display, steps: try rules.map { try QuickStep.parse($0, widgets: widgets) })
+        if let i = saved.firstIndex(where: { Self.key($0.phrase) == key }) {
+            saved[i] = new
+        } else {
+            guard saved.count < 100 else { throw RoomFailure("Remove a saved phrase first.") }
+            saved.append(new)
+        }
+        return new
+    }
+    mutating func remove(_ phrase: String) throws -> String {
+        let key = Self.key(phrase)
+        guard let i = saved.firstIndex(where: { Self.key($0.phrase) == key }) else {
+            throw RoomFailure("No matching saved phrase.")
+        }
+        return saved.remove(at: i).phrase
+    }
+
+    func match(_ phrase: String, widget: (String) -> String?) -> [QuickStep]? {
+        guard enabled else { return nil }
+        let key = Self.key(phrase)
+        guard !key.isEmpty else { return nil }
+        if let saved = saved.first(where: { Self.key($0.phrase) == key }) { return saved.steps }
+        guard key.count <= 24, !SpokenText.question(phrase) else { return nil }
+        var body = key
+        let soft = ["少し", "ちょっと", "すこし", "alittle", "abit"]
+        let small = soft.contains { key.contains($0) }
+        for filler in soft + ["一旦", "いったん"] {
+            body = body.replacingOccurrences(of: filler, with: "")
+        }
+        let patterns: [(SpokenAction, [String])] = [
+            (.next, ["次", "つぎ", "次の曲", "次の曲にして", "次にして", "曲を飛ばして", "曲飛ばして", "すきっぷ",
+                     "skip", "next", "nextsong", "nexttrack", "skipthissong", "skiptrack", "skipthesong"]),
+            (.previous, ["ひとつ前", "前の曲", "前の曲にして", "前に戻して", "previous", "previoussong", "previoustrack", "gobackatrack"]),
+            (.play, ["曲をかけて", "曲かけて", "音楽をかけて", "音楽かけて", "音楽を再生", "音楽を再生して", "ぷれいみゅーじっく", "再生", "再生して",
+                     "play", "playmusic", "playthemusic", "resume", "resumemusic", "resumethemusic"]),
+            (.pause, ["音楽止めて", "音楽を止めて", "曲を止めて", "とめて", "止めて", "一時停止", "一時停止して", "pause", "stop", "pausethemusic", "pausemusic", "stopmusic", "stopthemusic"]),
+            (.restart, ["今の曲を頭から", "最初から", "頭から", "曲を最初から", "startover", "restart", "restartthesong"]),
+            (.queue, ["再生りすとを見せて", "ぷれいりすとを開いて", "きゅーを見せて", "opentheplaylist", "showthequeue", "openplaylist", "showqueue", "openqueue"]),
+            (.louder, ["ぼりゅーむを上げて", "音量を上げて", "音を上げて", "音量上げて", "音を大きくして", "turnthevolumeup", "turnupthevolume", "volumeup", "louder"]),
+            (.quieter, ["うるさい", "ぼりゅーむを下げて", "音量を下げて", "音量下げて", "音を下げて", "音を小さくして", "turnthevolumedown", "turndownthevolume", "volumedown", "quieter"]),
+            (.brighter, ["明るさを上げて", "画面を明るくして", "明るくして", "brightenthescreen", "brightnessup", "raisethebrightness"]),
+            (.dimmer, ["明るさを下げて", "画面を暗くして", "暗くして", "dimthescreen", "brightnessdown", "lowerthebrightness"])
+        ]
+        if let pair = patterns.first(where: { $0.1.contains(body) }) {
+            guard !disabled.contains(pair.0) else { return nil }
+            return [QuickStep(action: pair.0, small: small ? true : nil)]
+        }
+
+        func resolve(_ subject: String) -> String? {
+            if let result = widget(subject) { return result }
+            if ["音楽", "みゅーじっく", "music", "musicplayer"].contains(subject) { return "music_player" }
+            return nil
+        }
+        for action in [SpokenAction.show, .hide] where !disabled.contains(action) {
+            let endings = action == .show ? ["見せて", "出して", "開いて", "表示して"] : ["しまって", "閉じて", "消して", "隠して"]
+            let starts = action == .show ? ["show", "open"] : ["hide", "close"]
+            var subject: String
+            if let end = endings.first(where: { body.hasSuffix($0) }) {
+                subject = String(body.dropLast(end.count))
+                if subject.hasSuffix("を") { subject.removeLast() }
+                if subject.hasSuffix("のうぃじぇっと") { subject.removeLast("のうぃじぇっと".count) }
+            } else if let start = starts.first(where: { body.hasPrefix($0) }) {
+                subject = String(body.dropFirst(start.count))
+                if subject.hasPrefix("my") { subject.removeFirst(2) }
+                if subject.hasPrefix("the") { subject.removeFirst(3) }
+            } else { continue }
+            guard !subject.isEmpty else { continue }
+            let generic = ["うぃじぇっと", "widget", "widgets"].contains(subject)
+            if generic && action == .hide { return [QuickStep(action: .hide)] }
+            guard let target = resolve(generic ? "" : subject), !disabledWidgets.contains(target) else { continue }
+            return [action == .hide ? QuickStep(action: .hide) : QuickStep(action: .show, name: target, seconds: 60)]
+        }
+        return nil
+    }
+}

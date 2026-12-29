@@ -1,0 +1,109 @@
+import Foundation
+import XCTest
+@testable import MusePad
+
+final class VoicePolicyTests: XCTestCase {
+    func testOpeningAndAnswerDeadlines() {
+        for (mode, first, normal, question) in [
+            (AnswerWait.short, 7.0, 10.0, 20.0), (.standard, 7, 15, 30), (.long, 14, 30, 60)
+        ] {
+            var clock = CallClock(now: 0, preset: mode)
+            XCTAssertEqual(clock.check(now: 3, available: true, busy: false), .waiting(nil))
+            XCTAssertEqual(clock.check(now: first - 1.5, available: true, busy: false), .waiting(5))
+            XCTAssertEqual(clock.check(now: first + 3, available: true, busy: false), .finish)
+            clock.activity(reply: "続けますか？」… ")
+            XCTAssertEqual(clock.check(now: 99, available: false, busy: true), .waiting(nil))
+            XCTAssertEqual(clock.check(now: 100, available: true, busy: false), .waiting(nil))
+            XCTAssertEqual(clock.check(now: 100 + question, available: true, busy: false), .finish)
+            clock.activity(reply: "続ける？今日は終わり。")
+            XCTAssertEqual(clock.check(now: 200, available: true, busy: false), .waiting(nil))
+            XCTAssertEqual(clock.check(now: 200 + normal, available: true, busy: false), .finish)
+        }
+    }
+    func testQuietSpeechAndCeiling() {
+        var clock = CallClock(now: 0, preset: .standard)
+        _ = clock.check(now: 0, available: true, busy: false)
+        for _ in 0..<3 { clock.meter(level: 120, samples: 480) }
+        XCTAssertEqual(clock.check(now: 6.9, available: true, busy: false), .waiting(1))
+        clock.meter(level: 120, samples: 480)
+        XCTAssertEqual(clock.check(now: 7, available: true, busy: false), .waiting(nil))
+        XCTAssertEqual(clock.check(now: 1_800, available: true, busy: false), .finish)
+        XCTAssertEqual(clock.check(now: 1_819, available: false, busy: true), .waiting(nil))
+        XCTAssertEqual(clock.check(now: 1_920, available: false, busy: true), .finish)
+    }
+    func testHalfDuplexAndStaleCompletion() throws {
+        var gate = PlaybackGate()
+        gate.inputLatency = .nan
+        gate.outputLatency = 4
+        XCTAssertEqual(gate.tail, 2.2)
+        let old = try XCTUnwrap(gate.enqueue(samples: 96_000, audible: true))
+        XCTAssertNil(gate.enqueue(samples: 30_000, audible: true))
+        gate.flush(now: 1)
+        let current = try XCTUnwrap(gate.enqueue(samples: 960, audible: true))
+        gate.played(samples: 96_000, audible: true, epoch: old, now: 4)
+        XCTAssertFalse(gate.permits(5))
+        gate.video = true
+        gate.played(samples: 960, audible: true, epoch: current, now: 6)
+        XCTAssertFalse(gate.permits(6.29))
+        XCTAssertTrue(gate.permits(6.31))
+        gate.held = true
+        XCTAssertFalse(gate.permits(10))
+    }
+    func testPostWakeCarryAndSilence() {
+        let whisper = [Int16](repeating: 50, count: 480)
+        let speech = [Int16](repeating: 200, count: 480)
+        var bridge = WakeBridge()
+        for _ in 0..<6 { bridge.add(whisper) }
+        for _ in 0..<4 { bridge.add(speech) }
+        XCTAssertEqual(bridge.decision, .speech)
+        for _ in 0..<100 { bridge.add(speech) }
+        let samples = bridge.take()
+        XCTAssertEqual(samples.count, 50)
+        XCTAssertEqual(samples.first, whisper)
+        var continuous = WakeBridge()
+        for _ in 0..<20 { continuous.add(speech) }
+        XCTAssertEqual(continuous.decision, .speech)
+        var alone = WakeBridge()
+        for _ in 0..<35 { alone.add(whisper) }
+        XCTAssertEqual(alone.decision, .cue)
+        XCTAssertTrue(alone.take().isEmpty)
+        var pacer = FramePacer()
+        for block in samples { pacer.add(block, buffered: true) }
+        XCTAssertEqual(pacer.packet(now: 0)?.count, 1_920)
+        XCTAssertNil(pacer.packet(now: 0.01))
+        XCTAssertNotNil(pacer.packet(now: 0.014))
+        pacer.discard()
+        XCTAssertEqual(pacer.packet(now: 1), Data(repeating: 0, count: 1_920))
+    }
+    func testStandaloneUtterances() {
+        for yes in ["うん、どうしたの？", "はい", "イイヨ", "オッケー", "お願いします", "Sure!"] {
+            XCTAssertTrue(SpokenText.acceptsInvitation(yes), yes)
+        }
+        for maybe in ["今はいいよ", "はい、ちょっと待って", "ううん", "後で", "Yes but later", "yesterday"] {
+            XCTAssertFalse(SpokenText.acceptsInvitation(maybe), maybe)
+        }
+        for bye in ["bye!", "またね、またね", "切ってくださいね", "That's all."] {
+            XCTAssertTrue(SpokenText.goodbye(bye, first: false), bye)
+        }
+        XCTAssertTrue(SpokenText.goodbye("大丈夫", first: true))
+        XCTAssertTrue(SpokenText.goodbye("何でもない", first: true))
+        XCTAssertFalse(SpokenText.goodbye("大丈夫", first: false))
+        XCTAssertFalse(SpokenText.goodbye("please explain what goodbye means", first: true))
+    }
+    func testOrderedCaptionsAndDeduplication() {
+        var log = ConversationLog()
+        log.started()
+        log.response(id: "a", text: "前半", final: false)
+        log.owner(id: "b", text: "質問")
+        log.response(id: "a", text: "前半の答え。", final: true)
+        log.response(id: "c", text: "後半の答え。", final: true)
+        XCTAssertEqual(log.lines.map(\.text), ["質問", "前半の答え。", "後半の答え。"])
+        XCTAssertTrue(log.supplemental(id: "d", text: "前半の答え、後半の答え", now: 1))
+        XCTAssertFalse(log.supplemental(id: "d", text: "前半の答え、後半の答え", now: 1))
+        XCTAssertNil(log.drain(now: 5, speaking: false))
+        log.supplemental(id: "e", text: "追加の情報", now: 6)
+        XCTAssertNil(log.drain(now: 11, speaking: true))
+        XCTAssertEqual(log.drain(now: 29, speaking: true), "追加の情報")
+        XCTAssertEqual(log.lines.count, 4)
+    }
+}
