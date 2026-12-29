@@ -327,6 +327,7 @@ extension MuseMedia {
 
     func play(_ bytes: Data, in run: LiveAudioCall,
               schedule: ([Int16], @escaping @MainActor () -> Void) throws -> Void) {
+        guard call === run else { return }
         guard bytes.count <= 192_000, bytes.count.isMultiple(of: 2), !bytes.isEmpty else {
             finishCall(cue: false)
             return
@@ -353,13 +354,22 @@ extension MuseMedia {
             run.allowShortcuts = false
             scheduleCard(run, speech: true)
         }
-        let length = pcm.count
+        // Reserve the entire delta before playing any part of it. Account for
+        // progress in 20 ms steps from the player’s actual playback callbacks.
+        // A stalled device cannot make room merely by the passage of time.
         do {
-            try schedule(pcm) { [weak self, weak run] in
-                guard let self, let run, self.call === run else { return }
-                guard run.gate.epoch == id else { return }
-                run.gate.played(samples: length, audible: audible, epoch: id, now: self.now)
-                if audible { self.device.discardCaptured(before: run.gate.releaseTime) }
+            let step = 480
+            for offset in stride(from: 0, to: pcm.count, by: step) {
+                guard call === run, run.gate.epoch == id else { return }
+                let count = min(step, pcm.count - offset)
+                let part = count == pcm.count ? pcm : Array(pcm[offset..<(offset + count)])
+                var retired = false
+                try schedule(part) { [weak self, weak run] in
+                    guard let self, let run, self.call === run, run.gate.epoch == id, !retired else { return }
+                    retired = true
+                    run.gate.played(samples: count, audible: audible, epoch: id, now: self.now)
+                    if audible { self.device.discardCaptured(before: run.gate.releaseTime) }
+                }
             }
         } catch {
             bus.notify(cabinText("Voice output unavailable. Check your audio route.",

@@ -1,0 +1,157 @@
+#if os(iOS)
+import Foundation
+import XCTest
+@testable import MusePad
+
+/// Deliver actual scheduling callbacks by hand. No microphone, playback
+/// device, application audio session or network service is opened.
+@MainActor private final class ReplyPlayback {
+    let bus: RoomBus
+    let media: MuseMedia
+    let call: LiveAudioCall
+    var portions = [[Int16]]()
+    var done = [@MainActor () -> Void]()
+    var failAt: Int?
+
+    init() {
+        let room = RoomBus()
+        bus = room
+        let output = MuseMedia(bus: room)
+        media = output
+        call = LiveAudioCall(origin: .tap, video: false, now: output.now, chat: "Main",
+                             previous: [], wait: .standard)
+        call.ready = true
+        call.gate.inputLatency = 0.15
+        call.gate.outputLatency = 0.35
+        media.call = call
+        media.volume = 80
+        media.device.gain = 0.8
+    }
+
+    func receive(_ count: Int, level: Int16 = 300) {
+        receive(VoicePCM.bytes([Int16](repeating: level, count: count)))
+    }
+
+    func receive(_ data: Data) {
+        media.play(data, in: call) { samples, completion in
+            if self.failAt == self.portions.count { throw LinkFailure.unavailable }
+            self.portions.append(samples)
+            self.done.append(completion)
+        }
+    }
+}
+
+final class ReplyPlaybackTests: XCTestCase {
+    @MainActor func testTwoThreeSecondDeltasWithTwoPointNineSecondsAlreadyPlayed() {
+        let p = ReplyPlayback()
+        p.receive(72_000)
+        XCTAssertEqual(p.portions.count, 150)
+        XCTAssertEqual(p.call.gate.queuedSamples, 72_000)
+        // 145 actual completion callbacks at 20 ms each.
+        for finish in p.done.prefix(145) { finish() }
+        XCTAssertEqual(p.call.gate.queuedSamples, 2_400)
+        p.done.first?()
+        XCTAssertEqual(p.call.gate.queuedSamples, 2_400)
+        p.receive(72_000, level: -305)
+        XCTAssertTrue(p.media.call === p.call)
+        XCTAssertEqual(p.portions.count, 300)
+        XCTAssertEqual(p.call.gate.queuedSamples, 74_400)
+        XCTAssertEqual(p.call.gate.audibleSamples, 74_400)
+        for finish in p.done.dropFirst(145).dropLast() { finish() }
+        XCTAssertEqual(p.call.gate.queuedSamples, 480)
+        XCTAssertFalse(p.call.gate.permits(.greatestFiniteMagnitude))
+        let before = p.media.now
+        p.done.last?()
+        let release = p.call.gate.releaseTime
+        XCTAssertEqual(p.call.gate.queuedSamples, 0)
+        XCTAssertGreaterThanOrEqual(release, before + 0.699)
+        XCTAssertFalse(p.call.gate.permits(release - 0.001))
+        XCTAssertTrue(p.call.gate.permits(release))
+        XCTAssertEqual(p.call.clock.check(now: release, available: true, busy: false), .waiting(nil))
+        XCTAssertEqual(p.call.clock.check(now: release + 14.5, available: true, busy: false), .waiting(1))
+        XCTAssertEqual(p.call.clock.check(now: release + 15.5, available: true, busy: false), .finish)
+    }
+
+    @MainActor func testStalledPlaybackAndAdmissionCheckTheWholeDeltaBeforeScheduling() {
+        let p = ReplyPlayback()
+        p.receive(96_000)
+        p.receive(24_000, level: 0)
+        XCTAssertEqual(p.call.gate.queuedSamples, 120_000)
+        XCTAssertEqual(p.call.gate.audibleSamples, 96_000)
+        XCTAssertTrue(p.media.call === p.call)
+        p.done.first?()
+        let before = p.portions.count
+        p.receive(481)
+        XCTAssertNil(p.media.call)
+        XCTAssertEqual(p.portions.count, before)
+        for bytes in [Data(), Data(repeating: 1, count: 3), Data(count: 192_002)] {
+            let invalid = ReplyPlayback()
+            invalid.receive(bytes)
+            XCTAssertNil(invalid.media.call)
+            XCTAssertTrue(invalid.done.isEmpty)
+        }
+    }
+
+    @MainActor func testSilentTailRetiresIndependentlyAndPreservesEverySample() {
+        let p = ReplyPlayback()
+        let data = (0..<1_001).map { Int16(($0 % 500) + 300) }
+        p.receive(VoicePCM.bytes(data))
+        XCTAssertEqual(p.portions.map(\.count), [480, 480, 41])
+        XCTAssertEqual(p.portions.flatMap { $0 }, data)
+        let voiced = p.done
+        p.receive(72_000, level: 299)
+        for finish in voiced { finish() }
+        let release = p.call.gate.releaseTime
+        XCTAssertEqual(p.call.gate.queuedSamples, 72_000)
+        XCTAssertEqual(p.call.gate.audibleSamples, 0)
+        XCTAssertTrue(p.call.gate.permits(release))
+        for finish in p.done.dropFirst(voiced.count) { finish() }
+        XCTAssertEqual(p.call.gate.releaseTime, release)
+        XCTAssertEqual(p.call.gate.queuedSamples, 0)
+        let silent = ReplyPlayback()
+        silent.receive(72_000, level: 0)
+        XCTAssertTrue(silent.call.gate.permits(silent.media.now))
+        XCTAssertTrue(silent.call.clock.first)
+        XCTAssertFalse(silent.call.voiced)
+    }
+
+    @MainActor func testInterruptedPartialPlaybackCannotDebitFreshAudioOrMoveItsTail() {
+        let p = ReplyPlayback()
+        p.receive(72_000)
+        p.done.first?()
+        let stale = p.done
+        let before = p.media.now
+        p.media.interruptReply()
+        let cutoff = p.call.gate.releaseTime
+        XCTAssertGreaterThanOrEqual(cutoff, before + 0.699)
+        XCTAssertEqual(p.call.gate.queuedSamples, 0)
+        p.receive(960)
+        for finish in stale { finish() }
+        XCTAssertEqual(p.call.gate.queuedSamples, 960)
+        XCTAssertEqual(p.call.gate.audibleSamples, 960)
+        XCTAssertEqual(p.call.gate.releaseTime, cutoff)
+        XCTAssertFalse(p.call.gate.permits(cutoff + 1))
+        p.media.finishCall(cue: false)
+        let replacement = LiveAudioCall(origin: .tap, video: false, now: 0, chat: "Main",
+                                        previous: [], wait: .standard)
+        p.media.call = replacement
+        for finish in p.done.suffix(2) { finish() }
+        p.receive(1)
+        XCTAssertTrue(p.media.call === replacement)
+        XCTAssertEqual(replacement.gate.queuedSamples, 0)
+        XCTAssertEqual(replacement.gate.releaseTime, 0)
+        XCTAssertEqual(p.call.gate.queuedSamples, 960)
+    }
+
+    @MainActor func testOutputFailureDuringOneDeltaRetiresCallAndStopsSubmission() {
+        let p = ReplyPlayback()
+        p.failAt = 2
+        p.receive(72_000)
+        XCTAssertNil(p.media.call)
+        XCTAssertEqual(p.done.count, 2)
+        for finish in p.done { finish() }
+        XCTAssertEqual(p.call.gate.releaseTime, 0)
+        XCTAssertFalse(p.bus.media.capturing)
+    }
+}
+#endif
