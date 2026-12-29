@@ -53,7 +53,9 @@ import UIKit
     var testDeadline = 0.0
     var scanner: OfflineListener?
     var bridge: WakeBridge?
-    var call: LiveAudioCall?
+    var call: LiveAudioCall? {
+        didSet { if call != nil && call !== oldValue { music.newConversation() } }
+    }
     var sound: SoundOperation?
     var note = VoiceNoteBuffer()
     var noteTarget: VoiceNoteDestination?
@@ -61,7 +63,6 @@ import UIKit
     var speechID: UUID?
     var activeTask: Task<Void, Never>?
     var pendingAction: Task<Void, Never>?
-    var localMusicUntil = 0.0
     var closingCueUntil = 0.0
     var observers = [NSObjectProtocol]()
     // An authorized receive-only video session. Install on LinkAudioPort before
@@ -262,7 +263,6 @@ import UIKit
         music.clear()
         choices = MediaChoices()
         owner = nil
-        localMusicUntil = 0
         cleanupPending = false
         waitingForClose = false
         damaged = false
