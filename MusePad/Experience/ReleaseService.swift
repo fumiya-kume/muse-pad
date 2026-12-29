@@ -12,9 +12,11 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 @MainActor final class RoomReleases: ObservableObject {
     enum State { case initial, checking, unavailable, cancelled, current, unpublished, newer }
     typealias Loader = @MainActor () async throws -> [PublishedBuild]
+    typealias Remove = @MainActor (URL) throws -> Void
 
     @Published private(set) var state = State.initial
     @Published private(set) var refreshOptIn = false
+    @Published private(set) var cleanupPending = false
     private var result: ReleaseReport?
     private let launched: Date
     private let now: () -> Date
@@ -29,6 +31,11 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private var consent: Consent?
     private struct Consent: Codable { let owner: String; var last: String; let thread: UUID }
     private let record: URL
+    private let preferences: UserDefaults
+    private let remove: Remove
+    private static let pendingKey = "room.updateSharingRemovalPending"
+    private static let withdrawn = Data(#"{"sharing":false}"#.utf8)
+    private var awaitingOwnerErase = false
     private var eligible = false
     private var owner: String?
 
@@ -36,10 +43,13 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     var installedDate: String? { result?.installedDate }
     var catalog: [PublishedBuild] { result?.catalog ?? [] }
 
-    init(current: String? = nil, record: URL? = nil,
+    init(current: String? = nil, record: URL? = nil, preferences: UserDefaults = .standard,
+         remove: @escaping Remove = { try FileManager.default.removeItem(at: $0) },
          now: @escaping () -> Date = { Date() }, load: Loader? = nil) {
         self.current = current ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
         self.record = record ?? URL.applicationSupportDirectory.appending(path: "RoomReleaseSetting.json")
+        self.preferences = preferences
+        self.remove = remove
         self.now = now
         self.launched = now()
         self.load = load ?? { try await RoomReleases.fetch() }
@@ -62,6 +72,11 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         self.bus = bus
         bus.onChange { [weak self] status in self?.changed(status) }
         bus.onReset { [weak self] in self?.resetOwner() }
+        bus.onOwnerErase(.updates) { [weak self] in
+            guard let self else { throw RoomFailure("Update settings unavailable") }
+            try self.eraseConsent()
+            self.awaitingOwnerErase = false
+        }
         bus.register(RoomCommand("muserooms.update", "Check official MusePad release notes. Installation stays with the owner.",
                                  optional: ["install": .init(.boolean, "Ask about installation options")],
                                  timeoutMS: 60_000) { [weak self] _ in
@@ -91,20 +106,29 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
             interrupt()
             refresh?.cancel()
         }
-        let active = canCheck && status.linked && owner != nil
+        let active = !awaitingOwnerErase && canCheck && status.linked &&
+            owner != nil && bus?.link.verifiedMediaOwner == owner
         if active != eligible || ownerChanged {
             eligible = active
             schedule()
         }
 
-        if ownerChanged {
-            consent = nil
-            refreshOptIn = false
+        if ownerChanged { forgetConsent() }
+        guard !awaitingOwnerErase, let owner, bus?.link.verifiedMediaOwner == owner else {
+            forgetConsent()
+            return
         }
-        if let owner, consent == nil, let data = try? Data(contentsOf: record),
-           let value = try? JSONDecoder().decode(Consent.self, from: data), value.owner == owner {
-            consent = value
-            refreshOptIn = true
+        if preferences.bool(forKey: Self.pendingKey) {
+            forgetConsent()
+            cleanupPending = true
+        }
+        if status.foreground, !cleanupPending, consent == nil, let data = try? Data(contentsOf: record) {
+            if data == Self.withdrawn {
+                cleanupPending = true
+            } else if let value = try? JSONDecoder().decode(Consent.self, from: data), value.owner == owner {
+                consent = value
+                refreshOptIn = true
+            }
         }
         guard maySend else { refresh?.cancel(); return }
         guard versionChanged else { return }
@@ -136,10 +160,11 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     }
 
     private var maySend: Bool {
-        guard canCheck, let bus, let choice = consent, bus.link.vaultAccess == .ready else { return false }
+        guard canCheck, let bus, let choice = consent, !awaitingOwnerErase, !cleanupPending,
+              !preferences.bool(forKey: Self.pendingKey), bus.link.verifiedMediaOwner == choice.owner else { return false }
         let status = bus.conditions
-        return status.linked && status.ready && status.presenceAllowed && !status.pendingDecision &&
-            !status.manualRest && status.owner == choice.owner && bus.link.owner == choice.owner &&
+        return status.linked && status.ready && bus.chatAllowed && !status.pendingDecision &&
+            !status.manualRest && status.owner == choice.owner &&
             bus.link.status == .ready && bus.postDevice != nil
     }
 
@@ -265,23 +290,39 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     private func persist(_ value: Consent) throws {
         try FileManager.default.createDirectory(at: record.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try write(JSONEncoder().encode(value))
+    }
+
+    private func write(_ data: Data) throws {
         var file = record
-        try JSONEncoder().encode(value).write(to: file, options: [.atomic, .completeFileProtection])
+        try data.write(to: file, options: [.atomic, .completeFileProtection])
         var metadata = URLResourceValues()
         metadata.isExcludedFromBackup = true
         try file.setResourceValues(metadata)
     }
 
+    var cleanupMessage: String {
+        cabinText("Sharing is off. The saved conversation setting couldn’t be removed. Retry deletion before sharing again.",
+                  "共有はオフです。保存した会話の設定を削除できませんでした。再び共有する前に削除を再試行してください。")
+    }
+
     func optIn(_ enable: Bool) {
-        if !enable { clear(); return }
-        guard let owner = bus?.link.owner, owner == self.owner, CabinVersion(current) != nil,
-              bus?.conditions.foreground == true, bus?.link.vaultAccess == .ready, !refreshOptIn else { return }
+        guard !awaitingOwnerErase else { return }
+        if !enable {
+            do { try eraseConsent() } catch { bus?.notify(cleanupMessage) }
+            return
+        }
+        guard !cleanupPending, !preferences.bool(forKey: Self.pendingKey),
+              let owner = bus?.link.verifiedMediaOwner, owner == self.owner, CabinVersion(current) != nil,
+              bus?.conditions.foreground == true, !refreshOptIn else { return }
         let choice = Consent(owner: owner, last: current, thread: UUID())
         do {
             try persist(choice)
             consent = choice
             refreshOptIn = true
         } catch {
+            // Even the backup exclusion step can fail after writing the grant.
+            do { try eraseConsent() } catch { bus?.notify(cleanupMessage); return }
             bus?.notify(cabinText("Couldn’t save update preferences.", "更新の設定を保存できませんでした。"))
         }
     }
@@ -291,14 +332,48 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         owner = nil
         wakeup?.cancel()
         interrupt()
-        clear()
+        awaitingOwnerErase = true
+        forgetConsent()
     }
 
-    private func clear() {
+    private func forgetConsent() {
         refresh?.cancel()
+        refresh = nil
         consent = nil
-        refreshOptIn = false
-        try? FileManager.default.removeItem(at: record)
+        if refreshOptIn { refreshOptIn = false }
+    }
+
+    /// A failed metadata read is not proof of absence. Never recursively
+    /// remove a directory or follow a replacement link at this file path.
+    private func recordExists() throws -> Bool {
+        do {
+            let info = try FileManager.default.attributesOfItem(atPath: record.path)
+            guard (info[.type] as? FileAttributeType) == .typeRegular else {
+                throw RoomFailure("Unexpected update settings file")
+            }
+            return true
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return false
+        }
+    }
+
+    private func eraseConsent() throws {
+        forgetConsent()
+        // Revoke independently of the protected file. This flag holds no
+        // identity, version or conversation data and survives a failed write.
+        cleanupPending = true
+        preferences.set(true, forKey: Self.pendingKey)
+        if try recordExists() {
+            // Remove the conversation ID even if unlink fails. If replacement
+            // fails, still attempt deletion. Only verified absence completes it.
+            try? write(Self.withdrawn)
+            do { try remove(record) } catch {
+                if try recordExists() { throw error }
+            }
+            guard try !recordExists() else { throw RoomFailure("Update settings still present") }
+        }
+        preferences.removeObject(forKey: Self.pendingKey)
+        cleanupPending = false
     }
 }
 
@@ -334,10 +409,16 @@ struct VersionPage: View {
                 Text(cabinText("Automatic installation is off. Install a signed build through your distributor or build this app in Xcode. Release checks contact GitHub without credentials.",
                                "自動インストールはオフです。配布元から署名済みのアプリを導入するか、Xcodeでビルドしてください。公開版の確認では認証情報を使わずにGitHubに接続します。"))
             }
-            if bus.link.owner != nil, bus.link.vaultAccess == .ready {
+            if bus.link.verifiedMediaOwner != nil {
                 Section {
                     Toggle(cabinText("Share new version with Muse", "新しいバージョンをMuseに知らせる"),
                            isOn: Binding(get: { releases.refreshOptIn }, set: releases.optIn))
+                        .disabled(releases.cleanupPending)
+                    if releases.cleanupPending {
+                        Text(releases.cleanupMessage)
+                        Button(cabinText("Retry deletion", "削除を再試行")) { releases.optIn(false) }
+                            .accessibilityIdentifier("releases.retryDeletion")
+                    }
                 } footer: {
                     Text(cabinText("After an update, send the app name and version once to a dedicated conversation.",
                                    "更新後にアプリ名とバージョンだけを、専用の会話に一度送信します。"))

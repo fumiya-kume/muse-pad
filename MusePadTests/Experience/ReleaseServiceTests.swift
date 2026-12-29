@@ -124,10 +124,10 @@ final class ReleaseServiceTests: XCTestCase {
         let secondPost = expectation(description: "Next real version change")
 
         // Each process has its own controller, bus and command registrations.
-        // Only the on-disk consent record survives across these launches.
+        // Only the isolated consent record and preferences survive these launches.
         @MainActor func launch(_ version: String, owner: String = "synthetic-owner")
             -> (room: RoomController, service: RoomReleases) {
-            let service = RoomReleases(current: version, record: record, load: { [] })
+            let service = RoomReleases(current: version, record: record, preferences: defaults, load: { [] })
             let room = RoomController(defaults: defaults, installFeatures: { bus, _ in
                 service.install(in: bus)
                 bus.retain(service)
