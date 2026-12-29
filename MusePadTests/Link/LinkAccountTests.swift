@@ -26,7 +26,7 @@ final class LinkAccountTests: XCTestCase {
         XCTAssertEqual(peer.queue, packets)
         XCTAssertFalse(peer.drop(b))
         XCTAssertEqual(peer.queue.first, packets.first)
-        peer.delivered()
+        XCTAssertTrue(peer.offer { _ in true })
         XCTAssertTrue(peer.drop(a))
         XCTAssertTrue(peer.queue.isEmpty)
         XCTAssertTrue(peer.bind(b, subscription: true))
