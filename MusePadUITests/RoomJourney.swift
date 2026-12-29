@@ -1,10 +1,12 @@
 import XCTest
+import UIKit
 
 @MainActor
 final class RoomJourney: XCTestCase {
     private let app = XCUIApplication()
 
     private func launch(language: String) {
+        XCUIDevice.shared.orientation = language == "ja" ? .portrait : .landscapeLeft
         app.launchArguments = ["-AppleLanguages", "(\(language))", "-AppleLocale",
                                language == "ja" ? "ja_JP" : "en_US"]
         app.launch()
@@ -17,18 +19,61 @@ final class RoomJourney: XCTestCase {
         button.tap()
     }
 
+    private func matches(_ size: CGSize, portrait: Bool) -> Bool {
+        size.width > 0 && size.height > 0 && (portrait ? size.height > size.width : size.width > size.height)
+    }
+
+    private func waitForWindow(portrait: Bool, seconds: TimeInterval) -> Bool {
+        let window = app.windows.firstMatch
+        let end = Date().addingTimeInterval(seconds)
+        var previous = CGRect.zero, stable = 0
+        while Date() < end {
+            if window.exists {
+                let frame = window.frame
+                if matches(frame.size, portrait: portrait), frame == previous { stable += 1 }
+                else { stable = 0 }
+                if stable == 3 { return true }
+                previous = frame
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+        return false
+    }
+
     private func capture(_ label: String, portrait: Bool) {
-        let shot = app.screenshot()
-        XCTAssertEqual(shot.image.size.width < shot.image.size.height, portrait)
+        guard app.state == .runningForeground else { XCTFail("MusePad must be visible"); return }
+        let window = app.windows.firstMatch
+        let settled = waitForWindow(portrait: portrait, seconds: 6)
+        var shot = window.screenshot()
+        func imageMatches(_ screenshot: XCUIScreenshot) -> Bool {
+            guard let raster = screenshot.image.cgImage else { return false }
+            return matches(screenshot.image.size, portrait: portrait) &&
+                matches(CGSize(width: raster.width, height: raster.height), portrait: portrait)
+        }
+        print("MusePad", label, "window", window.frame, "app", app.frame,
+              "window screenshot", shot.image.size, "orientation", shot.image.imageOrientation.rawValue)
+        if !imageMatches(shot), app.state == .runningForeground {
+            let display = XCUIScreen.main.screenshot()
+            print("MusePad screen screenshot", display.image.size, "orientation", display.image.imageOrientation.rawValue)
+            if imageMatches(display) { shot = display }
+        }
         let image = XCTAttachment(data: shot.pngRepresentation, uniformTypeIdentifier: "public.png")
         image.name = "MusePad-" + (portrait ? "portrait-" : "landscape-") + label + ".png"
         image.lifetime = .keepAlways
         add(image)
+        XCTAssertTrue(settled, "The actual iPad app window did not rotate to the requested orientation")
+        XCTAssertTrue(imageMatches(shot), "Screenshot pixel dimensions do not match the requested orientation")
     }
 
     private func inspect(portrait: Bool) {
         XCUIDevice.shared.orientation = portrait ? .portrait : .landscapeLeft
         XCTAssertTrue(app.buttons["room.settings"].waitForExistence(timeout: 8))
+        if !waitForWindow(portrait: portrait, seconds: 7) {
+            print("MusePad retry rotation from", app.windows.firstMatch.frame)
+            XCUIDevice.shared.orientation = portrait ? .landscapeLeft : .portrait
+            _ = waitForWindow(portrait: !portrait, seconds: 3)
+            XCUIDevice.shared.orientation = portrait ? .portrait : .landscapeRight
+        }
         capture("room", portrait: portrait)
         tap("room.tour")
         XCTAssertTrue(app.buttons["widgets.sample"].waitForExistence(timeout: 4))

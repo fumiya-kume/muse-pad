@@ -17,8 +17,13 @@ def visit(value):
             visit(child)
     if not isinstance(value, dict):
         return
-    name = value.get("suggestedHumanReadableName", "")
-    match = re.match(r"^(MusePad-(?:landscape|portrait)-(?:room|widgets|sample|settings|setup))(?=[_. -]|$)", name)
+    name = value.get("suggestedHumanReadableName") or value.get("name") or ""
+    if "exportedFileName" in value:
+        fields = sorted(k for k in value if re.fullmatch("[a-zA-Z0-9_]+", k))
+        print("Attachment fields", fields)
+        if re.fullmatch(r"MusePad-[A-Za-z.-]+[0-9_. -]*", name):
+            print("Named sample attachment", name)
+    match = re.search(r"(MusePad-(?:landscape|portrait)-(?:room|widgets|sample|settings|setup))(?=[_. -]|$)", name)
     if match and "exportedFileName" in value:
         path = source / Path(value["exportedFileName"]).name
         if path.is_file() and path.read_bytes()[:8] == bytes.fromhex("89504e470d0a1a0a"):
