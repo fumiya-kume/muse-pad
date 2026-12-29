@@ -41,4 +41,8 @@ expected = {f"MusePad-{orientation}-{scene}"
 print("Exported MusePad screens", sorted(actual))
 if expected - actual:
     raise SystemExit("Missing expected sample captures " + str(sorted(expected - actual)))
+for orientation in ("portrait", "landscape"):
+    for scenes in (("room", "widgets", "sample"), ("settings", "setup")):
+        size = sum((target / f"MusePad-{orientation}-{scene}.png").stat().st_size for scene in scenes)
+        print(f"{orientation} {','.join(scenes)} PNG total before archiving: {size / 1048576:.2f} MiB")
 PY

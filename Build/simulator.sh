@@ -32,7 +32,8 @@ for runtime, entries in devices.items():
         name = item["name"]
         # Prefer the hardware type over a locally renamed simulator. Older
         # inventories without a type identifier use the standard device name.
-        hardware = (item.get("deviceTypeIdentifier") or "").rsplit(".", 1)[-1] or name
+        identifier = item.get("deviceTypeIdentifier") or ""
+        hardware = identifier.partition(".SimDeviceType.")[2] or identifier or name
         words = re.findall(r"[a-z]+|[0-9]+", hardware.lower())
         if requested == "mini" and words[:2] != ["ipad", "mini"]:
             continue
@@ -47,7 +48,8 @@ if not eligible:
     raise SystemExit(f"No available {kinds[requested]} simulator for iPadOS 17 or later "
                      f"compatible with the selected Xcode SDK {sdk} (requested {requested}).")
 rank, hardware = max(eligible, key=lambda candidate: candidate[0])
-label = re.sub(r"[^A-Za-z0-9 ().-]+", " ", hardware)[:100]
+label = re.sub(r"[^A-Za-z0-9 ().]+", " ", hardware).strip()[:100]
+label = re.sub(r"([0-9]) inch\b", r"\1-inch", label)
 runtime = ".".join(map(str, rank[0]))
 print(f"Selected simulator ({requested}): {label} on iPadOS {runtime}", file=sys.stderr)
 print(rank[-1])

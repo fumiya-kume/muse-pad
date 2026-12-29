@@ -66,7 +66,7 @@ jobs:
       - name: Run native tests on an available iPad
         if: always()
         env:
-          MUSEPAD_IPAD_MODEL: ${{ inputs.ipad_model || 'auto' }}
+          MUSEPAD_IPAD_MODEL: ${{ github.event_name == 'workflow_dispatch' && inputs.ipad_model || 'auto' }}
         run: bash Build/simulator.sh "$MUSEPAD_IPAD_MODEL"
       - name: Export the offline sample screens
         if: always()
