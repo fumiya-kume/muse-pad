@@ -166,4 +166,31 @@ final class VoicePolicyTests: XCTestCase {
         XCTAssertEqual(log.drain(now: 29, speaking: true), "追加の情報")
         XCTAssertEqual(log.lines.count, 4)
     }
+
+    func testSupplementalCorrectionsReplaceWaitingAndVisibleRowsWithoutRestartingDelay() {
+        var log = ConversationLog()
+        log.supplemental(id: "a", text: "pending", now: 1)
+        XCTAssertTrue(log.supplemental(id: "a", text: "corrected", now: 3.8))
+        XCTAssertEqual(log.drain(now: 4, speaking: false), "corrected")
+        log.supplemental(id: "b", text: "second", now: 5)
+        log.drain(now: 8, speaking: false)
+        XCTAssertTrue(log.supplemental(id: "a", text: "final", now: 10))
+        XCTAssertEqual(log.lines.map(\.text), ["final", "second"])
+        XCTAssertFalse(log.supplemental(id: "a", text: "final", now: 11))
+        XCTAssertTrue(log.supplemental(id: "a", text: "", now: 12))
+        log.supplemental(id: "c", text: "hidden", now: 13)
+        XCTAssertTrue(log.supplemental(id: "c", text: "", now: 14))
+        XCTAssertNil(log.drain(now: 50, speaking: false))
+        XCTAssertEqual(log.lines.map(\.text), ["second"])
+    }
+
+    func testCorrectedVisibleSupplementOverlappingSpokenPartsIsRemoved() {
+        var log = ConversationLog()
+        log.supplemental(id: "a", text: "訂正前", now: 1)
+        log.drain(now: 4, speaking: false)
+        log.response(id: "spoken1", text: "こちらの", final: true)
+        log.response(id: "spoken2", text: "予定です。", final: true)
+        XCTAssertTrue(log.supplemental(id: "a", text: "こちらの予定です", now: 7))
+        XCTAssertEqual(log.lines.map(\.text), ["こちらの", "予定です。"])
+    }
 }

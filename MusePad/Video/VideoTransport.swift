@@ -21,29 +21,6 @@ protocol VideoStream: AnyObject {
     func stop()
 }
 
-/// A private decision can begin while the serial encoder queue is backlogged.
-/// Revoke the current generation synchronously. A previously captured packet
-/// must still hold its original generation at the point of handoff to Network.
-final class VideoCaptureBarrier {
-    private let lock = NSLock()
-    private var generation: UInt64 = 0
-    var current: UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return generation
-    }
-    func revoke() {
-        lock.lock()
-        generation &+= 1
-        lock.unlock()
-    }
-    func ifCurrent(_ value: UInt64, _ action: () -> Void) {
-        lock.lock()
-        defer { lock.unlock() }
-        if generation == value { action() }
-    }
-}
-
 /// Resolution runs independently for each family. A blocking resolver holds
 /// neither the media queue nor a reference to the authorized call. Even a
 /// stalled lookup cannot delay teardown or the admission deadline.
@@ -125,8 +102,6 @@ final class VideoTransport: VideoStream {
     private var cancelled = false
     private var closed = false
     private let receive: VideoDelivery
-    private let captureGate = VideoCaptureBarrier()
-    private var speechGeneration: UInt64 = 0
     private let captureSpace = DispatchSemaphore(value: 8)
     private let audioSpace = DispatchSemaphore(value: 12)
     private let endpoint: VideoEndpoint
@@ -138,7 +113,7 @@ final class VideoTransport: VideoStream {
     private let binding: VideoBinding
     private var consent = VideoConsent()
     private var secure: VideoSecureChannel
-    private var speech = VideoVoiceQueue()
+    private let speech = VideoVoiceSender()
     private var talkspurt = VideoTalkspurt()
     private var epoch: UInt64 = 0
     private let codec: VideoOpus
@@ -309,9 +284,10 @@ final class VideoTransport: VideoStream {
             secure = candidate
             consent.receivedRTP(on: socket.path, now: instant)
             guard let pcm = decoded else { return }
-            let audible = VoicePCM.rms(VoicePCM.samples(pcm)) >= 300
-            guard talkspurt.play(now: instant, marked: packet.marked, audible: audible) else { return }
-            if audible { speech.substituteSilence() }
+            // Remote energy identifies the talkspurt for local interruption.
+            // Only Media knows whether this frame actually enters playback.
+            let voiced = VoicePCM.rms(VoicePCM.samples(pcm)) >= 300
+            guard talkspurt.play(now: instant, marked: packet.marked, audible: voiced) else { return }
             if audioSpace.wait(timeout: .now()) == .success {
                 let frame = VideoTransfer.audio(pcm, epoch: epoch)
                 DispatchQueue.main.async { [weak self, audioSpace] in
@@ -366,10 +342,9 @@ final class VideoTransport: VideoStream {
                 showing = false
                 publish(.picture(nil))
             }
-            if speechGeneration == captureGate.current, let frame = speech.take(now: instant),
-               let packet = try secure.sendVoice(codec.encode(frame)) {
-                captureGate.ifCurrent(speechGeneration) { self.write(packet, to: socket) }
-            }
+            try speech.sendNext(now: instant, prepare: { frame in
+                try self.secure.sendVoice(self.codec.encode(frame))
+            }, deliver: { packet in self.write(packet, to: socket) })
         } catch { finish("video_failed") }
     }
 
@@ -381,39 +356,32 @@ final class VideoTransport: VideoStream {
     }
 
     func discardInput() {
-        captureGate.revoke()
-        let update = captureGate.current
+        let update = speech.revoke()
         // This bypasses the bounded input semaphore. A full buffer must never
         // postpone revocation or preserve samples across a privacy transition.
         queue.async { [weak self] in
             guard let self, !self.closed, !self.stopped else { return }
-            self.speechGeneration = update
-            self.speech.discard()
-            // First post-transition block resets Opus and the interpolation
-            // filter, even when the owner dismissed the prompt in one frame.
-            self.speech.add(Data(count: 960))
+            if self.speech.applyRevocation(update) { self.codec.resetInput() }
         }
     }
 
     func send(_ frame: Data) {
-        let capture = captureGate.current
+        let capture = speech.current
         guard !stopped, frame.count <= 1_920, captureSpace.wait(timeout: .now()) == .success else { return }
         queue.async { [weak self, captureSpace] in
             defer { captureSpace.signal() }
             guard let self, !self.closed, !self.stopped, self.consent.selected != nil else { return }
-            guard self.speechGeneration == capture, self.captureGate.current == capture else { return }
-            self.speech.add(frame)
-            self.poll()
+            if self.speech.enqueue(frame, captured: capture) { self.poll() }
         }
     }
 
     func interrupt(_ epoch: UInt64) {
+        discardInput()
         queue.async { [weak self] in
             guard let self, !self.closed, !self.stopped else { return }
             self.epoch = epoch
             self.talkspurt.interrupt(now: self.now)
             self.codec.resetOutput()
-            self.speech.discard()
         }
     }
 
@@ -421,6 +389,7 @@ final class VideoTransport: VideoStream {
         lock.lock()
         cancelled = true
         lock.unlock()
+        speech.revoke()
         queue.async { self.finish(nil) }
     }
 

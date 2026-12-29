@@ -10,7 +10,7 @@ struct ConversationLog {
     }
     private struct Waiting {
         let id: String
-        let text: String
+        var text: String
         let firstCheck: Double
     }
     private(set) var lines = [Line]()
@@ -62,12 +62,33 @@ struct ConversationLog {
 
     @discardableResult
     mutating func supplemental(id: String, text: String, now: Double) -> Bool {
-        guard !recentWritten.contains(id) else { return false }
         let visible = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !visible.isEmpty else { return false }
+        let clipped = String(visible.prefix(600)) + (visible.count > 600 ? "…" : "")
+        // A persistent correction can arrive before or after the overlap
+        // check. It updates one row and never restarts the original delay.
+        if let index = pending.firstIndex(where: { $0.id == id }) {
+            guard pending[index].text != clipped else { return false }
+            if clipped.isEmpty {
+                pending.remove(at: index)
+                recentWritten.removeAll { $0 == id }
+            } else { pending[index].text = clipped }
+            return true
+        }
+        if let index = lines.firstIndex(where: { $0.id == "w/" + id }) {
+            guard lines[index].text != clipped else { return false }
+            if clipped.isEmpty || Self.overlaps(clipped, recentSpoken.map(\.text)) {
+                lines.remove(at: index)
+                if let start = turnStart, start > index { turnStart = start - 1 }
+                if clipped.isEmpty { recentWritten.removeAll { $0 == id } }
+            } else {
+                lines[index].text = clipped
+                trim()
+            }
+            return true
+        }
+        guard !clipped.isEmpty, !recentWritten.contains(id) else { return false }
         recentWritten.append(id)
         if recentWritten.count > 128 { recentWritten.removeFirst() }
-        let clipped = String(visible.prefix(600)) + (visible.count > 600 ? "…" : "")
         pending.append(Waiting(id: id, text: clipped, firstCheck: now + 3))
         if pending.count > 64 { pending.removeFirst() }
         return true

@@ -212,7 +212,11 @@ extension MuseMedia {
             updateLines(run)
             scheduleCard(run)
         case .supplemental(let id, let text):
-            if run.log.supplemental(id: id, text: text, now: now) { run.clock.activity(reply: text) }
+            let previous = run.log.lines
+            if run.log.supplemental(id: id, text: text, now: now) {
+                if !text.isEmpty { run.clock.activity(reply: text) }
+                if previous != run.log.lines { updateLines(run) }
+            }
         case .pending(let pending): run.pending = pending
         case .thinking(let thinking):
             run.thinking = thinking
@@ -272,6 +276,11 @@ extension MuseMedia {
     }
 
     func play(_ bytes: Data, in run: LiveAudioCall) {
+        play(bytes, in: run, schedule: device.playPCM)
+    }
+
+    func play(_ bytes: Data, in run: LiveAudioCall,
+              schedule: ([Int16], @escaping @MainActor () -> Void) throws -> Void) {
         guard bytes.count <= 192_000, bytes.count.isMultiple(of: 2), !bytes.isEmpty else {
             finishCall(cue: false)
             return
@@ -281,6 +290,10 @@ extension MuseMedia {
         guard volume > 0, device.gain > 0 else { return }
         let pcm = VoicePCM.samples(bytes)
         let audible = VoicePCM.rms(pcm) >= 300
+        // The transport cannot tell if a decoded reply will reach the speaker.
+        // Revoke pending video microphone blocks before scheduling the first
+        // audible buffer, once per gate closure, including in-flight encodes.
+        if run.video && audible && run.gate.permits(now) { run.session?.discardInput() }
         guard let id = run.gate.enqueue(samples: pcm.count, audible: audible) else {
             finishCall(cue: false)
             return
@@ -295,7 +308,7 @@ extension MuseMedia {
         }
         let length = pcm.count
         do {
-            try device.playPCM(pcm) { [weak self, weak run] in
+            try schedule(pcm) { [weak self, weak run] in
                 guard let self, let run, self.call === run else { return }
                 guard run.gate.epoch == id else { return }
                 run.gate.played(samples: length, audible: audible, epoch: id, now: self.now)
