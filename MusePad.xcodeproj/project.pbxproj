@@ -1,0 +1,355 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+		D4A900000000000000000007 /* Project */ = {
+			isa = PBXProject;
+			attributes = {
+			    BuildIndependentTargetsInParallel = YES;
+			    LastSwiftUpdateCheck = 1600;
+			    LastUpgradeCheck = 1600;
+			    TargetAttributes = {
+			        D4A900000000000000000001 = { CreatedOnToolsVersion = 16.0; };
+			        D4A900000000000000000002 = { CreatedOnToolsVersion = 16.0; TestTargetID = D4A900000000000000000001; };
+			        D4A900000000000000000003 = { CreatedOnToolsVersion = 16.0; TestTargetID = D4A900000000000000000001; };
+			    };
+			};
+			buildConfigurationList = D4A900000000000000000004 /* Project settings */;
+			compatibilityVersion = "Xcode 16.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, ja, Base,);
+			mainGroup = D4A900000000000000000005 /* Root */;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = D4A900000000000000000006 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				D4A900000000000000000001 /* MusePad */,
+				D4A900000000000000000002 /* MusePadTests */,
+				D4A900000000000000000003 /* MusePadUITests */,
+			);
+		};
+		D4A900000000000000000005 /* Root */ = {
+			isa = PBXGroup;
+			children = (
+				D4A900000000000000000008 /* MusePad files */,
+				D4A900000000000000000009 /* MusePadTests files */,
+				D4A90000000000000000000A /* MusePadUITests files */,
+				D4A90000000000000000000B /* Info.plist */,
+				D4A900000000000000000006 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		D4A900000000000000000006 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				D4A90000000000000000000C /* MusePad.app */,
+				D4A90000000000000000000D /* MusePadTests.xctest */,
+				D4A90000000000000000000E /* MusePadUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		D4A90000000000000000000B /* Info.plist */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml; name = Info.plist; path = Build/Info.plist; sourceTree = "<group>";
+		};
+		D4A90000000000000000000C /* MusePad.app */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application; includeInIndex = 0; path = MusePad.app; sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		D4A900000000000000000008 /* MusePad files */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = MusePad; sourceTree = "<group>";
+		};
+		D4A90000000000000000000F /* MusePad Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;
+		};
+		D4A900000000000000000010 /* MusePad Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;
+		};
+		D4A900000000000000000011 /* MusePad Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;
+		};
+		D4A900000000000000000001 /* MusePad */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D4A900000000000000000012 /* MusePad settings */;
+			buildPhases = (
+				D4A90000000000000000000F /* MusePad Sources */,
+				D4A900000000000000000010 /* MusePad Frameworks */,
+				D4A900000000000000000011 /* MusePad Resources */,
+			);
+			buildRules = ();
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (D4A900000000000000000008 /* MusePad files */,);
+			name = MusePad;
+			packageProductDependencies = ();
+			productName = MusePad;
+			productReference = D4A90000000000000000000C /* MusePad.app */;
+			productType = "com.apple.product-type.application";
+		};
+		D4A90000000000000000000D /* MusePadTests.xctest */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MusePadTests.xctest; sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		D4A900000000000000000009 /* MusePadTests files */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = MusePadTests; sourceTree = "<group>";
+		};
+		D4A900000000000000000013 /* MusePadTests Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;
+		};
+		D4A900000000000000000014 /* MusePadTests Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;
+		};
+		D4A900000000000000000015 /* MusePadTests Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;
+		};
+		D4A900000000000000000016 /* MusePadTests proxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = D4A900000000000000000007 /* Project */;
+			proxyType = 1;
+			remoteGlobalIDString = D4A900000000000000000001;
+			remoteInfo = MusePad;
+		};
+		D4A900000000000000000017 /* MusePadTests host */ = {
+			isa = PBXTargetDependency;
+			target = D4A900000000000000000001 /* MusePad */; targetProxy = D4A900000000000000000016 /* MusePadTests proxy */;
+		};
+		D4A900000000000000000002 /* MusePadTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D4A900000000000000000018 /* MusePadTests settings */;
+			buildPhases = (
+				D4A900000000000000000013 /* MusePadTests Sources */,
+				D4A900000000000000000014 /* MusePadTests Frameworks */,
+				D4A900000000000000000015 /* MusePadTests Resources */,
+			);
+			buildRules = ();
+			dependencies = (
+				D4A900000000000000000017 /* MusePadTests host */,
+			);
+			fileSystemSynchronizedGroups = (D4A900000000000000000009 /* MusePadTests files */,);
+			name = MusePadTests;
+			packageProductDependencies = ();
+			productName = MusePadTests;
+			productReference = D4A90000000000000000000D /* MusePadTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		D4A90000000000000000000E /* MusePadUITests.xctest */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MusePadUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		D4A90000000000000000000A /* MusePadUITests files */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = MusePadUITests; sourceTree = "<group>";
+		};
+		D4A900000000000000000019 /* MusePadUITests Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;
+		};
+		D4A90000000000000000001A /* MusePadUITests Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;
+		};
+		D4A90000000000000000001B /* MusePadUITests Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;
+		};
+		D4A90000000000000000001C /* MusePadUITests proxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = D4A900000000000000000007 /* Project */;
+			proxyType = 1;
+			remoteGlobalIDString = D4A900000000000000000001;
+			remoteInfo = MusePad;
+		};
+		D4A90000000000000000001D /* MusePadUITests host */ = {
+			isa = PBXTargetDependency;
+			target = D4A900000000000000000001 /* MusePad */; targetProxy = D4A90000000000000000001C /* MusePadUITests proxy */;
+		};
+		D4A900000000000000000003 /* MusePadUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D4A90000000000000000001E /* MusePadUITests settings */;
+			buildPhases = (
+				D4A900000000000000000019 /* MusePadUITests Sources */,
+				D4A90000000000000000001A /* MusePadUITests Frameworks */,
+				D4A90000000000000000001B /* MusePadUITests Resources */,
+			);
+			buildRules = ();
+			dependencies = (
+				D4A90000000000000000001D /* MusePadUITests host */,
+			);
+			fileSystemSynchronizedGroups = (D4A90000000000000000000A /* MusePadUITests files */,);
+			name = MusePadUITests;
+			packageProductDependencies = ();
+			productName = MusePadUITests;
+			productReference = D4A90000000000000000000E /* MusePadUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		D4A90000000000000000001F /* MusePad Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Build/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = app.musepad.cabin;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		D4A900000000000000000020 /* MusePad Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Build/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = app.musepad.cabin;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		D4A900000000000000000012 /* MusePad settings */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (D4A90000000000000000001F /* MusePad Debug */, D4A900000000000000000020 /* MusePad Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D4A900000000000000000021 /* MusePadTests Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = app.musepad.cabin.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MusePad.app/MusePad";
+			};
+			name = Debug;
+		};
+		D4A900000000000000000022 /* MusePadTests Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = app.musepad.cabin.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MusePad.app/MusePad";
+			};
+			name = Release;
+		};
+		D4A900000000000000000018 /* MusePadTests settings */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (D4A900000000000000000021 /* MusePadTests Debug */, D4A900000000000000000022 /* MusePadTests Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D4A900000000000000000023 /* MusePadUITests Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = app.musepad.cabin.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_TARGET_NAME = MusePad;
+			};
+			name = Debug;
+		};
+		D4A900000000000000000024 /* MusePadUITests Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = app.musepad.cabin.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_TARGET_NAME = MusePad;
+			};
+			name = Release;
+		};
+		D4A90000000000000000001E /* MusePadUITests settings */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (D4A900000000000000000023 /* MusePadUITests Debug */, D4A900000000000000000024 /* MusePadUITests Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D4A900000000000000000025 /* Project Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.0.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_COMPILATION_MODE = singlefile;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Debug;
+		};
+		D4A900000000000000000026 /* Project Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.0.0;
+				ONLY_ACTIVE_ARCH = NO;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited)";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Release;
+		};
+		D4A900000000000000000004 /* Project settings */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (D4A900000000000000000025 /* Project Debug */, D4A900000000000000000026 /* Project Release */,);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+	};
+	rootObject = D4A900000000000000000007 /* Project */;
+}
