@@ -40,6 +40,8 @@ import UIKit
     }
 
     private let root: URL
+    private let erasure: RoomArchive.Erasure
+    private var awaitingErasure = false
     private let defaults: UserDefaults
     private let resetKey = "content.pendingErase"
     private let halfKey = "content.half"
@@ -70,8 +72,10 @@ import UIKit
     private(set) var shot: Shot?
 
     init(root: URL = URL.applicationSupportDirectory.appending(path: "RoomContents", directoryHint: .isDirectory),
-         defaults: UserDefaults = .standard, now: @escaping () -> Date = { Date() }) {
+         defaults: UserDefaults = .standard, erasure: RoomArchive.Erasure = .init(),
+         now: @escaping () -> Date = { Date() }) {
         self.root = root
+        self.erasure = erasure
         self.defaults = defaults
         self.now = now
         half = defaults.bool(forKey: halfKey)
@@ -129,7 +133,11 @@ import UIKit
             .sink { [weak self] value in self?.registrationChanging(to: value) }
         dataObserver = NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)
             .sink { [weak self] _ in self?.seal() }
-        bus.onReset { [weak self] in self?.reset() }
+        bus.onReset { [weak self] in self?.suspendForErasure() }
+        bus.onOwnerErase(.content) { [weak self] in
+            guard let self else { throw RoomFailure("Content unavailable") }
+            try self.eraseOwnerData()
+        }
         bus.onChange { [weak self] state in self?.changed(state) }
         signals = NotificationCenter.default.addObserver(forName: UIApplication.significantTimeChangeNotification,
                                                          object: nil, queue: .main) { [weak self] _ in
@@ -146,7 +154,8 @@ import UIKit
     }
 
     private var verified: Bool {
-        guard let bus, bus.conditions.foreground, UIApplication.shared.isProtectedDataAvailable else { return false }
+        guard !awaitingErasure, let bus, bus.conditions.foreground,
+              UIApplication.shared.isProtectedDataAvailable else { return false }
         return Registration(bus.link).readable
     }
 
@@ -259,34 +268,42 @@ import UIKit
         sceneWarnings.removeAll()
         archive = nil
         library = RoomLibrary()
-        let store = RoomArchive(root: root, scope: scope)
+        let store = RoomArchive(root: root, scope: scope, erasure: erasure)
         do {
-            if defaults.bool(forKey: resetKey) {
-                try store.erase()
-                defaults.removeObject(forKey: resetKey)
-            }
-            library = try store.load()
+            // Honor unfinished removals from earlier releases. Record a verified
+            // owner change before deletion can remove just the old index.
+            if defaults.bool(forKey: resetKey) { try store.erase() }
+            library = try store.load { defaults.set(true, forKey: resetKey) }
+            defaults.removeObject(forKey: resetKey)
             archive = store
             problem = false
         } catch { problem = true }
         emit()
     }
 
-    private func reset() {
-        stopWork()
-        epoch = UUID()
+    private func suspendForErasure() {
+        awaitingErasure = true
+        seal()
+    }
+
+    /// Link calls this on every confirmed attempt, including recovery before
+    /// the library was ever mounted. No index or old owner is needed to erase
+    /// the room's private directory. Files selected by the owner live outside it.
+    private func eraseOwnerData() throws {
+        if !awaitingErasure { suspendForErasure() }
         defaults.set(true, forKey: resetKey)
         do {
-            try RoomArchive(root: root, scope: owner).erase()
+            guard UIApplication.shared.isProtectedDataAvailable else {
+                throw RoomFailure("Private storage unavailable")
+            }
+            try RoomArchive(root: root, scope: nil, erasure: erasure).erase()
             defaults.removeObject(forKey: resetKey)
+            awaitingErasure = false
             problem = false
-        } catch { problem = true }
-        owner = nil
-        archive = nil
-        library = RoomLibrary()
-        postponed.removeAll()
-        sceneWarnings.removeAll()
-        emit()
+        } catch {
+            problem = true
+            throw error
+        }
     }
 
     func retry() {

@@ -28,10 +28,12 @@ final class ContentVaultTests: XCTestCase {
         let model = MuseContent(root: root, defaults: preferences)
         defer {
             bus.discardOwner()
+            XCTAssertNoThrow(try bus.eraseOwnerData())
             bus.update(RoomConditions())
             preferences.removePersistentDomain(forName: suite)
         }
         model.install(in: bus)
+        RoomFixture.isolateContent(in: bus)
         bus.update(RoomConditions(foreground: true))
         for state in [LinkVaultAccess.checking, .corrupt, .locked] {
             bus.link.vaultAccess = state
