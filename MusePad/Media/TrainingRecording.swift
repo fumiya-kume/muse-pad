@@ -2,7 +2,8 @@
 import Foundation
 
 extension MuseMedia {
-    func requestEnrollment(phrase: String, reading: String, fromSettings: Bool = false) throws -> RoomCommand.Object {
+    func requestEnrollment(phrase: String, reading: String,
+                           settingsAccess: TrainingReviewAccess? = nil) throws -> RoomCommand.Object {
         try authorizedCommand()
         guard let label = WakeLabel(phrase, reading: reading) else {
             throw RoomFailure("Use 1–20 characters and a kana reading of 4–12 beats.")
@@ -15,7 +16,8 @@ extension MuseMedia {
             label, approvedTrainer.receipt, manualHandoffApproved: approvedTrainer.manual
         ) else { throw TrainingProblem.changed.failure }
         let flow = try newTraining(route: route, stage: .recordReview, timeout: 120)
-        flow.verified = fromSettings || !bus.passcodeSet
+        if let settingsAccess, !settingsAccess.permits(bus) { throw TrainingProblem.changed.failure }
+        flow.review(using: settingsAccess ?? TrainingReviewAccess.unprotected(bus))
         showTraining(flow)
         return ["result": "Awaiting local Record approval. Recording starts after the conversation.",
                 "phrase": label.phrase, "lines": TrainerLine.plan.count,

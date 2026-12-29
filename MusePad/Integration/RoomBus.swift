@@ -161,7 +161,13 @@ struct RoomWidget: Identifiable, Equatable {
     private(set) var chatPermissionRevision: UInt64 = 0
     var chatAllowed: Bool { presenceAllowed && conditions.presenceAllowed }
     /// An audio route, unlocked screen or disabled call gate never proves companion identity.
-    @Published var trustedDevicePresent = false
+    @Published var trustedDevicePresent = false {
+        didSet {
+            guard trustedDevicePresent != oldValue else { return }
+            trainingPhoneRevision &+= 1
+            trainingAuthorityChanged()
+        }
+    }
     @Published var phoneBusy = false {
         didSet { if phoneBusy { phoneVoiceInput?.cancel() } }
     }
@@ -208,7 +214,12 @@ struct RoomWidget: Identifiable, Equatable {
     @Published var selectedWidget: String?
     @Published var panel = RoomPanel.center
     @Published var passcodeSet = false {
-        didSet { if passcodeSet { phoneVoiceInput?.cancel() } }
+        didSet {
+            if passcodeSet { phoneVoiceInput?.cancel() }
+            guard passcodeSet != oldValue else { return }
+            trainingPolicyRevision &+= 1
+            trainingAuthorityChanged()
+        }
     }
 
     private var modules: [AnyObject] = []
@@ -239,6 +250,29 @@ struct RoomWidget: Identifiable, Equatable {
     }
     func onChange(_ handler: @escaping (RoomConditions) -> Void) { changes.append(handler) }
     func onReset(_ handler: @escaping () -> Void) { resets.append(handler) }
+
+    /// Registered before the first foreground transition. Unlike a one-time
+    /// memory reset, every operation must be safe to repeat after interruption.
+    enum OwnerDataArea: CaseIterable { case updates, media, phone, content, browser }
+    private var ownerErasers: [OwnerDataArea: () throws -> Void] = [:]
+    var ownerEraseAreas: Set<OwnerDataArea> { Set(ownerErasers.keys) }
+
+    func onOwnerErase(_ area: OwnerDataArea, _ erase: @escaping () throws -> Void) {
+        precondition(ownerErasers[area] == nil, "Duplicate owner data area")
+        ownerErasers[area] = erase
+    }
+
+    /// Only called for a confirmed removal. Missing coverage keeps the
+    /// removal pending, but cannot prevent cleanup in the other modules.
+    func eraseOwnerData() throws {
+        var failed = false
+        for area in OwnerDataArea.allCases {
+            guard let erase = ownerErasers[area] else { failed = true; continue }
+            do { try erase() } catch { failed = true }
+        }
+        if failed { throw LinkFailure.storage }
+    }
+
     func update(_ next: RoomConditions) {
         guard next != conditions else { return }
         conditions = next
@@ -321,7 +355,11 @@ struct RoomWidget: Identifiable, Equatable {
     var answer: ((Bool) -> Void)?
     var enforcePhonePriority: () -> Void = {}
     var trainingOverlay: (() -> AnyView)?
-    var reviewTraining: (() async -> Bool)?
+    private(set) var trainingPhoneRevision: UInt64 = 0
+    private(set) var trainingPolicyRevision: UInt64 = 0
+    var trainingAuthorityChanged: () -> Void = {}
+    var trainingSettingsAccess: () -> TrainingReviewAccess? = { nil }
+    var reviewTraining: (() async -> TrainingReviewAccess?)?
     var leaveTrainingSettings: () -> Bool = { false }
     var mediaSettings: (() -> AnyView)?
     var shortcutSettings: (() -> AnyView)?

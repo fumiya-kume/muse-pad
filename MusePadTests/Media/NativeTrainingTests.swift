@@ -5,7 +5,7 @@ import XCTest
 
 @MainActor private final class TrainingRoom {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    let bus = RoomBus()
+    let bus: RoomBus
     let peer = LinkTestService()
     let owner = UUID().uuidString
     let revision = UUID()
@@ -15,7 +15,8 @@ import XCTest
     var loseReceipt = false
     lazy var media = MuseMedia(bus: bus, storage: MediaStorage(container: directory))
 
-    init() {
+    init(bus supplied: RoomBus? = nil) {
+        bus = supplied ?? RoomBus()
         bus.link.vaultAccess = .ready
         bus.link.owner = owner
         bus.link.status = .ready
@@ -65,7 +66,7 @@ import XCTest
         // Waiting is a transition of an existing review, never a new command.
         XCTAssertThrowsError(try media.newTraining(route: route, stage: .waiting, timeout: 600))
         let flow = try media.newTraining(route: route, stage: .recordReview, timeout: 120)
-        flow.verified = !bus.passcodeSet
+        flow.review(using: TrainingReviewAccess.unprotected(bus))
         media.showTraining(flow)
         XCTAssertTrue(bus.trainingVisible)
         XCTAssertTrue(conversation.privacyHeld)
@@ -196,6 +197,237 @@ extension TrainerTests {
         XCTAssertTrue(room.peer.seen.isEmpty)
     }
 
+    @MainActor func testPhoneBasedSendAndDeclineRequireANewReviewEvenAfterReconnect() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let screen = RoomController(defaults: defaults, installFeatures: { _, _ in })
+        screen.foreground = true
+        let room = TrainingRoom(bus: screen.bus)
+        defer { room.clear(); screen.phaseChanged(.background) }
+        let media = room.media
+        let bus = room.bus
+        media.bind()
+        bus.passcodeSet = true
+        bus.trustedDevicePresent = true
+        let sample = try enrollmentFixture()
+        let set = try room.prepare(sample.label, samples: sample.recordings)
+        let flow = try media.requestTrainingSend()
+        await flow.work?.value
+        media.unlockTraining(flow, decision: flow.decision)
+        await flow.verification?.value
+        let original = flow.decision
+        let deadline = flow.deadline
+        XCTAssertTrue(media.validPress(flow, decision: original, stage: .sendReview))
+        XCTAssertFalse(screen.unlocked)
+        XCTAssertEqual(flow.access?.basis, .trustedPhone(bus.trainingPhoneRevision))
+        // Phone proof is optional for a conversation. No conditions update
+        // occurs between loss, a stale tap and a new proof.
+        bus.trustedDevicePresent = false
+        XCTAssertTrue(bus.presenceAllowed)
+        XCTAssertFalse(flow.verified)
+        XCTAssertNotEqual(flow.decision, original)
+        media.refuseTransfer(flow, decision: original)
+        media.approveTransfer(flow, decision: original, manual: true, checkedChat: true)
+        bus.trustedDevicePresent = true
+        XCTAssertFalse(flow.verified)
+        media.refuseTransfer(flow, decision: flow.decision)
+        media.approveTransfer(flow, decision: flow.decision, manual: true, checkedChat: true)
+        XCTAssertEqual(media.choices.enrollment, set)
+        XCTAssertEqual(room.sends, 0)
+        media.unlockTraining(flow, decision: flow.decision)
+        await flow.verification?.value
+        XCTAssertTrue(flow.verified)
+        XCTAssertEqual(flow.deadline, deadline)
+        media.refuseTransfer(flow, decision: original)
+        XCTAssertEqual(media.choices.enrollment, set)
+        media.refuseTransfer(flow, decision: flow.decision)
+        XCTAssertNil(media.choices.enrollment)
+        XCTAssertNil(media.training)
+        XCTAssertTrue(room.peer.seen.isEmpty)
+    }
+
+    @MainActor func testLocalPasscodeReviewSurvivesOptionalPhoneLossButNotARequiredGate() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let screen = RoomController(defaults: defaults, installFeatures: { _, _ in })
+        screen.foreground = true
+        let room = TrainingRoom(bus: screen.bus)
+        defer { room.clear(); screen.phaseChanged(.background) }
+        let media = room.media
+        let bus = room.bus
+        media.bind()
+        bus.passcodeSet = true
+        let sample = try enrollmentFixture()
+        let set = try room.prepare(sample.label, samples: sample.recordings)
+        let flow = try media.requestTrainingSend()
+        await flow.work?.value
+        media.unlockTraining(flow, decision: flow.decision)
+        for _ in 0..<100 where screen.approval == nil { await Task.yield() }
+        let sheet = try XCTUnwrap(screen.approval)
+        XCTAssertTrue(sheet.training)
+        // Simulate a successful local passcode result, not an actual PIN.
+        // A phone connecting before the press must not replace that proof.
+        screen.unlocked = true
+        bus.trustedDevicePresent = true
+        screen.resolveApproval(true, id: sheet.id)
+        screen.sync()
+        await flow.verification?.value
+        XCTAssertFalse(screen.unlocked)
+        XCTAssertEqual(flow.access?.basis, .localOwner)
+        let decision = flow.decision
+        bus.trustedDevicePresent = false
+        screen.sync()
+        XCTAssertFalse(bus.conditions.authorized)
+        XCTAssertTrue(media.validPress(flow, decision: decision, stage: .sendReview))
+        bus.presenceAllowed = false
+        bus.enforcePhonePriority()
+        bus.presenceAllowed = true
+        XCTAssertNil(media.training)
+        XCTAssertFalse(media.validPress(flow, decision: decision, stage: .sendReview))
+        media.refuseTransfer(flow, decision: decision)
+        XCTAssertEqual(media.choices.enrollment, set)
+        XCTAssertTrue(room.peer.seen.isEmpty)
+    }
+
+    @MainActor func testLatePhoneProofCannotUnlockARecordingOrStartQueuedInput() async throws {
+        let room = TrainingRoom()
+        defer { room.clear() }
+        let media = room.media
+        let bus = room.bus
+        media.bind()
+        bus.passcodeSet = true
+        bus.trustedDevicePresent = true
+        let sample = try enrollmentFixture()
+        let set = try room.prepare(sample.label, samples: sample.recordings)
+        let flow = try media.newTraining(route: set.route, stage: .recordReview, timeout: 120)
+        media.showTraining(flow)
+        bus.reviewTraining = { [weak bus] in
+            guard let bus else { return nil }
+            let stale = TrainingReviewAccess(bus, locallyUnlocked: false)
+            bus.trustedDevicePresent = false
+            bus.trustedDevicePresent = true
+            return stale
+        }
+        let request = flow.decision
+        media.unlockTraining(flow, decision: request)
+        await flow.verification?.value
+        XCTAssertFalse(flow.verified)
+        XCTAssertFalse(flow.verifying)
+        XCTAssertNotEqual(flow.decision, request)
+        bus.reviewTraining = { [weak bus] in
+            guard let bus else { return nil }
+            return TrainingReviewAccess(bus, locallyUnlocked: false)
+        }
+        media.unlockTraining(flow, decision: flow.decision)
+        // The asynchronous verifier has not run yet. It must not take a
+        // different phone proof as authorization for the original tap.
+        bus.trustedDevicePresent = false
+        bus.trustedDevicePresent = true
+        await flow.verification?.value
+        XCTAssertFalse(flow.verified)
+        media.unlockTraining(flow, decision: flow.decision)
+        await flow.verification?.value
+        let approved = flow.decision
+        XCTAssertTrue(media.validPress(flow, decision: approved, stage: .recordReview))
+        bus.trustedDevicePresent = false
+        media.approveRecording(flow, decision: approved)
+        XCTAssertFalse(flow.verified)
+        XCTAssertEqual(flow.stage, .recordReview)
+        bus.trustedDevicePresent = true
+        media.unlockTraining(flow, decision: flow.decision)
+        await flow.verification?.value
+        XCTAssertTrue(media.validPress(flow, decision: flow.decision, stage: .recordReview))
+        // Exercise the authorized waiting state without starting hardware.
+        flow.enter(.waiting, until: media.now + 600)
+        XCTAssertTrue(media.trainingAllowed(flow))
+        bus.trustedDevicePresent = false
+        bus.trustedDevicePresent = true
+        XCTAssertNil(media.training)
+        XCTAssertFalse(bus.media.capturing)
+        XCTAssertEqual(media.choices.enrollment, set)
+        XCTAssertTrue(room.peer.seen.isEmpty)
+    }
+
+    @MainActor func testLostProofCancelsApprovedTransferBeforeDispatchAndCannotRestartIt() async throws {
+        let room = TrainingRoom()
+        defer { room.clear() }
+        let media = room.media
+        let bus = room.bus
+        media.bind()
+        bus.passcodeSet = true
+        bus.trustedDevicePresent = true
+        bus.reviewTraining = { [weak bus] in
+            guard let bus else { return nil }
+            return TrainingReviewAccess(bus, locallyUnlocked: false)
+        }
+        let sample = try enrollmentFixture()
+        let set = try room.prepare(sample.label, samples: sample.recordings)
+        let flow = try media.requestTrainingSend()
+        await flow.work?.value
+        media.unlockTraining(flow, decision: flow.decision)
+        await flow.verification?.value
+        let decision = flow.decision
+        media.approveTransfer(flow, decision: decision, manual: false, checkedChat: false)
+        let worker = try XCTUnwrap(flow.work)
+        XCTAssertEqual(flow.stage, .sending)
+        bus.trustedDevicePresent = false
+        bus.trustedDevicePresent = true
+        await worker.value
+        XCTAssertNil(media.training)
+        XCTAssertEqual(media.choices.enrollment?.id, set.id)
+        XCTAssertEqual(media.choices.enrollment?.transfer, .unconfirmed)
+        let retry = try media.requestTrainingSend()
+        await retry.work?.value
+        media.unlockTraining(retry, decision: retry.decision)
+        await retry.verification?.value
+        media.approveTransfer(retry, decision: decision, manual: false, checkedChat: true)
+        media.approveTransfer(retry, decision: retry.decision, manual: false, checkedChat: false)
+        XCTAssertEqual(retry.stage, .sendReview)
+        XCTAssertEqual(room.sends, 0)
+        XCTAssertTrue(room.peer.seen.isEmpty)
+    }
+
+    @MainActor func testSettingsReviewRetainsItsOriginalBasisAndCannotEraseAfterReentry() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let screen = RoomController(defaults: defaults, installFeatures: { _, _ in })
+        screen.foreground = true
+        let room = TrainingRoom(bus: screen.bus)
+        defer { room.clear(); screen.phaseChanged(.background) }
+        let media = room.media
+        let bus = room.bus
+        media.bind()
+        bus.passcodeSet = true
+        bus.trustedDevicePresent = true
+        let sample = try enrollmentFixture()
+        let set = try room.prepare(sample.label, samples: sample.recordings)
+        screen.present(.settings)
+        let first = try XCTUnwrap(media.trainingSettingsAccess)
+        XCTAssertTrue(bus.leaveTrainingSettings())
+        let flow = try media.newTraining(route: set.route, stage: .recordReview, timeout: 120)
+        flow.review(using: first)
+        media.showTraining(flow)
+        XCTAssertTrue(media.validPress(flow, decision: flow.decision, stage: .recordReview))
+        bus.trustedDevicePresent = false
+        bus.trustedDevicePresent = true
+        XCTAssertFalse(flow.verified)
+        media.cancelTraining(flow, error: .interrupted)
+        screen.present(.settings)
+        let second = try XCTUnwrap(media.trainingSettingsAccess)
+        XCTAssertThrowsError(try media.eraseTrainingRecordings(approvedBy: first, id: set.id))
+        bus.trustedDevicePresent = false
+        bus.trustedDevicePresent = true
+        XCTAssertThrowsError(try media.eraseTrainingRecordings(approvedBy: second, id: set.id))
+        XCTAssertEqual(media.choices.enrollment, set)
+        let current = try XCTUnwrap(media.trainingSettingsAccess)
+        XCTAssertThrowsError(try media.eraseTrainingRecordings(approvedBy: current, id: UUID()))
+        XCTAssertNoThrow(try media.eraseTrainingRecordings(approvedBy: current, id: set.id))
+        XCTAssertNil(media.choices.enrollment)
+    }
+
     @MainActor func testNativeTrainingSeparateApprovalsAndProtectedReplacement() async throws {
         let room = TrainingRoom()
         defer { room.clear() }
@@ -204,7 +436,10 @@ extension TrainerTests {
         let media = room.media
         let bus = room.bus
         bus.passcodeSet = true
-        bus.reviewTraining = { true }
+        bus.reviewTraining = { [weak bus] in
+            guard let bus else { return nil }
+            return TrainingReviewAccess(bus, locallyUnlocked: true)
+        }
         let offer = try media.requestTrainingSend()
         await offer.work?.value
         XCTAssertEqual(offer.stage, .sendReview)
@@ -271,7 +506,17 @@ extension TrainerTests {
         XCTAssertEqual(media.trainingStatus()["setup"] as? String, "in_use")
         XCTAssertEqual(media.choices.trained, trained)
         bus.conditions.modal = true
-        media.removeTrained()
+        bus.trainingSettingsAccess = { [weak bus] in
+            guard let bus else { return nil }
+            return TrainingReviewAccess(bus, locallyUnlocked: true)
+        }
+        let proof = try XCTUnwrap(media.trainingSettingsAccess)
+        bus.passcodeSet = false
+        bus.passcodeSet = true
+        media.removeTrained(approvedBy: proof, digest: trained.digest)
+        XCTAssertEqual(media.choices.trained, trained)
+        let fresh = try XCTUnwrap(media.trainingSettingsAccess)
+        media.removeTrained(approvedBy: fresh, digest: trained.digest)
         XCTAssertNil(media.choices.trained)
         XCTAssertEqual(media.choices.method, .paused)
     }
@@ -449,11 +694,31 @@ extension TrainerTests {
         XCTAssertNil(invalid.candidate)
         XCTAssertNil(media.training)
         XCTAssertEqual(media.choices, current)
+        media.bind()
+        let bus = room.bus
+        bus.passcodeSet = true
+        bus.trustedDevicePresent = true
+        bus.reviewTraining = { [weak bus] in
+            guard let bus else { return nil }
+            return TrainingReviewAccess(bus, locallyUnlocked: false)
+        }
         room.bus.download = { _, _ in sample.file }
         let proposal = try media.requestTrainingResult(file: "valid.mrwake")
         await proposal.work?.value
         XCTAssertEqual(proposal.stage, .changeReview)
         XCTAssertLessThanOrEqual(proposal.deadline, media.now + 60)
+        media.unlockTraining(proposal, decision: proposal.decision)
+        await proposal.verification?.value
+        let first = proposal.decision
+        let deadline = proposal.deadline
+        XCTAssertTrue(proposal.verified)
+        bus.trustedDevicePresent = false
+        bus.trustedDevicePresent = true
+        XCTAssertFalse(proposal.verified)
+        media.approveChange(proposal, decision: first)
+        media.approveChange(proposal, decision: proposal.decision)
+        XCTAssertEqual(media.choices, current)
+        XCTAssertEqual(proposal.deadline, deadline)
         media.updateTraining(proposal, now: proposal.deadline)
         media.approveChange(proposal, decision: proposal.decision)
         XCTAssertNil(proposal.candidate)

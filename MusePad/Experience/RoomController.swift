@@ -31,6 +31,7 @@ struct ApprovalRequest: Identifiable {
     let action: String
     let phonePrompt: Bool
     let training: Bool
+    let trainingAccess: ((TrainingReviewAccess) -> Void)?
 }
 
 enum NativeCard {
@@ -228,6 +229,11 @@ enum NativeCard {
                   self.bus.media.inCall || self.bus.conditions.inCall else { return }
             self.bus.update(self.currentConditions())
         }
+        bus.trainingSettingsAccess = { [weak self] in
+            guard let self, self.foreground, self.registrationAvailable, self.settingsAllowed,
+                  let route = self.overlay, self.destination(for: route) == .settings else { return nil }
+            return TrainingReviewAccess(self.bus, locallyUnlocked: self.unlocked, settingsSession: self.accessSession)
+        }
         bus.leaveTrainingSettings = { [weak self] in
             guard let self, self.foreground, self.registrationAvailable, self.settingsAllowed,
                   let route = self.overlay, self.destination(for: route) == .settings,
@@ -237,13 +243,19 @@ enum NativeCard {
             return true
         }
         bus.reviewTraining = { [weak self] in
-            guard let self, self.bus.trainingVisible, self.foreground else { return false }
-            if self.settingsAllowed { return true }
-            return await self.requestApproval(
+            guard let self, self.bus.trainingVisible, self.foreground, self.registrationAvailable else { return nil }
+            if self.settingsAllowed {
+                return TrainingReviewAccess(self.bus, locallyUnlocked: self.unlocked)
+            }
+            // The local unlock ends with the sheet. Bind its actual basis
+            // before dismissal, even if a phone also connects during review.
+            var access: TrainingReviewAccess?
+            let accepted = await self.requestApproval(
                 title: cabinText("Review wake training", "呼びかけ学習を確認"),
                 message: cabinText("Unlock to review this step. You will decide separately before any action.",
                                    "ロックを解除して内容を確認します。操作ごとに別の確認があります。"),
-                action: cabinText("Review", "確認する"), forTraining: true)
+                action: cabinText("Review", "確認する"), forTraining: true, trainingAccess: { access = $0 })
+            return accepted ? access : nil
         }
         bus.confirmChat = { [weak self] name, greeting in
             guard let self else { return false }
@@ -307,14 +319,16 @@ enum NativeCard {
     }
 
     private func requestApproval(title: String, message: String, action: String, forPhone: Bool = false,
-                                 forTraining: Bool = false) async -> Bool {
+                                 forTraining: Bool = false,
+                                 trainingAccess: ((TrainingReviewAccess) -> Void)? = nil) async -> Bool {
         guard let owner = bus.link.owner, foreground, registrationAvailable, bus.link.status == .ready, overlay == nil,
               !bus.browserVisible, !bus.phoneBusy, !bus.phoneCardVisible, bus.presenceAllowed,
               approval == nil, bus.media.invitation == nil,
               bus.phonePromptVisible == forPhone, bus.spokenPromptID == nil, bus.trainingVisible == forTraining,
               resting == .awake, !Task.isCancelled else { return false }
         let request = ApprovalRequest(owner: owner, title: title, message: message,
-                                      deadline: Date().addingTimeInterval(40), action: action, phonePrompt: forPhone, training: forTraining)
+                                      deadline: Date().addingTimeInterval(40), action: action, phonePrompt: forPhone,
+                                      training: forTraining, trainingAccess: trainingAccess)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 answer = continuation
@@ -343,6 +357,9 @@ enum NativeCard {
     func resolveApproval(_ allowed: Bool, id: UUID? = nil) {
         guard let request = approval, id == nil || request.id == id else { return }
         let valid = allowed && Date() < request.deadline && settingsAllowed && stillVisible(request)
+        if valid, request.training, let access = TrainingReviewAccess(bus, locallyUnlocked: unlocked) {
+            request.trainingAccess?(access)
+        }
         decisionDeadline?.cancel()
         let pending = answer
         answer = nil

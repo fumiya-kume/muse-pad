@@ -108,6 +108,7 @@ import UIKit
         bus.onChange { [weak self] state in self?.reconcile(state) }
         bus.onReset { [weak self] in self?.discardOwner() }
         bus.mediaRegistrationChanged = { [weak self] in self?.registrationChanged() }
+        bus.trainingAuthorityChanged = { [weak self] in self?.recheckTrainingAuthority() }
         bus.startCall = { [weak self] in self?.tap() }
         bus.endCall = { [weak self] in self?.endTapped() }
         bus.enforcePhonePriority = { [weak self] in

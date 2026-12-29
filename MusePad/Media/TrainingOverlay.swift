@@ -82,6 +82,10 @@ private struct TrainingStep: View {
                 }
             }
             if flow.stage.review && !flow.verified {
+                if flow.reviewExpired {
+                    Text(cabinText("Access expired. Please verify again.", "確認の有効期限が切れました。もう一度本人確認をしてください。"))
+                        .font(.headline)
+                }
                 Text(cabinText("Unlock to review a training request. You decide separately before each step.",
                                "学習の依頼を確認するにはロックを解除してください。操作は一つずつ承認できます。"))
                 Button(cabinText("Review request", "依頼を確認")) { media.unlockTraining(flow, decision: decision) }
