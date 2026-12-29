@@ -47,8 +47,7 @@ import UIKit
     private let halfKey = "content.half"
     private var previous = RoomConditions()
     private var pulse: Task<Void, Never>?
-    private var delivery: Task<Void, Never>?
-    private var delivering: UUID?
+    let delivery = NoticeDelivery()
     private var sceneWarnings = Set<UUID>()
     private var signals: NSObjectProtocol?
     private var registrationObserver: AnyCancellable?
@@ -149,7 +148,6 @@ import UIKit
     deinit {
         if let signals { NotificationCenter.default.removeObserver(signals) }
         pulse?.cancel()
-        delivery?.cancel()
         verification?.cancel()
     }
 
@@ -249,9 +247,7 @@ import UIKit
         operationCycle = UUID()
         pulse?.cancel()
         pulse = nil
-        delivery?.cancel()
-        delivery = nil
-        delivering = nil
+        delivery.stop()
         network.revoke()
         clearPrompt()
         shot = nil
@@ -333,11 +329,7 @@ import UIKit
             }
         }
         if let shot, !next.actions.values.contains(shot.asset) { self.shot = nil }
-        if let delivering, !next.notices.contains(where: { $0.id == delivering }) {
-            delivery?.cancel()
-            self.delivering = nil
-            delivery = nil
-        }
+        delivery.cancelIfChanged(in: next)
         library = next
         emit()
         updatePrompt()
@@ -473,60 +465,16 @@ extension MuseContent {
     }
 
     private func updateWindow() {
-        let due = library.scheduled(at: RoomMinute(at: now()))
+        var calendar = Calendar.autoupdatingCurrent
+        calendar.timeZone = delivery.zone()
+        let due = library.scheduled(at: RoomMinute(at: now(), calendar: calendar))
         if bus?.scheduledWidget != due { bus?.scheduledWidget = due }
     }
 
     func tick() {
-        guard let bus, available else { return }
+        guard available else { return }
         updateWindow()
-        guard delivery == nil, let owner, owner == bus.link.owner, bus.postDevice != nil else { return }
-        let time = now()
-        for notice in library.notices.sorted(by: { $0.name < $1.name }) {
-            var candidate = library
-            guard candidate.claim(notice, at: time) else { continue }
-            let thread = library.deviceChat ?? UUID()
-            do {
-                // Both the display-day reservation and the destination are durable
-                // before waking a VM or attempting a single transmission.
-                try commit { revised in
-                    revised.attempted = candidate.attempted
-                    revised.deviceChat = thread
-                }
-            } catch { return }
-            let captured = epoch
-            delivering = notice.id
-            delivery = Task { [weak self] in
-                let stop = ContinuousClock.now.advanced(by: .seconds(240))
-                var requestedWake = false
-                while !Task.isCancelled, ContinuousClock.now < stop {
-                    guard let self, self.epoch == captured, self.delivering == notice.id,
-                          let bus = self.bus, self.available, bus.link.owner == owner else { return }
-                    if bus.link.status == .ready, let post = bus.postDevice {
-                        do {
-                            try await post(notice.instruction, thread)
-                        } catch {
-                            guard !Task.isCancelled, self.epoch == captured, self.delivering == notice.id else { return }
-                            if let linkError = error as? LinkFailure, case .http(let status, _) = linkError,
-                               status == 404 || status == 410 {
-                                try? self.commit { $0.deviceChat = nil }
-                            }
-                        }
-                        break
-                    }
-                    if !requestedWake && bus.link.status == .serviceUnavailable {
-                        requestedWake = true
-                        bus.reconnect()
-                    }
-                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                }
-                guard let self, self.epoch == captured, self.delivering == notice.id else { return }
-                self.delivering = nil
-                self.delivery = nil
-                self.tick()
-            }
-            break
-        }
+        delivery.tick(self)
     }
 }
 

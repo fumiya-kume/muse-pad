@@ -186,10 +186,29 @@ import Foundation
     /// The sink receives exactly one complete service envelope at a time.
     typealias Sink = @MainActor (Data) async throws -> Void
     typealias AuthorizedSink = @MainActor (Data, (() -> Bool)?) async throws -> Void
+
+    /// Optional one-shot check for a request whose eligibility can expire
+    /// in the queue. Mark handoff just before the transport can see bytes.
+    @MainActor final class Admission {
+        private var action: (@MainActor () throws -> Void)?
+        fileprivate(set) var started = false
+
+        init(_ confirm: @escaping @MainActor () throws -> Void) {
+            action = confirm
+        }
+
+        fileprivate func confirm() throws {
+            guard let action else { throw LinkFailure.refused }
+            self.action = nil
+            try action()
+        }
+    }
+
     private struct Pending {
         let stream: UInt64
         let envelope: Data
         let reset: Bool
+        let admission: Admission?
         let valid: (() -> Bool)?
         let authorized: (() -> Bool)?
         let revalidate: (@MainActor () async -> Bool)?
@@ -230,13 +249,29 @@ import Foundation
                 else { current = await refresh() }
                 guard !closed else { return }
             }
-            if !current || pending.authorized?() == false {
+            var denied: Error?
+            if let admission = pending.admission, current, streams[pending.stream] != nil {
+                do {
+                    guard pending.authorized?() != false, !closed, streams[pending.stream] != nil
+                    else { throw LinkFailure.refused }
+                    try admission.confirm()
+                } catch { denied = error }
+                // Local persistence can synchronously revoke the owner or
+                // cancel the caller. Recheck both before entering the sink.
+                guard !closed else { return }
+            }
+            if denied == nil, current { current = pending.authorized?() != false }
+            guard !closed else { return }
+            if let denied {
+                outgoing[0].done?.resume(throwing: denied)
+            } else if !current {
                 outgoing[0].done?.resume(throwing: LinkFailure.refused)
             } else if pending.valid?() == false {
                 outgoing[0].done?.resume()
             } else if streams[pending.stream] == nil && !pending.reset {
                 outgoing[0].done?.resume(throwing: LinkFailure.closed)
             } else {
+                pending.admission?.started = true
                 do { try await sink(pending.envelope, pending.authorized) }
                 catch { close(error); return }
                 guard !closed else { return }
@@ -280,14 +315,16 @@ import Foundation
             let bytes = LinkFrame.wrap(service: stream.service, stream: stream.id, kind: 5,
                                        data: LinkProto.number(1, reset))
             guard outgoing.count < 1024 else { close(LinkFailure.tooLarge); return }
-            outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: true, valid: nil, authorized: nil, revalidate: nil, done: nil))
+            outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: true, admission: nil,
+                                    valid: nil, authorized: nil, revalidate: nil, done: nil))
             queuedBytes += bytes.count
             schedule()
         }
     }
 
     func send(_ stream: LinkStream, kind: Int, payload: Data, valid: (() -> Bool)? = nil,
-              revalidate: (@MainActor () async -> Bool)? = nil, authorized: (() -> Bool)? = nil) async throws {
+              admission: Admission? = nil, revalidate: (@MainActor () async -> Bool)? = nil,
+              authorized: (() -> Bool)? = nil) async throws {
         guard authorized?() != false else { throw LinkFailure.refused }
         guard streams[stream.id] === stream, !closed else { throw LinkFailure.closed }
         let bytes = LinkFrame.wrap(service: stream.service, stream: stream.id, kind: kind, data: payload)
@@ -296,8 +333,8 @@ import Foundation
         }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { result in
-                outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: false, valid: valid, authorized: authorized,
-                                        revalidate: revalidate, done: result))
+                outgoing.append(Pending(stream: stream.id, envelope: bytes, reset: false, admission: admission,
+                                        valid: valid, authorized: authorized, revalidate: revalidate, done: result))
                 queuedBytes += bytes.count
                 schedule()
             }
@@ -309,7 +346,7 @@ import Foundation
 
     func open(_ request: LinkRequest, duplex: Bool = false, timeout: Double? = 30,
               capacity: Int = 1_048_576, rejection: LinkRejection? = nil,
-              authorized: (() -> Bool)? = nil) async throws -> LinkStream {
+              admission: Admission? = nil, authorized: (() -> Bool)? = nil) async throws -> LinkStream {
         try Task.checkCancellation()
         guard authorized?() != false else { throw LinkFailure.refused }
         guard !closed, counter < UInt64(Int64.max) else { throw LinkFailure.closed }
@@ -325,7 +362,8 @@ import Foundation
             if chunked { prepared.body = Data() }
             let complete = !duplex && !chunked
             if complete { stream.uploadFinished() }
-            try await send(stream, kind: 2, payload: prepared.payload(complete: complete), authorized: authorized)
+            try await send(stream, kind: 2, payload: prepared.payload(complete: complete),
+                           admission: admission, authorized: authorized)
             if chunked {
                 var offset = request.body.startIndex
                 while offset < request.body.endIndex {
@@ -340,8 +378,10 @@ import Foundation
     }
 
     func request(_ request: LinkRequest, timeout: Double = 30, cap: Int = 1_048_576,
-                 rejection: LinkRejection? = nil, authorized: (() -> Bool)? = nil) async throws -> LinkReply {
-        let stream = try await open(request, timeout: timeout, capacity: cap, rejection: rejection, authorized: authorized)
+                 rejection: LinkRejection? = nil, admission: Admission? = nil,
+                 authorized: (() -> Bool)? = nil) async throws -> LinkReply {
+        let stream = try await open(request, timeout: timeout, capacity: cap, rejection: rejection,
+                                    admission: admission, authorized: authorized)
         defer { stream.cancel() }
         var reply = try await stream.headers()
         guard reply.body.count <= cap else { throw LinkFailure.tooLarge }

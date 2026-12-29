@@ -267,7 +267,11 @@ final class ContentVaultTests: XCTestCase {
         let room = RoomFixture(now: { time })
         defer { room.close() }
         var posts: [String] = []
-        room.bus.postDevice = { text, _ in posts.append(text) }
+        room.bus.postDevice = { text, _, allowed, submit in
+            XCTAssertTrue(allowed())
+            try submit()
+            posts.append(text)
+        }
         _ = try await room.command(.schedule, ["name": "one", "time": "11:00", "request": "first request"])
         _ = try await room.command(.schedule, ["name": "two", "time": "11:30", "request": "second request"])
         time = hour.addingTimeInterval(-600)

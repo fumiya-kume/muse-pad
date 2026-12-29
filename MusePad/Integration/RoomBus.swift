@@ -351,8 +351,11 @@ struct RoomWidget: Identifiable, Equatable {
     var createChat: ((String, Bool) async throws -> Void)?
     var download: ((String, Int) async throws -> Data)?
     var fileTransfer: (() -> AnyView)?
-    /// Post a device-only message to the given dedicated session ID.
-    var postDevice: ((String, UUID) async throws -> Void)?
+    /// A scheduled message stays bound to its owner, display day and revision.
+    /// Check eligibility on every write. Call the last closure once immediately
+    /// before the first POST bytes can leave, even after a subscription delay.
+    var postDevice: ((String, UUID, @escaping @MainActor () -> Bool,
+                      @escaping @MainActor () throws -> Void) async throws -> Void)?
     var postUpdate: ((String, UUID, @escaping @MainActor () -> Bool, @MainActor () throws -> Void) async throws -> Void)?
 
     // Media

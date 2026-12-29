@@ -223,7 +223,12 @@ final class MuseContentTests: XCTestCase {
         let f = RoomFixture(now: { clock })
         defer { f.close() }
         var posts = [(String, UUID)]()
-        f.bus.postDevice = { message, thread in posts.append((message, thread)) }
+        f.bus.postDevice = { message, thread, allowed, submit in
+            XCTAssertTrue(allowed())
+            try submit()
+            XCTAssertTrue(allowed())
+            posts.append((message, thread))
+        }
         let schedule: RoomCommand.Object = ["name": "lunch", "time": "11:00", "request": "menu",
                                             "side": "right", "size": "full"]
         _ = try await f.command(.schedule, schedule)
@@ -242,7 +247,12 @@ final class MuseContentTests: XCTestCase {
         let items = try XCTUnwrap(reply["notices"] as? [RoomCommand.Object])
         XCTAssertEqual(Set(try XCTUnwrap(items.first).keys), ["name", "request", "time", "until", "days", "side", "size"])
         clock = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: clock))
-        f.bus.postDevice = { message, thread in posts.append((message, thread)); throw LinkFailure.http(410, nil) }
+        f.bus.postDevice = { message, thread, allowed, submit in
+            XCTAssertTrue(allowed())
+            try submit()
+            posts.append((message, thread))
+            throw LinkFailure.http(410, nil)
+        }
         f.model.tick()
         for _ in 0..<10 { await Task.yield() }
         XCTAssertEqual(posts.count, 2)

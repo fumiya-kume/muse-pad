@@ -1,5 +1,15 @@
 import Foundation
 
+/// The multiplexer drains on a separate task. Its Task.isCancelled does
+/// not describe the schedule that queued a particular request.
+private final class LinkNoticeCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() { lock.withLock { cancelled = true } }
+    var active: Bool { lock.withLock { !cancelled } }
+}
+
 /// One instance per pairing and workspace. Reads, decisions and local commits
 /// are serialized on the main actor. A suspension never carries write authority.
 @MainActor final class LinkChatStorage {
@@ -104,7 +114,8 @@ import Foundation
 
     func active() throws -> LinkDestination { try checked().active() }
 
-    private func commit(_ next: LinkChatBook) throws {
+    @discardableResult
+    private func commit(_ next: LinkChatBook) throws -> Data {
         _ = try next.active()
         let bytes = try JSONEncoder().encode(next)
         guard writable() else { throw LinkFailure.locked }
@@ -114,6 +125,7 @@ import Foundation
         book = next
         state = .ready
         changed?()
+        return bytes
     }
 
     func choose(_ name: String) throws {
@@ -130,43 +142,80 @@ import Foundation
         return true
     }
 
-    /// Preview the 404 exception without claiming it while the subscription
-    /// is pending. An update never creates a user-facing chat.
-    private func updateNeedsCreation(_ id: UUID) throws -> Bool {
-        guard !creating else { throw LinkFailure.busy }
+    /// Preview the 404 exception without consuming it during subscription.
+    private func needsDeviceChat(_ id: UUID) throws -> Bool {
         var next = try checked()
         let first = try next.claimDeviceChat(id)
         guard !first || writable() else { throw LinkFailure.storage }
         return first
     }
 
+    /// Run the caller's local commit only after a first-attempt reservation
+    /// is durable. Both steps are synchronous on the main actor.
+    private func reserve(_ thread: UUID, first: Bool, commitLocal: () throws -> Void) throws {
+        let previous = try checked()
+        var next = previous
+        guard try next.claimDeviceChat(thread) == first else { throw LinkFailure.closed }
+        let previousCreation = creation
+        let reserved: Data?
+        if first { reserved = try commit(next) }
+        else { reserved = nil }
+        do { try commitLocal() }
+        catch {
+            // Nothing reached the transport. Never overwrite newer choices
+            // or another owner's file while undoing a local reservation.
+            if let reserved, creation == previousCreation, snapshot == reserved, (try? checked()) != nil {
+                try commit(previous)
+            }
+            throw error
+        }
+    }
+
+    func postNotice(_ message: String, thread: UUID, client: LinkChatClient,
+                    authorized: @escaping @MainActor () -> Bool,
+                    beforeWrite: @escaping @MainActor () throws -> Void) async throws {
+        let cancellation = LinkNoticeCancellation()
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let permitted = { [weak self] in
+                guard let self, cancellation.active, !client.mux.closed, authorized() else { return false }
+                return (try? self.active()) != nil && cancellation.active
+            }
+            guard permitted() else { throw LinkFailure.refused }
+            let first = try needsDeviceChat(thread)
+            let admission = LinkMultiplexer.Admission {
+                guard permitted() else { throw LinkFailure.refused }
+                try self.reserve(thread, first: first) {
+                    guard permitted() else { throw LinkFailure.refused }
+                    try beforeWrite()
+                    guard permitted() else { throw LinkFailure.refused }
+                }
+            }
+            let post = LinkPost(destination: LinkDestination(name: "", id: thread), text: message)
+            let (_, subscription) = try await client.post(post, creating: first, authorized: permitted,
+                                                          admission: admission)
+            subscription?.stream.cancel()
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
     func postUpdate(_ message: String, thread: UUID, client: LinkChatClient,
                     authorized: @escaping @MainActor () -> Bool,
                     beforePost: @MainActor () throws -> Void) async throws {
         guard authorized() else { throw LinkFailure.refused }
-        let first = try updateNeedsCreation(thread)
+        guard !creating else { throw LinkFailure.busy }
+        let first = try needsDeviceChat(thread)
         let permitted = { [weak self] in
             guard let self, authorized(), !self.creating else { return false }
             return (try? self.active()) != nil
         }
         let post = LinkPost(destination: LinkDestination(name: "", id: thread), text: message)
         let (_, subscription) = try await client.post(post, creating: first, authorized: permitted, beforePost: {
-            guard permitted(), try self.updateNeedsCreation(thread) == first else { throw LinkFailure.closed }
-            let previous = try self.checked()
-            if first {
-                guard try self.claimDeviceChat(thread) else { throw LinkFailure.closed }
-            }
-            let reserved = self.snapshot
-            do {
+            guard permitted() else { throw LinkFailure.closed }
+            try self.reserve(thread, first: first) {
                 guard permitted() else { throw LinkFailure.refused }
                 try beforePost()
-            } catch {
-                // No POST can have started. Restore only this reservation
-                // while its exact file snapshot still belongs to this update.
-                if first, !self.creating, self.snapshot == reserved, (try? self.checked()) != nil {
-                    try self.commit(previous)
-                }
-                throw error
             }
         })
         subscription?.stream.cancel()

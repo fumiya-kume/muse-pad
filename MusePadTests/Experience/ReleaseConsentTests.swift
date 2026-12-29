@@ -35,7 +35,7 @@ import XCTest
         XCTAssertEqual(bus.ownerEraseAreas, [.updates])
         for area in RoomBus.OwnerDataArea.allCases where area != .updates { bus.onOwnerErase(area) {} }
         bus.retain(releases)
-        bus.postDevice = { _, _ in XCTFail("Updates must use the checked posting path") }
+        bus.postDevice = { _, _, _, _ in XCTFail("Updates must use the checked posting path") }
         bus.postUpdate = { [weak self] _, id, allowed, markSubmitted in
             XCTAssertTrue(allowed())
             try markSubmitted()

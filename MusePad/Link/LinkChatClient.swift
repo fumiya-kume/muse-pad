@@ -47,7 +47,8 @@ import Foundation
     /// Responses may precede their receipt. The stream retains up to 512 KiB in
     /// order, without dispatching any events before the matching IDs are known.
     func post(_ post: LinkPost, creating: Bool, authorized: (() -> Bool)? = nil,
-              uploadAllowed: (() -> Bool)? = nil, beforePost: () throws -> Void = {}) async throws
+              uploadAllowed: (() -> Bool)? = nil, admission: LinkMultiplexer.Admission? = nil,
+              beforePost: () throws -> Void = {}) async throws
         -> (LinkReceipt, Subscription?) {
         // A voice note or spoken request needs permission until its last
         // outgoing byte. Only the original chat can receive the reply.
@@ -77,7 +78,7 @@ import Foundation
         do {
             try Task.checkCancellation()
             guard maySend() else { throw LinkFailure.refused }
-            let reply = try await mux.request(request, timeout: 60, authorized: maySend)
+            let reply = try await mux.request(request, timeout: 60, admission: admission, authorized: maySend)
             guard authorized?() != false else { throw LinkFailure.uncertain }
             let receipt = try LinkReceipt(reply.checked(), destination: post.destination)
             if subscription == nil {
@@ -89,6 +90,9 @@ import Foundation
             return (receipt, subscription)
         } catch {
             subscription?.stream.cancel()
+            // A scheduled request still waiting in the writer did not reach
+            // the transport. Once handed off its delivery can be uncertain.
+            if admission?.started == false { throw error }
             if error is CancellationError { throw CancellationError() }
             if case LinkFailure.http(let status, _) = error, [404, 410].contains(status) { throw error }
             throw LinkFailure.uncertain
@@ -296,9 +300,9 @@ extension RoomBus {
             let file = LinkAttachment(file: "voice_note.wav", mime: "audio/wav", bytes: bytes)
             try await self.send(text: "", attachment: file, voice: voice, uploadAllowed: { visible() })
         }
-        bus.postDevice = { [weak self] message, id in
+        bus.postDevice = { [weak self] message, id, eligible, beforeWrite in
             guard let self else { throw LinkFailure.closed }
-            try await self.device(message: message, thread: id)
+            try await self.device(message: message, thread: id, eligible: eligible, beforeWrite: beforeWrite)
         }
         bus.postUpdate = { [weak self, weak bus] message, thread, allowed, beforePost in
             guard let self, let bus, let storage = self.storage, allowed() else { throw LinkFailure.closed }
@@ -509,17 +513,24 @@ extension RoomBus {
         })
     }
 
-    private func device(message: String, thread: UUID) async throws {
+    private func device(message: String, thread: UUID, eligible: @escaping @MainActor () -> Bool,
+                        beforeWrite: @escaping @MainActor () throws -> Void) async throws {
+        try Task.checkCancellation()
+        guard let storage, let scope, eligible() else { throw LinkFailure.closed }
         let api = try client()
         let epoch = generation
-        let room = LinkDestination(name: "", id: thread)
         let key = thread.uuidString.lowercased()
         guard busy.insert(key).inserted else { throw LinkFailure.busy }
         defer { if epoch == generation { busy.remove(key) } }
-        guard let storage else { throw LinkFailure.closed }
-        let creating = try storage.claimDeviceChat(thread)
-        let (_, subscription) = try await api.post(LinkPost(destination: room, text: message), creating: creating)
-        subscription?.stream.cancel()
+        // The schedule owns its day and dedicated conversation. A change
+        // to the user's chat or version-sharing preference is independent.
+        try await storage.postNotice(message, thread: thread, client: api, authorized: { [weak self, weak storage] in
+            guard let self, let storage, self.storage === storage, self.generation == epoch,
+                  self.owner?.registered === api.mux, self.scope == scope, self.owner?.scope == scope,
+                  self.bus?.link.verifiedMediaOwner == scope, self.bus?.conditions.foreground == true
+            else { return false }
+            return eligible()
+        }, beforeWrite: beforeWrite)
         try check(epoch, api)
     }
 
