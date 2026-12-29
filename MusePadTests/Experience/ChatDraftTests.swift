@@ -72,6 +72,32 @@ final class ChatDraftTests: XCTestCase {
         XCTAssertEqual(room.draft(for: second)?.text, "二つ目")
     }
 
+    @MainActor func testRecoveredNamesAndRecreatedThreadsDoNotAcquireOldDrafts() throws {
+        let room = chat()
+        room.bus.link.selection = "Quiet"
+        room.bus.link.selectionID = UUID()
+        let original = try XCTUnwrap(room.draftDestination)
+        room.editDraft("private", for: original)
+        let old = try XCTUnwrap(room.draft(for: original))
+        room.bus.link.selectionID = UUID()
+        let renamed = try XCTUnwrap(room.draftDestination)
+        XCTAssertNotEqual(original, renamed)
+        XCTAssertNil(room.draft(for: renamed))
+        room.bus.link.chatStorage = .damaged
+        room.bus.link.chatGeneration &+= 1
+        room.reconcileDrafts()
+        XCTAssertNil(room.draftDestination)
+        room.bus.link.selectionID = original.thread
+        room.bus.link.chatStorage = .ready
+        let repaired = try XCTUnwrap(room.draftDestination)
+        XCTAssertNotEqual(original, repaired)
+        XCTAssertNil(room.draft(for: repaired))
+        room.editDraft("stale", for: original)
+        room.editDraft("fresh", for: repaired)
+        room.sentDraft(old, for: original)
+        XCTAssertEqual(room.draft(for: repaired)?.text, "fresh")
+    }
+
     @MainActor func testChangedAndRepairedOwnersRejectPriorEditorCallbacks() throws {
         let room = chat()
         let previous = try XCTUnwrap(room.draftDestination)

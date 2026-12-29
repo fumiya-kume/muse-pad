@@ -4,6 +4,8 @@ import Foundation
 struct DraftDestination: Hashable {
     let owner: String
     let name: String
+    let thread: UUID?
+    let generation: UInt64
     let session: UUID
 }
 
@@ -17,16 +19,17 @@ struct DraftMessage: Equatable {
 struct RoomDrafts {
     let session = UUID()
     var owner: String?
-    var messages: [String: DraftMessage] = [:]
+    var messages: [DraftDestination: DraftMessage] = [:]
     var editor: UUID?
     var active: DraftDestination?
 }
 
 extension RoomController {
     var draftDestination: DraftDestination? {
-        guard let owner = bus.link.owner, bus.presenceAllowed,
+        guard let owner = bus.link.owner, bus.presenceAllowed, bus.link.chatStorage == .ready,
               drafts.owner == nil || drafts.owner == owner else { return nil }
-        return DraftDestination(owner: owner, name: bus.link.selection, session: drafts.session)
+        return DraftDestination(owner: owner, name: bus.link.selection, thread: bus.link.selectionID,
+                                generation: bus.link.chatGeneration, session: drafts.session)
     }
 
     var editingDraft: Bool {
@@ -36,21 +39,21 @@ extension RoomController {
 
     func draft(for destination: DraftDestination) -> DraftMessage? {
         guard destination == draftDestination, destination.owner == drafts.owner else { return nil }
-        return drafts.messages[destination.name]
+        return drafts.messages[destination]
     }
 
     func editDraft(_ text: String, for destination: DraftDestination) {
         guard destination == draftDestination, bus.panel == .chat, !rightWidget, !rightOccupied else { return }
         if drafts.owner != nil && drafts.owner != destination.owner { return }
         drafts.owner = destination.owner
-        drafts.messages[destination.name] = text.isEmpty ? nil : DraftMessage(text: text)
+        drafts.messages[destination] = text.isEmpty ? nil : DraftMessage(text: text)
         touch()
     }
 
     func sentDraft(_ message: DraftMessage, for destination: DraftDestination) {
         guard destination.session == drafts.session, destination.owner == drafts.owner,
-              drafts.messages[destination.name] == message else { return }
-        drafts.messages[destination.name] = nil
+              drafts.messages[destination] == message else { return }
+        drafts.messages[destination] = nil
     }
 
     func editorChanged(_ editor: UUID, destination: DraftDestination, active: Bool) {
@@ -73,7 +76,11 @@ extension RoomController {
     func reconcileDrafts() {
         if let owner = drafts.owner, owner != bus.link.owner {
             drafts = RoomDrafts()
-        } else if drafts.editor != nil && !editingDraft {
+        }
+        if drafts.messages.keys.contains(where: { $0.generation != bus.link.chatGeneration }) {
+            drafts.messages = drafts.messages.filter { $0.key.generation == bus.link.chatGeneration }
+        }
+        if drafts.editor != nil && !editingDraft {
             drafts.editor = nil
             drafts.active = nil
             touch()

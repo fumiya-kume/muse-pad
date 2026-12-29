@@ -37,7 +37,11 @@ struct TalkPane: View {
             } else {
                 Transcript()
                 if bus.media.inCall { liveControls }
-                else if let destination = room.draftDestination {
+                else if bus.link.chatStorage != .ready {
+                    Text(cabinText("Check Chat destination in Settings before sending or calling.",
+                                   "送信や通話の前に、設定で会話の保存先を確認してください。"))
+                        .font(.callout)
+                } else if let destination = room.draftDestination {
                     TextTurn(destination: destination).id(destination)
                 } else if !bus.presenceAllowed {
                     Text(cabinText("Reconnect the required phone to send messages.",

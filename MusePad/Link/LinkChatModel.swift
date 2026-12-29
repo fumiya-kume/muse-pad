@@ -26,6 +26,7 @@ struct LinkChatBook: Codable {
     }
 
     func proposed(_ raw: String) throws -> LinkDestination {
+        _ = try active()
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...32).contains(name.count), name.rangeOfCharacter(from: .controlCharacters) == nil,
               !LinkDestination.isMain(name), !rooms.contains(where: { $0.name == name }) else {
@@ -35,17 +36,19 @@ struct LinkChatBook: Codable {
     }
 
     mutating func insert(_ room: LinkDestination, select: Bool) throws {
-        guard let id = room.id, !rooms.contains(where: { $0.id == id }),
+        guard let id = room.id, attemptedDeviceChats?.contains(id) != true,
+              !rooms.contains(where: { $0.id == id }),
               try proposed(room.name).name == room.name else { throw LinkFailure.invalid }
         rooms.append(room)
-        if select { selected = room.id; damaged = false }
+        if select { selected = room.id }
     }
 
     /// Notices and release updates can reuse one dedicated ID for many days.
     /// Reserve the 404 exception durably before the first attempt, including
     /// when its eventual acknowledgement may be lost.
     mutating func claimDeviceChat(_ id: UUID) throws -> Bool {
-        guard !damaged, !rooms.contains(where: { $0.id == id }) else { throw LinkFailure.invalid }
+        _ = try active()
+        guard !rooms.contains(where: { $0.id == id }) else { throw LinkFailure.invalid }
         var attempts = attemptedDeviceChats ?? []
         guard !attempts.contains(id) else { return false }
         guard attempts.count < 512 else { throw LinkFailure.tooLarge }
@@ -55,23 +58,38 @@ struct LinkChatBook: Codable {
     }
 
     mutating func choose(_ name: String) throws {
+        _ = try active()
         if LinkDestination.isMain(name) { selected = nil }
         else if let room = rooms.first(where: { $0.name == name }) { selected = room.id }
         else { throw LinkFailure.missing }
-        damaged = false
+    }
+
+    private static func records(_ data: Data) -> Self? {
+        guard let saved = try? JSONDecoder().decode(Self.self, from: data), !saved.damaged,
+              (saved.attemptedDeviceChats?.count ?? 0) <= 512 else { return nil }
+        var names = Set<String>()
+        var ids = saved.attemptedDeviceChats ?? []
+        let blank = LinkChatBook()
+        for room in saved.rooms {
+            guard let id = room.id, ids.insert(id).inserted, names.insert(room.name).inserted,
+                  (try? blank.proposed(room.name).name) == room.name else { return nil }
+        }
+        return saved
     }
 
     static func restore(_ data: Data) -> LinkChatBook {
-        if let stored = try? JSONDecoder().decode(Self.self, from: data) {
-            var checked = LinkChatBook()
-            do {
-                for room in stored.rooms { try checked.insert(room, select: false) }
-                return stored
-            } catch {}
-        }
+        if let saved = records(data), (try? saved.active()) != nil { return saved }
         var invalid = LinkChatBook()
         invalid.damaged = true
         return invalid
+    }
+
+    /// Preserve all validated names and one-time device reservations when
+    /// only the selected UUID has gone missing. Never used for normal loading.
+    static func resettingUnknownSelection(_ data: Data) -> Self? {
+        guard var saved = records(data), (try? saved.active()) == nil else { return nil }
+        saved.selected = nil
+        return saved
     }
 }
 

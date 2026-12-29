@@ -129,6 +129,29 @@ import Foundation
     }
 }
 
+extension LinkChatStorage {
+    /// Reserve selection changes before prompting and bind every queued write
+    /// to this exact reservation, file snapshot and authenticated connection.
+    func create(_ name: String, select: Bool, greeting: String, client: LinkChatClient,
+                authorized: @escaping () -> Bool,
+                confirm: (String, String) async -> Bool) async throws {
+        try Task.checkCancellation()
+        guard authorized() else { throw LinkFailure.refused }
+        let request = try beginCreation(name)
+        defer { finish(request) }
+        guard await confirm(request.room.name, greeting) else { throw RoomFailure("Not approved") }
+        try Task.checkCancellation()
+        let current = { [weak self] in authorized() && self?.permits(request) == true }
+        guard current() else { throw LinkFailure.closed }
+        let post = LinkPost(destination: request.room, text: greeting)
+        let (_, preview) = try await client.post(post, creating: true, authorized: current)
+        preview?.stream.cancel()
+        try Task.checkCancellation()
+        guard current() else { throw LinkFailure.uncertain }
+        try complete(request, select: select)
+    }
+}
+
 #if os(iOS)
 extension RoomBus {
     /// While a call is open its captions stay with the admitted destination.
@@ -149,19 +172,17 @@ extension RoomBus {
 @MainActor final class LinkChats {
     private weak var owner: MuseLink?
     private var bus: RoomBus? { owner?.bus }
-    private var book = LinkChatBook()
-    private var stored: URL?
+    private var storage: LinkChatStorage?
     private var scope: String?
     private var generation = UUID()
     private var selectionRevision = UUID()
     private var sendingTraining: UUID?
     private var speechEpoch = UUID()
-    private var creating = false
     private var busy = Set<String>()
     private var retired = [String: [String]]()
     private var spoken: Task<Void, Never>?
     var idleForRegistration: Bool {
-        sendingTraining == nil && busy.isEmpty && !creating && spoken == nil
+        sendingTraining == nil && busy.isEmpty && storage?.creating != true && spoken == nil
     }
 
     private var greeting: String {
@@ -186,6 +207,25 @@ extension RoomBus {
             self.busy.remove(target.chat.thread ?? "Main")
             self.bus?.link.sending = false
         })
+        bus.reloadChats = { [weak self] in
+            guard let self, let storage = try? self.localStorage(), !storage.creating else {
+                throw LinkFailure.busy
+            }
+            storage.load()
+        }
+        bus.reviewChatRepair = { [weak self] in
+            guard let self, let bus = self.bus, bus.link.activeChat == nil else { throw LinkFailure.busy }
+            let storage = try self.localStorage()
+            return try await storage.review {
+                guard await bus.authorizeOwner?() == true else { return false }
+                return (try? self.localStorage()) === storage && bus.link.activeChat == nil
+            }
+        }
+        bus.repairChats = { [weak self] review, approved in
+            guard let self, self.bus?.link.activeChat == nil else { throw LinkFailure.busy }
+            try self.localStorage().repair(review, approved: approved)
+        }
+        bus.cancelChatRepair = { [weak self] in self?.storage?.cancelReview() }
         bus.switchChat = { [weak self] name in
             guard let self else { throw LinkFailure.closed }
             try self.select(name)
@@ -209,6 +249,7 @@ extension RoomBus {
         }
         bus.onReset { [weak self] in self?.reset() }
         bus.onChange { [weak self] value in
+            if !value.foreground || !value.modal || value.phoneBusy { self?.storage?.cancelReview() }
             if !value.foreground || !value.presenceAllowed || value.phoneBusy || !value.ready {
                 self?.bus?.linkAudio.training?.invalidate()
             }
@@ -244,33 +285,57 @@ extension RoomBus {
                 var result: LinkObject = ["next": selected.name]
                 if let active = bus.link.activeChat { result["active"] = active }
                 else { result["active"] = NSNull() }
-                if method == "chat.list" { result["names"] = self.book.all.map(\.name) }
+                if method == "chat.list" { result["names"] = bus.link.chatNames }
                 return result
             })
         }
     }
 
-    func load(scope: String) {
-        if self.scope != scope {
+    func load(scope: String, newPairing: Bool) {
+        if self.scope != scope || storage == nil {
             reset()
             self.scope = scope
+            // A read failure is different from an absent file. Keep retry
+            // available even if the protected directory was initially locked.
+            var location: URL?
+            func file() throws -> URL {
+                if let location, FileManager.default.fileExists(atPath: location.deletingLastPathComponent().path) {
+                    return location
+                }
+                let path = try LinkOwnerStore.folder(scope).appendingPathComponent("destinations.json")
+                location = path
+                return path
+            }
+            let store = LinkChatStorage(read: {
+                do { return try Data(contentsOf: file()) }
+                catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+            }, write: { data in
+                try data.write(to: file(), options: [.atomic, .completeFileProtection])
+            }, writable: {
+                guard let directory = try? file().deletingLastPathComponent() else { return false }
+                return FileManager.default.isWritableFile(atPath: directory.path)
+            })
+            self.storage = store
+            store.changed = { [weak self, weak store] in
+                guard let self, let store, self.storage === store else { return }
+                self.publish(store)
+            }
         }
-        guard let file = try? LinkOwnerStore.folder(scope).appendingPathComponent("destinations.json") else {
-            stored = nil
-            return
-        }
-        stored = file
-        if FileManager.default.fileExists(atPath: file.path) {
-            book = LinkChatBook.restore((try? Data(contentsOf: file)) ?? Data())
-        }
-        publish()
+        storage?.load(newPairing: newPairing)
+    }
+
+    private func localStorage() throws -> LinkChatStorage {
+        guard let storage, let scope, let bus, scope == owner?.scope,
+              bus.link.vaultAccess == .ready, bus.conditions.foreground, bus.conditions.modal,
+              bus.conditions.authorized, !bus.phoneBusy, !bus.conditions.phoneBusy else { throw LinkFailure.locked }
+        return storage
     }
 
     func destination() throws -> LinkDestination {
-        guard stored != nil, scope != nil, scope == owner?.scope else { throw LinkFailure.closed }
-        do { return try book.active() }
+        guard let storage, scope != nil, scope == owner?.scope else { throw LinkFailure.closed }
+        do { return try storage.active() }
         catch {
-            throw RoomFailure(cabinText("Select a valid chat in Settings.", "設定で有効なチャットを選択してください。"))
+            throw RoomFailure(cabinText("Check the chat destination in Settings.", "設定で会話の保存先を確認してください。"))
         }
     }
 
@@ -289,29 +354,36 @@ extension RoomBus {
         return LinkTrainingTarget(scope: scope, chat: chat, revision: selectionRevision, client: try client())
     }
 
-    private func publish() {
-        bus?.link.greeting = greeting
-        bus?.link.chatNames = book.all.map(\.name)
-        bus?.link.selection = (try? book.active().name) ?? cabinText("Choose a chat", "チャットを選択")
-    }
-
-    private func persist(_ next: LinkChatBook) throws {
-        guard let stored, scope != nil, scope == owner?.scope else { throw LinkFailure.closed }
-        try JSONEncoder().encode(next).write(to: stored, options: [.atomic, .completeFileProtection])
-        if (try? book.active()) != (try? next.active()) {
+    private func publish(_ store: LinkChatStorage) {
+        guard let bus else { return }
+        let active = try? store.book?.active()
+        let lost = bus.link.chatStorage == .ready && store.state != .ready
+        let changed = bus.link.selection != active?.name || bus.link.selectionID != active?.id
+        if changed || lost {
             selectionRevision = UUID()
             stopSpeech()
-            bus?.linkAudio.training?.invalidate()
+            bus.linkAudio.training?.invalidate()
+            if bus.link.activeChat == nil {
+                bus.lineDestination = nil
+                bus.lines = []
+            }
         }
-        book = next
-        publish()
-        bus?.reconcileChatLines()
+        var next = bus.link
+        if store.state.canRepair && !next.chatStorage.canRepair { next.chatGeneration &+= 1 }
+        next.greeting = greeting
+        next.chatStorage = store.state
+        next.chatCreating = store.creating
+        next.chatNames = store.book?.all.map(\.name) ?? []
+        next.selection = active?.name ?? cabinText("Check chat settings", "保存先を確認")
+        next.selectionID = active?.id
+        if next != bus.link { bus.link = next }
+        bus.reconcileChatLines()
     }
 
     private func select(_ name: String) throws {
-        var next = book
-        try next.choose(name)
-        try persist(next)
+        guard let storage, scope != nil, scope == owner?.scope,
+              bus?.link.vaultAccess == .ready else { throw LinkFailure.closed }
+        try storage.choose(name)
     }
 
     private func stopSpeech() {
@@ -327,16 +399,16 @@ extension RoomBus {
         sendingTraining = nil
         bus?.linkAudio.training?.invalidate()
         busy.removeAll()
-        creating = false
+        storage?.disconnect()
         bus?.link.sending = false
         stopSpeech()
     }
 
     private func reset() {
+        storage?.changed = nil
         disconnected()
-        stored = nil
+        storage = nil
         scope = nil
-        book = LinkChatBook()
         retired.removeAll()
     }
 
@@ -348,24 +420,19 @@ extension RoomBus {
     }
 
     private func create(_ name: String, select: Bool, remote: Bool) async throws {
-        guard !creating, let bus else { throw LinkFailure.busy }
+        guard let bus, !bus.link.sending, let storage else { throw LinkFailure.busy }
         let api = try client()
         let epoch = generation
-        let room = try book.proposed(name)
-        let initial = greeting
-        creating = true
-        defer { if epoch == generation { creating = false } }
-        if remote {
-            guard await bus.confirmChat?(room.name, initial) == true else { throw RoomFailure("Not approved") }
-        }
-        try check(epoch, api)
-        let post = LinkPost(destination: room, text: initial)
-        let (_, preview) = try await api.post(post, creating: true)
-        preview?.stream.cancel()
-        try check(epoch, api)
-        var next = book
-        try next.insert(room, select: select)
-        try persist(next)
+        let revision = selectionRevision
+        try await storage.create(name, select: select, greeting: greeting, client: api,
+                                 authorized: { [weak self, weak storage] in
+            guard let self, let storage else { return false }
+            return self.storage === storage && self.generation == epoch && self.selectionRevision == revision &&
+                self.owner?.registered === api.mux && self.owner?.scope == self.scope
+        }, confirm: { label, initial in
+            if !remote { return true }
+            return await bus.confirmChat?(label, initial) == true
+        })
     }
 
     private func device(message: String, thread: UUID) async throws {
@@ -375,16 +442,17 @@ extension RoomBus {
         let key = thread.uuidString.lowercased()
         guard busy.insert(key).inserted else { throw LinkFailure.busy }
         defer { if epoch == generation { busy.remove(key) } }
-        var next = book
-        let creating = try next.claimDeviceChat(thread)
-        if creating { try persist(next) }
+        guard let storage else { throw LinkFailure.closed }
+        let creating = try storage.claimDeviceChat(thread)
         let (_, subscription) = try await api.post(LinkPost(destination: room, text: message), creating: creating)
         subscription?.stream.cancel()
         try check(epoch, api)
     }
 
     func send(text: String, attachment: LinkAttachment? = nil, voice: Bool = false) async throws {
-        guard let bus, !bus.link.sending, bus.link.activeChat == nil else { throw LinkFailure.busy }
+        guard let bus, !bus.link.sending, bus.link.activeChat == nil, storage?.creating != true else {
+            throw LinkFailure.busy
+        }
         let room = try destination()
         let key = room.thread ?? "Main"
         let api = try client()
@@ -400,7 +468,8 @@ extension RoomBus {
             guard let self, let bus else { return false }
             return self.generation == epoch && self.selectionRevision == revision &&
                 self.owner?.registered === api.mux && self.owner?.scope == self.scope &&
-                bus.link.selection == room.name && bus.link.activeChat == nil
+                bus.link.selection == room.name && bus.link.activeChat == nil &&
+                (try? self.destination()) == room
         }
         bus.link.sending = true
         let post = LinkPost(destination: room, text: text, voice: voice, attachment: attachment)

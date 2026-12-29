@@ -19,7 +19,11 @@ struct RoomLinkState: Equatable {
     var pairingEnds: Date?
     var pairingDetail: String?
     var chatNames = ["Main"]
+    var chatStorage = LinkChatStorage.State.ready
+    var chatCreating = false
+    var chatGeneration: UInt64 = 0
     var selection = "Main"
+    var selectionID: UUID?
     var activeChat: String?
     var greeting = ""
     var sending = false
@@ -191,6 +195,10 @@ struct RoomWidget: Identifiable, Equatable {
     var refreshAvatar: () -> Void = {}
     var sendText: ((String) async throws -> Void)?
     var switchChat: ((String) async throws -> Void)?
+    var reloadChats: (() throws -> Void)?
+    var reviewChatRepair: (() async throws -> LinkChatStorage.Review)?
+    var repairChats: ((LinkChatStorage.Review, Bool) throws -> Void)?
+    var cancelChatRepair: () -> Void = {}
     var createChat: ((String, Bool) async throws -> Void)?
     var download: ((String, Int) async throws -> Data)?
     var fileTransfer: (() -> AnyView)?

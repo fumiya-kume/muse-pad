@@ -319,7 +319,7 @@ import UIKit
         self.authority = authority
         authority.revoked = { [weak self] in self?.revoke(repair: true) }
         bus.link.owner = owner
-        chats.load(scope: owner)
+        chats.load(scope: owner, newPairing: vm != nil)
         calls.load(scope: owner)
         bus.link.status = online == false ? .offline : .reconnecting
         avatar = try? LinkAvatar(bus: bus, scope: owner)
