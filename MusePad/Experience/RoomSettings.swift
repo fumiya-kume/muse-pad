@@ -86,6 +86,7 @@ struct RoomSettings: View {
     @Environment(\.openURL) private var openURL
     @State private var verificationFailed = false
     @State private var pairingPage: UUID?
+    @State private var showingReleases = false
 
     private var pairingDestination: Binding<UUID?> {
         let shown = pairingPage
@@ -225,22 +226,36 @@ struct RoomSettings: View {
                                    "現在、このiPadを操作する人は誰でも設定を変更できます。", "能使用这台 iPad 的人都可以更改这些设置。", "能使用這部 iPad 的人都可以更改這些設定。"))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                NavigationLink { VersionPage(releases: room.releases, inSettings: true) } label: {
-                    let title = cabinText("Versions and updates", "バージョンと更新", "版本和更新", "版本與更新")
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(title).lineLimit(nil)
-                        Text(room.releases.current).font(.subheadline).foregroundStyle(.secondary)
+                let versions = cabinText("Versions and updates", "バージョンと更新", "版本和更新", "版本與更新")
+                Button { showingReleases = true } label: {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(versions).lineLimit(nil)
+                            Text(room.releases.current).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.forward").font(.footnote.bold()).foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
                     }
-                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(Rectangle())
-                }.accessibilityIdentifier("settings.releases")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(versions)
+                .accessibilityValue(room.releases.current)
+                .accessibilityIdentifier("settings.releases")
                 Button(cabinText("Open iPad Settings", "iPadの設定を開く", "打开 iPad 设置", "開啟 iPad 設定")) {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 }
             } header: { Text(cabinText("System", "システム", "系统", "系統")) }
         }
         .navigationDestination(item: pairingDestination) { page in PairingSteps(page: page) }
+        // Keep the destination outside the lazy settings row, including when
+        // enlarged text causes the form to reuse cells during navigation.
+        .navigationDestination(isPresented: $showingReleases) {
+            VersionPage(releases: room.releases, inSettings: true)
+        }
         .navigationTitle(cabinText("Settings", "設定", "设置", "設定"))
     }
 
