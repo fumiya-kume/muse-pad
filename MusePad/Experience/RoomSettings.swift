@@ -594,6 +594,7 @@ enum PairingStep: Equatable {
 struct PairingTokenStatus: View {
     let count: Int
     let valid: Bool
+    var language: CabinLanguage = .current
     @Environment(\.dynamicTypeSize) private var typography
 
     var body: some View {
@@ -605,17 +606,63 @@ struct PairingTokenStatus: View {
                 .lineLimit(1).minimumScaleFactor(0.65)
                 .accessibilityIdentifier("setup.tokenCount")
             if valid {
-                Label(cabinText("Valid format", "形式は正しいです", "格式正确", "格式正確"), systemImage: "checkmark.circle")
+                Label(language.select("Valid format", "形式は正しいです", "格式正确", "格式正確"), systemImage: "checkmark.circle")
                     .foregroundStyle(.green)
             } else if count >= 48 {
-                Label(cabinText("Invalid format", "形式が正しくありません", "格式错误", "格式錯誤"), systemImage: "exclamationmark.circle")
+                Label(language.select("Invalid format", "形式が正しくありません", "格式错误", "格式錯誤"), systemImage: "exclamationmark.circle")
                     .foregroundStyle(.red)
             } else {
-                Text(cabinText("Incomplete", "入力途中です", "未填完", "未填完")).foregroundStyle(.secondary)
+                Text(language.select("Incomplete", "入力途中です", "未填完", "未填完")).foregroundStyle(.secondary)
             }
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(minHeight: 44)
+    }
+}
+
+/// Explicit buttons in a single scrolling row keep the controls together
+/// without relying on Form's row activation. Adding Cancel leaves Save in place.
+struct PairingTokenControls: View {
+    let count: Int
+    let valid: Bool
+    let hasInput: Bool
+    let canSave: Bool
+    let save: () -> Void
+    let cancel: () -> Void
+    var language: CabinLanguage = .current
+
+    @ViewBuilder private var statusAndSave: some View {
+        PairingTokenStatus(count: count, valid: valid, language: language)
+        Button(action: save) {
+            Text(language.select("Save token", "トークンを保存", "保存令牌", "儲存權杖"))
+                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(!canSave)
+        .accessibilityIdentifier("setup.save")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 24) { statusAndSave }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 8) { statusAndSave }
+            }
+            if hasInput {
+                Button(action: cancel) {
+                    Text(language.select("Cancel editing", "編集を取り消す", "取消编辑", "取消編輯"))
+                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("setup.cancelEdit")
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -651,6 +698,36 @@ struct PairingCorrection: View {
     }
 }
 
+/// A draft owns its field and outstanding check. Discarding never writes to
+/// the saved registration or changes the pairing step.
+struct PairingTokenDraft {
+    let id = UUID()
+    var value = EnrollmentInput.prefix
+    var editing = false
+    var checking: UUID?
+
+    var hasInput: Bool {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !text.isEmpty && text != EnrollmentInput.prefix
+    }
+
+    var canSave: Bool { hasInput && checking == nil }
+
+    func canContinue(in link: RoomLinkState) -> Bool {
+        !hasInput && checking == nil && PairingStep.token.continued(in: link) != .token
+    }
+
+    func accepts(_ attempt: UUID, token: String) -> Bool {
+        checking == attempt && EnrollmentInput.token(value) == token
+    }
+
+    mutating func discard(_ session: UUID) -> Bool {
+        guard id == session else { return false }
+        self = Self()
+        return true
+    }
+}
+
 /// The protected editor can contain a malformed whole input as well as the
 /// continuation of the fixed prefix. The edited range distinguishes replacing
 /// the entire field from deleting part of it to the same character count.
@@ -659,6 +736,7 @@ struct PairingTokenField: UIViewRepresentable {
     @Binding var value: String
     @Binding var editing: Bool
     let submit: () -> Void
+    var current: () -> Bool = { true }
 
     @MainActor final class Coordinator: NSObject, UITextFieldDelegate {
         var parent: PairingTokenField
@@ -668,11 +746,13 @@ struct PairingTokenField: UIViewRepresentable {
 
         func textField(_ field: UITextField, shouldChangeCharactersIn range: NSRange,
                        replacementString string: String) -> Bool {
+            guard field.delegate === self, parent.current() else { return false }
             pendingRange = range
             return true
         }
 
         @objc func changed(_ field: UITextField) {
+            guard field.delegate === self, parent.current() else { return }
             let old = parent.value
             // If an input source supplied no range, retain the current mode.
             // Only an empty editor can safely assume a whole replacement.
@@ -685,16 +765,16 @@ struct PairingTokenField: UIViewRepresentable {
         }
 
         func textFieldDidBeginEditing(_ field: UITextField) {
-            if !parent.editing { parent.editing = true }
+            if field.delegate === self, parent.current(), !parent.editing { parent.editing = true }
         }
 
         func textFieldDidEndEditing(_ field: UITextField) {
             pendingRange = nil
-            if parent.editing { parent.editing = false }
+            if field.delegate === self, parent.current(), parent.editing { parent.editing = false }
         }
 
         func textFieldShouldReturn(_ field: UITextField) -> Bool {
-            parent.submit()
+            if field.delegate === self, parent.current() { parent.submit() }
             return false
         }
     }
@@ -725,6 +805,7 @@ struct PairingTokenField: UIViewRepresentable {
     }
 
     func updateUIView(_ field: UITextField, context: Context) {
+        guard current() else { return }
         context.coordinator.parent = self
         field.placeholder = prompt
         field.accessibilityLabel = prompt
@@ -736,7 +817,7 @@ struct PairingTokenField: UIViewRepresentable {
                 // Correcting an error may recreate a row while it is being
                 // scrolled into view. Do not focus a reused or cancelled row.
                 Task { @MainActor [weak field, weak coordinator = context.coordinator] in
-                    guard let field, let coordinator, coordinator.parent.editing, field.window != nil,
+                    guard let field, let coordinator, coordinator.parent.current(), coordinator.parent.editing, field.window != nil,
                           field.delegate === coordinator else { return }
                     field.becomeFirstResponder()
                 }
@@ -748,6 +829,7 @@ struct PairingTokenField: UIViewRepresentable {
     static func dismantleUIView(_ field: UITextField, coordinator: Coordinator) {
         field.delegate = nil
         field.removeTarget(coordinator, action: #selector(Coordinator.changed(_:)), for: .editingChanged)
+        if field.isFirstResponder { field.resignFirstResponder() }
         field.text = nil
     }
 }
@@ -755,22 +837,21 @@ struct PairingTokenField: UIViewRepresentable {
 struct PairingSteps: View {
     let page: UUID
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dynamicTypeSize) private var textSize
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
     @State private var selection = PairingStep.token
     private var step: PairingStep { selection.resolved(in: bus.link) }
-    @State private var value = EnrollmentInput.prefix
-    private var hasInput: Bool {
-        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !text.isEmpty && text != EnrollmentInput.prefix
-    }
+    @State private var draft = PairingTokenDraft()
+    private var value: String { draft.value }
+    private var hasInput: Bool { draft.hasInput }
     private var tokenEditor: Binding<String> {
         Binding(get: { value }, set: { next in
             guard next != value else { return }
             // Editing, even if the original characters are entered again,
             // retires the earlier request for confirmation.
-            if checking != nil { checking = nil; waiting = false }
-            value = next
+            if draft.checking != nil { draft.checking = nil; waiting = false }
+            draft.value = next
             error = nil
             cancelTokenReview()
         })
@@ -800,46 +881,57 @@ struct PairingSteps: View {
     @State private var error: String?
     @State private var waiting = false
     @State private var replacing = false
-    @State private var checking: UUID?
     @State private var tokenReview: LinkRegistrationReview?
     @State private var review = PairingReview()
     @State private var confirmingPairing = false
-    @State private var editing = false
     private var saved: Bool { bus.link.tokenSuffix != nil }
 
+    /// A tall validation message must scroll with the form when pinning it
+    /// would occupy the space needed to edit, save or discard the draft.
+    static func inlineCorrection(height: CGFloat, textSize: DynamicTypeSize) -> Bool {
+        height < 360 || textSize.isAccessibilitySize
+    }
+
     var body: some View {
+        GeometryReader { bounds in
+            entryPage(inline: Self.inlineCorrection(height: bounds.size.height, textSize: textSize))
+        }
+    }
+
+    private func correction(_ message: String, scroll: ScrollViewProxy) -> some View {
+        let session = draft.id
+        return PairingCorrection(message: message) {
+            guard draft.id == session, error == message else { return }
+            error = nil
+            // Only this explicit action returns to the field. A subsequent
+            // keyboard event cannot pull the buttons from under the owner.
+            scroll.scrollTo("setup.tokenRow", anchor: .center)
+            draft.editing = true
+        }
+    }
+
+    private func entryPage(inline: Bool) -> some View {
         ScrollViewReader { scroll in
-            setupForm
+            setupForm(inline: inline, scroll: scroll)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if step == .token, let error {
-                        PairingCorrection(message: error) {
-                            self.error = nil
-                            scroll.scrollTo("setup.tokenRow", anchor: .center)
-                            editing = true
-                        }
-                    }
+                    if !inline, step == .token, let error { correction(error, scroll: scroll) }
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
-                    if step == .token, editing {
-                        scroll.scrollTo("setup.tokenRow", anchor: .center)
-                    }
-                }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
-                    if step != .token, error != nil { scroll.scrollTo("setup.error", anchor: .center) }
+                    if error != nil, inline || step != .token { scroll.scrollTo("setup.error", anchor: .center) }
                 }
-                .task(id: error) {
+                .task(id: (inline || step != .token) ? error : nil) {
                     // Wait for the inserted Form row to acquire its frame.
                     // Also covers a hardware keyboard with no hide event.
-                    guard step != .token, error != nil else { return }
+                    guard let message = error, inline || step != .token else { return }
                     await Task.yield()
-                    guard !Task.isCancelled, error != nil else { return }
+                    guard !Task.isCancelled, error == message else { return }
                     scroll.scrollTo("setup.error", anchor: .center)
                 }
         }
     }
 
-    private var setupForm: some View {
+    private func setupForm(inline: Bool, scroll: ScrollViewProxy) -> some View {
         Form {
             Section {
                 HStack(spacing: 14) {
@@ -859,7 +951,11 @@ struct PairingSteps: View {
                 Section { RegistrationHelp() }
             } else {
                 switch step {
-                case .token: token
+                case .token:
+                    token
+                    if inline, let error {
+                        Section { correction(error, scroll: scroll).id("setup.error") }
+                    }
                 case .bluetooth: bluetooth
                 case .controls(let owner): options(for: owner)
                 case .complete(let owner): finish(for: owner)
@@ -910,31 +1006,27 @@ struct PairingSteps: View {
         .onChange(of: phase) { _, next in
             guard next == .background else { return }
             review.cancel()
-            checking = nil
+            draft = PairingTokenDraft()
             waiting = false
             error = nil
             confirmingPairing = false
             cancelTokenReview()
-            value = EnrollmentInput.prefix
-            editing = false
         }
         .onChange(of: step) { _, current in
             guard current != selection else { return }
             review.cancel()
             confirmingPairing = false
             cancelTokenReview()
-            checking = nil
+            draft = PairingTokenDraft()
             waiting = false
             error = nil
-            value = EnrollmentInput.prefix
             selection = current
         }
         .onDisappear {
             review.cancel()
-            checking = nil
+            draft = PairingTokenDraft()
             waiting = false
             cancelTokenReview()
-            value = EnrollmentInput.prefix
             room.leavePairingPage(page)
         }
     }
@@ -960,6 +1052,7 @@ struct PairingSteps: View {
     }
 
     private var secureToken: some View {
+        let session = draft.id
         let prompt = cabinText("Paste or type your personal SDK token", "個人用SDKトークンを入力またはペースト",
                                "粘贴或输入个人 SDK 令牌", "貼上或輸入個人 SDK 權杖")
         return VStack(alignment: .leading, spacing: 8) {
@@ -976,7 +1069,9 @@ struct PairingSteps: View {
                 .accessibilityIdentifier("setup.tokenHint")
             HStack(spacing: 10) {
                 Image(systemName: "lock.fill").foregroundStyle(.secondary).accessibilityHidden(true)
-                PairingTokenField(prompt: prompt, value: tokenEditor, editing: $editing, submit: submitToken)
+                PairingTokenField(prompt: prompt, value: tokenEditor, editing: $draft.editing,
+                                  submit: { submitToken(session) }, current: { draft.id == session })
+                    .id(session)
                     .privacySensitive()
                     .frame(maxWidth: .infinity, minHeight: 48)
             }
@@ -984,25 +1079,13 @@ struct PairingSteps: View {
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
             .overlay {
                 RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(editing ? Color.accentColor : Color.secondary, lineWidth: editing ? 2 : 1)
+                    .strokeBorder(draft.editing ? Color.accentColor : Color.secondary, lineWidth: draft.editing ? 2 : 1)
                     .allowsHitTesting(false)
             }
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .contain)
         .id("setup.tokenRow")
-    }
-
-    @ViewBuilder private var tokenControls: some View {
-        PairingTokenStatus(count: EnrollmentInput.count(value), valid: EnrollmentInput.token(value) != nil)
-        Button(action: submitToken) {
-            Text(cabinText("Save token", "トークンを保存", "保存令牌", "儲存權杖"))
-                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                .frame(minHeight: 44)
-        }
-        .buttonStyle(.borderedProminent)
-        .disabled(!hasInput || waiting)
-        .accessibilityIdentifier("setup.save")
     }
 
     @ViewBuilder private var token: some View {
@@ -1032,35 +1115,21 @@ struct PairingSteps: View {
                 Label(cabinText("Token saved", "トークンは保存済みです", "令牌已保存", "權杖已儲存"), systemImage: "checkmark.shield")
             }
             secureToken
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 24) { tokenControls }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 8) { tokenControls }
-            }
-            .accessibilityElement(children: .contain)
-            if hasInput {
-                Button(role: .cancel) {
-                    editing = false
-                    checking = nil
-                    waiting = false
-                    cancelTokenReview()
-                    value = EnrollmentInput.prefix
-                    error = nil
-                } label: {
-                    Text(cabinText("Cancel editing", "編集を取り消す", "取消编辑", "取消編輯"))
-                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true).frame(minHeight: 44)
-                }
-                .accessibilityIdentifier("setup.cancelEdit")
-            }
+            let session = draft.id
+            PairingTokenControls(count: EnrollmentInput.count(value), valid: EnrollmentInput.token(value) != nil,
+                                 hasInput: hasInput, canSave: draft.canSave && !waiting,
+                                 save: { submitToken(session) }, cancel: { cancelEditing(session) })
         } footer: {
             Text(cabinText("Keep your token private.", "トークンはほかの人に見せないでください。",
                            "请妥善保管令牌。", "請妥善保管權杖。"))
         }
         Section {
             Button(cabinText("Continue", "続ける", "继续", "繼續")) {
+                guard !waiting, draft.canContinue(in: bus.link) else { return }
                 error = nil
                 selection = PairingStep.token.continued(in: bus.link)
             }
-            .disabled(!saved || hasInput || waiting || PairingStep.token.continued(in: bus.link) == .token)
+            .disabled(waiting || !draft.canContinue(in: bus.link))
             .accessibilityIdentifier("setup.continue")
             Button(room.local ? cabinText("Use the room without pairing", "接続せずに部屋を使う", "暂不配对，直接使用房间", "暫不配對，直接使用房間") :
                    cabinText("Return to the room", "部屋に戻る", "返回房间", "返回房間")) { room.closeOverlay() }
@@ -1068,9 +1137,17 @@ struct PairingSteps: View {
         }
     }
 
-    private func submitToken() {
-        editing = false
-        guard hasInput, !waiting, step == .token else { return }
+    private func cancelEditing(_ session: UUID) {
+        guard draft.discard(session) else { return }
+        waiting = false
+        cancelTokenReview()
+        error = nil
+    }
+
+    private func submitToken(_ session: UUID) {
+        guard draft.id == session else { return }
+        draft.editing = false
+        guard draft.canSave, !waiting, step == .token else { return }
         guard let token = EnrollmentInput.token(value) else {
             error = cabinText("Check all 48 characters, starting with mgst_.", "mgst_で始まる48文字すべてを確認してください。",
                     "请检查以 mgst_ 开头的全部 48 个字符。", "請檢查以 mgst_ 開頭的全部 48 個字元。")
@@ -1083,16 +1160,17 @@ struct PairingSteps: View {
         guard let prepare = bus.reviewRegistration else { error = verificationHelp; return }
         cancelTokenReview()
         let attempt = UUID()
-        checking = attempt
+        draft.checking = attempt
         waiting = true
         error = nil
         Task {
             defer {
-                if checking == attempt { checking = nil; waiting = false }
+                if draft.checking == attempt { draft.checking = nil; waiting = false }
             }
+            guard !Task.isCancelled, draft.accepts(attempt, token: token) else { return }
             do {
                 let choice = try await prepare(.token(token))
-                guard checking == attempt, !Task.isCancelled, EnrollmentInput.token(value) == token else {
+                guard !Task.isCancelled, draft.accepts(attempt, token: token) else {
                     bus.cancelRegistration(choice)
                     return
                 }
@@ -1100,8 +1178,8 @@ struct PairingSteps: View {
                     tokenReview = choice
                     replacing = true
                 } else { save(choice, approved: false) }
-            } catch LinkFailure.busy { if checking == attempt { self.error = registrationBusy } }
-            catch { if checking == attempt { self.error = verificationHelp } }
+            } catch LinkFailure.busy { if draft.checking == attempt { self.error = registrationBusy } }
+            catch { if draft.checking == attempt { self.error = verificationHelp } }
         }
     }
 
@@ -1120,7 +1198,8 @@ struct PairingSteps: View {
         }
         do {
             try save(token, choice, approved)
-            value = EnrollmentInput.prefix
+            draft = PairingTokenDraft()
+            waiting = false
             error = nil
         } catch LinkFailure.busy {
             self.error = registrationBusy

@@ -214,11 +214,16 @@ final class RoomJourney: XCTestCase {
     /// SwiftUI creates Form rows lazily. Scroll in the sheet, keeping the
     /// gesture above the keyboard and away from the room's own pan controls.
     private func reveal(_ row: XCUIElement, forTap: Bool = false, fullTarget: Bool = false) -> Bool {
-        guard app.buttons["sheet.close"].waitForExistence(timeout: 5) else { return false }
+        let close = app.buttons["sheet.close"]
+        guard close.waitForExistence(timeout: 5) else { return false }
         let containers = [app.collectionViews.firstMatch, app.tables.firstMatch, app.scrollViews.firstMatch]
         for attempt in 0...4 {
             let form = containers.first(where: { $0.exists }) ?? app
             var visible = form.frame.intersection(app.frame)
+            if fullTarget {
+                let top = max(visible.minY, close.frame.maxY + 1)
+                visible = CGRect(x: visible.minX, y: top, width: visible.width, height: max(0, visible.maxY - top))
+            }
             let keyboard = app.keyboards.firstMatch
             if keyboard.exists, keyboard.frame.intersects(visible) {
                 visible.size.height = max(0, keyboard.frame.minY - visible.minY)
@@ -243,6 +248,55 @@ final class RoomJourney: XCTestCase {
             }
         }
         return false
+    }
+
+    /// Correction changes both the keyboard and the Form's visible height.
+    /// Sample the actual controls twice, then tap only the center of the
+    /// stable button. Never log or snapshot the token's contents.
+    private func tapTokenControl(_ name: String, clearOf other: [XCUIElement]) -> Bool {
+        let target = app.buttons.matching(identifier: name)
+        let close = app.buttons["sheet.close"]
+        let keyboard = app.keyboards.firstMatch
+        let forms = [app.collectionViews.firstMatch, app.tables.firstMatch, app.scrollViews.firstMatch]
+        var adjustedForKeyboard = false
+        guard stableTapTarget(name, observe: {
+            guard close.exists, let form = forms.first(where: { $0.exists && !$0.frame.isEmpty }) else { return nil }
+            let visible = form.frame.intersection(self.app.frame)
+            let button = target.firstMatch
+            if !adjustedForKeyboard, button.exists {
+                let frame = button.frame
+                if !frame.isEmpty, !visible.contains(frame) || frame.minY <= close.frame.maxY ||
+                    (keyboard.exists && keyboard.frame.intersects(frame)) {
+                    // The keyboard may have finished opening after reveal.
+                    // Scroll only. Still require two fresh observations.
+                    adjustedForKeyboard = true
+                    _ = self.reveal(button, forTap: true, fullTarget: true)
+                    return nil
+                }
+            }
+            guard let frame = self.actionableFrame(target, in: visible),
+                  frame.width >= 44, frame.height >= 44, frame.minY > close.frame.maxY,
+                  !keyboard.exists || !keyboard.frame.intersects(frame),
+                  !other.contains(where: { $0.exists && $0.frame.intersects(frame) }) else { return nil }
+            return frame
+        }) else {
+            self.describeTokenControls()
+            XCTFail("Expected one unobstructed and stable " + name + " above the keyboard")
+            return false
+        }
+        target.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        return true
+    }
+
+    private func describeTokenControls() {
+        for name in ["setup.cancelEdit", "setup.save", "setup.correct", "setup.continue", "sheet.close"] {
+            describeButton(name)
+        }
+        let count = app.staticTexts["setup.tokenCount"]
+        let keyboard = app.keyboards.firstMatch
+        print("MusePad token controls", "validation visible", app.staticTexts["setup.error"].exists,
+              "prefix count", count.exists && count.label == "5 / 48", "keyboard", keyboard.exists)
+        if keyboard.exists { print("MusePad keyboard frame", keyboard.frame) }
     }
 
     private func checkInvalidToken() {
@@ -275,7 +329,8 @@ final class RoomJourney: XCTestCase {
         XCTAssertTrue(reveal(save, forTap: true, fullTarget: true), "Reach Save token")
         XCTAssertTrue(eventually(3) { count.exists && count.label == "8 / 48" },
                       "Backspace must leave the fixed prefix intact and typing must count it once")
-        tap("setup.save")
+        let cancel = app.buttons["setup.cancelEdit"]
+        guard tapTokenControl("setup.save", clearOf: [count, cancel, secure]) else { return }
 
         // A validation failure must reveal itself. Do not scroll on behalf
         // of the owner until we have observed the post-submit layout.
@@ -309,11 +364,22 @@ final class RoomJourney: XCTestCase {
         tap("setup.correct")
         XCTAssertTrue(eventually(5) { !alert.exists && !edit.exists && secure.exists && secure.isHittable },
                       "Correction must return to the protected field without another scroll")
-        let cancel = app.buttons["setup.cancelEdit"]
         XCTAssertTrue(reveal(cancel, forTap: true, fullTarget: true))
         XCTAssertEqual(cancel.label, "編集を取り消す")
-        tap("setup.cancelEdit")
-        XCTAssertTrue(eventually(5) { !alert.exists && !cancel.exists && save.exists && !save.isEnabled })
+        guard tapTokenControl("setup.cancelEdit", clearOf: [count, save, secure, next]) else { return }
+        guard stableTapTarget("setup.save after discard", observe: {
+            // Read the save state even if a cancelled row has not yet left
+            // the accessibility tree. All four conditions must hold together.
+            let noError = !alert.exists && !edit.exists
+            let noCancel = !cancel.exists
+            let disabled = save.exists && !save.isEnabled
+            guard noError, noCancel, disabled else { return nil }
+            return save.frame
+        }) else {
+            describeTokenControls()
+            XCTFail("One discard tap must clear the error and remove Cancel with Save disabled")
+            return
+        }
         XCTAssertTrue(reveal(count, fullTarget: true))
         XCTAssertEqual(count.label, "5 / 48")
         XCTAssertTrue(reveal(next))

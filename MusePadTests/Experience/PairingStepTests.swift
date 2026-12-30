@@ -103,6 +103,123 @@ final class PairingStepTests: XCTestCase {
         }
     }
 
+    @MainActor func testDiscardAfterCorrectionClearsTheDraftAndRejectsLateFieldEvents() {
+        var draft = PairingTokenDraft()
+        let session = draft.id
+        var submits = 0
+        let input = PairingTokenField(
+            prompt: "Private",
+            value: Binding(get: { draft.value }, set: { draft.value = $0 }),
+            editing: Binding(get: { draft.editing }, set: { draft.editing = $0 }),
+            submit: { submits += 1; draft.editing = false },
+            current: { draft.id == session })
+        let editor = input.makeCoordinator()
+        let field = input.makeField(coordinator: editor)
+        defer { PairingTokenField.dismantleUIView(field, coordinator: editor) }
+        editor.textFieldDidBeginEditing(field)
+        XCTAssertTrue(draft.editing)
+        XCTAssertFalse(draft.hasInput)
+        XCTAssertFalse(draft.canSave)
+        let range = NSRange(location: 0, length: 0)
+        XCTAssertTrue(editor.textField(field, shouldChangeCharactersIn: range, replacementString: "bad"))
+        field.text = "bad"
+        field.sendActions(for: .editingChanged)
+        XCTAssertEqual(EnrollmentInput.count(draft.value), 8)
+        XCTAssertTrue(draft.hasInput)
+        XCTAssertTrue(draft.canSave)
+        XCTAssertNil(EnrollmentInput.token(draft.value))
+        XCTAssertFalse(editor.textFieldShouldReturn(field))
+        XCTAssertEqual(submits, 1)
+        XCTAssertFalse(draft.editing)
+        editor.textFieldDidBeginEditing(field)
+        XCTAssertTrue(draft.editing)
+        XCTAssertTrue(editor.textField(field, shouldChangeCharactersIn: NSRange(location: 3, length: 0),
+                                       replacementString: "x"))
+        let controls = PairingTokenControls(count: 8, valid: false, hasInput: draft.hasInput,
+                                            canSave: draft.canSave, save: { XCTFail("Discard cannot save") },
+                                            cancel: { _ = draft.discard(session) })
+        controls.cancel()
+        XCTAssertNotEqual(draft.id, session)
+        XCTAssertFalse(draft.editing)
+        XCTAssertFalse(draft.hasInput)
+        XCTAssertFalse(draft.canSave)
+        XCTAssertEqual(EnrollmentInput.count(draft.value), 5)
+        XCTAssertTrue(PairingSteps.editableEntry(draft.value).isEmpty)
+
+        // Events queued by the software keyboard may outlive the removed row.
+        field.text = "badx"
+        field.sendActions(for: .editingChanged)
+        editor.textFieldDidBeginEditing(field)
+        XCTAssertFalse(editor.textFieldShouldReturn(field))
+        XCTAssertFalse(editor.textField(field, shouldChangeCharactersIn: range, replacementString: "x"))
+        XCTAssertEqual(submits, 1)
+        XCTAssertFalse(draft.editing)
+        XCTAssertEqual(EnrollmentInput.count(draft.value), 5)
+        XCTAssertFalse(draft.canSave)
+
+        draft.value = EnrollmentInput.prefix + "new"
+        draft.editing = true
+        controls.cancel()
+        editor.textFieldDidEndEditing(field)
+        XCTAssertTrue(draft.editing)
+        XCTAssertEqual(EnrollmentInput.count(draft.value), 8)
+        XCTAssertTrue(draft.canSave)
+    }
+
+    @MainActor func testDiscardInvalidatesPendingVerificationWithoutRemovingASavedToken() {
+        let link = savedToken()
+        var draft = PairingTokenDraft()
+        XCTAssertTrue(draft.canContinue(in: link))
+        XCTAssertFalse(draft.canContinue(in: RoomLinkState()))
+        let token = EnrollmentInput.prefix + LinkWire.url64(Data(repeating: 0, count: 32))
+        draft.value = token
+        XCTAssertTrue(EnrollmentInput.token(draft.value) != nil)
+        let check = UUID()
+        draft.checking = check
+        XCTAssertTrue(draft.accepts(check, token: token))
+        XCTAssertFalse(draft.canContinue(in: link))
+        XCTAssertFalse(draft.canSave)
+        XCTAssertTrue(draft.hasInput)
+        let session = draft.id
+        XCTAssertTrue(draft.discard(session))
+        XCTAssertNil(draft.checking)
+        XCTAssertFalse(draft.discard(session))
+        XCTAssertFalse(draft.hasInput)
+        XCTAssertFalse(draft.canSave)
+        XCTAssertEqual(EnrollmentInput.count(draft.value), 5)
+        XCTAssertTrue(draft.canContinue(in: link))
+        XCTAssertFalse(draft.canContinue(in: RoomLinkState()))
+        XCTAssertFalse(draft.accepts(check, token: token))
+        draft.value = token
+        draft.checking = UUID()
+        XCTAssertFalse(draft.accepts(check, token: token))
+        XCTAssertFalse(draft.canContinue(in: link))
+    }
+
+    @MainActor func testTokenActionsFitNarrowLandscapeAndLargeTypeAcrossAllFourLanguages() {
+        XCTAssertTrue(PairingSteps.inlineCorrection(height: 320, textSize: .large))
+        XCTAssertTrue(PairingSteps.inlineCorrection(height: 768, textSize: .accessibility5))
+        XCTAssertFalse(PairingSteps.inlineCorrection(height: 694, textSize: .large))
+        for language in CabinLanguage.allCases {
+            for (width, type) in [(CGFloat(500), DynamicTypeSize.large), (CGFloat(220), DynamicTypeSize.accessibility5)] {
+                @MainActor func measure(_ entered: Bool) -> CGSize {
+                    let row = PairingTokenControls(count: entered ? 8 : 5, valid: false, hasInput: entered,
+                                                   canSave: entered, save: {}, cancel: {}, language: language)
+                    let host = UIHostingController(rootView: row.environment(\.dynamicTypeSize, type))
+                    host.safeAreaRegions = []
+                    let size = host.sizeThatFits(in: CGSize(width: width, height: 1600))
+                    XCTAssertGreaterThan(size.width, 0, language.rawValue)
+                    XCTAssertLessThanOrEqual(size.width, width + 0.5, language.rawValue)
+                    XCTAssertGreaterThanOrEqual(size.height, 44, language.rawValue)
+                    return size
+                }
+                let initial = measure(false)
+                let typing = measure(true)
+                XCTAssertGreaterThanOrEqual(typing.height - initial.height, 54, language.rawValue)
+            }
+        }
+    }
+
     @MainActor func testDeletingMalformedWholeTo43NeverSuppliesAPrefixWithoutAWholeReplacement() {
         // The final 43 letters would be a valid continuation if selected and
         // pasted anew. Removing one or several letters is a different edit.
