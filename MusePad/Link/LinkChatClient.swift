@@ -313,8 +313,29 @@ extension RoomBus {
     }
 }
 
+/// Always read the live registration. A chat cannot retain an earlier
+/// connection or authority after the host has retired it.
+@MainActor protocol LinkChatHost: AnyObject {
+    var bus: RoomBus? { get }
+    var scope: String? { get }
+    var registered: LinkMultiplexer? { get }
+    var authority: LinkAuthority? { get }
+}
+
+extension MuseLink: LinkChatHost {}
+
 @MainActor final class LinkChats {
-    private weak var owner: MuseLink?
+    private weak var owner: (any LinkChatHost)?
+    private let openStorage: @MainActor (String) -> LinkChatStorage
+
+    init() { openStorage = Self.protectedStorage }
+
+    #if DEBUG
+    init(openStorage: @escaping @MainActor (String) -> LinkChatStorage) {
+        self.openStorage = openStorage
+    }
+    #endif
+
     private var bus: RoomBus? { owner?.bus }
     private var storage: LinkChatStorage?
     private var scope: String?
@@ -335,7 +356,7 @@ extension RoomBus {
                   "此对话用于在 MusePad 上交流。", "此對話用於在 MusePad 上交談。")
     }
 
-    func install(_ owner: MuseLink, bus: RoomBus) {
+    func install(_ owner: any LinkChatHost, bus: RoomBus) {
         self.owner = owner
         bus.link.greeting = greeting
         bus.linkAudio.stopSpeech = { [weak self] in self?.stopSpeech() }
@@ -489,30 +510,34 @@ extension RoomBus {
         }
     }
 
+    private static func protectedStorage(_ scope: String) -> LinkChatStorage {
+        // A read failure is different from an absent file. Keep retry
+        // available even if the protected directory was initially locked.
+        var location: URL?
+        func file() throws -> URL {
+            if let location, FileManager.default.fileExists(atPath: location.deletingLastPathComponent().path) {
+                return location
+            }
+            let path = try LinkOwnerStore.folder(scope).appendingPathComponent("destinations.json")
+            location = path
+            return path
+        }
+        return LinkChatStorage(read: {
+            do { return try Data(contentsOf: file()) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        }, write: { data in
+            try data.write(to: file(), options: [.atomic, .completeFileProtection])
+        }, writable: {
+            guard let directory = try? file().deletingLastPathComponent() else { return false }
+            return FileManager.default.isWritableFile(atPath: directory.path)
+        })
+    }
+
     func load(scope: String, newPairing: Bool) {
         if self.scope != scope || storage == nil {
             reset()
             self.scope = scope
-            // A read failure is different from an absent file. Keep retry
-            // available even if the protected directory was initially locked.
-            var location: URL?
-            func file() throws -> URL {
-                if let location, FileManager.default.fileExists(atPath: location.deletingLastPathComponent().path) {
-                    return location
-                }
-                let path = try LinkOwnerStore.folder(scope).appendingPathComponent("destinations.json")
-                location = path
-                return path
-            }
-            let store = LinkChatStorage(read: {
-                do { return try Data(contentsOf: file()) }
-                catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
-            }, write: { data in
-                try data.write(to: file(), options: [.atomic, .completeFileProtection])
-            }, writable: {
-                guard let directory = try? file().deletingLastPathComponent() else { return false }
-                return FileManager.default.isWritableFile(atPath: directory.path)
-            })
+            let store = openStorage(scope)
             self.storage = store
             store.changed = { [weak self, weak store] in
                 guard let self, let store, self.storage === store else { return }
