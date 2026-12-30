@@ -217,3 +217,36 @@ final class PhoneDomainTests: XCTestCase {
         XCTAssertTrue(stack.cards.isEmpty)
     }
 }
+
+extension PhoneDomainTests {
+    func testCallWaitingRetainsEachConnectionInstantAndFollowsTheActiveCall() {
+        var first = PhoneObservation(id: UUID(), outgoing: true, connected: false, held: false, ended: false)
+        var other = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+        var state = ObservedCalls()
+        state.receive(first, now: start)
+        first.connected = true
+        state.receive(first, now: start.addingTimeInterval(2))
+        state.receive(other, now: start.addingTimeInterval(15))
+        XCTAssertEqual(state.card?.id, first.id)
+        XCTAssertEqual(state.card?.connectedSince, start.addingTimeInterval(2))
+        XCTAssertEqual(state.otherCards.map(\.id), [other.id])
+        XCTAssertNil(state.otherCards.first?.connectedSince)
+        other.connected = true
+        state.receive(other, now: start.addingTimeInterval(20))
+        first.held = true
+        state.receive(first, now: start.addingTimeInterval(21))
+        XCTAssertEqual(state.card?.id, other.id)
+        XCTAssertEqual(state.card?.connectedSince, start.addingTimeInterval(20))
+        first.held = false
+        state.receive(first, now: start.addingTimeInterval(34))
+        other.held = true
+        state.receive(other, now: start.addingTimeInterval(35))
+        XCTAssertEqual(state.card?.id, first.id)
+        XCTAssertEqual(state.card?.connectedSince, start.addingTimeInterval(2))
+        other.ended = true
+        state.receive(other, now: start.addingTimeInterval(40))
+        XCTAssertEqual(state.card?.id, first.id)
+        XCTAssertTrue(state.otherCards.isEmpty)
+        XCTAssertTrue(state.busy)
+    }
+}

@@ -87,8 +87,36 @@ struct PhoneVoiceWindow {
     }
 }
 
+/// The widget vocabulary is separate from phone consent. No recognized
+/// widget word can authorize a call or recurring access to private records.
+enum WidgetVoiceWord: String, Equatable {
+    case once = "yes"
+    case remember = "always allow"
+    case decline = "no"
+
+    private static func parse(_ raw: String) -> Self? {
+        guard raw.utf8.count <= 64, !raw.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        else { return nil }
+        let text = SpokenText.normalized(raw).trimmingCharacters(in: .whitespaces)
+        switch text {
+        case "yes", "allow", "allow once", "はい", "許可", "今回だけ", "今回のみ許可", "この版だけ許可": return .once
+        case "always allow", "いつも許可", "常に許可": return .remember
+        case "no", "deny", "decline", "いいえ", "拒否", "許可しない", "だめ": return .decline
+        default: return nil
+        }
+    }
+
+    static func recognize(_ text: String, alternatives: [String], final: Bool, segments: Int,
+                          duration: Double, confidence: Float) -> Self? {
+        guard final, (1...5).contains(segments), (0.08...1.4).contains(duration),
+              (0.8...1).contains(confidence), let choice = parse(text),
+              alternatives.allSatisfy({ parse($0) == choice }) else { return nil }
+        return choice
+    }
+}
+
 enum PhoneVoiceEvent: Equatable {
-    case waiting, listening, processing, touch, answer(PhoneVoiceWord)
+    case waiting, listening, processing, touch, answer(PhoneVoiceWord), widget(WidgetVoiceWord)
 }
 
 @MainActor protocol PhoneVoiceListener: AnyObject {
@@ -107,6 +135,10 @@ enum PhoneVoiceEvent: Equatable {
     var readiness: () -> Readiness = { .blocked }
     var onVisibility: (Bool) -> Void = { _ in }
     private let open: Open
+    private let uptime: () -> Double
+    private var listenAfter: Double?
+    /// Also reject microphone blocks buffered before the recognition window.
+    var discardBefore: (Double) -> Void = { _ in }
     private var prompt: UUID?
     private var generation = UUID()
     private var permitted: (() -> Bool)?
@@ -114,12 +146,25 @@ enum PhoneVoiceEvent: Equatable {
     private var listener: (any PhoneVoiceListener)?
     private var active = false
 
-    init(open: @escaping Open) { self.open = open }
+    init(uptime: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }, open: @escaping Open) {
+        self.open = open
+        self.uptime = uptime
+    }
 
     func visibility(_ visible: Bool) {
         active = visible
         if !visible { cancel() }
         onVisibility(visible)
+    }
+
+    /// Start at visible presentation, independently of request arrival. A
+    /// touch can always end the prompt while the microphone is still closed.
+    func displayed(_ id: UUID, permitted: @escaping () -> Bool, report: @escaping Callback) {
+        guard active, prompt == nil else { report(.touch); return }
+        let boundary = uptime() + 2
+        listenAfter = boundary
+        discardBefore(boundary)
+        begin(id, permitted: permitted, report: report)
     }
 
     func begin(_ id: UUID, permitted: @escaping () -> Bool, report: @escaping Callback) {
@@ -134,6 +179,7 @@ enum PhoneVoiceEvent: Equatable {
     func route(_ frame: [Int16]) {
         guard let id = prompt else { return }
         guard active, permitted?() == true, frame.count == 480 else { cancel(); return }
+        if let listenAfter, uptime() < listenAfter { return }
         switch readiness() {
         case .blocked: cancel()
         case .waiting: playback()
@@ -165,9 +211,10 @@ enum PhoneVoiceEvent: Equatable {
 
     private func receive(_ event: PhoneVoiceEvent, id: UUID) {
         guard prompt == id else { return }
-        guard active, permitted?() == true, readiness() == .ready else { cancel(); return }
+        guard active, permitted?() == true, readiness() == .ready,
+              listenAfter.map({ uptime() >= $0 }) != false else { cancel(); return }
         switch event {
-        case .answer, .touch: end(event)
+        case .answer, .widget, .touch: end(event)
         default: report?(event)
         }
     }
@@ -177,6 +224,7 @@ enum PhoneVoiceEvent: Equatable {
         report = nil
         permitted = nil
         prompt = nil
+        listenAfter = nil
         generation = UUID()
         listener?.stop()
         listener = nil

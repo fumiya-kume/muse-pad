@@ -35,10 +35,23 @@ enum BrowserAddress {
         return search?.url
     }
 
-    static func permits(_ url: URL?, from source: URL? = nil) -> Bool {
-        guard let url, acceptable(url.absoluteString),
-              let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
-              !(source?.scheme?.lowercased() == "https" && scheme == "http"),
+    /// Only a typed address or an activated main-frame link can be rewritten.
+    /// Never repeat a form submission or a server redirect on a new transport.
+    static func secureDestination(_ url: URL?) -> URL? {
+        guard let url, url.baseURL == nil else { return nil }
+        if permits(url) { return url }
+        guard url.scheme?.lowercased() == "http",
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        parts.scheme = "https"
+        if parts.port == 80 { parts.port = nil }
+        guard let upgraded = parts.url, permits(upgraded) else { return nil }
+        return upgraded
+    }
+
+    /// Applied even when there is no previous URL. Navigation failures,
+    /// redirects, history loads and responses never opt into cleartext.
+    static func permits(_ url: URL?, from _: URL? = nil) -> Bool {
+        guard let url, acceptable(url.absoluteString), url.scheme?.lowercased() == "https",
               url.user == nil, url.password == nil, url.baseURL == nil,
               let host = url.host?.lowercased(), validHost(host),
               url.port.map({ (1...65535).contains($0) }) ?? true,
@@ -59,8 +72,8 @@ enum BrowserAddress {
         guard !authority.isEmpty, !authority.contains("@"), !authority.contains("%"),
               !authority.hasSuffix(":"), authority.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
               !value.contains("%") || value.removingPercentEncoding != nil,
-              let url = URL(string: value), permits(url) else { return nil }
-        return url
+              let url = URL(string: value) else { return nil }
+        return secureDestination(url)
     }
 
     private static func validHost(_ host: String) -> Bool {
@@ -72,6 +85,23 @@ enum BrowserAddress {
         return labels.allSatisfy { label in
             (1...63).contains(label.utf8.count) && !label.hasPrefix("-") && !label.hasSuffix("-") &&
             label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+        }
+    }
+}
+
+/// Only ordinary link activations can become a fresh secure GET.
+/// Forms, subframes, automatic windows and redirects never get that privilege.
+enum BrowserNavigationPlan: Equatable {
+    case deny, proceed, open(URL)
+
+    init(url: URL?, activated: Bool, method: String?, mainSource: Bool, mainTarget: Bool?, download: Bool) {
+        guard !download else { self = .deny; return }
+        if mainTarget == nil || (activated && mainTarget == true) {
+            guard activated, mainSource, method == "GET",
+                  let target = BrowserAddress.secureDestination(url) else { self = .deny; return }
+            self = .open(target)
+        } else {
+            self = BrowserAddress.permits(url) ? .proceed : .deny
         }
     }
 }
@@ -121,7 +151,7 @@ enum BrowserPrivacy {
                 row["type"] = type
             }
             if tag == "a", let href = raw["href"] as? String {
-                let path = address(URL(string: href))
+                let path = address(BrowserAddress.secureDestination(URL(string: href)))
                 if !path.isEmpty { row["href"] = String(path.prefix(160)) }
             }
             // Even innocuous-looking inputs can hold autofill or owner data.
@@ -171,6 +201,7 @@ struct BrowserAccess {
     typealias Time = ContinuousClock.Instant
     private(set) var controller = Controller.person
     private(set) var sharing = false
+    private(set) var allowsChanges = false
     private(set) var lease = UUID()
     private var lastUse: Time
     private var lastMuse: Time?
@@ -180,15 +211,28 @@ struct BrowserAccess {
     mutating func share(control: Bool, now: Time = .now) {
         lease = UUID()
         sharing = true
-        controller = control ? .muse : .person
+        allowsChanges = control
+        controller = .person
         lastUse = now
-        lastMuse = control ? now : nil
+        lastMuse = nil
+    }
+
+    /// Permission alone never freezes the page. The first operation starts
+    /// the controller timer without invalidating that operation's read ticket.
+    mutating func beginControl(now: Time = .now) -> Bool {
+        guard sharing, allowsChanges else { return false }
+        controller = .muse
+        activity(muse: true, now: now)
+        return true
     }
 
     mutating func takeBack(stopSharing: Bool, now: Time = .now) {
         lease = UUID()
         controller = .person
-        if stopSharing { sharing = false }
+        if stopSharing {
+            sharing = false
+            allowsChanges = false
+        }
         lastMuse = nil
         lastUse = now
     }

@@ -22,12 +22,24 @@ struct DeferredConversation {
     let end: () -> Void
 }
 
+/// Identity of the visible PIN field, captured before the comparison.
+struct RoomUnlockTarget: Equatable {
+    let session: UUID
+    let owner: String?
+    let policy: UInt64
+    let route: RoomOverlay
+    let destination: RoomOverlay
+    let request: UUID?
+}
+
 struct ApprovalRequest: Identifiable {
     let id = UUID()
     let owner: String
     let title: String
     let message: String
     let deadline: Date
+    let limit: ContinuousClock.Instant
+    let question: OwnerQuestion?
     let action: String
     let phonePrompt: Bool
     let training: Bool
@@ -197,6 +209,25 @@ enum NativeCard {
         foreground && (unlocked || (registrationAvailable && bus.trustedDevicePresent && bus.presenceAllowed))
     }
     var settingsAllowed: Bool { !bus.passcodeSet || verifiedOwner }
+
+    var unlockTarget: RoomUnlockTarget? {
+        guard foreground, let route = overlay, destination(for: route) == .unlock,
+              !bus.phoneCardVisible, !bus.browserVisible else { return nil }
+        if route == .consent {
+            guard let approval, stillVisible(approval) else { return nil }
+        } else if approval != nil { return nil }
+        return RoomUnlockTarget(session: accessSession, owner: bus.link.owner,
+                                policy: bus.trainingPolicyRevision, route: route,
+                                destination: route == .unlock ? expectedOverlay : route,
+                                request: approval?.id)
+    }
+
+    @discardableResult
+    func acceptUnlock(_ target: RoomUnlockTarget) -> Bool {
+        guard unlockTarget == target, !Task.isCancelled else { return false }
+        unlocked = true
+        return true
+    }
     private var otherDecision: Bool {
         approval != nil || bus.phonePromptVisible || bus.spokenPromptID != nil || bus.trainingVisible
     }
@@ -269,15 +300,34 @@ enum NativeCard {
             }
             return WidgetWindow(session: session, localUnlock: self.unlocked ? self.widgetUnlock : nil)
         }
+        bus.interruptForPhone = { [weak self] in
+            guard let self else { return }
+            // Observation can precede SwiftUI reconciliation.
+            if self.overlay != nil || self.approval != nil { self.closeOverlay() }
+            if self.bus.browserVisible { self.bus.closeBrowser() }
+            if self.secondary != nil { self.cancelSpotlight() }
+        }
+        bus.retireQuestion = { [weak self] id in
+            guard let self, let request = self.approval, request.question?.id == id else { return }
+            self.resolveApproval(false, id: request.id)
+        }
+        bus.authorizeQuestion = { [weak self] question in
+            guard let self, !Task.isCancelled, question.valid(), self.bus.passcodeSet,
+                  !self.verifiedOwner else { return false }
+            return await self.requestApproval(title: question.title, message: question.message,
+                                              action: question.action, forPhone: question.kind == .phone,
+                                              question: question)
+        }
         bus.authorizeOwner = { [weak self] in
-            guard let self, self.foreground else { return false }
+            guard let self, self.foreground, !Task.isCancelled, self.approval == nil,
+                  !self.bus.phonePromptVisible, !self.bus.trainingVisible, self.bus.spokenPromptID == nil,
+                  !self.bus.phoneBusy, !self.bus.phoneCardVisible else { return false }
             if self.verifiedOwner { return true }
             if self.bus.passcodeSet {
                 return await self.requestApproval(
                     title: cabinText("Confirm access", "アクセスの確認"),
                     message: cabinText("Allow the pending request on this iPad?", "このiPadで保留中の操作を許可しますか？"),
-                    action: cabinText("Allow once", "今回のみ許可"),
-                    forPhone: self.bus.phonePromptVisible)
+                    action: cabinText("Allow once", "今回のみ許可"))
             }
             return await self.verifyDeviceOwner()
         }
@@ -404,15 +454,16 @@ enum NativeCard {
     }
 
     private func requestApproval(title: String, message: String, action: String, forPhone: Bool = false,
-                                 forTraining: Bool = false,
+                                 forTraining: Bool = false, question: OwnerQuestion? = nil,
                                  trainingAccess: ((TrainingReviewAccess) -> Void)? = nil) async -> Bool {
         guard let owner = bus.link.owner, foreground, registrationAvailable, bus.link.status == .ready, overlay == nil,
               !bus.browserVisible, !bus.phoneBusy, !bus.phoneCardVisible, bus.presenceAllowed,
               approval == nil, bus.media.invitation == nil,
               bus.phonePromptVisible == forPhone, bus.spokenPromptID == nil, bus.trainingVisible == forTraining,
-              resting == .awake, !Task.isCancelled else { return false }
+              resting == .awake, question?.valid() != false, !Task.isCancelled else { return false }
         let request = ApprovalRequest(owner: owner, title: title, message: message,
-                                      deadline: Date().addingTimeInterval(40), action: action, phonePrompt: forPhone,
+                                      deadline: Date().addingTimeInterval(40), limit: .now.advanced(by: .seconds(40)),
+                                      question: question, action: action, phonePrompt: forPhone,
                                       training: forTraining, trainingAccess: trainingAccess)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -433,7 +484,8 @@ enum NativeCard {
 
     private func stillVisible(_ request: ApprovalRequest) -> Bool {
         foreground && overlay == .consent && registrationAvailable && resting == .awake &&
-            bus.link.owner == request.owner && bus.link.status == .ready &&
+            request.question?.valid() != false && Date.now < request.deadline &&
+            ContinuousClock.now < request.limit && bus.link.owner == request.owner && bus.link.status == .ready &&
             !bus.phoneBusy && !bus.phoneCardVisible && request.phonePrompt == bus.phonePromptVisible &&
             request.training == bus.trainingVisible && bus.media.invitation == nil &&
             bus.spokenPromptID == nil && !bus.browserVisible && bus.presenceAllowed
@@ -441,11 +493,13 @@ enum NativeCard {
 
     func resolveApproval(_ allowed: Bool, id: UUID? = nil) {
         guard let request = approval, id == nil || request.id == id else { return }
-        let valid = allowed && Date() < request.deadline && settingsAllowed && stillVisible(request)
+        let valid = allowed && id == request.id && settingsAllowed && stillVisible(request) &&
+            (request.question == nil || unlocked)
         if valid, request.training, let access = TrainingReviewAccess(bus, locallyUnlocked: unlocked) {
             request.trainingAccess?(access)
         }
         decisionDeadline?.cancel()
+        protection.cancel()
         let pending = answer
         answer = nil
         approval = nil
@@ -611,6 +665,7 @@ enum NativeCard {
         }
         bus.update(currentConditions())
         UIApplication.shared.isIdleTimerDisabled = foreground && registrationAvailable && (inConversation || bus.trainingVisible ||
+            (bus.browserVisible && bus.browserPlaying && !bus.phoneBusy && !bus.phoneCardVisible) ||
             (keepAwake && overlay == nil && !bus.browserVisible))
         if rightOccupied {
             if tour != .off { tour = .off }

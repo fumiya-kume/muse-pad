@@ -144,3 +144,79 @@ final class AudioPriorityTests: XCTestCase {
     }
 }
 #endif
+
+#if os(iOS)
+extension AudioPriorityTests {
+    @MainActor func testObservedPhoneCallInterruptsOneInvitationInEveryPhase() {
+        for phase in [SoundOperation.Phase.preparing, .playing, .answering] {
+            let bus = RoomBus()
+            let media = MuseMedia(bus: bus)
+            media.bind()
+            let op = SoundOperation("muserooms.call", started: media.now, chat: "Main", pairing: media.generation)
+            op.phase = phase
+            media.sound = op
+            bus.media.invitation = "Sample"
+            let wire = PrivacyTestCall()
+            if phase == .answering {
+                let run = LiveAudioCall(origin: .answer, video: false, now: media.now, chat: "Main",
+                                        previous: [], wait: .standard)
+                media.call = run
+                run.session = wire
+                run.bufferedAnswer = [.audio(Data(count: 48))]
+            }
+            bus.phoneBusy = true
+            bus.enforcePhonePriority()
+            bus.phoneBusy = false
+            media.answerByTouch(true)
+            media.advance(op, now: media.now + 150)
+            guard case .success(let payload)? = op.result else { return XCTFail("No decision") }
+            XCTAssertEqual(payload["answer"] as? String, "no_answer")
+            XCTAssertTrue((payload["note"] as? String)?.contains("phone") == true)
+            XCTAssertNil(media.sound)
+            XCTAssertNil(media.call)
+            XCTAssertNil(bus.media.invitation)
+            XCTAssertFalse(bus.media.capturing || bus.media.announcement)
+            XCTAssertEqual(wire.ended, phase == .answering ? 1 : 0)
+        }
+    }
+}
+#endif
+
+#if os(iOS)
+extension AudioPriorityTests {
+    @MainActor func testServerSpeechStartDelayedUntilWidgetAppearsCannotAuthorizeIt() {
+        let bus = RoomBus()
+        let media = MuseMedia(bus: bus)
+        media.bind()
+        let run = LiveAudioCall(origin: .tap, video: false, now: media.now, chat: "Main",
+                                previous: [], wait: .standard)
+        let wire = PrivacyTestCall()
+        run.session = wire
+        run.ready = true
+        media.call = run
+        media.attachPhoneVoice(to: run)
+        var grants = 0
+        bus.consumeSpokenAnswer = { _, _ in grants += 1; return true }
+        let block = [Int16](repeating: 600, count: 480)
+        run.pacer.add(block)
+        for index in 0..<2 {
+            bus.spokenPromptID = UUID()
+            XCTAssertTrue(run.privacyHeld)
+            XCTAssertEqual(run.pacer.count, 0)
+            let id = "prior-\(index)"
+            bus.linkAudio.speechItemBegan?(id)
+            media.event(.speechStarted, for: run)
+            media.microphone(block, in: run)
+            media.event(.transcript(id: id, text: "yes"), for: run)
+            XCTAssertEqual(grants, 0)
+            XCTAssertEqual(run.pacer.count, 0)
+            XCTAssertTrue(bus.lines.isEmpty)
+            bus.spokenPromptID = nil
+            XCTAssertFalse(run.privacyHeld)
+        }
+        XCTAssertEqual(wire.discarded, 4)
+        XCTAssertEqual(wire.ended, 0)
+        media.finishCall(cue: false)
+    }
+}
+#endif

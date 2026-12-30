@@ -507,6 +507,7 @@ extension MuseContent {
     }
 
     private func clearPrompt() {
+        if let waitingForVerification { bus?.retireQuestion(waitingForVerification) }
         verification?.cancel()
         verification = nil
         if let prompt, bus?.spokenPromptID == prompt.id { bus?.spokenPromptID = nil }
@@ -564,7 +565,20 @@ extension MuseContent {
             apply(decision, to: question)
             return
         }
-        guard waitingForVerification == nil, let verify = bus.authorizeOwner else { return }
+        guard waitingForVerification == nil else { return }
+        let policy = bus.trainingPolicyRevision
+        let proof = bus.trainingPhoneRevision
+        let presence = bus.chatPermissionRevision
+        let request = OwnerQuestion(id: question.id, kind: .widget,
+            title: cabinText("Widget network access", "ウィジェットの通信許可"),
+            message: question.name + "\n\n" + question.hosts.joined(separator: "\n"),
+            action: decision == .remember ? cabinText("Always allow", "常に許可")
+                                         : cabinText("Allow this version", "この版だけ許可")) { [weak self, weak bus] in
+                guard let self, let bus, self.waitingForVerification == question.id, self.valid(question),
+                      bus.trainingPolicyRevision == policy, bus.trainingPhoneRevision == proof,
+                      bus.chatPermissionRevision == presence, bus.passcodeSet else { return false }
+                return true
+            }
         waitingForVerification = question.id
         bus.spokenPromptID = nil
         verification = Task { [weak self, weak bus] in
@@ -572,13 +586,16 @@ extension MuseContent {
             // Do not turn an intervening reconnection into an implicit
             // approval. A local owner can explicitly confirm this one choice.
             let allowed: Bool
-            if WidgetAuthority(bus, on: .prompt) == access { allowed = await verify() }
-            else { allowed = false }
+            if WidgetAuthority(bus, on: .prompt) == access {
+                if let verify = bus.authorizeQuestion { allowed = await verify(request) }
+                else { allowed = await bus.authorizeOwner?() == true }
+            } else { allowed = false }
             guard !Task.isCancelled, let self, self.waitingForVerification == question.id else { return }
             self.verification = nil
             self.waitingForVerification = nil
-            if allowed, self.valid(question), WidgetAuthority(bus, on: .prompt) == access {
-                self.apply(decision, to: question)
+            if self.valid(question), WidgetAuthority(bus, on: .prompt) == access {
+                // Cancelling PIN review declines only the original request.
+                self.apply(allowed ? decision : .decline, to: question)
             } else {
                 self.clearPrompt()
                 self.updatePrompt()

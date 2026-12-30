@@ -24,9 +24,12 @@ struct BrowserSiteClear: Equatable {
     weak var bus: RoomBus?
     let stores: BrowserStores
     init(stores: BrowserStores? = nil) {
-        self.stores = stores ?? BrowserStores()
+        let storage = stores ?? BrowserStores()
+        self.stores = storage
+        self.requestsPaused = storage.requestsPaused
         super.init()
     }
+    @Published private(set) var requestsPaused: Bool
     @Published private(set) var web: WKWebView?
     @Published private(set) var access = BrowserAccess()
     @Published private(set) var decision: BrowserDecision?
@@ -108,7 +111,7 @@ struct BrowserSiteClear: Equatable {
                     self.ownerDiscarded = false
                 }
                 self.siteClear = nil
-                if self.web != nil { self.takeBack(stop: true) }
+                if self.web != nil { self.endSessionSharing() }
             }
         bus.onChange { [weak self] next in self?.changed(next) }
         bus.onReset { [weak self] in
@@ -136,7 +139,7 @@ struct BrowserSiteClear: Equatable {
         if owner != next.owner || next.phoneBusy || bus?.phoneCardVisible == true || next.manualRest || next.autoRest {
             close()
         } else if !next.foreground || !canShare {
-            if access.sharing || decision != nil || operation != nil { takeBack(stop: true) }
+            if access.sharing || decision != nil || operation != nil { endSessionSharing() }
             if !next.foreground {
                 endEditing()
                 web?.pauseAllMediaPlayback(completionHandler: nil)
@@ -173,6 +176,7 @@ struct BrowserSiteClear: Equatable {
         ownerDiscarded = false
         siteClear = nil
         configuration.userContentController = WKUserContentController()
+        BrowserPage.installPrivacyGuard(in: configuration.userContentController)
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.allowsInlineMediaPlayback = true
         configuration.allowsPictureInPictureMediaPlayback = false
@@ -230,7 +234,7 @@ struct BrowserSiteClear: Equatable {
         siteClear = nil
         heartbeat?.cancel()
         heartbeat = nil
-        takeBack(stop: true)
+        endSessionSharing()
         endEditing()
         observations.removeAll()
         web?.uiDelegate = nil
@@ -281,13 +285,14 @@ struct BrowserSiteClear: Equatable {
 
     func activity(muse: Bool = false) { access.activity(muse: muse) }
 
-    func expire() {
-        switch access.expiration(deciding: decision != nil) {
+    func expire(now: BrowserAccess.Time = .now) {
+        switch access.expiration(now: now, deciding: decision != nil) {
         case .none: break
         case .close: close()
         case .takeBack:
-            takeBack()
-            message = cabinText("Control returned to you after 45 seconds.", "45秒間操作がなかったため、操作をあなたに戻しました。")
+            endSessionSharing(keepPermission: true, now: now)
+            message = cabinText("You have control after 45 seconds. Muse can still request actions and reads.",
+                                "45秒間操作がなかったため、操作をあなたに戻しました。Museの操作と読み取りの許可は残っています。")
         }
     }
 
@@ -299,18 +304,28 @@ struct BrowserSiteClear: Equatable {
         delivery = nil
         latest = nil
         showDecision(BrowserDecision(
-            title: cabinText("Give Muse control?", "操作をMuseに任せますか？"),
+            title: cabinText("Allow Muse to use this browser?", "Museにブラウザの利用を許可しますか？"),
             explanation: cabinText(
-                "Muse can scroll and request actions. Review every click, text entry and excerpt.",
-                "Museはスクロールや操作の依頼ができます。クリック、入力、共有内容は毎回確認します。"),
+                "You can touch the page until Muse acts. Muse can scroll. Review every click, text entry and excerpt.",
+                "Museが操作を始めるまでページに触れられます。Museはスクロールできます。クリック、入力、共有内容は毎回確認します。"),
             detail: cabinText(
-                "Back returns control to you immediately. Use Stop sharing to end all access.",
-                "「戻る」でいつでも操作を取り戻せます。「共有を停止」でアクセスを終了します。"),
-            action: cabinText("Give control", "操作を任せる"), offersControl: true))
+                "Taking back control also stops reads. You can restart sharing from this bar.",
+                "操作を取り戻すと読み取りも止まります。共有はこのバーから再開できます。"),
+            action: cabinText("Allow sharing", "共有を許可"), offersControl: true))
     }
 
     func grant(control: Bool) {
         guard visible, canShare, decision == nil, !editing else { return }
+        if requestsPaused {
+            do { try stores.setRequestsPaused(false) }
+            catch {
+                message = cabinText("Couldn’t resume sharing. Unlock your iPad and try again.",
+                                    "共有を再開できませんでした。iPadのロックを解除して再度お試しください。")
+                return
+            }
+            requestsPaused = false
+        }
+        message = nil
         web?.endEditing(true)
         delivery = nil
         latest = nil
@@ -318,13 +333,38 @@ struct BrowserSiteClear: Equatable {
         updateInput()
     }
 
-    func takeBack(stop: Bool = false) {
+    func beginControl() throws {
+        guard !requestsPaused, visible, canShare, decision == nil, !editing,
+              access.beginControl() else { throw RoomFailure("Person controls browser") }
+        web?.endEditing(true)
+        message = nil
+        updateInput()
+    }
+
+    /// This is the owner's explicit stop action, including Back during
+    /// remote control. Internal interruptions must not change the preference.
+    func takeBack() {
+        let withdrawing = access.sharing
+        if withdrawing { requestsPaused = true }
+        endSessionSharing()
+        guard withdrawing else { return }
+        do {
+            try stores.setRequestsPaused(true)
+            message = cabinText("Sharing stopped. Use the sharing switch to allow Muse again.",
+                                "共有を停止しました。共有スイッチでMuseの利用を再び許可できます。")
+        } catch {
+            message = cabinText("Sharing stopped. The choice couldn’t be saved for the next launch.",
+                                "共有を停止しました。次回起動時の設定を保存できませんでした。")
+        }
+    }
+
+    func endSessionSharing(keepPermission: Bool = false, now: BrowserAccess.Time = .now) {
         let wasControlled = controlled
         decline()
         delivery = nil
         latest = nil
         operation = nil
-        access.takeBack(stopSharing: stop)
+        access.takeBack(stopSharing: !keepPermission, now: now)
         updateInput()
         if wasControlled, web?.isLoading == true { web?.stopLoading() }
     }
@@ -362,7 +402,7 @@ struct BrowserSiteClear: Equatable {
                                 "アドレスを確認してください。ここで開けるのはウェブページだけです。")
             return
         }
-        if access.sharing { takeBack(stop: true) }
+        if access.sharing { endSessionSharing() }
         endEditing()
         navigate(url)
     }
@@ -391,7 +431,7 @@ struct BrowserSiteClear: Equatable {
         if let web, web.fullscreenState.rawValue != 0 {
             web.closeAllMediaPresentations(completionHandler: nil)
         } else if web?.canGoBack == true {
-            if access.sharing { takeBack(stop: true) }
+            if access.sharing { endSessionSharing() }
             web?.goBack()
         } else { close() }
     }

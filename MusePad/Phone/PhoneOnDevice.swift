@@ -13,7 +13,7 @@ import UIKit
     private var report: PhoneVoiceInput.Callback?
     private var window = PhoneVoiceWindow()
 
-    init?(_ callback: @escaping PhoneVoiceInput.Callback) {
+    init?(widget: Bool = false, _ callback: @escaping PhoneVoiceInput.Callback) {
         guard DeviceAudio.microphoneGranted, AppleListener.authorized,
               let recognizer = SFSpeechRecognizer(locale: Locale(identifier: cabinText("en-US", "ja-JP"))),
               recognizer.supportsOnDeviceRecognition, recognizer.isAvailable,
@@ -28,17 +28,28 @@ import UIKit
         request.addsPunctuation = false
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             guard error != nil || result?.isFinal == true else { return }
-            let word: PhoneVoiceWord?
-            if error == nil, let result, let segment = result.bestTranscription.segments.first {
+            let decision: PhoneVoiceEvent?
+            if error == nil, let result, let first = result.bestTranscription.segments.first,
+               let last = result.bestTranscription.segments.last {
                 let transcript = result.bestTranscription
-                word = PhoneVoiceWord.recognize(transcript.formattedString,
-                    alternatives: result.transcriptions.map(\.formattedString), final: result.isFinal,
-                    segments: transcript.segments.count, duration: segment.duration, confidence: segment.confidence)
-            } else { word = nil }
+                let options = result.transcriptions.map(\.formattedString)
+                if widget {
+                    let value = WidgetVoiceWord.recognize(transcript.formattedString, alternatives: options,
+                        final: result.isFinal, segments: transcript.segments.count,
+                        duration: last.timestamp + last.duration - first.timestamp,
+                        confidence: transcript.segments.map(\.confidence).min() ?? 0)
+                    decision = value.map(PhoneVoiceEvent.widget)
+                } else {
+                    let value = PhoneVoiceWord.recognize(transcript.formattedString, alternatives: options,
+                        final: result.isFinal, segments: transcript.segments.count, duration: first.duration,
+                        confidence: first.confidence)
+                    decision = value.map(PhoneVoiceEvent.answer)
+                }
+            } else { decision = nil }
             Task { @MainActor [weak self] in
                 guard let self, let report = self.report else { return }
-                guard self.window.ending, self.permitted, let word else { report(.touch); return }
-                report(.answer(word))
+                guard self.window.ending, self.permitted, let decision else { report(.touch); return }
+                report(decision)
             }
         }
     }

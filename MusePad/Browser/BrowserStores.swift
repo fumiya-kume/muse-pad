@@ -96,6 +96,7 @@ private struct BrowserRetirement: Decodable {
     private var file: URL { directory.appending(path: "Profiles.json") }
     private var index: URL { directory.appending(path: "BrowserIDs.json") }
     private var intent: URL { directory.appending(path: "Clear.pending") }
+    private var pause: URL { directory.appending(path: "Sharing.paused") }
     private var erasing = Set<UUID>()
     private var blocked = false
 
@@ -112,6 +113,24 @@ private struct BrowserRetirement: Decodable {
     func open(for owner: String?) throws -> WKWebsiteDataStore {
         let id = try select(owner: owner)
         return WKWebsiteDataStore(forIdentifier: id)
+    }
+
+    /// This device preference contains no account or page data. Signing out of
+    /// websites, closing the window or restarting must never opt back in.
+    var requestsPaused: Bool {
+        do { return try kind(pause) != nil }
+        catch { return true }
+    }
+
+    func setRequestsPaused(_ paused: Bool) throws {
+        if paused {
+            try prepareDirectory()
+            try commit(Data([1]), to: pause)
+        } else if let type = try kind(pause) {
+            guard type == .typeRegular else { throw BrowserStoreFailure.blocked }
+            try FileManager.default.removeItem(at: pause)
+        }
+        guard requestsPaused == paused else { throw BrowserStoreFailure.blocked }
     }
 
     /// The only path to a website data store. Tests use the identifier

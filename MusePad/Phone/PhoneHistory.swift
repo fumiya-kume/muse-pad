@@ -127,11 +127,23 @@ struct ObservedCalls: Equatable {
 
     private(set) var active = [Active]()
     private var hidden = Set<UUID>()
+    private var selected: UUID?
     private var ended = [UUID]()
     var busy: Bool { !active.isEmpty }
+    private var visible: [Active] { active.filter { !hidden.contains($0.id) } }
     var card: Active? {
-        let visible = active.filter { !hidden.contains($0.id) }
-        return visible.first { $0.event.ringing } ?? visible.first
+        let choices = visible
+        if let selected, let current = choices.first(where: { $0.id == selected }) { return current }
+        return choices.first { $0.event.ringing } ?? choices.first
+    }
+    var otherCards: [Active] {
+        let main = card?.id
+        return visible.filter { $0.id != main }
+    }
+
+    private mutating func selectConnected() {
+        let speaking = active.filter { $0.event.connected && !$0.event.held }
+        if !speaking.contains(where: { $0.id == selected }) { selected = speaking.first?.id }
     }
 
     mutating func dismiss(_ id: UUID) {
@@ -153,8 +165,9 @@ struct ObservedCalls: Equatable {
             // Do not invent a start time if observation began during a call.
             let transition = previous?.event.connected == false && event.connected
             let since = transition ? now : previous?.connectedSince
-            active.insert(Active(event: event, connectedSince: since), at: 0)
+            active.insert(Active(event: event, connectedSince: previous?.connectedSince ?? since), at: 0)
         }
+        selectConnected()
         return true
     }
 
@@ -167,6 +180,7 @@ struct ObservedCalls: Equatable {
         if ended.count > 128 { ended.removeFirst(ended.count - 128) }
         active.removeAll { !live.contains($0.id) }
         hidden.formIntersection(live)
+        selectConnected()
     }
 }
 

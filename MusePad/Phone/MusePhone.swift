@@ -694,13 +694,16 @@ extension MusePhone {
         if event.ringing || calls.busy || wasBusy { banners.suppress(at: .now) }
         endedExpiry?.cancel()
         ending = nil
+        endedAt = nil
         if event.ended, visible?.id == event.id, calls.card == nil, !calls.busy {
             endedAt = .now
             ending = visible
             endedExpiry = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                self?.ending = nil
-                self?.publishCall()
+                guard let self, self.ending?.id == event.id, !Task.isCancelled else { return }
+                self.ending = nil
+                self.endedAt = nil
+                self.publishCall()
             }
         }
         publishCall()
@@ -718,8 +721,9 @@ extension MusePhone {
     }
 
     func dismissCall(_ id: UUID) {
+        guard (calls.card ?? ending)?.id == id else { return }
         calls.dismiss(id)
-        if ending?.id == id { ending = nil }
+        if ending?.id == id { ending = nil; endedAt = nil }
         publishCall()
         bus.activity()
     }

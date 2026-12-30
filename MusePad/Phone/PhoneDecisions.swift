@@ -253,7 +253,7 @@ extension MusePhone {
         guard review?.id == id, voiceEvent == .waiting, voicePrompt == nil else { return }
         voicePrompt = id
         guard permitsVoice(id), let input = bus.phoneVoiceInput else { voiceEvent = .touch; return }
-        input.begin(id, permitted: { [weak self] in self?.permitsVoice(id) == true }) { [weak self] event in
+        input.displayed(id, permitted: { [weak self] in self?.permitsVoice(id) == true }) { [weak self] event in
             guard let self, self.review?.id == id, self.voicePrompt == id else { return }
             guard case .answer(let word) = event else { self.voiceEvent = event; return }
             guard self.permitsVoice(id), let question = self.review,
@@ -276,16 +276,36 @@ extension MusePhone {
 
     func unlock(_ id: UUID) {
         guard let question = review, question.id == id, question.current, question.locked,
-              !question.local, admitted, !verificationPending, let verify = bus.authorizeOwner else { return }
+              !question.local, admitted, !verificationPending, let verify = bus.authorizeQuestion,
+              let ticket = operationID else { return }
+        let policy = bus.trainingPolicyRevision
+        let proof = bus.trainingPhoneRevision
+        let access = readState
+        let title = question.operation?.readScope?.title ?? cabinText("Review number", "発信先を確認")
+        let request = OwnerQuestion(id: id, kind: .phone, title: title,
+            message: cabinText("Review this request on the iPad. Choose whether to proceed on the next screen.",
+                               "このiPadで依頼内容を確認します。実行するかは次の画面で選べます。"),
+            action: cabinText("Review request", "依頼内容を確認")) { [weak self] in
+                guard let self, self.admitted, self.verificationPending, self.operationID == ticket,
+                      self.bus.phonePromptVisible, self.bus.trainingPolicyRevision == policy,
+                      self.bus.trainingPhoneRevision == proof, self.bus.passcodeSet,
+                      self.recipient == access.recipient, self.archive.owner == access.owner,
+                      self.archive.preferences == access.preferences, let current = self.review,
+                      current.id == id, current.current, current.locked, current.operation == question.operation,
+                      current.choices == question.choices else { return false }
+                return true
+            }
         verificationPending = true
         verification = Task { [weak self] in
-            let authorized = await verify()
+            let authorized = await verify(request)
             guard let self, self.review?.id == id, !Task.isCancelled else { return }
+            let matches = request.valid()
             self.verification = nil
             self.verificationPending = false
             if !question.current { self.finish(.timeout) }
-            else if authorized && self.admitted { self.review?.locked = false }
-            else { self.finish(.declined) }
+            else if authorized && matches { self.review?.locked = false }
+            else if self.admitted { self.finish(.declined) }
+            else { self.finish(.cancelled) }
         }
     }
 
@@ -319,6 +339,7 @@ extension MusePhone {
 
     func finish(_ result: PhoneAnswer) {
         guard let question = review else { return }
+        bus.retireQuestion(question.id)
         stopVoice(question.id)
         voiceEvent = nil
         voiceConversation = nil

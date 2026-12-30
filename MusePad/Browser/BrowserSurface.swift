@@ -77,7 +77,7 @@ struct BrowserSurface: View {
         .tint(mint)
         .environment(\.colorScheme, .dark)
         .accessibilityAction(.escape, browser.back)
-        .onDisappear { if bus.browserVisible { browser.takeBack(stop: true) } }
+        .onDisappear { if bus.browserVisible { browser.endSessionSharing() } }
     }
 
     @ViewBuilder private var management: some View {
@@ -85,7 +85,7 @@ struct BrowserSurface: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
                     controller
-                    stopSharing
+                    permission
                     Spacer(minLength: 8)
                     BrowserCallReadout(status: call, compact: false)
                     endCall
@@ -94,7 +94,7 @@ struct BrowserSurface: View {
                     HStack(spacing: 6) {
                         controller
                         Spacer(minLength: 0)
-                        stopSharing
+                        permission
                         endCall
                     }
                     BrowserCallReadout(status: call, compact: true)
@@ -104,19 +104,26 @@ struct BrowserSurface: View {
             HStack(spacing: 6) {
                 controller
                 Spacer(minLength: 0)
-                stopSharing
+                permission
             }
         }
     }
 
-    @ViewBuilder private var stopSharing: some View {
-        if browser.access.sharing {
-            Button { browser.takeBack(stop: true) } label: {
-                adaptiveLabel(cabinText("Stop sharing", "共有を停止"), symbol: "eye.slash.fill")
-            }
-            .keyboardShortcut("s", modifiers: [.command, .shift])
-            .accessibilityIdentifier("browser.stopSharing")
-        }
+    private var permission: some View {
+        let title = cabinText("Share with Muse", "Museと共有")
+        return Toggle(title, isOn: Binding(get: { browser.access.sharing }, set: { allow in
+            if allow { browser.offerControl() } else { browser.takeBack() }
+        }))
+        .toggleStyle(.switch)
+        .labelsHidden()
+        .accessibilityLabel(title)
+        .accessibilityHint(cabinText("Turn off to block reading, actions and requests to open pages.",
+                                     "オフにすると読み取り、操作、ページを開く要求が止まります。"))
+        .accessibilityIdentifier("browser.permission")
+        .disabled(!browser.access.sharing && (!browser.canShare || browser.editing || browser.decision != nil))
+        .frame(minHeight: 44)
+        .keyboardShortcut("s", modifiers: [.command, .shift])
+        .tint(CabinPaint.pine)
     }
 
     private var endCall: some View {
@@ -186,18 +193,32 @@ struct BrowserSurface: View {
     @ViewBuilder private var controller: some View {
         if browser.controlled {
             Button { browser.takeBack() } label: {
-                adaptiveLabel(cabinText("Muse · Take back control", "Museが操作中・取り戻す"), symbol: "hand.raised.fill")
-                    .foregroundStyle(mint)
+                let title = cabinText("Muse · Take back control", "Museが操作中・取り戻す")
+                ViewThatFits(in: .horizontal) {
+                    Label(title, systemImage: "hand.raised.fill").fixedSize()
+                    Label("Muse", systemImage: "hand.raised.fill")
+                }
+                .font(.subheadline.bold()).foregroundStyle(mint)
+                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                .accessibilityLabel(title)
+                .accessibilityHint(cabinText("Also stops all sharing.", "読み取りを含むすべての共有を停止します。"))
             }.accessibilityIdentifier("browser.takeBack")
         } else {
-            let title = browser.access.sharing ? cabinText("You · Sharing", "あなたが操作中・共有中")
-                                               : cabinText("You · Private", "あなたが操作中・非共有")
+            let title = browser.access.allowsChanges ? cabinText("You · Sharing", "あなたが操作中・共有中") :
+                browser.access.sharing ? cabinText("You · Reviewed reads", "あなたが操作中・読み取りのみ") :
+                                         cabinText("You · Private", "あなたが操作中・非共有")
             Menu {
                 if browser.canShare {
-                    if !browser.access.sharing {
+                    if !browser.access.sharing || browser.access.allowsChanges {
                         Button(cabinText("Allow reviewed reads", "確認後の読み取りを許可")) { browser.grant(control: false) }
                     }
-                    Button(cabinText("Give Muse control…", "操作をMuseに任せる…")) { browser.offerControl() }
+                    if !browser.access.allowsChanges {
+                        Button(cabinText("Allow Muse to operate…", "Museの操作を許可…")) { browser.offerControl() }
+                    }
+                    if browser.access.sharing {
+                        Button(cabinText("Stop sharing", "共有を停止")) { browser.takeBack() }
+                            .accessibilityIdentifier("browser.stopSharing")
+                    }
                 } else {
                     Text(cabinText("Connect to Muse to share.", "共有するにはMuseと接続してください。"))
                 }
@@ -348,15 +369,20 @@ struct BrowserSettings: View {
                     Label(cabinText("Open browser", "ブラウザを開く"), systemImage: "safari")
                         .frame(minHeight: 44)
                 }.accessibilityIdentifier("browser.open")
-                Text(cabinText("Web addresses open here. Other search text goes to Google. Browsing starts private.",
-                               "ウェブアドレスはここで開き、その他の検索語はGoogleに送ります。最初は非共有です。"))
+                Text(cabinText("Web addresses and links open over HTTPS only. Other search text goes to Google. Browsing starts private.",
+                               "アドレスやリンクはHTTPSでのみ開き、その他の検索語はGoogleに送ります。最初は非共有です。"))
             }
             Section {
                 Label(browser.canShare ? cabinText("Muse is connected", "Museと接続中")
                                        : cabinText("Connect to Muse to share", "共有するにはMuseと接続してください"),
                       systemImage: browser.canShare ? "checkmark.circle" : "link")
-                Text(cabinText("Use the person menu to share reviewed excerpts or give Muse control. Never share personal details or login codes. Back takes control immediately. Stop sharing ends access.",
-                               "人のアイコンで、確認後の共有や操作の委任を選べます。個人情報や認証コードは共有しないでください。「戻る」ですぐに操作を取り戻せます。「共有を停止」でアクセスを終了します。"))
+                if browser.requestsPaused {
+                    Label(cabinText("Sharing stopped. Reopen the browser and turn on sharing to allow Muse again.",
+                                    "共有は停止中です。ブラウザを開いて共有スイッチをオンにすると再開できます。"),
+                          systemImage: "eye.slash")
+                }
+                Text(cabinText("Use the sharing switch to allow Muse to operate, or the person menu for reviewed reads only. Keep personal details and login codes private. Taking back control stops sharing. After 45 idle seconds you can touch the page again. Muse can still request actions and reads.",
+                               "共有スイッチでMuseの操作を許可できます。読み取りのみの許可は人のアイコンから選べます。個人情報や認証コードは共有しないでください。操作を取り戻すと共有が止まります。45秒間無操作の場合は操作があなたに戻り、Museの操作と読み取りの許可は残ります。"))
             }
             Section {
                 Button(cabinText("Clear website data", "サイトデータを消去"), role: .destructive) {

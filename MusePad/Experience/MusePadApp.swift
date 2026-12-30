@@ -49,7 +49,7 @@ private struct CabinScene: View {
 private struct CabinSnapshot: Equatable {
     var phase: RoomPhase
     var deferring, recording, unlocked, playing, trusted, phonePrompt, training: Bool
-    var browserDecision: Bool
+    var browserDecision, browserPlaying: Bool
     var spokenPrompt: UUID?
     var call, invitation, browser, phone, busy, allowed, protected, muted, linked, night: Bool
     var owner: String?
@@ -67,7 +67,8 @@ private struct CabinWindow: View {
         CabinSnapshot(phase: bus.media.phase, deferring: bus.media.deferringCard, recording: bus.media.noteRecording,
                       unlocked: room.unlocked, playing: bus.media.playing, trusted: bus.trustedDevicePresent,
                       phonePrompt: bus.phonePromptVisible, training: bus.trainingVisible,
-                      browserDecision: bus.browserDecisionVisible, spokenPrompt: bus.spokenPromptID,
+                      browserDecision: bus.browserDecisionVisible, browserPlaying: bus.browserPlaying,
+                      spokenPrompt: bus.spokenPromptID,
                       call: bus.media.inCall,
                       invitation: bus.media.invitation != nil, browser: bus.browserVisible,
                       phone: bus.phoneCardVisible, busy: bus.phoneBusy, allowed: bus.presenceAllowed,

@@ -125,6 +125,15 @@ struct PhoneRingCard: View {
                         }
                     }
                     if !ended {
+                        ForEach(phone.calls.otherCards) { other in
+                            Label(cabinText("Other call", "別の通話") + " · " + status(other.event, ended: false),
+                                  systemImage: other.event.ringing ? "phone.badge.waveform" : "phone.fill")
+                                .font(.headline)
+                                .padding(12)
+                                .frame(maxWidth: .infinity)
+                                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 16))
+                                .accessibilityIdentifier("phone.other")
+                        }
                         Text(cabinText("Use the calling app for controls. Hiding this card leaves the call unchanged.",
                                        "操作は通話アプリで行ってください。カードを隠しても通話には影響しません。"))
                         Button { phone.dismissCall(event.id) } label: {
@@ -140,7 +149,9 @@ struct PhoneRingCard: View {
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.white)
                 .padding(24)
-            }.privacySensitive()
+            }
+            .id(event.id)
+            .privacySensitive()
         }
     }
 
@@ -210,17 +221,17 @@ struct PhoneDecisionPanel: View {
         let message: String
         switch status {
         case .waiting:
-            message = cabinText("Wait for the microphone indicator, or choose below.",
-                                "マイクの表示を待つか、画面で確認してください。")
+            message = cabinText("Voice opens after two seconds. Wait for the microphone or tap below now.",
+                                "音声は2秒後からです。マイクの表示を待つか、今すぐ下のボタンで選べます。")
         case .listening:
             if let number = question.choices.first?.destination.number {
                 message = cabinText("Listening on this iPad. Say “yes” to open " + number + " or “no” to decline.",
                                     "このiPadで確認中です。「はい」で" + number + "の発信画面を開き、「いいえ」で拒否します。")
             } else {
-                message = cabinText("Listening on this iPad. Say “yes” to share once or “no” to decline.",
-                                    "このiPadで確認中です。「はい」で今回のみ共有し、「いいえ」で拒否します。")
+                message = cabinText("Listening on this iPad. Say “yes” to share once or “no” to decline. Ongoing access requires a tap.",
+                                    "このiPadで確認中です。「はい」で今回のみ共有し、「いいえ」で拒否します。継続許可はタップで選びます。")
             }
-        case .processing, .answer:
+        case .processing, .answer, .widget:
             message = cabinText("Checking your answer on this iPad…", "このiPadで返事を確認中です…")
         case .touch:
             message = cabinText("Use the buttons to decide. Voice confirmation is off for this request.",

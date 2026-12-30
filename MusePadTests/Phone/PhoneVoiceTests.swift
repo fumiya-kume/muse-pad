@@ -260,3 +260,70 @@ extension PhoneVoiceTests {
     }
 }
 #endif
+
+extension PhoneVoiceTests {
+    @MainActor func testDisplayGuardStartsAfterPresentationAndRestartsOnReplacement() throws {
+        let frame = [Int16](repeating: 650, count: 480)
+        var time = 17.0
+        var opened = [SyntheticPhoneListener]()
+        var cutoffs = [Double]()
+        var events = [PhoneVoiceEvent]()
+        let input = PhoneVoiceInput(uptime: { time }) { callback in
+            let listener = SyntheticPhoneListener(callback)
+            opened.append(listener)
+            return listener
+        }
+        input.discardBefore = { cutoffs.append($0) }
+        input.readiness = { .ready }
+        input.visibility(true)
+        input.displayed(UUID(), permitted: { true }) { events.append($0) }
+        input.route(frame)
+        time = 18.999
+        input.route(frame)
+        XCTAssertEqual(cutoffs, [19])
+        XCTAssertTrue(opened.isEmpty)
+        XCTAssertEqual(events, [.waiting])
+        time = 19
+        input.route(frame)
+        let old = try XCTUnwrap(opened.first)
+        XCTAssertEqual(old.appended, 1)
+        input.visibility(false)
+        input.visibility(true)
+        time = 24
+        input.displayed(UUID(), permitted: { true }) { events.append($0) }
+        old.callback(.answer(.yes))
+        time = 25.999
+        input.route(frame)
+        XCTAssertEqual(cutoffs, [19, 26])
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertFalse(events.contains(.answer(.yes)))
+        time = 26
+        input.route(frame)
+        XCTAssertEqual(opened.count, 2)
+        opened[1].callback(.answer(.no))
+        opened[1].callback(.answer(.yes))
+        XCTAssertEqual(events, [.waiting, .touch, .waiting, .answer(.no)])
+    }
+}
+
+extension PhoneVoiceTests {
+    func testWidgetConfirmationRequiresExplicitScopeAndNoOtherConversation() {
+        func decision(_ words: String, alternatives: [String] = []) -> WidgetVoiceWord? {
+            WidgetVoiceWord.recognize(words, alternatives: alternatives, final: true, segments: 2,
+                                      duration: 0.8, confidence: 0.95)
+        }
+        XCTAssertEqual(decision("はい"), .once)
+        XCTAssertEqual(decision("ＡＬＬＯＷ ＯＮＣＥ"), .once)
+        XCTAssertEqual(decision("この版だけ許可"), .once)
+        XCTAssertEqual(decision("常に許可"), .remember)
+        XCTAssertEqual(decision("always allow"), .remember)
+        XCTAssertEqual(decision("許可しない"), .decline)
+        XCTAssertNil(decision("yes", alternatives: ["no"]))
+        XCTAssertNil(decision("はい", alternatives: ["常に許可"]))
+        for words in ["はい？", "はい、でも許可しない", "常に許可はしない", "次回から許可して",
+                      "yes when I get home", "allow once and dial", "always", "yesterday", "remember",
+                      "話したら「はい」と答えて", "は い", "yes yes", "y-e-s"] {
+            XCTAssertNil(decision(words), words)
+        }
+    }
+}

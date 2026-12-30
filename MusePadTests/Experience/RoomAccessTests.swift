@@ -232,3 +232,82 @@ final class RoomAccessTests: XCTestCase {
     }
 }
 #endif
+
+#if os(iOS)
+extension RoomAccessTests {
+    @MainActor func testPINIsSpecificToTheDisplayedQuestionAcrossReplacementAndWithdrawal() async throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background) }
+        let bus = room.bus
+        bus.passcodeSet = true
+        let authorize = try XCTUnwrap(bus.authorizeQuestion)
+        let first = OwnerQuestion(id: UUID(), kind: .widget, title: "First", message: "First panel",
+                                  action: "Allow once") { true }
+        var sameRequest = true
+        let second = OwnerQuestion(id: UUID(), kind: .widget, title: "Other", message: "Other panel",
+                                   action: "Remember") { sameRequest }
+        let old = Task { @MainActor in await authorize(first) }
+        defer { old.cancel() }
+        for _ in 0..<100 where room.approval == nil { await Task.yield() }
+        let field = try XCTUnwrap(room.unlockTarget)
+        let competing = await authorize(second)
+        XCTAssertFalse(competing)
+        XCTAssertEqual(room.approval?.question?.id, first.id)
+        bus.retireQuestion(second.id)
+        XCTAssertEqual(room.unlockTarget, field)
+        bus.retireQuestion(first.id)
+        let retired = await old.value
+        XCTAssertFalse(retired)
+        XCTAssertNil(room.approval)
+        let current = Task { @MainActor in await authorize(second) }
+        defer { current.cancel() }
+        for _ in 0..<100 where room.approval == nil { await Task.yield() }
+        let next = try XCTUnwrap(room.unlockTarget)
+        XCTAssertFalse(room.acceptUnlock(field))
+        XCTAssertFalse(room.unlocked)
+        sameRequest = false
+        XCTAssertFalse(room.acceptUnlock(next))
+        room.sync()
+        let result = await current.value
+        XCTAssertFalse(result)
+        XCTAssertNil(room.approval)
+        XCTAssertFalse(room.unlocked)
+    }
+}
+#endif
+
+#if os(iOS)
+extension RoomAccessTests {
+    @MainActor func testPhoneObservationRevokesSettingsAndBrowserBeforeTheNextDisplayUpdate() async throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background) }
+        let bus = room.bus
+        bus.passcodeSet = true
+        room.present(.settings)
+        let original = try XCTUnwrap(room.unlockTarget)
+        bus.phoneBusy = true
+        XCTAssertNil(room.overlay)
+        XCTAssertFalse(room.acceptUnlock(original))
+        XCTAssertFalse(room.unlocked)
+        bus.phoneBusy = false
+        var closed = 0
+        bus.closeBrowser = { [weak bus] in closed += 1; bus?.browserVisible = false }
+        bus.browserVisible = true
+        bus.phoneBusy = true
+        bus.phoneCardVisible = true
+        XCTAssertFalse(bus.browserVisible)
+        XCTAssertEqual(closed, 1)
+        bus.phoneCardVisible = false
+        bus.phoneBusy = false
+        bus.passcodeSet = false
+        room.sync()
+        let (id, result) = try await request(room)
+        bus.phoneBusy = true
+        room.resolveApproval(true, id: id)
+        let accepted = await result.value
+        XCTAssertFalse(accepted)
+        XCTAssertNil(room.approval)
+        XCTAssertNil(room.overlay)
+    }
+}
+#endif

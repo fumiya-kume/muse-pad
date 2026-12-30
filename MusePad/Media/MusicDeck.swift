@@ -198,6 +198,13 @@ struct MusicPauseReceipt {
         guard busy != phoneActive else { return }
         phoneActive = busy
         if busy {
+            // A short gap between observations can schedule a resume.
+            // Keep the original receipt only while the exact pause still holds.
+            if let pause, player?.playbackState == .paused, samePause(pause) {
+                resume?.cancel()
+                resume = nil
+                return
+            }
             cancelResume()
             guard let media, let player, authorized, canControl,
                   let song = player.nowPlayingItem else { return }
@@ -212,7 +219,7 @@ struct MusicPauseReceipt {
         } else if let pause {
             resume = Task { @MainActor [weak self] in
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 defer { self.pause = nil; self.resume = nil }
                 guard !self.phoneActive, self.pause != nil, self.samePause(pause),
                       let media = self.media, !media.interrupted, !media.bus.phoneBusy,
