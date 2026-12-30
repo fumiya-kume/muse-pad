@@ -124,16 +124,35 @@ struct QuickBook: Codable, Equatable {
     var disabledWidgets: Set<String> = []
     private(set) var saved = [SavedQuick]()
 
-    static func key(_ phrase: String) -> String {
-        var text = SpokenText.key(phrase)
-        for prefix in ["heymuse", "へいみゅーず", "ねえみゅーず", "みゅーず", "muse", "please"] {
-            if text.hasPrefix(prefix) { text.removeFirst(prefix.count) }
+    // Identify whole English words before compacting the request. A
+    // connected label such as "newsplease" or "muse-pad" is one name.
+    private static func request(_ phrase: String) -> (key: String, words: ArraySlice<Substring>) {
+        var words = SpokenText.normalized(phrase).split {
+            !$0.isLetter && !$0.isNumber && $0 != "-" && $0 != "_"
+        }[...]
+        if words.first == "hey", words.dropFirst().first == "muse" {
+            words = words.dropFirst(2)
+        } else if words.first == "heymuse" || words.first == "muse" {
+            words = words.dropFirst()
         }
-        for suffix in ["お願いします", "おねがいします", "くださいね", "ください", "お願い", "please"] {
+        if words.first == "please" { words = words.dropFirst() }
+        if words.last == "please" {
+            // In "show Please", the only possible subject is the name.
+            let onlyName = words.count == 2 && ["show", "open", "hide", "close"].contains(String(words[words.startIndex]))
+            if !onlyName { words = words.dropLast() }
+        }
+        var text = words.joined(separator: "").filter { $0.isLetter || $0.isNumber }
+        for prefix in ["へいみゅーず", "ねえみゅーず", "みゅーず"] where text.hasPrefix(prefix) {
+            text.removeFirst(prefix.count)
+            break
+        }
+        for suffix in ["お願いします", "おねがいします", "くださいね", "ください", "お願い"] {
             if text.hasSuffix(suffix) { text.removeLast(suffix.count); break }
         }
-        return text
+        return (text, words)
     }
+
+    static func key(_ phrase: String) -> String { request(phrase).key }
 
     mutating func register(_ phrase: String, rules: [[String: Any]], widgets: Set<String>) throws -> SavedQuick {
         let display = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -167,7 +186,7 @@ struct QuickBook: Codable, Equatable {
         // Questions and quoted commands must remain ordinary conversation
         // even if their punctuation-free text matches a saved phrase.
         guard enabled, SpokenText.permitsShortcut(phrase) else { return nil }
-        let key = Self.key(phrase)
+        let (key, words) = Self.request(phrase)
         guard !key.isEmpty else { return nil }
         if let saved = saved.first(where: { Self.key($0.phrase) == key }) {
             return saved.disabled == true ? nil : saved.steps
@@ -186,9 +205,6 @@ struct QuickBook: Codable, Equatable {
         }
         // Keep word boundaries for English modifiers. Folding the spaces
         // first would turn "theater" into "ater" and "habit" into "h".
-        let words = SpokenText.normalized(phrase).split {
-            !$0.isLetter && !$0.isNumber && $0 != "-" && $0 != "_"
-        }
         func separateWords(_ first: String, _ second: String) -> Bool {
             zip(words, words.dropFirst()).contains { $0.0 == first && $0.1 == second }
         }
@@ -242,11 +258,14 @@ struct QuickBook: Codable, Equatable {
                     if subject.hasSuffix("のうぃじぇっと") {
                         subjects.append(String(subject.dropLast("のうぃじぇっと".count)))
                     }
-                } else if let start = starts.first(where: { request.hasPrefix($0) }) {
+                } else if let start = starts.first(where: { verb in
+                    guard request.hasPrefix(verb) else { return false }
+                    return !["show", "open", "hide", "close"].contains(verb) || words.first == verb[...]
+                }) {
                     let subject = String(request.dropFirst(start.count))
                     subjects.append(subject)
                     if ["show", "open", "hide", "close"].contains(start),
-                       let article = ["my", "the"].first(where: { subject.hasPrefix($0) && separateWords(start, $0) }) {
+                       let article = ["my", "the"].first(where: { subject.hasPrefix($0) && words.dropFirst().first == $0[...] }) {
                         subjects.append(String(subject.dropFirst(article.count)))
                     }
                 }

@@ -40,6 +40,52 @@ final class ShortcutTests: XCTestCase {
         XCTAssertEqual(book.match("Hide the news", widget: { names[$0] }), [QuickStep(action: .hide)])
     }
 
+    func testWakeWordsAndPoliteEndingsInsideNamesOrAliasesNeverSelectAShorterCard() {
+        for (word, short, target) in [("newsplease", "news", "newsplease"), ("musepad", "pad", "musepad"),
+                                      ("pleasecloud", "cloud", "Sky"), ("heymusepage", "page", "Journal"),
+                                      ("sky_please", "sky", "Forecast"), ("muse-board", "board", "Notices"),
+                                      ("chart-please", "chart", "Table"), ("ＭｕｓｅＰａｄ", "pad", "Original")] {
+            var book = QuickBook()
+            let names = [SpokenText.key(word): target, short: short]
+            let requests = ["Show " + word, "Open " + word, word + "を見せて", "显示" + word, "顯示" + word,
+                            "Hey Muse, please show " + word + " please."]
+            for request in requests {
+                XCTAssertEqual(book.match(request, widget: { names[$0] })?.first?.name, target, request)
+                XCTAssertNil(book.match(request, widget: { $0 == short ? short : nil }), request)
+            }
+            book.disabledWidgets.insert(target)
+            for request in requests + ["Hide " + word, word + "を閉じて"] {
+                XCTAssertNil(book.match(request, widget: { names[$0] }), request)
+            }
+            for request in ["Hey Muse, show " + short + " please", "Please open the " + short,
+                            "Muse, " + short + "を見せてください"] {
+                XCTAssertEqual(book.match(request, widget: { names[$0] })?.first?.name, short, request)
+            }
+        }
+    }
+
+    func testOnlyStandaloneEnglishWordsAreCommandsAndPoliteness() throws {
+        var book = QuickBook()
+        for word in ["showcase", "openhouse", "hideaway", "closet"] {
+            XCTAssertNil(book.match(word, widget: { _ in "Other" }), word)
+        }
+        XCTAssertEqual(book.match("Show Please", widget: { $0 == "please" ? "Please" : nil })?.first?.name,
+                       "Please")
+        for word in ["nextplease", "musenext", "pleasenext", "heymusenext", "next-please", "muse_next"] {
+            XCTAssertNil(book.match(word, widget: { _ in nil }), word)
+        }
+        _ = try book.register("nextplease", rules: [["command": "media.previous"]], widgets: [])
+        _ = try book.register("Hey Muse, next please", rules: [["command": "media.restart"]], widgets: [])
+        XCTAssertEqual(book.saved.count, 2)
+        XCTAssertEqual(book.match("nextplease", widget: { _ in nil })?.first?.action, .previous)
+        XCTAssertEqual(book.match("Next, please!", widget: { _ in nil })?.first?.action, .restart)
+        book.setEnabled(false, phrase: "nextplease")
+        XCTAssertNil(book.match("nextplease", widget: { _ in nil }))
+        XCTAssertEqual(try book.remove("Next please"), "Hey Muse, next please")
+        XCTAssertNil(book.match("nextplease", widget: { _ in nil }))
+        XCTAssertEqual(book.match("Hey Muse, please next!", widget: { _ in nil })?.first?.action, .next)
+    }
+
     func testActionBoundaries() {
         var book = QuickBook()
         func match(_ text: String) -> QuickStep? {
