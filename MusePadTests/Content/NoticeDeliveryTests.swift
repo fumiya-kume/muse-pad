@@ -1072,6 +1072,50 @@ final class NoticeDeliveryTests: XCTestCase {
     }
 
     @MainActor
+    func testUnreadableStopRecordAtHandoffBlocksPostingUntilRecoveryWithoutResettingAttempts() async throws {
+        let time = NoticeClock()
+        let room = time.room()
+        defer { room.close() }
+        let path = room.root.appendingPathComponent("NoticeStops.plist")
+        let unreadable = Data([0, 1, 0])
+        var started = 0
+        var posted = 0
+        room.bus.postDevice = { _, _, allowed, submit in
+            started += 1
+            XCTAssertTrue(allowed())
+            if started == 1 {
+                try unreadable.write(to: path, options: [.atomic, .completeFileProtection])
+                XCTAssertThrowsError(try submit())
+                throw LinkFailure.closed
+            }
+            try submit()
+            posted += 1
+            throw LinkFailure.uncertain
+        }
+        _ = try await room.command(.schedule, time.fields)
+        time.offset = 0
+        room.model.tick()
+        try await settle { !room.model.delivery.busy }
+        time.offset = 30
+        time.elapsed = time.elapsed.advanced(by: .seconds(30))
+        room.model.retry()
+        XCTAssertFalse(room.model.delivery.busy)
+        XCTAssertEqual(try Data(contentsOf: path), unreadable)
+        XCTAssertEqual(room.model.library.pendingNotices?["weekly"]?.attempts, 1)
+        XCTAssertEqual(started, 1)
+        XCTAssertEqual(posted, 0)
+        try FileManager.default.removeItem(at: path)
+        room.model.tick()
+        try await settle { !room.model.delivery.busy }
+        time.offset = 300
+        room.model.retry()
+        try await settle { !room.model.delivery.busy }
+        XCTAssertEqual(started, 2)
+        XCTAssertEqual(posted, 1)
+        XCTAssertNil(room.model.library.pendingNotices)
+    }
+
+    @MainActor
     func testWaitingForVMReleasesOnlyTheUnsentDayOnRollback() async throws {
         let time = NoticeClock()
         let room = time.room()

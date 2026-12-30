@@ -436,6 +436,13 @@ import Foundation
                     try LinkMultiplexer.Admission.atHandoff { [weak self, weak room] revalidate in
                         guard let self, let room, !attempt.submitted, permitted() else { throw LinkFailure.refused }
                         try self.verifyArchive(in: room)
+                        guard let archive = room.archive else { throw ReplacedArchive() }
+                        let stops = try archive.loadNoticeStops()
+                        if !stops.isEmpty {
+                            let day = self.dayStop(attempt.record, owner: attempt.owner)
+                            let thread = self.threadStop(attempt.thread, generation: attempt.generation, owner: attempt.owner)
+                            guard !stops.contains(day), !stops.contains(thread) else { throw ReplacedArchive() }
+                        }
                         guard permitted(), revalidate() else { throw LinkFailure.refused }
                         attempt.submitted = true
                     }
