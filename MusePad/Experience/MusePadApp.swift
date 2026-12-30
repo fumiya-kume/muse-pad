@@ -131,8 +131,6 @@ private struct CabinWindow: View {
         ZStack {
             if room.registrationAvailable {
                 roomContents
-            } else if room.resting != .awake {
-                sleeping
             } else {
                 ContentUnavailableView {
                     Label(cabinText("Room locked", "部屋をロック中", "房间已锁定", "房間已鎖定"), systemImage: "lock.shield")
@@ -141,7 +139,10 @@ private struct CabinWindow: View {
                                    "設定で登録情報を確認してください。確認できるまで部屋の内容は表示されません。",
                                    "请打开设置检查保存的注册信息。验证完成之前，房间内容将保持私密。", "請開啟設定檢查已儲存的註冊資訊。驗證完成前，房間內容會保持隱私。"))
                 } actions: {
-                    Button(cabinText("Settings", "設定", "设置", "設定")) { room.present(.settings) }
+                    Button(cabinText("Settings", "設定", "设置", "設定")) {
+                        guard !room.registrationAvailable else { return }
+                        room.present(.settings)
+                    }
                         .accessibilityIdentifier("room.settings")
                 }
             }

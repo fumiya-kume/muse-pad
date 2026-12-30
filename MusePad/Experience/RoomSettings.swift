@@ -13,6 +13,11 @@ struct RoomSheet: View {
             Group {
                 switch destination {
                 case .settings: RoomSettings()
+                case .registrationRecovery:
+                    if !room.registrationAvailable {
+                        Form { RegistrationHelp() }
+                            .navigationTitle(cabinText("Check pairing", "登録を確認", "检查配对", "檢查配對"))
+                    }
                 case .wakeSettings:
                     if let choose = bus.wakeChoiceSettings { choose() }
                     else { RoomSettings() }

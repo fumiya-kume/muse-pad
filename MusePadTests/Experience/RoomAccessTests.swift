@@ -417,6 +417,95 @@ extension RoomAccessTests {
 
 #if os(iOS)
 extension RoomAccessTests {
+    @MainActor func testRestingRegistrationRecoveryNeedsThePINAndReturnsToManualRest() throws {
+        for access in [LinkVaultAccess.locked, .corrupt] {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let room = RoomController(defaults: defaults, installFeatures: { _, _ in })
+            defer { room.phaseChanged(.background, protectedData: true) }
+            room.attachWindow(UUID())
+            let bus = room.bus
+            bus.link.owner = "resting-owner"
+            bus.link.status = .ready
+            bus.link.vaultAccess = .ready
+            bus.passcodeSet = true
+            bus.startCall = { XCTFail("Registration recovery cannot start a call") }
+            bus.startPairing = { _ in XCTFail("A retry cannot start enrollment") }
+            bus.onReset { XCTFail("A failed read cannot clear local data") }
+            room.foreground = true
+            room.sync()
+            room.sleep(manual: true)
+            room.present(.settings)
+            XCTAssertNil(room.overlay)
+            bus.link.status = .unavailable
+            bus.link.vaultAccess = access
+            bus.trustedDevicePresent = true
+            room.sync()
+            room.wake()
+            XCTAssertEqual(room.resting, .manual)
+            for route in [RoomOverlay.memo, .setup, .wakeSettings, .updates, .nextChat] {
+                room.present(route)
+                XCTAssertNil(room.overlay)
+            }
+            room.present(.settings)
+            XCTAssertEqual(room.overlay, .unlock)
+            XCTAssertFalse(bus.conditions.authorized)
+            let cancelled = try XCTUnwrap(room.unlockTarget)
+            XCTAssertEqual(cancelled.destination, .registrationRecovery)
+            room.closeOverlay()
+            room.present(.settings)
+            XCTAssertFalse(room.acceptUnlock(cancelled))
+            let gate = try XCTUnwrap(room.unlockTarget)
+            XCTAssertTrue(room.acceptUnlock(gate))
+            room.sync()
+            XCTAssertEqual(room.destination(for: .unlock), .registrationRecovery)
+            XCTAssertTrue(bus.conditions.authorized && bus.conditions.modal && bus.conditions.manualRest)
+            XCTAssertNil(room.memoAccess)
+            XCTAssertFalse(bus.conditions.permitsConversation(existing: false))
+            bus.reconnect = { [weak bus] in
+                bus?.link.vaultAccess = .ready
+                bus?.link.status = .ready
+            }
+            bus.reconnect()
+            XCTAssertEqual(room.destination(for: .unlock), .registrationRecovery)
+            room.sync()
+            XCTAssertNil(room.overlay)
+            XCTAssertFalse(room.unlocked)
+            XCTAssertFalse(room.acceptUnlock(gate))
+            XCTAssertTrue(room.restingCoverVisible)
+            XCTAssertTrue(bus.conditions.manualRest)
+            XCTAssertFalse(bus.conditions.permitsConversation(existing: false))
+            room.wake()
+            XCTAssertEqual(room.resting, .awake)
+        }
+    }
+
+    @MainActor func testRestingRecoveryExpiresAndLatePINCannotOpenRestoredSettings() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        room.sleep(manual: false)
+        bus.link.vaultAccess = .locked
+        room.sync()
+        room.present(.settings)
+        XCTAssertEqual(room.overlay, .registrationRecovery)
+        XCTAssertTrue(bus.conditions.autoRest)
+        let screen = RoomReviewTimer.Screen.sheet(room.accessSession)
+        room.expireReview(screen, at: try XCTUnwrap(room.reviewTimer.deadline))
+        XCTAssertNil(room.overlay)
+        XCTAssertEqual(room.resting, .automatic)
+        bus.passcodeSet = true
+        room.present(.settings)
+        let gate = try XCTUnwrap(room.unlockTarget)
+        bus.link.vaultAccess = .ready
+        XCTAssertFalse(room.acceptUnlock(gate))
+        room.sync()
+        XCTAssertNil(room.overlay)
+        XCTAssertFalse(room.unlocked)
+        XCTAssertTrue(bus.conditions.autoRest)
+    }
+
     @MainActor func testManualRestRemountsOnlyOnTheVerifiedOriginalRoom() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -437,8 +526,16 @@ extension RoomAccessTests {
         let restored = mount("first", .locked)
         defer { restored.phaseChanged(.background) }
         XCTAssertFalse(restored.bus.conditions.permitsConversation(existing: false))
+        restored.bus.passcodeSet = true
+        restored.present(.settings)
+        let recovery = try XCTUnwrap(restored.unlockTarget)
+        XCTAssertTrue(restored.acceptUnlock(recovery))
+        XCTAssertEqual(restored.destination(for: .unlock), .registrationRecovery)
         restored.bus.link.vaultAccess = .ready
+        XCTAssertEqual(restored.destination(for: .unlock), .registrationRecovery)
         restored.sync()
+        XCTAssertNil(restored.overlay)
+        XCTAssertFalse(restored.unlocked)
         XCTAssertEqual(restored.resting, .manual)
         XCTAssertFalse(restored.bus.conditions.permitsConversation(existing: false))
         restored.bus.link.vaultAccess = .locked

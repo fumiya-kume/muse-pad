@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 
 enum RoomOverlay: String, Identifiable {
-    case settings, setup, memo, unlock, consent, nextChat, updates, wakeSettings
+    case settings, setup, memo, unlock, consent, nextChat, updates, wakeSettings, registrationRecovery
     var id: String { rawValue }
 }
 
@@ -196,9 +196,17 @@ enum NativeCard {
     /// A retained name, avatar or memo is not evidence that this launch has
     /// established who owns it. Only registration recovery is reachable until then.
     func destination(for route: RoomOverlay) -> RoomOverlay {
+        let target = route == .unlock ? expectedOverlay : route
+        // A retry can restore the registration before the next SwiftUI update.
+        // A sheet opened over a resting room must never become full Settings.
+        if target == .registrationRecovery { return settingsAllowed ? .registrationRecovery : .unlock }
         if !registrationAvailable { return settingsAllowed ? .settings : .unlock }
         if route != .memo && !settingsAllowed { return .unlock }
-        return route == .unlock ? expectedOverlay : route
+        return target
+    }
+
+    private var recoveringAtRest: Bool {
+        overlay == .registrationRecovery || (overlay == .unlock && expectedOverlay == .registrationRecovery)
     }
 
     /// Both direct setup and a child of Settings can host pairing. The
@@ -253,7 +261,7 @@ enum NativeCard {
 
     var unlockTarget: RoomUnlockTarget? {
         guard foreground, reviewCurrent, let route = overlay, destination(for: route) == .unlock,
-              !bus.phoneCardVisible, !bus.browserVisible else { return nil }
+              !bus.phoneCardVisible, !bus.browserVisible, !(recoveringAtRest && registrationAvailable) else { return nil }
         if route == .consent {
             guard let approval, stillVisible(approval) else { return nil }
         } else if approval != nil { return nil }
@@ -783,6 +791,7 @@ enum NativeCard {
     }
 
     func sync() {
+        if recoveringAtRest && registrationAvailable { closeOverlay() }
         restoreOwnerRest()
         if !bus.media.inCall { dismissedDuringCall.removeAll() }
         let lostRegistration = hadRegistration && !registrationAvailable
@@ -1097,14 +1106,19 @@ enum NativeCard {
         #if DEBUG
         guard !protection.previewOnly else { return }
         #endif
-        guard registrationAvailable || value == .settings,
+        // On a cold launch a saved rest request is applied only after
+        // verification. Keep that first retry on the recovery page too.
+        let recover = !registrationAvailable && value == .settings &&
+            (resting != .awake || (displayWindow != nil && mountedRestOwner == nil && defaults.data(forKey: manualRestKey) != nil))
+        guard value != .registrationRecovery, registrationAvailable || value == .settings,
+              !recover || (foreground && !bus.phoneBusy),
               value != .updates || currentConditions().allowsReleaseTransition(on: bus),
               !deciding, !bus.browserVisible, overlay == nil, (!rightOccupied || value == .nextChat),
-              resting == .awake else { return }
+              resting == .awake || recover else { return }
         touch()
         temporaryWake = nil
-        expectedOverlay = value
-        overlay = !settingsAllowed && value != .memo ? .unlock : value
+        expectedOverlay = recover ? .registrationRecovery : value
+        overlay = !settingsAllowed && value != .memo ? .unlock : expectedOverlay
         sync()
     }
 
