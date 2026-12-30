@@ -40,6 +40,7 @@ final class VideoSpeechTests: XCTestCase {
         pacer.add(voice + voice)
         XCTAssertEqual(pacer.take(now: 0), voice)
         XCTAssertNil(pacer.take(now: 0.01))
+        pacer.silencePending()
         pacer.add(Data(count: 1_920))
         XCTAssertEqual(pacer.take(now: 0.02), Data(count: 960))
         XCTAssertEqual(pacer.take(now: 0.04), Data(count: 960))
@@ -49,6 +50,52 @@ final class VideoSpeechTests: XCTestCase {
         XCTAssertNil(pacer.take(now: 0.106))
         pacer.discard()
         XCTAssertNil(pacer.take(now: 2))
+    }
+
+    func testFortyMillisecondCapturePreservesItsTailBeforeNaturalSilence() {
+        let sender = VideoVoiceSender()
+        let first = VoicePCM.bytes(speechSignal(0))
+        let second = VoicePCM.bytes(speechSignal(480))
+        var sent = [Data]()
+        XCTAssertTrue(sender.enqueue(first + second, captured: sender.current))
+        sender.sendNext(now: 0, prepare: { $0 }, deliver: { sent.append($0) })
+        XCTAssertTrue(sender.enqueue(Data(count: 1_920), captured: sender.current))
+        for now in [0.021, 0.042, 0.063] {
+            sender.sendNext(now: now, prepare: { $0 }, deliver: { sent.append($0) })
+        }
+        XCTAssertEqual(sent, [first, second, Data(count: 960), Data(count: 960)])
+    }
+
+    func testRevocationDuringEncodeAndDelayedCaptureCannotReachHandoff() {
+        let sender = VideoVoiceSender()
+        let old = sender.current
+        let privateAudio = VoicePCM.bytes(speechSignal(0, count: 960))
+        let newAudio = VoicePCM.bytes(speechSignal(960))
+        var sent = [Data]()
+        XCTAssertTrue(sender.enqueue(privateAudio, captured: old))
+        sender.sendNext(now: 0, prepare: { data in
+            sender.revoke() // The speaker starts while the first block is encoding.
+            return data
+        }, deliver: { sent.append($0) })
+        let held = sender.current
+        XCTAssertTrue(sent.isEmpty)
+        // The serial queue has not handled the revocation yet.
+        sender.sendNext(now: 0.02, prepare: { _ in XCTFail("Revoked capture reached the encoder"); return nil },
+                        deliver: { sent.append($0) })
+        XCTAssertFalse(sender.enqueue(privateAudio, captured: old))
+        let resumed = sender.revoke()
+        XCTAssertFalse(sender.applyRevocation(held))
+        XCTAssertTrue(sender.applyRevocation(resumed))
+        XCTAssertFalse(sender.enqueue(privateAudio, captured: held))
+        XCTAssertTrue(sender.enqueue(newAudio, captured: resumed))
+        for now in [0.04, 0.061, 0.082] {
+            sender.sendNext(now: now, prepare: { $0 }, deliver: { sent.append($0) })
+        }
+        XCTAssertEqual(sent, [Data(count: 960), newAudio])
+        XCTAssertTrue(sender.enqueue(newAudio, captured: resumed))
+        sender.revoke()
+        sender.discard()
+        sender.sendNext(now: 0.12, prepare: { $0 }, deliver: { _ in XCTFail("Sent after stop") })
     }
 
     func testInterruptRejectsOldTalkspurtUntilSilenceOrMarker() {

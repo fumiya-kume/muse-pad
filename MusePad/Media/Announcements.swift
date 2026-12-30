@@ -46,7 +46,7 @@ extension MuseMedia {
             if invitation { fields["topic"] = .init(.string, "Short subject of the invitation.") }
             let help = invitation ? "Invite the owner after writing to the selected chat. Await one decision."
                 : (command == "sound.play" ? "Play a short effect." : "Speak an announcement while idle.")
-            bus.register(RoomCommand(command, help, required: fields, timeoutMS: invitation ? 120_000 : 55_000) {
+            bus.register(mediaCommand(command, help, required: fields, timeoutMS: invitation ? 120_000 : 55_000) {
                 [weak self] params in
                 guard let self else { throw RoomFailure("Audio unavailable.") }
                 return try await self.receiveSound(command, params)

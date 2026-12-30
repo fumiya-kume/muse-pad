@@ -1,6 +1,18 @@
-#if os(iOS)
 import Foundation
 
+extension LinkAssemblies {
+    /// A suspension between fragments can outlive consent. Propagate
+    /// failure to drain(), which closes this partially written session.
+    @MainActor static func sendPieces(_ envelope: Data, authorized: (() -> Bool)?,
+                                      write: @MainActor (Data) async throws -> Void) async throws {
+        for piece in try split(envelope) {
+            guard authorized?() != false else { throw LinkFailure.refused }
+            try await write(piece)
+        }
+    }
+}
+
+#if os(iOS)
 /// Separates the handshake from the long-lived encrypted socket. Only the
 /// multiplexer sink may seal records once the two transport keys are installed.
 @MainActor final class LinkSocket {
@@ -15,10 +27,10 @@ import Foundation
     var hasPartialEnvelope: Bool { assemblies.retained > 0 }
     private var pingID: UUID?
     private var stopped = false
-    private(set) lazy var mux = LinkMultiplexer { [weak self] data in
+    private(set) lazy var mux = LinkMultiplexer(authorizedSink: { [weak self] data, authorized in
         guard let self else { throw LinkFailure.closed }
-        try await self.transmit(data)
-    }
+        try await self.transmit(data, authorized: authorized)
+    })
 
     private init(vm: LinkVM, media: Bool) throws {
         let url = try LinkRules.socketURL(vm: vm.id, media: media)
@@ -99,14 +111,14 @@ import Foundation
         }
     }
 
-    private func transmit(_ data: Data) async throws {
+    private func transmit(_ data: Data, authorized: (() -> Bool)?) async throws {
         guard !stopped else { throw LinkFailure.closed }
         writeTimer = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(20)) } catch { return }
             self?.close(LinkFailure.timeout)
         }
         defer { writeTimer?.cancel(); writeTimer = nil }
-        for piece in try LinkAssemblies.split(data) {
+        try await LinkAssemblies.sendPieces(data, authorized: authorized) { piece in
             guard let sealed = try outbound?.seal(piece) else { throw LinkFailure.closed }
             try await task.send(.data(sealed))
         }

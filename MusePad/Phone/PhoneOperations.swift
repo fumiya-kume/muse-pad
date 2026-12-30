@@ -79,7 +79,11 @@ enum PhoneOperation: Equatable {
             return try .contacts(query: text("query"))
         case "phone.call":
             try check(["to"])
-            return try .call(to: text("to"))
+            let target = try text("to")
+            guard !PhoneDestination.requiresNumber(target) || PhoneDestination(target) != nil else {
+                throw RoomFailure("Emergency, special and invalid numbers cannot be opened.")
+            }
+            return .call(to: target)
         case "phone.hang_up":
             try check([])
             return .hangUp
@@ -97,12 +101,12 @@ enum PhoneOperation: Equatable {
         }
     }
 
-    static func commands(_ perform: @escaping @MainActor (PhoneOperation) async throws -> RoomCommand.Object)
+    static func commands(_ perform: @escaping @MainActor (PhoneOperation) async throws -> RoomReply)
         -> [RoomCommand] {
         typealias Field = RoomCommand.Field
         func op(_ name: String, _ purpose: String,
                 required: [String: Field] = [:], optional: [String: Field] = [:]) -> RoomCommand {
-            RoomCommand(name, purpose, required: required, optional: optional, timeoutMS: 50_000) { fields in
+            RoomCommand(protected: name, purpose, required: required, optional: optional, timeoutMS: 50_000) { fields in
                 try await perform(parse(name, fields))
             }
         }

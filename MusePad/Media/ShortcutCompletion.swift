@@ -6,6 +6,52 @@ enum ShortcutCompletion: Equatable {
     case step(QuickStep)
     case selection(Int)
 
+    /// The local call observer never receives an arbitrary command, request
+    /// or result. For widget display the resolved name and duration come from
+    /// the actual outcome, not the invocation.
+    static func localArguments(_ command: String, input: RoomCommand.Object) -> RoomCommand.Object? {
+        switch command {
+        case "media.play", "media.pause", "media.next", "media.previous", "media.restart",
+             "media.show_queue", "widget.show", "widget.hide":
+            return [:]
+        case "media.play_item":
+            guard let index = AudioInput.integer(input["index"]), index > 0 else { return nil }
+            return ["index": index]
+        case "audio.set_volume", "display.set_brightness":
+            guard let percent = AudioInput.integer(input["percent"]), (0...100).contains(percent) else { return nil }
+            return ["percent": percent]
+        default: return nil
+        }
+    }
+
+    /// The validated local receipt is separate from the protected wire
+    /// response. Do not forward metadata, file names or private read results.
+    static func localReceipt(_ command: String, arguments: RoomCommand.Object,
+                             result: RoomCommand.Object) -> RoomCommand.Object? {
+        guard let actual = ShortcutCompletion(command, arguments: arguments, result: result) else { return nil }
+        switch actual {
+        case .selection(let index):
+            return ["index": index, "result": "sent"]
+        case .step(let step):
+            switch step.action {
+            case .play, .pause, .previous, .next, .restart:
+                guard let status = result["result"] as? String else { return nil }
+                return ["result": status]
+            case .queue:
+                guard let count = AudioInput.integer(result["count"]) else { return nil }
+                return ["result": "shown", "count": count]
+            case .brightness, .volume:
+                guard let percent = step.percent else { return nil }
+                return ["percent": percent]
+            case .show:
+                guard let name = step.name, let seconds = step.seconds else { return nil }
+                return ["showing": name, "seconds": seconds]
+            case .hide: return ["hidden": true]
+            default: return nil
+            }
+        }
+    }
+
     init?(_ command: String, arguments: [String: Any], result: [String: Any]) {
         guard AudioInput.bool(result["already_done"]) != true,
               AudioInput.bool(result["available"]) != false else { return nil }

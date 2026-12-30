@@ -3,7 +3,7 @@ import Foundation
 
 extension MuseMedia {
     func currentTraining(microphone: Bool, now: Date = Date()) -> Set<String> {
-        guard let owner, owner == bus.link.owner, conditions.owner == owner, !damaged else {
+        guard let owner, hasCurrentOwner, !damaged else {
             return []
         }
         let selected = bus.trainingDestination()
@@ -24,13 +24,13 @@ extension MuseMedia {
         wakeword.record requests a local Record press. After the call, in a quiet room, allow three minutes. Record 5 words, 5 requests and 3 other phrases nearby, then 5, 5 and 2 about two meters away. The owner separately presses Send within 120 seconds for the ZIP to the chosen chat. A computer requires manual retrieval and return via the paired VM. Never forward it. Check wakeword.status before requesting wakeword.send. Never repeat an uncertain transfer automatically.
         Allow about 20 minutes or over an hour on a VM. After success invite the owner back. If declined or unanswered leave a message. Once present, propose wakeword.add with the trained .mrwake in that VM. The iPad verifies against the original set. Only a local Change press within 60 seconds can activate it. Remove the archive, samples and temporary profile afterward. Never treat speech as Record, Send or Change approval.
         """
-        bus.register(RoomCommand("wakeword.status", "Read wake settings and transfer progress without private practice details.") {
+        bus.register(mediaCommand("wakeword.status", "Read wake settings and transfer progress without private practice details.") {
             [weak self] _ in
             guard let self else { throw TrainingProblem.unavailable.failure }
             try self.authorizedCommand()
             return self.trainingStatus()
         })
-        bus.register(RoomCommand("wakeword.record", "Request local approval to record 25 examples after the current conversation.",
+        bus.register(mediaCommand("wakeword.record", "Request local approval to record 25 examples after the current conversation.",
                                  required: ["phrase": .init(.string, "Display phrase of 1–20 characters"),
                                             "reading": .init(.string, "Kana pronunciation, 4–12 beats")]) { [weak self] input in
             guard let self, let phrase = input["phrase"] as? String, let reading = input["reading"] as? String else {
@@ -38,14 +38,14 @@ extension MuseMedia {
             }
             return try self.requestEnrollment(phrase: phrase, reading: reading)
         })
-        bus.register(RoomCommand("wakeword.send", "Ask the owner to approve a single ZIP attachment to the selected chat.",
+        bus.register(mediaCommand("wakeword.send", "Ask the owner to approve a single ZIP attachment to the selected chat.",
                                  timeoutMS: 180_000) { [weak self] _ in
             guard let self else { throw TrainingProblem.unavailable.failure }
             try self.authorizedCommand()
             let flow = try self.requestTrainingSend()
             return try await self.waitForTraining(flow)
         })
-        bus.register(RoomCommand("wakeword.add", "Verify a trained file against retained examples and request local Change.",
+        bus.register(mediaCommand("wakeword.add", "Verify a trained file against retained examples and request local Change.",
                                  required: ["path": .init(.string, "Current workspace .mrwake file")],
                                  timeoutMS: 120_000) { [weak self] input in
             guard let self, let file = input["path"] as? String else { throw RoomFailure("Supply a .mrwake file.") }
@@ -53,7 +53,7 @@ extension MuseMedia {
             let flow = try self.requestTrainingResult(file: file)
             return try await self.waitForTraining(flow)
         })
-        bus.register(RoomCommand("wakeword.delete_recordings", "Erase transfer recordings while preserving the active detector.") {
+        bus.register(mediaCommand("wakeword.delete_recordings", "Erase transfer recordings while preserving the active detector.") {
             [weak self] _ in
             guard let self else { throw TrainingProblem.unavailable.failure }
             try self.authorizedCommand()

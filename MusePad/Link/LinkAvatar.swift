@@ -17,9 +17,8 @@ enum LinkOwnerStore {
         return try LinkVault.folder("LinkOwner/" + scope)
     }
 
-    @MainActor static func clear() throws {
-        let directory = try LinkVault.folder("LinkOwner")
-        try FileManager.default.removeItem(at: directory)
+    @MainActor static func clear(in container: URL = .applicationSupportDirectory) throws {
+        try LinkVault.removeIfPresent(container.appendingPathComponent("LinkOwner", isDirectory: true))
     }
 
     static func space(_ bytes: Int, at url: URL) -> Bool {

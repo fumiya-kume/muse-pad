@@ -60,6 +60,7 @@ enum TrainingProblem {
         case recordReview, waiting, recording, completion, preparing, sendReview, sending, validating, changeReview
         var mayShareCall: Bool { self == .recordReview || self == .waiting }
         var review: Bool { self == .recordReview || self == .sendReview || self == .changeReview }
+        var dependsOnApproval: Bool { self == .waiting || self == .recording || self == .sending }
     }
 
     let owner: String
@@ -68,7 +69,9 @@ enum TrainingProblem {
     var setID: UUID?
     @Published private(set) var stage: Stage
     @Published private(set) var decision = UUID()
-    @Published var verified = false
+    @Published private(set) var access: TrainingReviewAccess?
+    @Published private(set) var reviewExpired = false
+    var verified: Bool { access != nil }
     @Published var verifying = false
     @Published var progress = 0
     @Published var moving = false
@@ -94,10 +97,26 @@ enum TrainingProblem {
         self.stage = stage
         self.deadline = deadline
     }
-    func enter(_ stage: Stage, until deadline: Double, verified: Bool = false) {
+    func review(using access: TrainingReviewAccess?) {
+        guard stage.review else { return }
+        self.access = access
+        reviewExpired = false
+        // Also reset the view's local acknowledgements, including manual
+        // handoff and any confirmation of an earlier uncertain upload.
+        decision = UUID()
+    }
+
+    func expireReview() {
+        guard stage.review else { return }
+        review(using: nil)
+        reviewExpired = true
+    }
+
+    func enter(_ stage: Stage, until deadline: Double, access: TrainingReviewAccess? = nil) {
         self.stage = stage
         self.deadline = deadline
-        self.verified = verified
+        reviewExpired = false
+        if !stage.dependsOnApproval { self.access = access }
         decision = UUID()
         seconds = 0
         hint = ""
@@ -105,6 +124,8 @@ enum TrainingProblem {
     }
 
     func release() {
+        access = nil
+        verifying = false
         verification?.cancel()
         verification = nil
         work?.cancel()
@@ -118,12 +139,18 @@ enum TrainingProblem {
 }
 
 extension MuseMedia {
+    var trainingSettingsAccess: TrainingReviewAccess? {
+        guard hasCurrentOwner, conditions.authorized, conditions.modal,
+              let access = bus.trainingSettingsAccess(), access.permits(bus) else { return nil }
+        return access
+    }
+
     var trainerReady: Bool {
-        approvedTrainer?.current(owner: owner, generation: generation) == true
+        hasCurrentOwner && approvedTrainer?.current(owner: owner, generation: generation) == true
     }
 
     func verifyTrainer(_ input: String, destination: TrainerDestination, manual: Bool) {
-        guard training == nil, let owner, owner == bus.link.owner, conditions.authorized, conditions.modal,
+        guard training == nil, let owner, trainingSettingsAccess != nil,
               !conditions.pendingDecision, !bus.browserVisible, !bus.phoneBusy, !bus.phonePromptVisible else { return }
         approvedTrainer = nil
         do {
@@ -149,8 +176,8 @@ extension MuseMedia {
     }
 
     func selectTrained() {
-        guard conditions.authorized, conditions.modal, training == nil,
-              let trained = choices.trained, (try? trained.restore()) != nil else {
+        guard trainingSettingsAccess != nil, training == nil else { return }
+        guard let trained = choices.trained, (try? trained.restore()) != nil else {
             trainedUnavailable()
             return
         }
@@ -160,8 +187,13 @@ extension MuseMedia {
         if save(update, recover: true) { warning = nil; recognitionFailures = 0 }
     }
 
-    func removeTrained() {
-        guard conditions.authorized, conditions.modal, training == nil else { return }
+    func eraseTrainingRecordings(approvedBy access: TrainingReviewAccess, id: UUID) throws {
+        guard trainingSettingsAccess == access, choices.enrollment?.id == id else { throw TrainingProblem.changed.failure }
+        _ = try deleteEnrollment()
+    }
+
+    func removeTrained(approvedBy access: TrainingReviewAccess, digest: Data) {
+        guard trainingSettingsAccess == access, choices.trained?.digest == digest, training == nil else { return }
         stopStandby()
         var update = choices
         update.trained = nil
@@ -183,6 +215,7 @@ extension MuseMedia {
               !conditions.modal || run.verifying, !bus.link.sending || run.stage == .sending,
               run.stage.mayShareCall || (call == nil && bus.link.activeChat == nil),
               bus.linkAudio.training?.matchesCurrentChat(run.route) == true else { return false }
+        if run.stage.dependsOnApproval, run.access?.permits(bus) != true { return false }
         if let setID = run.setID {
             guard choices.enrollment?.id == setID, choices.enrollment?.route == run.route else { return false }
         }
@@ -222,34 +255,59 @@ extension MuseMedia {
         endTraining(run, result: .failure(problem.failure), message: problem.message)
     }
 
+    func recheckTrainingAuthority() {
+        guard let run = training, let access = run.access, !access.hasAuthority(bus) else { return }
+        if run.stage.review {
+            // The request can still be reviewed afresh, within its original
+            // deadline. It is not a refusal and must not erase recordings.
+            run.expireReview()
+        } else if run.stage.dependsOnApproval {
+            cancelTraining(run, error: .interrupted)
+        }
+    }
+
     func unlockTraining(_ run: TrainingFlow, decision: UUID) {
         guard trainingAllowed(run), run.stage.review, !run.verifying, run.decision == decision,
-              !run.verified, let authorize = bus.reviewTraining else { return }
+              !run.verified, bus.trainingVisible, now < run.deadline, now < run.transferDeadline,
+              let authorize = bus.reviewTraining else { return }
+        let phone = bus.trainingPhoneRevision
+        let policy = bus.trainingPolicyRevision
         run.verifying = true
         run.verification = Task { @MainActor [weak self, weak run] in
-            let allowed = await authorize()
+            guard !Task.isCancelled, let run, self?.training === run, run.decision == decision else { return }
+            let access = await authorize()
             // Let the native approval sheet relinquish its presentation slot.
             for _ in 0..<10 {
                 guard self?.conditions.modal == true, !Task.isCancelled else { break }
                 try? await Task.sleep(for: .milliseconds(50))
             }
-            guard let self, let run, !Task.isCancelled, self.training === run, run.decision == decision else { return }
+            guard let self, !Task.isCancelled, self.training === run, run.decision == decision else { return }
             run.verifying = false
             run.verification = nil
-            guard allowed, self.trainingAllowed(run), self.now < run.deadline else {
+            guard let access, self.trainingAllowed(run), self.bus.trainingVisible,
+                  self.now < run.deadline, self.now < run.transferDeadline else {
                 self.cancelTraining(run, error: .interrupted)
                 return
             }
-            run.verified = true
+            guard policy == self.bus.trainingPolicyRevision, access.permits(self.bus) else {
+                run.expireReview()
+                return
+            }
+            if case .trustedPhone(let accepted) = access.basis, phone != accepted {
+                run.expireReview()
+                return
+            }
+            run.review(using: access)
         }
     }
 
     func validPress(_ run: TrainingFlow, decision: UUID, stage: TrainingFlow.Stage) -> Bool {
-        trainingAllowed(run) && run.stage == stage && run.verified && !run.verifying &&
+        trainingAllowed(run) && run.stage == stage && run.access?.permits(bus) == true && !run.verifying &&
         decision == run.decision && now < run.deadline && now < run.transferDeadline && bus.trainingVisible
     }
 
     func updateTraining(_ run: TrainingFlow, now time: Double) {
+        recheckTrainingAuthority()
         guard trainingAllowed(run) else { cancelTraining(run, error: .changed); return }
         guard time < run.transferDeadline else { cancelTraining(run, error: .timeout); return }
         if run.stage == .completion && time >= run.deadline {

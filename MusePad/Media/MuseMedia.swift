@@ -14,7 +14,17 @@ import UIKit
     var now: Double { ProcessInfo.processInfo.systemUptime }
     var conditions: RoomConditions { bus.conditions }
 
-    @Published var choices = MediaChoices()
+    private var protectedDataLocked = false
+    private(set) var revisions = MediaRevisions()
+    @Published var choices = MediaChoices() {
+        didSet {
+            revisions.change(from: oldValue, to: choices)
+            if oldValue.musicConnected != choices.musicConnected ||
+                oldValue.shareMusic != choices.shareMusic || oldValue.controlMusic != choices.controlMusic {
+                music.permissionsChanged()
+            }
+        }
+    }
     @Published var sensitivity = WakeSensitivity(saved: UserDefaults.standard.string(forKey: "voice.sensitivity")) {
         didSet { UserDefaults.standard.set(sensitivity.rawValue, forKey: "voice.sensitivity") }
     }
@@ -28,7 +38,9 @@ import UIKit
     private(set) var waitingForClose = false
     @Published var owner: String?
     @Published var training: TrainingFlow?
-    @Published var approvedTrainer: ApprovedTrainer?
+    @Published var approvedTrainer: ApprovedTrainer? {
+        didSet { revisions.equipment &+= 1 }
+    }
     private var trainerRecheckAt = 0.0
     @Published var trainingNotice: String?
     var trainedListener: TrainedWakeListener?
@@ -95,6 +107,12 @@ import UIKit
     func bind() {
         bus.onChange { [weak self] state in self?.reconcile(state) }
         bus.onReset { [weak self] in self?.discardOwner() }
+        bus.onOwnerErase(.media) { [weak self] in
+            guard let self else { throw LinkFailure.storage }
+            try self.storage.erase()
+        }
+        bus.mediaRegistrationChanged = { [weak self] in self?.registrationChanged() }
+        bus.trainingAuthorityChanged = { [weak self] in self?.recheckTrainingAuthority() }
         bus.startCall = { [weak self] in self?.tap() }
         bus.endCall = { [weak self] in self?.endTapped() }
         bus.enforcePhonePriority = { [weak self] in
@@ -147,17 +165,27 @@ import UIKit
                 else { self.blockedUntil = self.now + 1; self.refreshStandby() }
             }
         })
-        observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
-                                            queue: .main) { [weak self] notification in
-            let reason = (notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
-            guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue ||
-                  reason == AVAudioSession.RouteChangeReason.noSuitableRouteForCategory.rawValue ||
-                  reason == AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue else { return }
-            Task { @MainActor in self?.audioRouteChanged() }
-        })
+        // The reason alone cannot distinguish our own category switch from
+        // a physical change. Compare the actual active route after the current
+        // synchronous setup completes. Also cover an in-place engine change.
+        for event in [AVAudioSession.routeChangeNotification, Notification.Name.AVAudioEngineConfigurationChange] {
+            observers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.device.routeChanged(now: self.now, notified: true) else { return }
+                    self.audioRouteChanged()
+                }
+            })
+        }
+        for event in [UIApplication.protectedDataWillBecomeUnavailableNotification,
+                      UIApplication.protectedDataDidBecomeAvailableNotification] {
+            observers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.protectionChanged(locked: event == UIApplication.protectedDataWillBecomeUnavailableNotification)
+                }
+            })
+        }
         for event in [AVAudioSession.mediaServicesWereResetNotification,
                       AVAudioSession.mediaServicesWereLostNotification,
-                      UIApplication.protectedDataWillBecomeUnavailableNotification,
                       UIApplication.didEnterBackgroundNotification] {
             observers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.invalidate() }
@@ -166,12 +194,16 @@ import UIKit
     }
 
     func audioRouteChanged() {
-        let wasRecording = call != nil || practice != nil || recordingNote
+        let active = call != nil || practice != nil || testing || recordingNote ||
+            sound != nil || speechID != nil || training != nil
+        permissionID = UUID()
+        permissionWaiting = false
+        call?.session?.discardInput()
         halt()
         blockedUntil = now + 1
-        if wasRecording {
-            bus.notify(cabinText("Audio route changed. Start again when ready.",
-                                 "音声の接続先が変わりました。準備ができたら再開してください。"))
+        if active && conditions.foreground {
+            bus.notify(cabinText("Audio stopped. Check the microphone and output, then start again.",
+                                 "音声を停止しました。マイクと出力先を確認してから再開してください。"))
         }
     }
 
@@ -186,14 +218,21 @@ import UIKit
         blockedUntil = now + 1
     }
 
+    private var verifiedOwner: String? {
+        guard !protectedDataLocked, UIApplication.shared.isProtectedDataAvailable else { return nil }
+        return bus.link.verifiedMediaOwner
+    }
+    var hasCurrentOwner: Bool {
+        guard let owner else { return false }
+        return verifiedOwner == owner && conditions.owner == owner
+    }
     var physicalAccess: Bool {
-        conditions.foreground && !conditions.muted && !conditions.manualRest &&
+        hasCurrentOwner && conditions.foreground && !conditions.muted && !conditions.manualRest &&
         !interrupted && !conditions.phoneBusy && !bus.phoneBusy &&
-        conditions.presenceAllowed && bus.presenceAllowed &&
-        owner != nil && conditions.owner == owner && bus.link.owner == owner && UIApplication.shared.isProtectedDataAvailable
+        conditions.presenceAllowed && bus.presenceAllowed
     }
     var canCall: Bool {
-        physicalAccess && (training == nil || call != nil) &&
+        physicalAccess && bus.link.status == .ready && (training == nil || call != nil) &&
             conditions.permitsConversation(existing: call != nil)
     }
     var canPractice: Bool {
@@ -208,8 +247,51 @@ import UIKit
         !bus.link.sending && noteTask == nil
     }
 
+    func protectionChanged(locked: Bool) {
+        protectedDataLocked = locked
+        registrationChanged()
+    }
+
+    private func registrationChanged() {
+        // A loss and recovery may happen before SwiftUI has a chance to
+        // publish different conditions. Always retire the old generation.
+        if owner != nil && owner != verifiedOwner { suspendRegistration() }
+        if let verifiedOwner, conditions.owner == verifiedOwner, conditions.foreground {
+            reconcile(conditions)
+        }
+    }
+
+    /// Drop private state without writing, deleting or reauthorizing any
+    /// account. Only the explicit reset handler erases the owner's file.
+    private func suspendRegistration() {
+        activeTask?.cancel()
+        activeTask = nil
+        guard owner != nil else { return }
+        let interruptedChat = call?.chat
+        owner = nil
+        call?.session?.discardInput()
+        invalidate()
+        if let interruptedChat, bus.lineDestination == interruptedChat {
+            bus.lineDestination = nil
+            bus.lines = []
+        }
+        choices = MediaChoices()
+        music.clear()
+        warning = nil
+        damaged = false
+        practiceHint = ""
+        trainingNotice = nil
+        bus.media.wakeEnabled = false
+    }
+
     func reconcile(_ state: RoomConditions) {
-        if let active = state.owner, active != owner {
+        guard let active = verifiedOwner, active == state.owner else {
+            suspendRegistration()
+            return
+        }
+        if active != owner {
+            if owner != nil { suspendRegistration() }
+            guard state.foreground else { return }
             invalidate()
             owner = active
             recognitionFailures = 0
@@ -224,13 +306,6 @@ import UIKit
                                     "呼びかけの設定を読み込めません。復旧方法を選んでください。")
             }
             bus.media.wakeEnabled = choices.enabled
-        }
-        if state.owner == nil && owner != nil {
-            invalidate()
-            owner = nil
-            choices = MediaChoices()
-            music.clear()
-            bus.media.wakeEnabled = false
         }
         if let current = training, !trainingAllowed(current) { cancelTraining(current, error: .changed) }
         if !state.foreground { bus.trustedDevicePresent = false; music.cancelResume() }
@@ -259,18 +334,20 @@ import UIKit
         }
     }
 
-    func discardOwner() {
+    private func discardOwner() {
+        activeTask?.cancel()
+        activeTask = nil
+        owner = nil
+        call?.session?.discardInput()
         invalidate()
         music.clear()
         choices = MediaChoices()
-        owner = nil
         cleanupPending = false
         waitingForClose = false
         damaged = false
         warning = nil
         practiceHint = ""
-        do { try storage.erase() }
-        catch { bus.notify(cabinText("Device storage unavailable. Retry after unlock.", "端末をロック解除してから再試行してください。")) }
+        trainingNotice = nil
         bus.media = RoomMediaState()
     }
 
@@ -296,7 +373,7 @@ import UIKit
 
     @discardableResult
     func save(_ updated: MediaChoices, recover: Bool = false) -> Bool {
-        guard let owner, owner == conditions.owner, !damaged || recover else { return false }
+        guard hasCurrentOwner, let owner, !damaged || recover else { return false }
         do {
             try storage.save(updated, owner: owner)
             choices = updated
@@ -339,7 +416,9 @@ import UIKit
         if testing && time >= testDeadline {
             endTest(matched: false)
         }
-        if device.installed && (!device.capturing || time - device.lastInput > 3) {
+        if device.routeChanged(now: time) {
+            audioRouteChanged()
+        } else if device.installed && (!device.capturing || time - device.lastInput > 3) {
             warning = cabinText("Check the microphone route.", "マイクの接続先を確認してください。")
             recognitionFailures += 1
             audioRouteChanged()

@@ -17,8 +17,10 @@ final class AudioPriorityTests: XCTestCase {
     @MainActor func testNoteCannotBeginAfterLosingChatOrOwner() async {
         let bus = RoomBus()
         let id = UUID()
-        let target = VoiceNoteDestination(owner: "scope", chat: "Main", generation: id)
+        let target = VoiceNoteDestination(owner: "scope", bus: bus, generation: id)
         bus.panel = .chat
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
         bus.link.owner = "scope"
         bus.update(RoomConditions(owner: "scope"))
         XCTAssertTrue(target.matches(bus, generation: id))
@@ -34,6 +36,20 @@ final class AudioPriorityTests: XCTestCase {
         XCTAssertFalse(target.matches(bus, generation: UUID()))
         bus.trainingVisible = true
         XCTAssertFalse(target.matches(bus, generation: id))
+        bus.trainingVisible = false
+        bus.presenceAllowed = false
+        XCTAssertFalse(target.matches(bus, generation: id))
+        bus.presenceAllowed = true
+        XCTAssertFalse(target.matches(bus, generation: id))
+        bus.link.selection = "Other"
+        bus.link.selectionID = UUID()
+        let fresh = VoiceNoteDestination(owner: "scope", bus: bus, generation: id)
+        XCTAssertTrue(fresh.matches(bus, generation: id))
+        bus.link.selectionID = UUID()
+        XCTAssertFalse(fresh.matches(bus, generation: id))
+        bus.link.selectionID = fresh.thread
+        bus.link.chatGeneration &+= 1
+        XCTAssertFalse(fresh.matches(bus, generation: id))
     }
 
     @MainActor func testPrivatePromptFlushesBothInputQueuesWithoutInterruptingReply() async {
@@ -64,6 +80,8 @@ final class AudioPriorityTests: XCTestCase {
     @MainActor func testClosingGuardDoesNotReportFailureOrPreventAnExplicitCall() {
         let bus = RoomBus()
         let media = MuseMedia(bus: bus)
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
         bus.link.owner = "scope"
         bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "scope"))
         media.owner = "scope"

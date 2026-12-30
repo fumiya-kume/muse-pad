@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import MusePad
 
@@ -41,6 +42,45 @@ final class PhoneAuthorizationTests: XCTestCase {
             XCTAssertEqual(permissions[scope], .blocked)
             for other in PhoneScope.allCases where other != scope { XCTAssertEqual(permissions[other], .ask) }
         }
+    }
+
+    func testContactRefusalSurvivesAllSelectionChangesAndArchiveRoundTrip() throws {
+        for result in [PhoneAnswer.declined, .timeout] {
+            var preferences = PhonePreferences()
+            preferences.reads.calls = .ongoing
+            preferences.reads.notifications = .blocked
+            preferences.selectContact("first")
+            preferences.reads.record(result, for: .contacts)
+            let expected = preferences.reads
+            XCTAssertEqual(expected.contacts, .blocked)
+            preferences.clearContacts()
+            preferences.selectContact("second")
+            preferences.removeContact("second")
+            preferences.expireContactGrant()
+            preferences.selectContact("third")
+            preferences.reads.record(.ongoing, for: .contacts)
+            let saved = try JSONEncoder().encode(preferences)
+            let restored = try JSONDecoder().decode(PhonePreferences.self, from: saved)
+            XCTAssertEqual(restored.reads, expected)
+            XCTAssertEqual(restored.selectedContacts, ["third"])
+        }
+    }
+
+    func testContactGrantExpiresOnRevocationOrSelectionExpansion() {
+        var preferences = PhonePreferences()
+        preferences.selectContact("first")
+        preferences.reads.contacts = .ongoing
+        preferences.selectContact("second")
+        XCTAssertEqual(preferences.reads.contacts, .ask)
+        preferences.reads.contacts = .ongoing
+        preferences.removeContact("second")
+        preferences.removeContact("first")
+        XCTAssertEqual(preferences.reads.contacts, .ask)
+        preferences.selectContact("first")
+        preferences.reads.contacts = .ongoing
+        preferences.clearContacts()
+        preferences.selectContact("first")
+        XCTAssertEqual(preferences.reads.contacts, .ask)
     }
 
     func testPendingLookupInvalidAfterAnyAuthorizationChange() {
@@ -91,6 +131,8 @@ final class PhoneAuthorizationTests: XCTestCase {
     @MainActor func testOneImmediateStopOnRequiredPeerLossAndOnIndependentCall() throws {
         let bus = RoomBus()
         bus.link.owner = "fixture"
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
         bus.passcodeSet = true
         var archive = PhoneArchive(owner: "fixture")
         archive.preferences.requiresPhone = true

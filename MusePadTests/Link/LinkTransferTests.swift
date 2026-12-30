@@ -20,7 +20,8 @@ final class LinkTransferTests: XCTestCase {
         let other = LinkTestService()
         let room = LinkDestination(name: "Sunset", id: UUID())
         func grant() throws -> LinkTransferIntent {
-            try LinkTransferIntent(file: file, target: .chat(room, "Note"), scope: "test", channel: peer.mux)
+            try LinkTransferIntent(file: file, target: .chat(room, "Note"), scope: "test",
+                                   channel: peer.mux, access: LinkTransferAccess { true })
         }
         XCTAssertThrowsError(try grant().consume(approved: false, owner: "test", session: peer.mux, current: room))
         XCTAssertThrowsError(try grant().consume(approved: true, owner: "other", session: peer.mux, current: room))
@@ -37,7 +38,8 @@ final class LinkTransferTests: XCTestCase {
         let file = try LinkTransferFile(name: "春.txt", mime: "text/plain", bytes: Data("花".utf8))
         let path = "workspace/写真/春.txt"
         func intent() throws -> LinkTransferIntent {
-            try LinkTransferIntent(file: file, target: .workspace(path, overwrite: true), scope: "test", channel: peer.mux)
+            try LinkTransferIntent(file: file, target: .workspace(path, overwrite: true), scope: "test",
+                                   channel: peer.mux, access: LinkTransferAccess { true })
         }
         let denied = try intent()
         XCTAssertThrowsError(try denied.consume(approved: false, owner: "test", session: peer.mux, current: nil))

@@ -15,6 +15,28 @@ final class ShortcutCompletionTests: XCTestCase {
         XCTAssertNotNil(ShortcutCompletion("widget.hide", arguments: [:], result: ["hidden": true]))
     }
 
+    func testSoftenersDoNotRepeatASuccessfulMusicChange() throws {
+        let book = QuickBook()
+        let requests: [(String, SpokenAction)] = [
+            ("ちょっと次の曲にして", .next), ("少し前の曲にして", .previous),
+            ("音楽ちょっと止めて", .pause), ("play music a bit", .play),
+            ("ちょっと最初から", .restart), ("ちょっと再生リストを見せて", .queue)
+        ]
+        for (phrase, action) in requests {
+            let steps = try XCTUnwrap(book.match(phrase, widget: { _ in nil }))
+            XCTAssertEqual(steps, [QuickStep(action: action)], phrase)
+            let result: RoomCommand.Object = action == .queue ? ["result": "shown", "count": 4] : ["result": "sent"]
+            var receipts = ExecutedShortcuts()
+            receipts.add(try XCTUnwrap(ShortcutCompletion(action.rawValue, arguments: [:], result: result)), now: 1)
+            XCTAssertTrue(receipts.remaining(steps, now: 2).isEmpty, phrase)
+            XCTAssertEqual(receipts.remaining(steps + steps, now: 2), steps, phrase)
+        }
+        XCTAssertEqual(book.match("音量を少し下げて", widget: { _ in nil }),
+                       [QuickStep(action: .quieter, small: true)])
+        XCTAssertEqual(book.match("ちょっと画面を明るくして", widget: { _ in nil }),
+                       [QuickStep(action: .brighter, small: true)])
+    }
+
     func testOnlyExactCompletedStepsAreRemovedOnceAndInOrder() throws {
         let actions: [QuickStep] = [.init(action: .next), .init(action: .brightness, percent: 42),
                                     .init(action: .next), .init(action: .show, name: "Sky"),
@@ -36,6 +58,7 @@ final class ShortcutCompletionTests: XCTestCase {
 
     #if os(iOS)
     @MainActor private func wake(_ media: MuseMedia) -> LiveAudioCall {
+        media.bus.link.vaultAccess = .ready
         media.bus.link.owner = "owner"
         media.bus.link.status = .ready
         media.bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "owner"))

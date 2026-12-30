@@ -242,7 +242,9 @@ struct VideoAssembly {
                 cursor += count
             }
         case 28:
-            guard payload.count >= 3 else { throw VideoError.sample }
+            // RFC 6184 §5.8 allows a FU with no body. Its two headers
+            // and sequence number still participate in the same checks.
+            guard payload.count >= 2 else { throw VideoError.sample }
             let flags = payload[1]
             let start = flags & 128 != 0, end = flags & 64 != 0
             let nalType = flags & 31

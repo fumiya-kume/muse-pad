@@ -12,12 +12,13 @@ final class PairingReviewTests: XCTestCase {
         XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: true), .unavailable)
         state.owner = "first"
         XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .unavailable)
-        for status in [LinkStatus.offline, .reconnecting, .unavailable, .ready] {
+        for status in [LinkStatus.offline, .reconnecting, .serviceUnavailable, .ready] {
             state.status = status
             XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: true), .resetAccount)
             XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .unavailable)
         }
         state.status = .unavailable
+        XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: true), .unavailable)
         for access in [LinkVaultAccess.checking, .locked, .corrupt] {
             state.vaultAccess = access
             XCTAssertEqual(MuseLink.tokenChange(for: state, authenticated: false), .unavailable)
@@ -33,11 +34,74 @@ final class PairingReviewTests: XCTestCase {
         }
     }
 
+    @MainActor func testLocalRegistrationRefusesDeferredCallsInvitationRecordingAndFinalization() {
+        let bus = RoomBus()
+        XCTAssertTrue(MuseLink.registrationIdle(bus, callsIdle: true))
+        for phase in [RoomPhase.connect, .listen, .think, .speak, .wait] {
+            bus.media.phase = phase
+            bus.media.deferringCard = true
+            XCTAssertFalse(MuseLink.registrationIdle(bus, callsIdle: true))
+        }
+        bus.media = RoomMediaState()
+        bus.media.invitation = "pending"
+        XCTAssertFalse(MuseLink.registrationIdle(bus, callsIdle: true))
+        bus.media.invitation = nil
+        bus.media.capturing = true
+        XCTAssertFalse(MuseLink.registrationIdle(bus, callsIdle: true))
+        bus.media.capturing = false
+        bus.media.noteRecording = true
+        XCTAssertFalse(MuseLink.registrationIdle(bus, callsIdle: true))
+        bus.media.noteRecording = false
+        bus.link.activeChat = "Main"
+        XCTAssertFalse(MuseLink.registrationIdle(bus, callsIdle: true))
+        bus.link.activeChat = nil
+        XCTAssertFalse(MuseLink.registrationIdle(bus, callsIdle: false))
+        bus.media.wakeEnabled = true
+        XCTAssertTrue(MuseLink.registrationIdle(bus, callsIdle: true))
+    }
+
+    @MainActor func testEndPostDuringVerificationOrConfirmationRequiresANewLocalReview() async throws {
+        let bus = RoomBus()
+        let gate = LinkRegistrationGate()
+        let endings = LinkEndOperations()
+        let owner = "test"
+        let binding = LinkRegistrationGate.Binding.linked(UUID(), owner: owner, sdk: UUID().uuidString)
+        endings.load(owner, restorePause: false)
+        func current() throws -> LinkRegistrationGate.Binding {
+            guard MuseLink.registrationIdle(bus, callsIdle: !endings.closing && endings.retryCount == 0)
+            else { throw LinkFailure.busy }
+            return binding
+        }
+        let first = LinkAdmission(scope: owner, node: "test", destination: .main)
+        let notice = try LinkEndNotice(call: first, thread: nil, now: Date())
+        do {
+            _ = try await gate.review(.remove, current: current) {
+                XCTAssertTrue(endings.begin(notice))
+                return true
+            }
+            XCTFail("An in-flight end must block local removal")
+        } catch LinkFailure.busy {}
+        XCTAssertTrue(endings.inProgress(notice))
+        endings.finish(notice, reply: nil)
+        let old = try await gate.review(.remove, current: current) { true }
+        let next = LinkAdmission(scope: owner, node: "test", destination: .main)
+        let waiting = try LinkEndNotice(call: next, thread: nil, now: Date())
+        XCTAssertTrue(endings.begin(waiting))
+        XCTAssertThrowsError(try gate.consume(old, for: .remove, approved: true, current: current))
+        XCTAssertTrue(endings.inProgress(waiting))
+        endings.finish(waiting, reply: nil)
+        XCTAssertThrowsError(try gate.consume(old, for: .remove, approved: true, current: current))
+        let fresh = try await gate.review(.remove, current: current) { true }
+        XCTAssertEqual(try gate.consume(fresh, for: .remove, approved: true, current: current), .removeAccount)
+        XCTAssertTrue(endings.paused)
+        XCTAssertEqual(endings.queue.pending, [notice, waiting])
+    }
+
     @MainActor func testInterruptedOrStaleConfirmationCannotStartPairing() async throws {
         let bus = RoomBus()
         bus.link.vaultAccess = .ready
         bus.link.tokenSuffix = "••••"
-        bus.startPairing = { XCTFail("A revoked confirmation must not start Bluetooth") }
+        bus.startPairing = { _ in XCTFail("A revoked confirmation must not start Bluetooth") }
         let review = PairingReview()
         let active = RoomConditions(foreground: true, modal: true, authorized: true)
         XCTAssertFalse(review.request(in: bus))
@@ -63,6 +127,37 @@ final class PairingReviewTests: XCTestCase {
         XCTAssertFalse(review.request(in: bus))
     }
 
+    @MainActor func testRegistrationTimingIsShownEvenWhenNoErasureDialogIsNeeded() throws {
+        let bus = RoomBus()
+        bus.link.vaultAccess = .ready
+        bus.link.tokenSuffix = "demo"
+        bus.update(RoomConditions(foreground: true, modal: true, authorized: true))
+        bus.startPairing = { _ in XCTFail("Showing the notice must never start pairing") }
+        let review = PairingReview()
+        let step = PairingStep.token.continued(in: bus.link)
+        for contents in [OfflineRoomContents.empty, .memo, .media, .memoAndMedia, .unknown] {
+            bus.offlineContents = { contents }
+            let notice = try XCTUnwrap(step.startNotice(in: bus.link, waiting: false))
+            XCTAssertNil(review.id)
+            XCTAssertTrue(review.request(in: bus))
+            XCTAssertEqual(review.needsConfirmation, contents != .empty)
+            XCTAssertEqual(review.warning.isEmpty, contents == .empty)
+            let messages = contents == .empty ? [notice] : [notice, review.warning]
+            for message in messages {
+                XCTAssertTrue(message.contains(cabinText("room changes owners when this iPad saves", "登録を保存すると、部屋の所有者")))
+                XCTAssertTrue(message.contains(cabinText("before your phone confirms pairing or Muse reconnects", "完了表示や通信の復旧より前")))
+                XCTAssertTrue(message.contains(cabinText("cancellation or failure before that save", "登録を保存する前だけ")))
+            }
+            XCTAssertEqual(review.warning.contains(cabinText("copy the memo", "メモを控える")),
+                           contents == .memo || contents == .memoAndMedia || contents == .unknown)
+            XCTAssertEqual(review.warning.contains(cabinText("Original files", "元のファイル")),
+                           contents == .media || contents == .memoAndMedia || contents == .unknown)
+            XCTAssertEqual(review.warning.contains(cabinText("couldn’t verify", "保存内容を確認できません")),
+                           contents == .unknown)
+            review.cancel()
+        }
+    }
+
     @MainActor func testOnlyVerifiedEmptyOfflineContentStartsWithoutAnErasureDialog() async throws {
         let room = RoomFixture(local: true)
         defer { room.close() }
@@ -71,7 +166,7 @@ final class PairingReviewTests: XCTestCase {
         bus.link.tokenSuffix = "••••"
         bus.update(RoomConditions(foreground: true, modal: true, authorized: true))
         var starts = 0
-        bus.startPairing = { starts += 1 }
+        bus.startPairing = { _ in starts += 1 }
         let review = PairingReview()
         XCTAssertTrue(review.request(in: bus))
         XCTAssertFalse(review.needsConfirmation)
@@ -131,7 +226,7 @@ final class PairingReviewTests: XCTestCase {
         }
         let review = PairingReview()
         var attempts = 0
-        bus.startPairing = {
+        bus.startPairing = { _ in
             attempts += 1
             throw RoomFailure("Pairing unavailable")
         }
@@ -154,7 +249,7 @@ final class PairingReviewTests: XCTestCase {
         XCTAssertEqual(try archive.load().day, image)
         XCTAssertEqual(try Data(contentsOf: file), original)
 
-        bus.startPairing = { [weak bus] in bus?.link.status = .enrolling }
+        bus.startPairing = { [weak bus] _ in bus?.link.status = .enrolling }
         XCTAssertTrue(review.request(in: bus))
         let retry = try XCTUnwrap(review.id)
         try await review.confirm(retry, in: bus, eraseApproved: true)

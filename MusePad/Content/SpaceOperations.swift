@@ -21,6 +21,10 @@ enum SpaceOperation: String, CaseIterable {
     case cancel = "notice.remove"
 
     func command(run: @escaping RoomCommand.Handler) -> RoomCommand {
+        protectedCommand { fields in RoomReply(try await run(fields)) }
+    }
+
+    func protectedCommand(prepare: @escaping RoomCommand.Prepare) -> RoomCommand {
         typealias Field = RoomCommand.Field
         let name = Field(.string, "1–32 ASCII letters, numbers, hyphens or underscores")
         let path = Field(.string, "File in the paired workspace")
@@ -97,8 +101,8 @@ enum SpaceOperation: String, CaseIterable {
             description = "Cancel a preparation schedule without changing its widget."
             required = ["name": name]
         }
-        return RoomCommand(rawValue, description, required: required, optional: optional,
-                           timeoutMS: budget * 1000, run: run)
+        return RoomCommand(protected: rawValue, description, required: required, optional: optional,
+                           timeoutMS: budget * 1000, prepare: prepare)
     }
 }
 

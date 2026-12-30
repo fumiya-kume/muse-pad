@@ -12,8 +12,9 @@ final class RoomIntegrationTests: XCTestCase {
         room.bus.link.owner = "local-test"
         // This fixture does not run foreground restoration. Publish the same
         // access decision as a loaded owner without an iPhone requirement.
-        PhonePriority.apply(PhoneArchive(owner: "local-test"), liveProof: false, busy: false, to: room.bus)
+        room.bus.link.vaultAccess = .ready
         room.bus.link.status = .ready
+        PhonePriority.apply(PhoneArchive(owner: "local-test"), liveProof: false, busy: false, to: room.bus)
         room.bus.link.activeChat = "Main"
         room.bus.media.phase = .listen
         room.bus.panel = .chat
@@ -26,6 +27,7 @@ final class RoomIntegrationTests: XCTestCase {
         let bus = room.bus
         room.foreground = true
         bus.link.owner = "fixture"
+        bus.link.vaultAccess = .ready
         bus.link.status = .ready
         XCTAssertFalse(bus.presenceAllowed)
         XCTAssertFalse(room.currentConditions().permitsConversation(existing: false))

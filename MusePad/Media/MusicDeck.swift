@@ -48,6 +48,7 @@ struct MusicPauseReceipt {
     private var identity: MPMediaEntityPersistentID?
     private var selected = [MPMediaItem]()
     private var revision = UUID()
+    var queueRevision: UUID { revision }
     private var listedRevision: UUID?
     private var acceptingUntil = 0.0
     private var missingSince: Double?
@@ -82,16 +83,24 @@ struct MusicPauseReceipt {
     @Published var accessProblem: String?
     @Published var ownerBusy = false
     var playing: Bool { state == "playing" }
-    var canControl: Bool { player != nil && identity != nil && media?.choices.controlMusic == true }
+    var canControl: Bool {
+        player != nil && identity != nil && authorized && media?.choices.controlMusic == true
+    }
     var canList: Bool { player != nil && missingSince == nil && current != nil && !selected.isEmpty }
     var libraryPermitted: Bool { MPMediaLibrary.authorizationStatus() == .authorized }
     var selection: [MPMediaItem] { selected }
+    var hasCurrentOwner: Bool { media?.hasCurrentOwner == true }
     var authorized: Bool {
-        guard let media else { return false }
-        return media.owner != nil && media.conditions.foreground && media.choices.musicConnected && libraryPermitted
+        guard let media, hasCurrentOwner, media.conditions.foreground, !media.damaged else { return false }
+        return media.choices.musicConnected && libraryPermitted
     }
 
     func attach(_ media: MuseMedia) { self.media = media }
+    func permissionsChanged() {
+        listedRevision = nil
+        if media?.choices.controlMusic != true { cancelResume() }
+    }
+
     func newConversation() {
         conversation = UUID()
         echoes = MusicEchoes()
@@ -118,7 +127,7 @@ struct MusicPauseReceipt {
         for key in actions.keys.sorted() {
             let required: [String: RoomCommand.Field] = key == "media.play_item"
                 ? ["index": .init(.integer, "One-based queue position")] : [:]
-            media.bus.register(RoomCommand(key, actions[key] ?? key, required: required) { [weak self] params in
+            media.bus.register(media.mediaCommand(key, actions[key] ?? key, required: required) { [weak self] params in
                 guard let self, let media = self.media else { throw RoomFailure("Music unavailable.") }
                 try media.authorizedCommand()
                 return try await self.perform(key, input: params, origin: .remote)
@@ -127,14 +136,14 @@ struct MusicPauseReceipt {
     }
 
     func connect() {
-        guard let media, !ownerBusy, let owner = media.owner, media.conditions.authorized else { return }
+        guard let media, !ownerBusy, hasCurrentOwner, let owner = media.owner, media.conditions.authorized else { return }
         ownerBusy = true
         let epoch = media.generation
         MPMediaLibrary.requestAuthorization { [weak self] answer in
             Task { @MainActor in
                 guard let self, let media = self.media else { return }
                 self.ownerBusy = false
-                guard media.owner == owner, media.generation == epoch else { return }
+                guard self.hasCurrentOwner, media.owner == owner, media.generation == epoch else { return }
                 guard answer == .authorized else {
                     self.accessProblem = cabinText("Allow Media & Apple Music in iPad Settings.",
                                                    "iPadの設定でメディアとApple Musicへのアクセスを許可してください。")
@@ -158,7 +167,7 @@ struct MusicPauseReceipt {
         guard let media else { return }
         guard authorized else {
             if player != nil { clear() }
-            if media.choices.musicConnected && !libraryPermitted {
+            if hasCurrentOwner && media.choices.musicConnected && !libraryPermitted {
                 accessProblem = cabinText("Music access revoked. Reconnect in Settings.",
                                           "ミュージックの許可が取り消されました。設定で再接続してください。")
                 media.edit { $0.musicConnected = false; $0.shareMusic = false; $0.controlMusic = false }
@@ -395,9 +404,11 @@ struct MusicPauseReceipt {
     }
 
     func touch(_ command: String, index: Int? = nil) {
+        guard hasCurrentOwner, let generation = media?.generation else { return }
         let queue = revision
         Task { @MainActor [weak self] in
-            guard let self, index == nil || self.revision == queue else { return }
+            guard let self, self.hasCurrentOwner, self.media?.generation == generation,
+                  self.revision == queue else { return }
             do { _ = try await self.perform(command, input: index.map { ["index": $0] } ?? [:], origin: .touch) }
             catch {
                 self.media?.bus.notify(cabinText("Music control unavailable. Check the queue.",
@@ -428,7 +439,24 @@ struct MusicPauseReceipt {
         return ["available": true, "count": selected.count, "current_index": current, "items": rows]
     }
 
-    func perform(_ command: String, input: RoomCommand.Object, origin: Origin) async throws -> RoomCommand.Object {
+    /// The player may still be changing tracks for the preceding step. A
+    /// retired spoken request must not resume after this asynchronous wait.
+    static func waitForTrackChange(pending: @MainActor () -> Bool,
+                                   active: (@MainActor () -> Bool)?,
+                                   pause: @MainActor () async throws -> Void = {
+                                       try await Task.sleep(for: .milliseconds(50))
+                                   }) async throws {
+        for _ in 0..<45 {
+            guard active?() != false else { throw CancellationError() }
+            if !pending() { return }
+            try await pause()
+        }
+        guard active?() != false else { throw CancellationError() }
+    }
+
+    func perform(_ command: String, input: RoomCommand.Object, origin: Origin,
+                 active: (@MainActor () -> Bool)? = nil) async throws -> RoomCommand.Object {
+        guard active?() != false else { throw CancellationError() }
         if command == "media.show_queue" { return try presentQueue(origin: origin) }
         updateAccess()
         guard let media, authorized, let player else { throw RoomFailure("Connect Music in Settings.") }
@@ -474,47 +502,40 @@ struct MusicPauseReceipt {
                 return ["source": source, "result": "already dispatched", "already_done": true]
             }
             // A different saved step must wait its turn and revalidate.
-            for _ in 0..<45 where switching?.id == pending.id {
-                try await Task.sleep(for: .milliseconds(50))
-            }
+            try await Self.waitForTrackChange(pending: { self.switching?.id == pending.id }, active: active)
             guard switching == nil, context == scope(media), media.canCall, media.call == nil,
                   !Task.isCancelled, media.choices.shortcuts.enabled else {
                 throw RoomFailure("Music control session changed.")
             }
-            return try await perform(command, input: input, origin: origin)
+            return try await perform(command, input: input, origin: origin, active: active)
         }
         guard switching == nil || origin == .touch else { throw RoomFailure("Previous Music change pending.") }
         cancelResume()
-        let before = item.persistentID
-        let beforeIndex = player.indexOfNowPlayingItem
         let token = media.generation
-        var output: RoomCommand.Object = ["source": source, "result": "sent"]
-        var changesItem = false
-        switch action {
-        case .play, .pause:
-            let start = action == .play
-            if (start && playing) || (!start && (state == "paused" || state == "stopped")) {
-                output["result"] = "already in requested state"
-            } else if start { player.play() } else { player.pause() }
-            if start { showingQueue = false; pausedSince = nil }
-        case .next: player.skipToNextItem(); changesItem = true
-        case .previous: player.skipToPreviousItem(); changesItem = true
-        case .restart:
-            if let position, position < 3 { output["result"] = "already at the start" }
-            else { player.currentPlaybackTime = 0 }
-        case .item(let index):
-            player.nowPlayingItem = selected[index - 1]
-            player.play()
-            changesItem = beforeIndex != index - 1
-            output["index"] = index
-            showingQueue = false
+        let selectedID: UInt64?
+        if case .item(let index) = action { selectedID = selected[index - 1].persistentID }
+        else { selectedID = nil }
+        let dispatch = MusicDispatch(request: action, state: state, position: player.currentPlaybackTime,
+                                     before: Self.track(item), selectedID: selectedID) { request in
+            switch request {
+            case .play: player.play()
+            case .pause: player.pause()
+            case .next: player.skipToNextItem()
+            case .previous: player.skipToPreviousItem()
+            case .restart: player.currentPlaybackTime = 0
+            case .item(let index):
+                player.nowPlayingItem = selected[index - 1]
+                player.play()
+            }
         }
-        if origin != .remote && output["result"] as? String == "sent" {
+        if action == .play { showingQueue = false; pausedSince = nil }
+        if selectedID != nil { showingQueue = false }
+        if origin != .remote && dispatch.outcome == .sent {
             echoes.dispatchedLocally(action, scope: context, now: media.now)
         }
         if command == "media.pause" && origin != .touch { media.bus.dismissPlayer() }
         else { spotlight(touch: origin == .touch) }
-        if changesItem && origin != .touch {
+        if dispatch.changesItem && origin != .touch {
             let pending = PendingChange(request: action, scope: context, remote: origin == .remote)
             switching = pending
             defer { if switching?.id == pending.id { switching = nil } }
@@ -524,15 +545,17 @@ struct MusicPauseReceipt {
                       origin != .remote || media.choices.controlMusic else {
                     throw RoomFailure("Music permission or session changed.")
                 }
-                if let new = player.nowPlayingItem, new.persistentID != before { break }
+                if dispatch.confirmed(player.nowPlayingItem.map { Self.track($0) }) != nil { break }
             }
         }
         refresh()
-        if permittedRead && (origin != .remote || media.choices.shareMusic),
-           let updated = player.nowPlayingItem, !changesItem || updated.persistentID != before {
-            output.merge(metadata()) { old, _ in old }
-        }
-        return output
+        let includeMetadata = permittedRead && (origin != .remote || media.choices.shareMusic)
+        let observed = includeMetadata ? player.nowPlayingItem.map { Self.track($0) } : nil
+        return dispatch.response(source: source, observed: observed)
+    }
+
+    private static func track(_ item: MPMediaItem) -> MusicTrack {
+        MusicTrack(id: item.persistentID, title: item.title, artist: item.artist)
     }
 }
 #endif

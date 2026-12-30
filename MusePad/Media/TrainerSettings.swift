@@ -9,6 +9,12 @@ struct TrainerSettings: View {
     @State private var phrase = ""
     @State private var reading = ""
     @State private var file = ""
+    private struct Removal<Value> {
+        let access: TrainingReviewAccess
+        let item: Value
+    }
+    @State private var pendingSet: Removal<UUID>?
+    @State private var pendingDetector: Removal<Data>?
     @State private var deletingSet = false
     @State private var deletingDetector = false
 
@@ -56,24 +62,31 @@ struct TrainerSettings: View {
         .onChange(of: manual) { _, confirmed in
             if !confirmed && destination == .ownerComputer { clearCheck() }
         }
-        .alert(cabinText("Erase training recordings?", "学習用の録音を消去しますか？"), isPresented: $deletingSet) {
+        .alert(cabinText("Erase training recordings?", "学習用の録音を消去しますか？"),
+               isPresented: $deletingSet, presenting: pendingSet) { removal in
             Button(cabinText("Erase", "消去"), role: .destructive) {
-                guard media.conditions.authorized, media.conditions.modal else { return }
+                guard media.trainingSettingsAccess == removal.access, media.choices.enrollment?.id == removal.item else {
+                    media.trainingNotice = TrainingProblem.changed.message
+                    return
+                }
                 do {
-                    _ = try media.deleteEnrollment()
+                    try media.eraseTrainingRecordings(approvedBy: removal.access, id: removal.item)
                     media.trainingNotice = cabinText("Erased on this iPad. Remove remote copies separately.",
                                                      "このiPadから消去しました。送信先のコピーは別途消去してください。")
                 } catch { media.trainingNotice = TrainingProblem.storage.message }
             }
             Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
-        } message: {
+        } message: { _ in
             Text(cabinText("A result can only be checked while its original recordings remain here.",
                            "元の録音を消去すると、学習結果との照合ができなくなります。"))
         }
-        .alert(cabinText("Remove trained detector?", "学習した検出方法を削除しますか？"), isPresented: $deletingDetector) {
-            Button(cabinText("Remove", "削除"), role: .destructive) { media.removeTrained() }
+        .alert(cabinText("Remove trained detector?", "学習した検出方法を削除しますか？"),
+               isPresented: $deletingDetector, presenting: pendingDetector) { removal in
+            Button(cabinText("Remove", "削除"), role: .destructive) {
+                media.removeTrained(approvedBy: removal.access, digest: removal.item)
+            }
             Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
-        } message: {
+        } message: { _ in
             Text(cabinText("Removing an active detector stops listening until you choose a replacement.",
                            "使用中の検出方法を削除すると、別の方法を選択するまで待ち受けを停止します。"))
         }
@@ -134,8 +147,8 @@ struct TrainerSettings: View {
                 .privacySensitive().autocorrectionDisabled()
             LabeledContent(cabinText("Selected chat", "選択したチャット"), value: media.bus.link.selection)
             Button(cabinText("Review recording", "録音内容の確認へ")) {
-                present {
-                    _ = try media.requestEnrollment(phrase: phrase, reading: reading, fromSettings: true)
+                present { access in
+                    _ = try media.requestEnrollment(phrase: phrase, reading: reading, settingsAccess: access)
                 }
             }
             .disabled(!ready || !approved || !DeviceAudio.microphoneGranted || WakeLabel(phrase, reading: reading) == nil)
@@ -161,7 +174,11 @@ struct TrainerSettings: View {
                 Text(cabinText("Normal", "標準")).tag(WakeSensitivity.normal)
                 Text(cabinText("High", "高")).tag(WakeSensitivity.high)
             }
-            Button(cabinText("Remove trained detector", "学習した検出方法を削除"), role: .destructive) { deletingDetector = true }
+            Button(cabinText("Remove trained detector", "学習した検出方法を削除"), role: .destructive) {
+                guard let access = media.trainingSettingsAccess else { return }
+                pendingDetector = Removal(access: access, item: value.digest)
+                deletingDetector = true
+            }
         } header: {
             Text(cabinText("Saved detector", "保存済みの検出方法"))
         } footer: {
@@ -180,7 +197,7 @@ struct TrainerSettings: View {
             }
             if set.transfer != .sent {
                 Button(cabinText("Review sending", "送信内容の確認へ")) {
-                    present { _ = try media.requestTrainingSend() }
+                    present { _ in _ = try media.requestTrainingSend() }
                 }.disabled(!ready || !approved || set.route.destination != destination || set.route.chatName != media.bus.link.selection)
                 Text(cabinText("Check the same destination and select the original chat before sending.",
                                "送信前に同じ学習先の互換性を確認し、元のチャットを選択してください。")).font(.footnote)
@@ -196,10 +213,14 @@ struct TrainerSettings: View {
                 TextField(cabinText("VM path, e.g. result.mrwake", "VMのパス（例 result.mrwake）"), text: $file)
                     .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
                 Button(cabinText("Check result", "学習結果を照合")) {
-                    present { _ = try media.requestTrainingResult(file: file) }
+                    present { _ in _ = try media.requestTrainingResult(file: file) }
                 }.disabled(!ready || !file.hasSuffix(".mrwake") || set.route.chatName != media.bus.link.selection)
             }
-            Button(cabinText("Erase training recordings", "学習用の録音を消去"), role: .destructive) { deletingSet = true }
+            Button(cabinText("Erase training recordings", "学習用の録音を消去"), role: .destructive) {
+                guard let access = media.trainingSettingsAccess else { return }
+                pendingSet = Removal(access: access, item: set.id)
+                deletingSet = true
+            }
         } header: {
             Text(cabinText("25 protected recordings", "保護された録音25件"))
         } footer: {
@@ -208,10 +229,10 @@ struct TrainerSettings: View {
         }
     }
 
-    private func present(_ start: () throws -> Void) {
-        guard ready, media.conditions.authorized, media.owner == media.bus.link.owner,
-              media.bus.leaveTrainingSettings() else { return }
-        do { try start() }
+    private func present(_ start: (TrainingReviewAccess) throws -> Void) {
+        guard ready, let access = media.trainingSettingsAccess,
+              media.bus.leaveTrainingSettings(), access.permits(media.bus) else { return }
+        do { try start(access) }
         catch {
             let message = cabinText("Check your connection, training destination and selected chat.",
                                     "接続状況、学習先、選択したチャットを確認してください。")

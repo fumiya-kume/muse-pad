@@ -2,6 +2,7 @@
 import CallKit
 @preconcurrency import Contacts
 @preconcurrency import ContactsUI
+import Speech
 import SwiftUI
 import UIKit
 
@@ -76,10 +77,11 @@ enum PhoneBook {
             case CNLabelWork: type = .work
             default: type = .other
             }
-            let value = field.value.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !value.isEmpty, value.utf8.count <= 256,
-                  !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
-            else { return nil }
+            let source = field.value.stringValue
+            guard source.utf8.count <= 256,
+                  !source.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+            let value = source.trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else { return nil }
             return PhonePerson.Line(number: value, kind: type)
         }
         guard !lines.isEmpty else { return nil }
@@ -122,13 +124,34 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
     }
 }
 
-/// CallKit delivers this delegate on the main queue passed to setDelegate.
-@MainActor final class PhoneObserver: NSObject, @preconcurrency CXCallObserverDelegate {
-    private let observer = CXCallObserver()
-    var changed: (PhoneObservation) -> Void = { _ in }
+@MainActor protocol PhoneCallSource: AnyObject {
+    var current: [PhoneObservation] { get }
+    func start(_ changed: @escaping (PhoneObservation) -> Void)
+    func stop()
+}
 
-    func start() { observer.setDelegate(self, queue: .main) }
-    var current: [PhoneObservation] { observer.calls.map(Self.read) }
+/// A new observer per verified foreground interval keeps a late callback
+/// from an old account out of the next account's call history.
+@MainActor final class PhoneObserver: NSObject, PhoneCallSource, @preconcurrency CXCallObserverDelegate {
+    private var observer: CXCallObserver?
+    private var changed: ((PhoneObservation) -> Void)?
+
+    func start(_ changed: @escaping (PhoneObservation) -> Void) {
+        stop()
+        self.changed = changed
+        let next = CXCallObserver()
+        observer = next
+        next.setDelegate(self, queue: .main)
+    }
+
+    func stop() {
+        let old = observer
+        observer = nil
+        changed = nil
+        old?.setDelegate(nil, queue: .main)
+    }
+
+    var current: [PhoneObservation] { observer?.calls.map(Self.read) ?? [] }
 
     private static func read(_ call: CXCall) -> PhoneObservation {
         PhoneObservation(id: call.uuid, outgoing: call.isOutgoing, connected: call.hasConnected,
@@ -137,7 +160,61 @@ struct PhoneContactPicker: UIViewControllerRepresentable {
 
     func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
         guard callObserver === observer else { return }
-        changed(Self.read(call))
+        changed?(Self.read(call))
+    }
+}
+
+enum PhoneSpeechPermission: Equatable {
+    case undecided, denied, allowed
+
+    static var current: Self {
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .notDetermined: return .undecided
+        case .authorized: return .allowed
+        default: return .denied
+        }
+    }
+}
+
+/// Keep storage and system reads at the boundary. Tests exercise the actual
+/// admission, teardown and restoration paths with in-memory sources.
+@MainActor struct PhoneDevice {
+    let calls: any PhoneCallSource
+    let load: @MainActor () throws -> PhoneArchive?
+    let save: @MainActor (PhoneArchive) throws -> Void
+    let erase: @MainActor () throws -> Void
+    let readRestriction: @MainActor () throws -> PhoneRestriction?
+    let recordRestriction: @MainActor (PhoneRestriction) throws -> Void
+    let clearRestriction: @MainActor () throws -> Void
+    let protectedData: @MainActor () -> Bool
+    let foreground: @MainActor () -> Bool
+    let speechPermission: @MainActor () -> PhoneSpeechPermission
+    let requestSpeech: @MainActor () async -> Void
+    let supportsSpeech: @MainActor () -> Bool
+    let canDial: @MainActor (URL) -> Bool
+    let handoff: @MainActor (URL) async -> Bool
+    let contacts: @MainActor () -> PhoneBook.Permission
+    let fetch: @MainActor (Set<String>) async throws -> [PhonePerson]
+
+    static func current() -> PhoneDevice {
+        let storage = NearbyStorage(scope: .iPadOwner)
+        return PhoneDevice(calls: PhoneObserver(), load: { try storage.load(PhoneArchive.self) },
+                           save: { try storage.save($0) }, erase: { try storage.erase() },
+                           readRestriction: { try storage.readRestriction(PhoneRestriction.self) },
+                           recordRestriction: { change in
+                               try storage.recordRestriction(change) {
+                                   try storage.save(PhoneArchive(owner: change.owner))
+                               }
+                           },
+                           clearRestriction: { try storage.clearRestriction() },
+                           protectedData: { UIApplication.shared.isProtectedDataAvailable },
+                           foreground: { UIApplication.shared.applicationState == .active },
+                           speechPermission: { PhoneSpeechPermission.current },
+                           requestSpeech: { _ = await AppleListener.permission() },
+                           supportsSpeech: { AppleListener.supported() },
+                           canDial: { UIApplication.shared.canOpenURL($0) },
+                           handoff: { await UIApplication.shared.open($0, options: [:]) },
+                           contacts: { PhoneBook.permission }, fetch: { try await PhoneBook.fetch($0) })
     }
 }
 #endif

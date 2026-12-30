@@ -86,6 +86,42 @@ final class RoomLibraryTests: XCTestCase {
         XCTAssertTrue(JSONSerialization.isValidJSONObject(try card("gold").entry))
     }
 
+    func testErasureRequiresConfirmedAbsenceAndCanRetryAfterAnUncertainResult() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let real = RoomArchive(root: root, scope: "old")
+        defer { XCTAssertNoThrow(try real.erase()) }
+        var library = try real.load()
+        library.memo = "retained until removal succeeds"
+        try real.publish(library)
+
+        var operation = RoomArchive.Erasure()
+        operation.inspect = { _ in throw CocoaError(.fileReadNoPermission) }
+        operation.remove = { _ in XCTFail("An unreadable target must not be treated as verified") }
+        XCTAssertThrowsError(try RoomArchive(root: root, scope: nil, erasure: operation).erase())
+        operation = RoomArchive.Erasure()
+        operation.remove = { _ in throw CocoaError(.fileWriteNoPermission) }
+        XCTAssertThrowsError(try RoomArchive(root: root, scope: nil, erasure: operation).erase())
+        operation.remove = { _ in throw CocoaError(.fileNoSuchFile) }
+        XCTAssertThrowsError(try RoomArchive(root: root, scope: nil, erasure: operation).erase())
+        operation.remove = { _ in }
+        XCTAssertThrowsError(try RoomArchive(root: root, scope: nil, erasure: operation).erase())
+        XCTAssertEqual(try real.load(), library)
+
+        var inspections = 0
+        operation = RoomArchive.Erasure()
+        operation.inspect = { url in
+            inspections += 1
+            if inspections > 1 { throw CocoaError(.fileReadNoPermission) }
+            _ = try FileManager.default.attributesOfItem(atPath: url.path)
+        }
+        XCTAssertThrowsError(try RoomArchive(root: root, scope: nil, erasure: operation).erase())
+        XCTAssertEqual(inspections, 2)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: root.deletingLastPathComponent().path)
+            .contains(root.lastPathComponent))
+        try real.erase()
+        try real.erase()
+    }
+
     func testDiscardTargetsOnlyTheUnpublishedRevision() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let archive = RoomArchive(root: root, scope: "one")
@@ -108,6 +144,32 @@ final class RoomLibraryTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: rejected.path))
         XCTAssertEqual(try Data(contentsOf: saved), prior)
         XCTAssertEqual(try RoomArchive(root: root, scope: "one").load(), library)
+    }
+
+    func testUnreadableIndexDoesNotPruneOrReplaceAnExistingLibrary() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let owner = RoomArchive(root: root, scope: "stored")
+        defer { try? owner.erase() }
+        var library = try owner.load()
+        let asset = RoomAsset(.image, bytes: 3)
+        let bytes = Data([1, 5, 7])
+        let picture = try owner.stage(bytes, as: asset.id)
+        library.day = asset
+        library.memo = "saved"
+        try owner.publish(library)
+        let index = root.appendingPathComponent("Library.plist")
+        let saved = try Data(contentsOf: index)
+        let incomplete = Data([0, 4])
+        try incomplete.write(to: index, options: .atomic)
+        XCTAssertThrowsError(try RoomArchive(root: root, scope: nil).load())
+        XCTAssertThrowsError(try RoomArchive(root: root, scope: "other").load())
+        XCTAssertEqual(try Data(contentsOf: index), incomplete)
+        XCTAssertEqual(try Data(contentsOf: picture), bytes)
+        try saved.write(to: index, options: .atomic)
+        XCTAssertEqual(try owner.load(), library)
+        try FileManager.default.removeItem(at: picture)
+        library.day = nil
+        XCTAssertEqual(try owner.load(), library)
     }
 
     func testAtomicIndexRestartAndReplacementOwner() throws {

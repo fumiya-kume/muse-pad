@@ -26,6 +26,7 @@ struct LinkChatBook: Codable {
     }
 
     func proposed(_ raw: String) throws -> LinkDestination {
+        _ = try active()
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...32).contains(name.count), name.rangeOfCharacter(from: .controlCharacters) == nil,
               !LinkDestination.isMain(name), !rooms.contains(where: { $0.name == name }) else {
@@ -35,17 +36,19 @@ struct LinkChatBook: Codable {
     }
 
     mutating func insert(_ room: LinkDestination, select: Bool) throws {
-        guard let id = room.id, !rooms.contains(where: { $0.id == id }),
+        guard let id = room.id, attemptedDeviceChats?.contains(id) != true,
+              !rooms.contains(where: { $0.id == id }),
               try proposed(room.name).name == room.name else { throw LinkFailure.invalid }
         rooms.append(room)
-        if select { selected = room.id; damaged = false }
+        if select { selected = room.id }
     }
 
     /// Notices and release updates can reuse one dedicated ID for many days.
     /// Reserve the 404 exception durably before the first attempt, including
     /// when its eventual acknowledgement may be lost.
     mutating func claimDeviceChat(_ id: UUID) throws -> Bool {
-        guard !damaged, !rooms.contains(where: { $0.id == id }) else { throw LinkFailure.invalid }
+        _ = try active()
+        guard !rooms.contains(where: { $0.id == id }) else { throw LinkFailure.invalid }
         var attempts = attemptedDeviceChats ?? []
         guard !attempts.contains(id) else { return false }
         guard attempts.count < 512 else { throw LinkFailure.tooLarge }
@@ -55,23 +58,38 @@ struct LinkChatBook: Codable {
     }
 
     mutating func choose(_ name: String) throws {
+        _ = try active()
         if LinkDestination.isMain(name) { selected = nil }
         else if let room = rooms.first(where: { $0.name == name }) { selected = room.id }
         else { throw LinkFailure.missing }
-        damaged = false
+    }
+
+    private static func records(_ data: Data) -> Self? {
+        guard let saved = try? JSONDecoder().decode(Self.self, from: data), !saved.damaged,
+              (saved.attemptedDeviceChats?.count ?? 0) <= 512 else { return nil }
+        var names = Set<String>()
+        var ids = saved.attemptedDeviceChats ?? []
+        let blank = LinkChatBook()
+        for room in saved.rooms {
+            guard let id = room.id, ids.insert(id).inserted, names.insert(room.name).inserted,
+                  (try? blank.proposed(room.name).name) == room.name else { return nil }
+        }
+        return saved
     }
 
     static func restore(_ data: Data) -> LinkChatBook {
-        if let stored = try? JSONDecoder().decode(Self.self, from: data) {
-            var checked = LinkChatBook()
-            do {
-                for room in stored.rooms { try checked.insert(room, select: false) }
-                return stored
-            } catch {}
-        }
+        if let saved = records(data), (try? saved.active()) != nil { return saved }
         var invalid = LinkChatBook()
         invalid.damaged = true
         return invalid
+    }
+
+    /// Preserve all validated names and one-time device reservations when
+    /// only the selected UUID has gone missing. Never used for normal loading.
+    static func resettingUnknownSelection(_ data: Data) -> Self? {
+        guard var saved = records(data), (try? saved.active()) == nil else { return nil }
+        saved.selected = nil
+        return saved
     }
 }
 
@@ -287,7 +305,8 @@ struct LinkChatRow: Equatable {
 struct LinkTurn {
     let room: LinkDestination
     let receipt: LinkReceipt
-    private let retired: Set<String>
+    enum Reference: Hashable { case message(String), task(String) }
+    private var retired: Set<Reference>
     private var matchesUser: Bool?
     private var visibility = LinkChatVisibility()
     private var foreignMessages = Set<String>()
@@ -300,9 +319,16 @@ struct LinkTurn {
     private(set) var changed = Date()
     private(set) var ownerText: String?
     private(set) var rows = [LinkChatRow]()
-    private(set) var used = Set<String>()
+    private(set) var used: [Reference] = []
+    private var tracked = Set<Reference>()
 
-    init(room: LinkDestination, receipt: LinkReceipt, retired: Set<String> = []) {
+    private mutating func track(_ reference: Reference) throws {
+        guard tracked.insert(reference).inserted else { return }
+        guard used.count < 512 else { throw LinkFailure.tooLarge }
+        used.append(reference)
+    }
+
+    init(room: LinkDestination, receipt: LinkReceipt, retired: Set<Reference> = []) {
         self.room = room
         self.receipt = receipt
         self.retired = retired
@@ -314,8 +340,18 @@ struct LinkTurn {
         let id = event.message.map(LinkCaption.canonical)
         let body = event.payload
         if event.name != "message.user" {
-            if let id, retired.contains(id) { return }
-            if let task = event.task, retired.contains(task) { return }
+            if let id, retired.contains(.message(id)) { return }
+            if let task = event.task, retired.contains(.task(task)) {
+                // Later fragments often omit the task. Bind its replayed
+                // message alias now, even when this packet has no text.
+                if event.assistant, let id {
+                    retired.insert(.message(id))
+                    try track(.message(id))
+                    live[id] = nil
+                    rows.removeAll { $0.key == id }
+                }
+                return
+            }
         }
         // A late visibility or ancestry marker still applies to later
         // fragments. Sequence numbers order the actual text and status.
@@ -356,10 +392,9 @@ struct LinkTurn {
         }
         guard attributable else { return }
         if let seq = event.seq, sequences.count < 24 { sequences[lane] = seq }
-        guard used.count < 512 else { throw LinkFailure.tooLarge }
         if event.name == "task.status" || event.name == "agent.status" {
             let key = event.task ?? event.name
-            if event.task != nil { known.insert(key); used.insert(key) }
+            if event.task != nil { known.insert(key); try track(.task(key)) }
             let values = ["status", "activity_code", "activity_text"].compactMap { body[$0] as? String }
                 .map { $0.lowercased() }
             let failed = ["failed", "errored", "cancelled", "canceled"]
@@ -378,7 +413,8 @@ struct LinkTurn {
         }
         guard let id, !id.isEmpty, let server = event.message, event.assistant else { return }
         known.insert(id)
-        used.insert(id)
+        try track(.message(id))
+        if let task = event.task { try track(.task(task)) }
         if hidden {
             if event.final { silentCompletion = true; changed = now }
             return

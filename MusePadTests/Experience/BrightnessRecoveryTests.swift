@@ -15,7 +15,17 @@ final class BrightnessRecoveryTests: XCTestCase {
         let display = TestBrightnessDisplay()
         let room = RoomController(display: display, defaults: defaults)
         room.foreground = true
+        room.bus.link.vaultAccess = .ready
+        room.bus.link.owner = "display-owner"
+        room.bus.link.status = .ready
         room.brightnessAllowed = true
+        // Model the phone archive read separately from room foregrounding.
+        // Never start real services or touch the simulator's own brightness.
+        XCTAssertFalse(room.bus.presenceAllowed)
+        XCTAssertThrowsError(try room.applyBrightness(0))
+        XCTAssertEqual(display.brightness, 0.73)
+        PhonePriority.apply(PhoneArchive(owner: "display-owner"), liveProof: false, busy: false, to: room.bus)
+        XCTAssertTrue(room.bus.presenceAllowed)
         try body(room, display)
     }
 
@@ -69,7 +79,7 @@ final class BrightnessRecoveryTests: XCTestCase {
     }
 
     @MainActor func testUnreachableRecoveryAndRevocationRestoreAndRejectAdjustments() throws {
-        enum Exit: CaseIterable { case settings, rest, inactive, revoke }
+        enum Exit: CaseIterable { case settings, rest, inactive, revoke, vault }
         for exit in Exit.allCases {
             try withRoom { room, display in
                 let set = try XCTUnwrap(room.bus.setBrightness)
@@ -81,6 +91,7 @@ final class BrightnessRecoveryTests: XCTestCase {
                 case .rest: room.resting = .manual
                 case .inactive: room.foreground = false
                 case .revoke: room.brightnessAllowed = false
+                case .vault: room.bus.link.vaultAccess = .locked
                 }
                 room.reconcileBrightness()
                 XCTAssertFalse(room.showRestore)

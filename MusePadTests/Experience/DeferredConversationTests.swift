@@ -10,10 +10,17 @@ final class DeferredConversationTests: XCTestCase {
         room.resting = .automatic
         room.foreground = true
         room.bus.link.owner = "local-wake-test"
+        room.bus.link.vaultAccess = .ready
         room.bus.link.status = .ready
         room.bus.media.wakeEnabled = true
         room.bus.media.phase = .connect
         room.bus.media.deferringCard = true
+        XCTAssertFalse(room.bus.presenceAllowed)
+        room.revealAutomaticWake()
+        XCTAssertEqual(room.resting, .automatic)
+        XCTAssertNil(room.deferredConversation)
+        PhonePriority.apply(PhoneArchive(owner: "local-wake-test"), liveProof: false, busy: false, to: room.bus)
+        XCTAssertTrue(room.bus.presenceAllowed)
         return room
     }
 
@@ -78,7 +85,7 @@ final class DeferredConversationTests: XCTestCase {
     }
 
     @MainActor func testManualRestAndPrivacyGatesNeverWakeForAStaleDeferredPhase() {
-        enum Block: CaseIterable { case manual, disabled, background, busy, absent, offline, invitationOnly }
+        enum Block: CaseIterable { case manual, disabled, background, busy, absent, offline, invitationOnly, locked }
         for block in Block.allCases {
             let room = automaticWake()
             let bus = room.bus
@@ -89,6 +96,7 @@ final class DeferredConversationTests: XCTestCase {
             case .busy: bus.phoneBusy = true
             case .absent: bus.presenceAllowed = false
             case .offline: bus.link.status = .offline
+            case .locked: bus.link.vaultAccess = .locked
             case .invitationOnly: bus.media.announcement = true
             }
             let previous = room.resting

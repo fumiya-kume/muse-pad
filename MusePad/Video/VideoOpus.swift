@@ -65,14 +65,19 @@ final class VideoOpus {
         return false
     }
 
+    func resetInput() {
+        encoder.reset()
+        up = VideoSpeechRate()
+        silent = true
+    }
+
     func encode(_ frame: Data) throws -> Data? {
         guard frame.count == 960, let input = AVAudioPCMBuffer(pcmFormat: pcm, frameCapacity: 960),
               let target = input.floatChannelData?[0] else { throw VideoError.codec }
         let isSilent = frame.allSatisfy { $0 == 0 }
         if isSilent && !silent {
             // Nothing retained by filter or codec may leak across a hold.
-            encoder.reset()
-            up = VideoSpeechRate()
+            resetInput()
         }
         silent = isSilent
         let samples = up.upsample(VoicePCM.samples(frame))

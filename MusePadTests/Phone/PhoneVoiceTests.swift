@@ -1,0 +1,262 @@
+import Foundation
+import XCTest
+@testable import MusePad
+
+@MainActor private final class SyntheticPhoneListener: PhoneVoiceListener {
+    var appended = 0
+    var stops = 0
+    let callback: PhoneVoiceInput.Callback
+    init(_ callback: @escaping PhoneVoiceInput.Callback) { self.callback = callback }
+    func append(_ frame: [Int16]) { appended += 1 }
+    func stop() { stops += 1 }
+}
+
+final class PhoneVoiceTests: XCTestCase {
+    func testConsentStartsOffAndOlderEncryptedPreferencesDoNotOptIn() throws {
+        let original = PhonePreferences()
+        XCTAssertNotEqual(original.spokenDecisions, true)
+        let data = try JSONEncoder().encode(original)
+        let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNil(encoded["spokenDecisions"])
+        let restored = try JSONDecoder().decode(PhonePreferences.self, from: data)
+        XCTAssertNotEqual(restored.spokenDecisions, true)
+        var approved = restored
+        approved.spokenDecisions = true
+        let copy = try JSONDecoder().decode(PhonePreferences.self, from: JSONEncoder().encode(approved))
+        XCTAssertEqual(copy.spokenDecisions, true)
+    }
+
+    func testOnlyOneFinalConfidentShortUnambiguousWord() {
+        func parse(_ text: String, alternatives: [String] = [], final: Bool = true, segments: Int = 1,
+                   duration: Double = 0.4, confidence: Float = 0.92) -> PhoneVoiceWord? {
+            PhoneVoiceWord.recognize(text, alternatives: alternatives, final: final,
+                                     segments: segments, duration: duration, confidence: confidence)
+        }
+        XCTAssertEqual(parse("Yes", alternatives: ["yes", "YES"]), .yes)
+        XCTAssertEqual(parse("ＮＯ"), .no)
+        XCTAssertEqual(parse("はい"), .yes)
+        XCTAssertEqual(parse("いいえ"), .no)
+        for text in ["", "yes?", "yes!", "yesterday", "nope", "yes no", "yes yes", "yes, please",
+                     "はい？", "はいはい", "はい、お願いします", "はい、いいえ", "いいえはい", "いいですよ",
+                     "承認", "always", "yes\n", "yes\u{200B}", "ok"] {
+            XCTAssertNil(parse(text), text)
+        }
+        XCTAssertNil(parse("yes", alternatives: ["no"]))
+        XCTAssertNil(parse("はい", alternatives: ["灰"]))
+        XCTAssertNil(parse("no", final: false))
+        XCTAssertNil(parse("yes", segments: 2))
+        XCTAssertNil(parse("yes", duration: 0.01))
+        XCTAssertNil(parse("yes", duration: 1.5))
+        XCTAssertNil(parse("yes", confidence: 0.5))
+        XCTAssertNil(parse("yes", confidence: .nan))
+    }
+
+    func testOnlyCurrentUnlockedReviewCanShareOnceOrHandOffOneNumber() throws {
+        let person = PhoneChoice(destination: try XCTUnwrap(PhoneDestination("+12025550100")))
+        let second = PhoneChoice(destination: try XCTUnwrap(PhoneDestination("+12025550101")))
+        let reads: [PhoneOperation] = [.notifications(limit: 1), .calls(kind: nil, query: nil, limit: 1),
+                                       .contacts(query: "unit")]
+        for op in reads {
+            let prompt = PhoneReview(operation: op, choices: [], locked: false)
+            XCTAssertEqual(prompt.spokenAnswer(.yes, id: prompt.id, passcodeSet: false), .once)
+            XCTAssertEqual(prompt.spokenAnswer(.no, id: prompt.id, passcodeSet: false), .declined)
+            XCTAssertNil(prompt.spokenAnswer(.yes, id: UUID(), passcodeSet: false))
+            XCTAssertNil(prompt.spokenAnswer(.yes, id: prompt.id, passcodeSet: true))
+        }
+        let single = PhoneReview(operation: .call(to: "unit"), choices: [person], locked: false)
+        XCTAssertEqual(single.spokenAnswer(.yes, id: single.id, passcodeSet: false), .dial(person))
+        XCTAssertEqual(single.spokenAnswer(.no, id: single.id, passcodeSet: false), .declined)
+        XCTAssertNil(single.spokenAnswer(.yes, id: single.id, passcodeSet: true))
+        let denied = [
+            PhoneReview(operation: nil, choices: [person], locked: false),
+            PhoneReview(operation: .call(to: "unit"), choices: [], locked: false),
+            PhoneReview(operation: .call(to: "unit"), choices: [person, second], locked: false),
+            PhoneReview(operation: .call(to: "unit"), choices: [person], locked: true),
+            PhoneReview(operation: .hangUp, choices: [], locked: false),
+            PhoneReview(operation: .recording(index: 1), choices: [], locked: false),
+            PhoneReview(operation: .contacts(query: "unit"), choices: [], locked: false,
+                        created: Date.now.addingTimeInterval(-45))
+        ]
+        for prompt in denied {
+            XCTAssertNil(prompt.spokenAnswer(.yes, id: prompt.id, passcodeSet: false))
+            XCTAssertNil(prompt.spokenAnswer(.no, id: prompt.id, passcodeSet: false))
+        }
+    }
+
+    func testQuietBoundariesAndSpeechAfterTheFirstAnswer() {
+        var input = PhoneVoiceWindow()
+        for _ in 0..<30 { XCTAssertEqual(input.feed(level: 700), .wait) }
+        for _ in 0..<14 { XCTAssertEqual(input.feed(level: 20), .wait) }
+        XCTAssertEqual(input.feed(level: 20), .ready)
+        for _ in 0..<10 { XCTAssertEqual(input.feed(level: 700), .append) }
+        for _ in 0..<34 { XCTAssertEqual(input.feed(level: 20), .append) }
+        XCTAssertEqual(input.feed(level: 20), .finish)
+        XCTAssertTrue(input.ending)
+        XCTAssertEqual(input.feed(level: 500), .reject)
+
+        var long = PhoneVoiceWindow()
+        for _ in 0..<15 { _ = long.feed(level: 0) }
+        for _ in 0..<70 { XCTAssertEqual(long.feed(level: 500), .append) }
+        XCTAssertEqual(long.feed(level: 500), .reject)
+
+        var second = PhoneVoiceWindow()
+        for _ in 0..<15 { _ = second.feed(level: 0) }
+        for _ in 0..<10 { _ = second.feed(level: 500) }
+        for _ in 0..<17 { _ = second.feed(level: 0) }
+        XCTAssertEqual(second.feed(level: 500), .reject)
+    }
+
+    @MainActor func testOldResultsCannotAnswerNewPromptsOrSurviveCancellationAndPlayback() async throws {
+        let frame = [Int16](repeating: 600, count: 480)
+        var opened = [SyntheticPhoneListener]()
+        let input = PhoneVoiceInput { callback in
+            let listener = SyntheticPhoneListener(callback)
+            opened.append(listener)
+            return listener
+        }
+        var access = true
+        var mode = PhoneVoiceInput.Readiness.ready
+        input.readiness = { mode }
+        var events = [PhoneVoiceEvent]()
+        let report: PhoneVoiceInput.Callback = { events.append($0) }
+        let first = UUID()
+        input.begin(first, permitted: { true }, report: report)
+        input.route(frame)
+        XCTAssertTrue(opened.isEmpty)
+        input.visibility(true)
+        input.begin(first, permitted: { access }, report: report)
+        mode = .waiting
+        input.route(frame)
+        XCTAssertTrue(opened.isEmpty)
+        mode = .ready
+        input.route(frame)
+        let previous = try XCTUnwrap(opened.last)
+        XCTAssertEqual(previous.appended, 1)
+        input.cancel(first)
+        XCTAssertEqual(previous.stops, 1)
+        // Even an accidental second presentation of the same view identity
+        // cannot transfer callbacks from the retired recognizer.
+        input.begin(first, permitted: { access }, report: report)
+        input.route(frame)
+        previous.callback(.answer(.yes))
+        XCTAssertFalse(events.contains(.answer(.yes)))
+        input.playback()
+        opened.last?.callback(.answer(.yes))
+        XCTAssertFalse(events.contains(.answer(.yes)))
+        input.begin(UUID(), permitted: { access }, report: report)
+        input.route(frame)
+        access = false
+        opened.last?.callback(.answer(.yes))
+        XCTAssertFalse(events.contains(.answer(.yes)))
+        access = true
+        input.begin(UUID(), permitted: { access }, report: report)
+        input.route(frame)
+        mode = .blocked
+        opened.last?.callback(.answer(.yes))
+        XCTAssertFalse(events.contains(.answer(.yes)))
+        mode = .ready
+        input.begin(UUID(), permitted: { access }, report: report)
+        input.route(frame)
+        input.visibility(false)
+        opened.last?.callback(.answer(.yes))
+        XCTAssertFalse(events.contains(.answer(.yes)))
+
+        input.visibility(true)
+        input.begin(UUID(), permitted: { true }, report: report)
+        input.route(frame)
+        opened.last?.callback(.answer(.no))
+        opened.last?.callback(.answer(.yes))
+        XCTAssertEqual(events.filter { $0 == .answer(.no) }.count, 1)
+        XCTAssertFalse(events.contains(.answer(.yes)))
+        XCTAssertTrue(opened.allSatisfy { $0.stops == 1 })
+    }
+
+    @MainActor func testNoListenerFallsBackToTouch() async {
+        let input = PhoneVoiceInput { _ in nil }
+        input.visibility(true)
+        input.readiness = { .ready }
+        var events = [PhoneVoiceEvent]()
+        input.begin(UUID(), permitted: { true }) { events.append($0) }
+        input.route([Int16](repeating: 0, count: 480))
+        XCTAssertEqual(events, [.waiting, .touch])
+    }
+}
+
+#if os(iOS)
+@MainActor private final class PhoneVoiceTestSession: LinkVoiceSession {
+    var discarded = 0
+    var sends = 0
+    func discardInput() { discarded += 1 }
+    func send(_ frame: Data) { sends += 1 }
+    func close() {}
+    func interrupt() {}
+}
+
+extension PhoneVoiceTests {
+    @MainActor func testDisplayingEvenATouchOnlyPromptImmediatelyClosesBothRemoteAudioQueues() async {
+        let bus = RoomBus()
+        let media = MuseMedia(bus: bus)
+        let run = LiveAudioCall(origin: .tap, video: false, now: 0, chat: "Main", previous: [], wait: .standard)
+        let session = PhoneVoiceTestSession()
+        run.session = session
+        run.ready = true
+        media.call = run
+        media.attachPhoneVoice(to: run)
+        let sample = [Int16](repeating: 480, count: 480)
+        run.pacer.add(sample)
+        var widgetDecisions = 0
+        bus.consumeSpokenAnswer = { _, _ in widgetDecisions += 1; return true }
+        bus.phonePromptVisible = true
+        XCTAssertTrue(run.privacyHeld)
+        XCTAssertEqual(run.pacer.count, 0)
+        XCTAssertEqual(session.discarded, 1)
+        media.synchronizePrivacy(run, held: false)
+        XCTAssertTrue(run.privacyHeld)
+        media.microphone(sample, in: run)
+        bus.spokenPromptID = UUID()
+        media.ownerCaption("yes", id: "stale", in: run)
+        XCTAssertEqual(widgetDecisions, 0)
+        XCTAssertTrue(run.log.lines.isEmpty)
+        XCTAssertEqual(run.pacer.count, 0)
+        XCTAssertEqual(session.sends, 0)
+        bus.spokenPromptID = nil
+        bus.phonePromptVisible = false
+        media.synchronizePrivacy(run, held: false)
+        XCTAssertFalse(run.privacyHeld)
+        XCTAssertEqual(session.discarded, 2)
+        XCTAssertEqual(session.sends, 0)
+    }
+
+    @MainActor func testBusRevocationsInvalidateEvenAlreadyRecognizedSpeech() async throws {
+        let interrupt: [(RoomBus) -> Void] = [
+            { $0.phonePromptVisible = false }, { $0.passcodeSet = true }, { $0.media.phase = .speak },
+            { $0.media.playing = true }, { $0.conditions.muted = true }, { $0.conditions.phoneBusy = true },
+            { $0.conditions.foreground = false }, { $0.conditions.presenceAllowed = false },
+            { $0.presenceAllowed = false }, { $0.phoneBusy = true }, { $0.phoneCardVisible = true },
+            { $0.browserVisible = true }, { $0.trainingVisible = true }, { $0.spokenPromptID = UUID() },
+            { $0.discardOwner() }
+        ]
+        for change in interrupt {
+            let bus = RoomBus()
+            var listener: SyntheticPhoneListener?
+            let input = PhoneVoiceInput { callback in
+                listener = SyntheticPhoneListener(callback)
+                return listener
+            }
+            input.readiness = { .ready }
+            bus.conditions = RoomConditions(foreground: true)
+            bus.media.phase = .wait
+            bus.phoneVoiceInput = input
+            bus.phonePromptVisible = true
+            var events = [PhoneVoiceEvent]()
+            input.begin(UUID(), permitted: { true }) { events.append($0) }
+            input.route([Int16](repeating: 0, count: 480))
+            let started = try XCTUnwrap(listener)
+            change(bus)
+            started.callback(.answer(.yes))
+            XCTAssertEqual(started.stops, 1)
+            XCTAssertEqual(events, [.waiting, .touch])
+        }
+    }
+}
+#endif

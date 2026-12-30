@@ -43,16 +43,34 @@ final class PanelScheduleTests: XCTestCase {
         XCTAssertTrue(restored.claim(notice, at: date("2026-01-11T23:56:00Z"), zone: utc))
     }
 
+    func testReservedDayIsRecalculatedForTheClockAndCurrentZone() throws {
+        let panel = try PanelNotice(["name": "paper", "time": "00:05", "request": "headlines", "days": "Mon"],
+                                    at: date("2026-01-03T00:00:00Z"))
+        let day = 20260105
+        let correct = date("2026-01-04T23:55:00Z")
+        let west = try XCTUnwrap(TimeZone(secondsFromGMT: -3600))
+        XCTAssertEqual(panel.timing(for: day, at: correct.addingTimeInterval(-3600), zone: utc), .early)
+        XCTAssertEqual(panel.timing(for: day, at: correct, zone: west), .early)
+        XCTAssertEqual(panel.timing(for: day, at: correct.addingTimeInterval(3600), zone: west), .eligible)
+        XCTAssertEqual(panel.timing(for: day, at: correct.addingTimeInterval(3600), zone: utc), .eligible)
+        XCTAssertEqual(panel.timing(for: day, at: correct.addingTimeInterval(3601), zone: utc), .expired)
+        XCTAssertEqual(panel.timing(for: day, at: date("2026-01-11T23:55:00Z"), zone: utc), .expired)
+        XCTAssertEqual(panel.timing(for: 20260112, at: date("2026-01-11T23:55:00Z"), zone: utc), .eligible)
+        XCTAssertEqual(panel.timing(for: 20260106, at: date("2026-01-05T23:55:00Z"), zone: utc), .expired)
+    }
+
     func testDaylightChanges() throws {
         let zone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
         let spring = try PanelNotice(["name": "am", "time": "02:20", "request": "clouds"],
                                      at: date("2026-01-04T10:00:00Z"))
         // A skipped hour advances the display to 03:00 EDT, asking at 01:50 EST.
         XCTAssertEqual(spring.due(at: date("2026-03-08T06:50:00Z"), after: nil, zone: zone)?.day, 20260308)
+        XCTAssertEqual(spring.timing(for: 20260308, at: date("2026-03-08T06:50:00Z"), zone: zone), .eligible)
         let fall = try PanelNotice(["name": "am", "time": "01:15", "request": "clouds"],
                                    at: date("2026-01-04T10:00:00Z"))
         XCTAssertEqual(fall.due(at: date("2026-11-01T05:05:00Z"), after: nil, zone: zone)?.day, 20261101)
         XCTAssertNil(fall.due(at: date("2026-11-01T06:05:00Z"), after: 20261101, zone: zone))
+        XCTAssertEqual(fall.timing(for: 20261101, at: date("2026-11-01T06:05:01Z"), zone: zone), .expired)
         XCTAssertNil(fall.due(at: date("2026-11-01T05:05:00Z"), after: nil, zone: utc))
     }
 

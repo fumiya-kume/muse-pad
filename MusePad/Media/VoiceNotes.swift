@@ -26,53 +26,115 @@ struct VoiceNoteBuffer {
 import AVFoundation
 import SwiftUI
 
+/// One appearance of the recorder. A view returning to the same destination
+/// cannot reinstate a permission request or a queued recording from an old view.
+@MainActor final class VoiceNoteComposer: Equatable {
+    private weak var room: RoomController?
+    private let destination: DraftDestination
+
+    init?(room: RoomController) {
+        guard let destination = room.draftDestination else { return nil }
+        self.room = room
+        self.destination = destination
+    }
+
+    func visible(in bus: RoomBus) -> Bool {
+        guard let room, room.bus === bus, room.draftDestination == destination else { return false }
+        return bus.panel == .chat && bus.selectedWidget == nil && !room.rightWidget &&
+            !room.editingDraft && !room.rightOccupied && !room.deciding && !room.muted &&
+            room.resting == .awake && room.overlay == nil && !bus.browserVisible && !bus.phoneBusy
+    }
+
+    func invalidate() { room = nil }
+
+    nonisolated static func == (lhs: VoiceNoteComposer, rhs: VoiceNoteComposer) -> Bool { lhs === rhs }
+}
+
 struct VoiceNoteDestination: Equatable {
     let owner: String
     let chat: String
+    let thread: UUID?
+    let chatGeneration: UInt64
+    let permission: UInt64
     let generation: UUID
+    let composer: VoiceNoteComposer?
+
+    @MainActor init(owner: String, bus: RoomBus, generation: UUID, composer: VoiceNoteComposer? = nil) {
+        self.composer = composer
+        self.owner = owner
+        self.generation = generation
+        chat = bus.link.selection
+        thread = bus.link.selectionID
+        chatGeneration = bus.link.chatGeneration
+        permission = bus.chatPermissionRevision
+    }
     @MainActor func matches(_ bus: RoomBus, generation: UUID) -> Bool {
-        generation == self.generation && bus.panel == .chat && bus.link.owner == owner &&
-        bus.conditions.owner == owner && bus.link.selection == chat && !bus.link.sending &&
+        !bus.link.sending && mayContinueUpload(bus, generation: generation)
+    }
+
+    /// Link sets sending for this very note while it waits for the subscription
+    /// and queues body chunks. All other origin and privacy checks still apply.
+    @MainActor func mayContinueUpload(_ bus: RoomBus, generation: UUID) -> Bool {
+        generation == self.generation && bus.panel == .chat && bus.link.verifiedMediaOwner == owner &&
+        bus.link.status == .ready && !bus.link.chatCreating && bus.link.activeChat == nil &&
+        bus.selectedWidget == nil && composer?.visible(in: bus) != false &&
+        bus.conditions.owner == owner && bus.link.selection == chat && bus.link.selectionID == thread &&
+        bus.link.chatStorage == .ready && bus.link.chatGeneration == chatGeneration &&
+        bus.chatAllowed && bus.chatPermissionRevision == permission &&
         !bus.browserVisible && !bus.phoneCardVisible && !bus.trainingVisible &&
         !bus.phonePromptVisible && bus.spokenPromptID == nil && !bus.conditions.autoRest
     }
 }
 
 extension MuseMedia {
-    func beginNote() {
+    func beginNote(from composer: VoiceNoteComposer) {
         guard let owner, canCall, !recordingNote, call == nil, sound == nil, speechID == nil,
-              bus.panel == .chat, !bus.link.sending, noteTask == nil, bus.linkAudio.sendNote != nil else {
+              !permissionWaiting, noteTask == nil, bus.linkAudio.sendNote != nil else {
             bus.notify(cabinText("Voice notes unavailable. Check your connection and microphone.",
                                  "音声メモを使えません。接続とマイクを確認してください。"))
             return
         }
-        let target = VoiceNoteDestination(owner: owner, chat: bus.link.selection, generation: generation)
+        let target = VoiceNoteDestination(owner: owner, bus: bus, generation: generation, composer: composer)
         guard target.matches(bus, generation: generation) else { return }
         requestAccess(microphone: true, transcription: false) { [weak self] in
-            guard let self, self.call == nil, self.sound == nil, self.speechID == nil,
-                  self.noteTask == nil, self.bus.linkAudio.sendNote != nil, self.owner == owner,
-                  target.matches(self.bus, generation: self.generation) else { return }
-            guard self.canCall else {
-                self.bus.notify(cabinText("Tap again after the connection returns.", "接続後にもう一度タップしてください。"))
-                return
-            }
-            self.stopStandby()
-            self.note = VoiceNoteBuffer()
-            self.noteTarget = target
-            self.noteSeconds = 0
-            do {
-                try self.capture(duck: true)
-                self.recordingNote = true
-                self.bus.media.noteRecording = true
-                self.bus.media.capturing = true
-                self.bus.activity()
-            } catch {
-                self.device.stop()
-                self.bus.notify(cabinText("Microphone unavailable.", "マイクを利用できません。"))
-            }
+            guard let self else { return }
+            self.startNote(target) { try self.capture(duck: true) }
         }
     }
+
+    /// The system permission sheet may leave time to focus the editor, switch
+    /// panes, or open a right-side widget while the panel is still called chat.
+    func startNote(_ target: VoiceNoteDestination, start: () throws -> Void) {
+        guard target.composer != nil, target.matches(bus, generation: generation), owner == target.owner,
+              !recordingNote, call == nil, sound == nil, speechID == nil,
+              noteTask == nil, bus.linkAudio.sendNote != nil else { return }
+        guard canCall else {
+            bus.notify(cabinText("Tap again after the connection returns.", "接続後にもう一度タップしてください。"))
+            return
+        }
+        stopStandby()
+        note = VoiceNoteBuffer()
+        noteSeconds = 0
+        do {
+            try start()
+            noteTarget = target
+            recordingNote = true
+            bus.media.noteRecording = true
+            bus.media.capturing = true
+            bus.activity()
+        } catch {
+            device.stop()
+            bus.notify(cabinText("Microphone unavailable.", "マイクを利用できません。"))
+        }
+    }
+
+    func dismissNote(_ composer: VoiceNoteComposer) {
+        composer.invalidate()
+        if noteTarget?.composer === composer { stopNote(send: false) }
+    }
+
     func record(_ frame: [Int16]) {
+        guard recordingNote else { return }
         guard noteTarget?.matches(bus, generation: generation) == true else { stopNote(send: false); return }
         let stop = note.append(frame)
         if noteSeconds != note.seconds { noteSeconds = note.seconds }
@@ -106,8 +168,12 @@ extension MuseMedia {
             defer { self.noteTask = nil }
             guard !Task.isCancelled, self.canCall, original.matches(self.bus, generation: self.generation),
                   let wave, wave.count <= 2_097_152 else { return }
-            do { try await deliver(wave, aloud) }
-            catch {
+            do {
+                try await deliver(wave, aloud) { [weak self] in
+                    guard let self, self.canCall else { return false }
+                    return original.mayContinueUpload(self.bus, generation: self.generation)
+                }
+            } catch {
                 if !Task.isCancelled && self.generation == current {
                     self.bus.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
                                               "送信を確認できません。再試行前にチャットを確認してください。"))
@@ -166,32 +232,85 @@ extension MuseMedia {
     }
 }
 
-struct NoteButtons: View {
-    @ObservedObject var media: MuseMedia
-    @State private var review = false
+struct VoiceNoteActions: View {
+    let seconds: Int
+    let discard: () -> Void
+    let send: () -> Void
+    @AccessibilityFocusState private var recordingFocused: Bool
+
     var body: some View {
-        if media.recordingNote {
-            Button { media.stopNote(send: true) } label: {
-                Label("\(media.noteSeconds)s", systemImage: "stop.circle.fill")
-                    .font(.callout.monospacedDigit()).frame(minHeight: 44)
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Circle().fill(.red).frame(width: 11, height: 11)
+                Text(String(format: "0:%02d", seconds))
+                    .font(.title3.bold().monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.45)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(cabinText("Recording voice note", "音声メモを録音中"))
+            .accessibilityValue(Duration.seconds(seconds).formatted(.units(allowed: [.seconds])))
+            .accessibilityIdentifier("note.duration")
+            .accessibilityFocused($recordingFocused)
+            Spacer(minLength: 0)
+            Button(action: discard) {
+                Image(systemName: "xmark.circle").font(.system(size: 24, weight: .medium))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel(cabinText("Discard recording", "録音を破棄"))
+            .accessibilityIdentifier("note.discard")
+            .keyboardShortcut(.cancelAction)
+            Button(action: send) {
+                Image(systemName: "arrow.up.circle.fill").font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(CabinPaint.honey)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .accessibilityLabel(cabinText("Send voice note", "音声メモを送る"))
-            Button { media.stopNote(send: false) } label: {
-                Image(systemName: "xmark.circle").frame(width: 44, height: 44)
-            }.accessibilityLabel(cabinText("Discard recording", "録音を破棄"))
-        } else {
-            Button { review = true } label: {
-                Image(systemName: "waveform.badge.plus").frame(width: 44, height: 44)
+            .accessibilityIdentifier("note.send")
+        }
+        .buttonStyle(.plain)
+        .onAppear { recordingFocused = true }
+    }
+}
+
+struct NoteButtons: View {
+    @ObservedObject var media: MuseMedia
+    @EnvironmentObject private var room: RoomController
+    @State private var composer: VoiceNoteComposer?
+    @State private var review = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if media.recordingNote {
+                VoiceNoteActions(seconds: media.noteSeconds,
+                                 discard: { media.stopNote(send: false) },
+                                 send: { media.stopNote(send: true) })
+            } else {
+                Button { review = true } label: {
+                    Image(systemName: "waveform.badge.plus").font(.system(size: 21, weight: .medium))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(media.permissionWaiting)
+                .accessibilityLabel(cabinText("Record voice note", "音声メモを録音"))
+                .accessibilityIdentifier("note.record")
             }
-            .accessibilityLabel(cabinText("Record voice note", "音声メモを録音"))
-            .confirmationDialog(cabinText("Record a voice note?", "音声メモを録音しますか？"),
-                                isPresented: $review, titleVisibility: .visible) {
-                Button(cabinText("Start recording", "録音を開始")) { media.beginNote() }
-                Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
-            } message: {
-                Text(cabinText("Sends one recording to the selected chat after 1 second of silence or 55 seconds. Tap × to discard.",
-                               "話したあと1秒間の無音、または55秒で選択中のチャットへ送信します。×で破棄できます。"))
+        }
+        .onAppear { if composer == nil { composer = VoiceNoteComposer(room: room) } }
+        .onDisappear {
+            if let composer { media.dismissNote(composer) }
+            composer = nil
+            review = false
+        }
+        .confirmationDialog(cabinText("Record a voice note?", "音声メモを録音しますか？"),
+                            isPresented: $review, titleVisibility: .visible) {
+            Button(cabinText("Start recording", "録音を開始")) {
+                if let composer { media.beginNote(from: composer) }
             }
+            Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
+        } message: {
+            Text(cabinText("Sends one recording to the selected chat after 1 second of silence or 55 seconds. Tap × to discard.",
+                           "話したあと1秒間の無音、または55秒で選択中のチャットへ送信します。×で破棄できます。"))
         }
     }
 }

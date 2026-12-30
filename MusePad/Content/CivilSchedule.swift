@@ -122,27 +122,48 @@ struct PanelNotice: Codable, Equatable, Identifiable {
         let trigger: Date
     }
 
+    enum Timing: Equatable { case early, eligible, expired }
+
+    /// Recalculate a reserved display day in the *current* time zone. The
+    /// timestamp of the original reservation may now be an hour too early.
+    func timing(for day: Int, at now: Date, zone: TimeZone) -> Timing {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let parts = DateComponents(year: day / 10000, month: day / 100 % 100, day: day % 100)
+        guard let date = calendar.date(from: parts),
+              let event = occurrence(on: date, in: calendar), event.day == day else { return .expired }
+        if now < event.trigger { return .early }
+        return now.timeIntervalSince(event.trigger) <= 3600 ? .eligible : .expired
+    }
+
     /// The display day defines both the weekday filter and the durable once-only key.
-    /// A missing civil time advances to the first valid minute. A repeated time uses its first occurrence.
     func due(at now: Date, after lastDay: Int?, zone: TimeZone = .autoupdatingCurrent) -> Occurrence? {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
         let today = calendar.startOfDay(for: now)
         for offset in [-1, 0, 1] {
-            guard let day = calendar.date(byAdding: .day, value: offset, to: today) else { continue }
-            let weekday = (calendar.component(.weekday, from: day) + 5) % 7 + 1
-            guard weekdays.isEmpty || weekdays.contains(weekday),
-                  let start = calendar.date(bySettingHour: span.from.minutes / 60,
-                                            minute: span.from.minutes % 60, second: 0, of: day,
-                                            matchingPolicy: .nextTime, repeatedTimePolicy: .first),
-                  calendar.isDate(start, inSameDayAs: day) else { continue }
-            let trigger = start.addingTimeInterval(-600)
-            guard created <= trigger, (0...3600).contains(now.timeIntervalSince(trigger)) else { continue }
-            let number = calendar.component(.year, from: day) * 10000 +
-                calendar.component(.month, from: day) * 100 + calendar.component(.day, from: day)
-            if let lastDay, number <= lastDay { continue }
-            return Occurrence(day: number, trigger: trigger)
+            guard let date = calendar.date(byAdding: .day, value: offset, to: today),
+                  let event = occurrence(on: date, in: calendar),
+                  (0...3600).contains(now.timeIntervalSince(event.trigger)) else { continue }
+            if let lastDay, event.day <= lastDay { continue }
+            return event
         }
         return nil
+    }
+
+    /// A missing civil time advances to the first valid minute. A repeated
+    /// time uses its first occurrence, including during preflight checks.
+    private func occurrence(on day: Date, in calendar: Calendar) -> Occurrence? {
+        let weekday = (calendar.component(.weekday, from: day) + 5) % 7 + 1
+        guard weekdays.isEmpty || weekdays.contains(weekday),
+              let start = calendar.date(bySettingHour: span.from.minutes / 60,
+                                        minute: span.from.minutes % 60, second: 0, of: day,
+                                        matchingPolicy: .nextTime, repeatedTimePolicy: .first),
+              calendar.isDate(start, inSameDayAs: day) else { return nil }
+        let trigger = start.addingTimeInterval(-600)
+        guard created <= trigger else { return nil }
+        let number = calendar.component(.year, from: day) * 10000 +
+            calendar.component(.month, from: day) * 100 + calendar.component(.day, from: day)
+        return Occurrence(day: number, trigger: trigger)
     }
 }

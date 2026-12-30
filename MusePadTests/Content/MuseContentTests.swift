@@ -11,11 +11,11 @@ import XCTest
     var source = [String: Data]()
     var displayed: [(String, Int)] = []
 
-    init(local: Bool = false, now: @escaping () -> Date = { Date() }) {
+    init(local: Bool = false, erasure: RoomArchive.Erasure = .init(), now: @escaping () -> Date = { Date() }) {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         suite = "ContentTests." + UUID().uuidString
         preferences = UserDefaults(suiteName: suite)!
-        model = MuseContent(root: root, defaults: preferences, now: now)
+        model = MuseContent(root: root, defaults: preferences, erasure: erasure, now: now)
         bus.download = { [weak self] path, _ in
             guard let value = self?.source[path] else { throw RoomFailure("Missing test asset") }
             return value
@@ -30,8 +30,17 @@ import XCTest
             self?.bus.selectedWidget = nil
             return shown
         }
+        bus.link.vaultAccess = .ready
         model.install(in: bus)
+        Self.isolateContent(in: bus)
         change(owner: local ? nil : "one")
+    }
+
+    static func isolateContent(in bus: RoomBus) {
+        XCTAssertEqual(bus.ownerEraseAreas, Set([RoomBus.OwnerDataArea.content]))
+        for area in RoomBus.OwnerDataArea.allCases where area != .content {
+            bus.onOwnerErase(area) {}
+        }
     }
 
     func change(owner: String?) {
@@ -50,9 +59,13 @@ import XCTest
 
     func close() {
         bus.discardOwner()
+        XCTAssertNoThrow(try bus.eraseOwnerData())
         bus.update(RoomConditions())
         preferences.removePersistentDomain(forName: suite)
-        try? FileManager.default.removeItem(at: root)
+        // Verify the registered eraser without a second, test-only deletion.
+        let parent = root.deletingLastPathComponent()
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: parent.path)
+            .contains(root.lastPathComponent), "Owner removal left the test archive in place")
     }
 }
 
@@ -76,6 +89,9 @@ final class MuseContentTests: XCTestCase {
         XCTAssertTrue((guide["brief"] as? String)?.contains("1024x512") == true)
         XCTAssertEqual(f.bus.guides["scene"], guide["brief"] as? String)
         f.bus.discardOwner()
+        XCTAssertNil(f.model.archive)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.root.path))
+        try f.bus.eraseOwnerData()
         XCTAssertFalse(FileManager.default.fileExists(atPath: f.root.path))
     }
 
@@ -165,6 +181,7 @@ final class MuseContentTests: XCTestCase {
         XCTAssertTrue(f.bus.consumeSpokenAnswer?("はい、許可しない", new.id) ?? false)
         XCTAssertEqual(f.model.library.panel("one")?.access.denied, ["sky.example.org"])
         f.bus.discardOwner()
+        try f.bus.eraseOwnerData()
         f.model.choose(.remember, for: new)
         XCTAssertNil(f.bus.spokenPromptID)
         XCTAssertTrue(f.model.library.panels.isEmpty)
@@ -186,6 +203,7 @@ final class MuseContentTests: XCTestCase {
         XCTAssertEqual(f.model.library, prior)
         f.bus.download = { [weak f] _, _ in
             f?.bus.discardOwner()
+            try f?.bus.eraseOwnerData()
             f?.change(owner: "two")
             return Data("<strong>late</strong>".utf8)
         }
@@ -205,7 +223,12 @@ final class MuseContentTests: XCTestCase {
         let f = RoomFixture(now: { clock })
         defer { f.close() }
         var posts = [(String, UUID)]()
-        f.bus.postDevice = { message, thread in posts.append((message, thread)) }
+        f.bus.postDevice = { message, thread, allowed, submit in
+            XCTAssertTrue(allowed())
+            try submit()
+            XCTAssertTrue(allowed())
+            posts.append((message, thread))
+        }
         let schedule: RoomCommand.Object = ["name": "lunch", "time": "11:00", "request": "menu",
                                             "side": "right", "size": "full"]
         _ = try await f.command(.schedule, schedule)
@@ -224,7 +247,12 @@ final class MuseContentTests: XCTestCase {
         let items = try XCTUnwrap(reply["notices"] as? [RoomCommand.Object])
         XCTAssertEqual(Set(try XCTUnwrap(items.first).keys), ["name", "request", "time", "until", "days", "side", "size"])
         clock = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: clock))
-        f.bus.postDevice = { message, thread in posts.append((message, thread)); throw LinkFailure.http(410, nil) }
+        f.bus.postDevice = { message, thread, allowed, submit in
+            XCTAssertTrue(allowed())
+            try submit()
+            posts.append((message, thread))
+            throw LinkFailure.http(410, nil)
+        }
         f.model.tick()
         for _ in 0..<10 { await Task.yield() }
         XCTAssertEqual(posts.count, 2)

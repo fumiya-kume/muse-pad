@@ -37,11 +37,13 @@ struct PhoneOverlay: View {
     @ObservedObject var phone: MusePhone
 
     var body: some View {
-        if let review = phone.review, !review.local {
+        if phone.usable, let review = phone.review, !review.local {
             ZStack {
                 Color.black.opacity(0.48).ignoresSafeArea()
                 PhoneDecisionPanel(phone: phone, question: review)
                     .id(review.id)
+                    .onAppear { phone.displayed(review.id) }
+                    .onDisappear { phone.stopVoice(review.id) }
                     .frame(maxWidth: 530, maxHeight: 710)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
                     .environment(\.colorScheme, .dark)
@@ -51,7 +53,7 @@ struct PhoneOverlay: View {
             }
             .accessibilityAddTraits(.isModal)
             .privacySensitive()
-        } else if !phone.banners.cards.isEmpty {
+        } else if phone.usable, !phone.banners.cards.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(phone.banners.cards) { card in
                     banner(card)
@@ -99,7 +101,7 @@ struct PhoneOverlay: View {
 struct PhoneRingCard: View {
     @ObservedObject var phone: MusePhone
     var body: some View {
-        if let event = phone.calls.card ?? phone.ending {
+        if phone.usable, let event = phone.calls.card ?? phone.ending {
             let ended = phone.ending?.id == event.id
             ScrollView {
                 VStack(spacing: 18) {
@@ -173,6 +175,7 @@ struct PhoneDecisionPanel: View {
                         .frame(width: 80, alignment: .trailing)
                         .accessibilityLabel(cabinText("Time remaining", "残り時間"))
                 }
+                if !question.local, let status = phone.voiceEvent { voiceHint(status) }
                 if question.locked {
                     Text(cabinText("Verify access before reviewing private details. This does not approve the request.",
                                    "個人情報の表示には本人確認が必要です。本人確認だけでは依頼を許可しません。"))
@@ -201,6 +204,31 @@ struct PhoneDecisionPanel: View {
             .padding(22)
         }
         .privacySensitive()
+    }
+
+    private func voiceHint(_ status: PhoneVoiceEvent) -> some View {
+        let message: String
+        switch status {
+        case .waiting:
+            message = cabinText("Wait for the microphone indicator, or choose below.",
+                                "マイクの表示を待つか、画面で確認してください。")
+        case .listening:
+            if let number = question.choices.first?.destination.number {
+                message = cabinText("Listening on this iPad. Say “yes” to open " + number + " or “no” to decline.",
+                                    "このiPadで確認中です。「はい」で" + number + "の発信画面を開き、「いいえ」で拒否します。")
+            } else {
+                message = cabinText("Listening on this iPad. Say “yes” to share once or “no” to decline.",
+                                    "このiPadで確認中です。「はい」で今回のみ共有し、「いいえ」で拒否します。")
+            }
+        case .processing, .answer:
+            message = cabinText("Checking your answer on this iPad…", "このiPadで返事を確認中です…")
+        case .touch:
+            message = cabinText("Use the buttons to decide. Voice confirmation is off for this request.",
+                                "今回は声で確認できません。画面のボタンを使ってください。")
+        }
+        return Label(message, systemImage: status == .listening ? "mic.fill" : "hand.tap")
+            .font(.callout.weight(.medium))
+            .accessibilityIdentifier("phone.voiceStatus")
     }
 
     private var heading: String {

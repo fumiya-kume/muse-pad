@@ -16,34 +16,52 @@ struct PhoneDestination: Hashable, Sendable {
     var url: URL? { URL(string: "tel:" + number) }
 
     private static func lexicalNumber(_ raw: String) -> String? {
-        guard raw.utf8.count <= 256 else { return nil }
+        // Check the original string before trimming any display spacing. A
+        // forbidden suffix must never disappear behind a length limit.
+        guard raw.utf8.count <= 256, raw.count <= 40,
+              !raw.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        enum Part { case start, plus, digit, space, separator, opening, closing }
+        var previous = Part.start
         var result = ""
         var opened = false
-        var countAtOpen = 0
-        var started = false
-        for scalar in raw.unicodeScalars {
+        var hadGroup = false
+        for scalar in raw.trimmingCharacters(in: .whitespaces).unicodeScalars {
             switch scalar.value {
-            case 48...57: result.unicodeScalars.append(scalar)
-            case 0xFF10...0xFF19: result += String(scalar.value - 0xFF10)
-            case 0x20, 0x3000, 0xA0, 0x2009, 0x202F: continue
+            case 48...57, 0xFF10...0xFF19:
+                if scalar.value <= 57 { result.unicodeScalars.append(scalar) }
+                else { result += String(scalar.value - 0xFF10) }
+                previous = .digit
+            case 0x20, 0x3000, 0xA0, 0x2009, 0x202F:
+                guard !opened, previous == .digit || previous == .closing || previous == .space else { return nil }
+                previous = .space
             case 43, 0xFF0B:
-                guard !started else { return nil }
+                guard previous == .start else { return nil }
                 result = "+"
+                previous = .plus
             case 40, 0xFF08:
-                guard !opened else { return nil }
+                guard !hadGroup, previous == .start || previous == .space || previous == .digit else { return nil }
                 opened = true
-                countAtOpen = result.count
+                hadGroup = true
+                previous = .opening
             case 41, 0xFF09:
-                guard opened, result.count > countAtOpen else { return nil }
+                guard opened, previous == .digit else { return nil }
                 opened = false
+                previous = .closing
             case 45, 0xFF0D, 0x2010...0x2015, 0x2212, 46, 0xFF0E:
-                guard result.last?.isNumber == true else { return nil }
+                guard !opened, previous == .digit || previous == .closing else { return nil }
+                previous = .separator
             default: return nil
             }
-            started = true
         }
-        guard !opened, result.last?.isNumber == true else { return nil }
+        guard !opened, previous == .digit else { return nil }
         return result
+    }
+
+    /// Numeric prefixes, service codes and URL-like input must never fall
+    /// through to a fuzzy name search after number validation has failed.
+    static func requiresNumber(_ text: String) -> Bool {
+        looksNumeric(text) || text.first?.isNumber == true || text.hasPrefix("(") ||
+            text.hasPrefix("（") || text.lowercased().hasPrefix("tel:")
     }
 
     private static func protectedNumber(_ digits: String) -> Bool {
@@ -97,12 +115,10 @@ struct PhoneDestination: Hashable, Sendable {
 
 enum PhoneText {
     static func validQuery(_ input: String) -> String? {
-        guard input.utf8.count <= 320 else { return nil }
-        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value.count <= 40,
-              !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            return nil
-        }
+        guard input.utf8.count <= 320,
+              !input.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return nil }
+        let value = input.trimmingCharacters(in: .whitespaces)
+        guard !value.isEmpty, value.count <= 40 else { return nil }
         return value
     }
 

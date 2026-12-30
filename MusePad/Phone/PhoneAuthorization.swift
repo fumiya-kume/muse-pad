@@ -22,6 +22,53 @@ struct PhoneLookupPermit {
     }
 }
 
+/// This snapshot is local to one pending disclosure. The recipient revision
+/// changes even when a chat is switched away and then immediately restored.
+struct PhoneReadPermit {
+    struct State {
+        var ticket: UUID?
+        var owner: String?
+        var recipient: UUID
+        var preferences: PhonePreferences
+        var history: PhoneHistory
+        var passcode: Bool
+        var trusted: Bool
+        var nearby: Bool
+    }
+
+    let state: State
+    let scope: PhoneScope
+    let review: PhoneReview
+    let approvedOnce: Bool
+
+    func permits(_ now: State, admitted: Bool, contactsAllowed: Bool, date: Date = .now,
+                 instant: ContinuousClock.Instant = .now) -> Bool {
+        guard admitted, state.ticket != nil, state.ticket == now.ticket,
+              state.owner != nil, state.owner == now.owner, state.recipient == now.recipient,
+              state.passcode == now.passcode, state.trusted == now.trusted,
+              !state.nearby || now.nearby, !now.trusted || now.nearby,
+              state.preferences == now.preferences, !now.preferences.requiresPhone || now.nearby,
+              review.operation?.readScope == scope, date >= review.created,
+              date < review.deadline, instant < review.limit else { return false }
+        switch now.preferences.reads[scope] {
+        case .blocked: return false
+        case .ask: guard approvedOnce else { return false }
+        case .ongoing: break
+        }
+        let earliest = date.addingTimeInterval(-PhoneHistory.maximumAge)
+        switch scope {
+        case .contacts:
+            return contactsAllowed && (1...32).contains(now.preferences.selectedContacts.count)
+        case .notifications:
+            return state.history.notices == now.history.notices &&
+                now.history.notices.allSatisfy { $0.time > earliest && $0.time <= date }
+        case .calls:
+            return state.history.calls == now.history.calls &&
+                now.history.calls.allSatisfy { $0.time > earliest && $0.time <= date }
+        }
+    }
+}
+
 struct PhoneReview: Identifiable {
     let id = UUID()
     let operation: PhoneOperation?
@@ -75,18 +122,30 @@ extension PhonePermissions {
 }
 
 #if os(iOS)
+/// An old owner string may legitimately survive a failed vault read. Only a
+/// verified registration with a settled owner/status pair can mount an archive.
+enum PhoneRegistration: Equatable {
+    case unavailable
+    case verified(String?)
+
+    init(_ link: RoomLinkState) {
+        self = link.registrationVerified ? .verified(link.owner) : .unavailable
+    }
+}
+
 /// Notify media only at the first blocking edge. Further observations from the
 /// same call (including duplicates and hold transitions) do not mean hang-up.
 @MainActor enum PhonePriority {
     static func apply(_ archive: PhoneArchive?, liveProof: Bool, busy: Bool, to bus: RoomBus) {
-        let ready = archive?.owner == bus.link.owner ? archive : nil
+        let ready = PhoneRegistration(bus.link) == .verified(archive?.owner) ? archive : nil
         let next = PhoneAdmission(preferences: ready?.preferences, pinned: ready?.trust != nil,
                                   liveProof: liveProof, passcode: bus.passcodeSet)
+        let observable = ready != nil && busy
         let previouslyClear = bus.presenceAllowed && !bus.phoneBusy
         if bus.trustedDevicePresent != next.ownerVerified { bus.trustedDevicePresent = next.ownerVerified }
         if bus.presenceAllowed != next.conversationAllowed { bus.presenceAllowed = next.conversationAllowed }
-        if bus.phoneBusy != busy { bus.phoneBusy = busy }
-        if previouslyClear && (busy || !next.conversationAllowed) { bus.enforcePhonePriority() }
+        if bus.phoneBusy != observable { bus.phoneBusy = observable }
+        if previouslyClear && (observable || !next.conversationAllowed) { bus.enforcePhonePriority() }
     }
 }
 #endif

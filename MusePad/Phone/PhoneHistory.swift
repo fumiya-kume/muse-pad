@@ -203,6 +203,8 @@ struct PhonePermissions: Codable, Equatable, Sendable {
 
 struct PhonePreferences: Codable, Equatable, Sendable {
     var reads = PhonePermissions()
+    // Absent in older archives means disabled. A Speech grant alone is never consent.
+    var spokenDecisions: Bool?
     var selectedContacts = Set<String>()
     var savesCalls = false
     var receivesNotes = false
@@ -211,6 +213,27 @@ struct PhonePreferences: Codable, Equatable, Sendable {
     var autoConnect = false
     var requiresPhone = false
     var allowOwnerAccess = false
+
+    // Losing or replacing contact access can invalidate an earlier grant.
+    // It cannot lift a refusal. Only the owner can resume blocked requests.
+    mutating func clearContacts() {
+        selectedContacts.removeAll()
+        expireContactGrant()
+    }
+
+    mutating func expireContactGrant() {
+        if reads.contacts == .ongoing { reads.contacts = .ask }
+    }
+
+    mutating func selectContact(_ id: String) {
+        guard !id.isEmpty, selectedContacts.count < 32 else { return }
+        if selectedContacts.insert(id).inserted { expireContactGrant() }
+    }
+
+    mutating func removeContact(_ id: String) {
+        selectedContacts.remove(id)
+        if selectedContacts.isEmpty { expireContactGrant() }
+    }
 
     func accepts(_ source: String) -> Bool {
         receivesNotes && !mutedSources.contains(source)

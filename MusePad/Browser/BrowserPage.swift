@@ -32,6 +32,51 @@ import WebKit
     // This check releases the exact text already reviewed. It does not confer
     // permission to activate any target or return newly rendered content.
     if (job.kind === "review") return {ok:!!sameDocument() && !state.consumed};
+    const dimensions = () => ({
+        y: Math.max(0, Math.round(window.scrollY)),
+        height: Math.round(Math.max(body.scrollHeight,document.documentElement.scrollHeight)),
+        view: Math.round(window.innerHeight)
+    });
+    // scrollTo can return before the native scroll view commits its final
+    // offset. Issue the movement once. A frame callback only marks readiness:
+    // sampling itself requires another authorized, read-only native probe.
+    const nextFrame = receipt => {
+        receipt.rendered = false;
+        requestAnimationFrame(() => { receipt.rendered = true; });
+    };
+    const matches = (a,b) => !!a && a.y === b.y && a.height === b.height && a.view === b.view;
+    if (job.kind === "scroll") {
+        const {y, height, view} = dimensions();
+        const step = Math.round(view * 0.8);
+        const steps = {up:y - step, down:y + step, top:0, bottom:height};
+        if (!Object.hasOwn(steps, job.direction) || view < 1 || height < 1 ||
+            !job.ticket || globalThis.musePadScroll?.ticket === job.ticket) return denied;
+        const receipt = {document,body,page:location.href,ticket:job.ticket,stable:0};
+        globalThis.musePadScroll = receipt;
+        window.scrollTo({top:steps[job.direction],behavior:"instant"});
+        nextFrame(receipt);
+        return {ok:true};
+    }
+    if (job.kind === "settle" || job.kind === "position") {
+        const receipt = globalThis.musePadScroll;
+        if (!receipt || receipt.document !== document || receipt.body !== body ||
+            receipt.page !== location.href || receipt.ticket !== job.ticket) return denied;
+        // Delivery checks compare against the frozen result. Neither this
+        // check nor another settle probe can replace a prepared position.
+        if (job.kind === "position") return {ok:matches(receipt.position,dimensions())};
+        if (receipt.position) return denied;
+        if (!receipt.rendered) return {ok:true,settled:false};
+        const current = dimensions();
+        if (current.view < 1 || current.height < 1) return denied;
+        receipt.stable = matches(receipt.last,current) ? receipt.stable + 1 : 1;
+        receipt.last = current;
+        if (receipt.stable < 3) {
+            nextFrame(receipt);
+            return {ok:true,settled:false};
+        }
+        receipt.position = Object.freeze(current);
+        return {ok:true,settled:true,...current};
+    }
     const plain = s => String(s || "").normalize("NFKC").replace(/\s+/gu, " ").trim();
     const sensitive = s => /pass[\s_-]*(word|code|key)|\bpwd\b|secret|auth|token|bearer|cookie|session|log[\s_-]*in|sign[\s_-]*in|verification|verify|one[\s_-]*time|otp|\b(pin|cvv|cvc|ssn|2fa|mfa|totp)\b|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|birth[\s_-]*date|password|パス(ワード|キー|コード)|暗証|認証|確認コード|ワンタイム|ログイン|サインイン|秘密|トークン|口座|クレジット|カード番号|セキュリティコード|生年月日|電話番号|住所|氏名|メールアドレス|@|\d[\d ().+\-]{2,}\d|[A-Za-z0-9_\-]{24,}|(https?:\/\/|www\.)\S+/iu.test(plain(s));
     const hints = el => ["name","id","placeholder","aria-label","autocomplete","title"].map(k => el.getAttribute(k) || "").join(" ");
@@ -89,18 +134,6 @@ import WebKit
             return u.origin + (sensitive(path) || /[%@=\d]/u.test(path) ? "/" : u.pathname);
         } catch { return ""; }
     };
-    const dimensions = () => ({
-        y: Math.max(0, Math.round(window.scrollY)),
-        height: Math.round(Math.max(body.scrollHeight,document.documentElement.scrollHeight)),
-        view: Math.round(window.innerHeight)
-    });
-    if (job.kind === "scroll") {
-        const {y, height, view} = dimensions();
-        const steps = {up:y - view * 0.8, down:y + view * 0.8, top:0, bottom:height};
-        if (!Object.hasOwn(steps, job.direction)) return denied;
-        window.scrollTo({top:steps[job.direction],behavior:"instant"});
-        return {ok:true, ...dimensions()};
-    }
     const visibleText = node => {
         const p = node.parentElement;
         if (!p || forbiddenContext(p)) return "";

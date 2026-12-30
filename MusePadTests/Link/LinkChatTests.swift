@@ -21,8 +21,11 @@ final class LinkChatTests: XCTestCase {
         XCTAssertEqual(restored.all, book.all)
         var corrupt = LinkChatBook.restore(Data([1, 2]))
         XCTAssertThrowsError(try corrupt.active())
-        try corrupt.choose("Main")
-        XCTAssertEqual(try corrupt.active(), .main)
+        XCTAssertThrowsError(try corrupt.choose("Main"))
+        XCTAssertThrowsError(try corrupt.proposed("Another"))
+        XCTAssertThrowsError(try corrupt.insert(draft, select: true))
+        XCTAssertThrowsError(try corrupt.claimDeviceChat(UUID()))
+        XCTAssertThrowsError(try corrupt.active())
     }
 
     func testVoiceItemAndDifferentSession() throws {

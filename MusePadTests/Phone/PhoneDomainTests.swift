@@ -22,6 +22,29 @@ final class PhoneDomainTests: XCTestCase {
         XCTAssertTrue(PhoneChoice.options([invalid]).isEmpty)
     }
 
+    func testEntireDestinationIsCheckedBeforeLookupOrHandoff() throws {
+        let padded = "345" + String(repeating: " ", count: 37)
+        XCTAssertEqual(padded.count, 40)
+        XCTAssertEqual(PhoneDestination(padded)?.number, "345")
+        let malformed = ["345-", "345- ", "345.", "345－", "345--678", "345- -678", "345 -678",
+                         "345- 678", "345..678", "345—.678", "345－－678", "345(6)7(8)9",
+                         "(34-5)678", "(345-)678", "345()", "(345)()", "345(678)", "34(+5)678",
+                         "+ 345", "345\n", "345\t", "345\u{200B}", "345x1", "345;ext=1", "tel:345",
+                         padded + "#", padded + "＊", padded + "911", padded + "9", padded + "+"]
+        for value in malformed {
+            XCTAssertNil(PhoneDestination(value), value)
+            XCTAssertThrowsError(try PhoneOperation.parse("phone.call", ["to": value]), value)
+            let person = PhonePerson(identifier: "test", name: "sample", numbers: [.init(number: value, kind: .home)])
+            XCTAssertTrue(PhoneChoice.options([person]).isEmpty, value)
+        }
+        for valid in ["03-0000-0000", "(03) 0000-0000", "０３（００００）００００", "03 0000 0000",
+                      "03.0000.0000", "03\u{202F}0000\u{202F}0000"] {
+            XCTAssertEqual(PhoneDestination(valid)?.number, "0300000000", valid)
+            XCTAssertEqual(try PhoneOperation.parse("phone.call", ["to": valid]), .call(to: valid))
+        }
+        XCTAssertEqual(try PhoneOperation.parse("phone.call", ["to": "  架空 青葉  "]), .call(to: "架空 青葉"))
+    }
+
     func testScopedDirectory() {
         let notPicked = PhonePerson(identifier: "notPicked", name: "架空青葉", numbers: sample.numbers)
         let both = [notPicked, sample]
@@ -42,7 +65,7 @@ final class PhoneDomainTests: XCTestCase {
     }
 
     func testOnlySupportedPhoneCommandsAreAdvertised() throws {
-        let options = PhoneOperation.commands { _ in [:] }
+        let options = PhoneOperation.commands { _ in RoomReply([:]) }
         let supported: Set<String> = ["phone.calls", "phone.contacts", "phone.notifications", "phone.call"]
         XCTAssertEqual(options.count, supported.count)
         XCTAssertEqual(Set(options.map(\.name)), supported)
@@ -81,7 +104,7 @@ final class PhoneDomainTests: XCTestCase {
             ("phone.auto_record", ["on": true], .autoRecord(true)),
             ("phone.auto_record", ["on": false], .autoRecord(false))
         ]
-        let published = Set(PhoneOperation.commands { _ in [:] }.map(\.name))
+        let published = Set(PhoneOperation.commands { _ in RoomReply([:]) }.map(\.name))
         for (name, fields, expected) in cases {
             XCTAssertFalse(published.contains(name), name)
             let request = try PhoneOperation.parse(name, fields)

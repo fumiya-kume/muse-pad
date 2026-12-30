@@ -42,7 +42,7 @@ extension MuseMedia {
                 run.ticket = ticket
                 let window = min(120, ticket.expiresAt.timeIntervalSinceNow)
                 guard window > 0 else { self.cancelTraining(run, error: .expired); return }
-                run.enter(.sendReview, until: self.now + window, verified: !self.bus.passcodeSet)
+                run.enter(.sendReview, until: self.now + window, access: TrainingReviewAccess.unprotected(self.bus))
                 run.work = nil
                 self.bus.activity()
             } catch TrainerIssue.budget {
@@ -150,7 +150,7 @@ extension MuseMedia {
                     return
                 }
                 run.candidate = candidate
-                run.enter(.changeReview, until: self.now + 60, verified: !self.bus.passcodeSet)
+                run.enter(.changeReview, until: self.now + 60, access: TrainingReviewAccess.unprotected(self.bus))
                 run.work = nil
                 self.bus.activity()
             } catch TrainerIssue.unsupported {

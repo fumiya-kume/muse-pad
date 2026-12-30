@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct ContentSettings: View {
     @ObservedObject var model: MuseContent
+    let session: UUID
     @State private var destination = 0
     @State private var action = ""
     @State private var selecting = false
@@ -39,12 +40,21 @@ struct ContentSettings: View {
     }
 
     var body: some View {
+        if model.epoch == session, model.archive != nil || model.problem {
+            editor
+        } else {
+            Label(cabinText("Reopen room settings", "部屋の設定を開き直してください"),
+                  systemImage: "lock.shield").padding()
+        }
+    }
+
+    private var editor: some View {
         Form {
             if model.problem {
                 Section {
                     Label(cabinText("Private storage is unavailable.", "保護された保存領域を開けません。"),
                           systemImage: "lock.trianglebadge.exclamationmark")
-                    Button(cabinText("Retry", "再試行"), action: model.retry)
+                    Button(cabinText("Retry", "再試行")) { if session == model.epoch { model.retry() } }
                 }
             } else {
                 resolution
@@ -88,7 +98,10 @@ struct ContentSettings: View {
     private var resolution: some View {
         Section {
             Picker(cabinText("New movies", "新しく作る動画"),
-                   selection: Binding(get: { model.half }, set: model.selectHalf)) {
+                   selection: Binding(get: { model.half }, set: { value in
+                guard session == model.epoch else { return }
+                model.selectHalf(value)
+            })) {
                 Text(cabinText("Full · 2048 × 1024", "標準 · 2048 × 1024")).tag(false)
                 Text(cabinText("Half · 1024 × 512", "半分 · 1024 × 512")).tag(true)
             }
@@ -135,9 +148,9 @@ struct ContentSettings: View {
                 }
             }
             Button {
-                guard let slot else { return }
+                guard let slot, session == model.epoch, model.available else { return }
                 picked = slot
-                selectingEpoch = model.epoch
+                selectingEpoch = session
                 status = nil
                 selecting = true
             } label: {
@@ -234,7 +247,7 @@ struct ContentSettings: View {
             }
             ForEach(panel.access.hosts, id: \.self) { host in
                 Divider()
-                HostPermission(model: model, panel: panel, host: host, failure: $failure)
+                HostPermission(model: model, session: session, panel: panel, host: host, failure: $failure)
             }
         }
     }
@@ -244,7 +257,7 @@ struct ContentSettings: View {
             ForEach(model.library.notices) { notice in
                 HStack {
                     NavigationLink {
-                        NoticeForm(model: model, original: notice)
+                        NoticeForm(model: model, session: session, original: notice)
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(notice.name).font(.headline)
@@ -258,7 +271,7 @@ struct ContentSettings: View {
             }
             if model.owner != nil && model.library.notices.count < 8 {
                 NavigationLink {
-                    NoticeForm(model: model, original: nil)
+                    NoticeForm(model: model, session: session, original: nil)
                 } label: {
                     Label(cabinText("Add a schedule", "更新を予約"), systemImage: "calendar.badge.plus")
                 }
@@ -281,6 +294,7 @@ struct ContentSettings: View {
     }
 
     private func remove(_ selection: Removal) {
+        guard session == model.epoch else { return }
         do {
             switch selection {
             case .background(let key, let id):
@@ -302,24 +316,30 @@ struct ContentSettings: View {
 
 private struct HostPermission: View {
     @ObservedObject var model: MuseContent
+    let session: UUID
     let panel: SavedPanel
     let host: String
     @Binding var failure: Bool
+    @State private var appearance: UUID?
 
     var body: some View {
+        let shown = appearance
+        let access = model.settingsAuthority
         VStack(alignment: .leading, spacing: 8) {
             Text(verbatim: host).font(.system(.body, design: .monospaced))
                 .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
             Menu {
-                Button(cabinText("Deny and stop access", "拒否して通信を停止")) { set(.decline) }
-                Button(cabinText("Allow this version", "この版だけ許可")) { set(.revision) }
-                Button(cabinText("Always allow", "常に許可")) { set(.remember) }
+                Button(cabinText("Deny and stop access", "拒否して通信を停止")) { set(.decline, shown: shown, access: access) }
+                Button(cabinText("Allow this version", "この版だけ許可")) { set(.revision, shown: shown, access: access) }
+                Button(cabinText("Always allow", "常に許可")) { set(.remember, shown: shown, access: access) }
             } label: {
                 Label(label, systemImage: panel.access.allowed.contains(host) ? "checkmark.shield" : "lock.shield")
                     .frame(minHeight: 44)
             }
             .accessibilityIdentifier("content.host")
         }
+        .onAppear { appearance = UUID() }
+        .onDisappear { appearance = nil }
     }
 
     private var label: String {
@@ -331,11 +351,10 @@ private struct HostPermission: View {
         }
     }
 
-    private func set(_ choice: WidgetAccess.Choice) {
-        Task {
-            do { try await model.setAccess(choice, panel: panel, host: host) }
-            catch { failure = true }
-        }
+    private func set(_ choice: WidgetAccess.Choice, shown: UUID?, access: WidgetAuthority?) {
+        guard let shown, appearance == shown, model.epoch == session else { return }
+        do { try model.setAccess(choice, panel: panel, host: host, displayed: access) }
+        catch { failure = true }
     }
 }
 
@@ -350,7 +369,7 @@ struct WidgetApproval: View {
     }
 
     @ViewBuilder private var approval: some View {
-        if let prompt = model.prompt, !bus.conditions.modal, bus.conditions.foreground,
+        if let prompt = model.prompt, model.available, !bus.conditions.modal, bus.conditions.foreground,
            !bus.phonePromptVisible, !bus.trainingVisible {
             GeometryReader { box in
                 let width = max(0, min(460, box.size.width - 32))
@@ -415,9 +434,10 @@ private struct NoticeForm: View {
     @State private var side: String
     @State private var size: String
     @State private var failure = false
-    @State private var editingEpoch: UUID?
+    let session: UUID
 
-    init(model: MuseContent, original: PanelNotice?) {
+    init(model: MuseContent, session: UUID, original: PanelNotice?) {
+        self.session = session
         self.model = model
         self.original = original
         _name = State(initialValue: original?.name ?? "")
@@ -444,10 +464,16 @@ private struct NoticeForm: View {
 
     private var canSave: Bool {
         validName && (1...600).contains(request.trimmingCharacters(in: .whitespacesAndNewlines).count) &&
-            time(start) != time(end) && editingEpoch == model.epoch && model.owner != nil
+            time(start) != time(end) && session == model.epoch && model.archive != nil && model.owner != nil
     }
 
     var body: some View {
+        if session == model.epoch, model.archive != nil, model.owner != nil {
+            editor
+        }
+    }
+
+    private var editor: some View {
         Form {
             Section {
                 TextField(cabinText("Widget name", "ウィジェット名"), text: $name)
@@ -499,11 +525,10 @@ private struct NoticeForm: View {
             }
         }
         .navigationTitle(cabinText("Preparation schedule", "更新予約"))
-        .onAppear { if editingEpoch == nil { editingEpoch = model.epoch } }
     }
 
     private func save() {
-        guard canSave else { return }
+        guard canSave, model.available else { return }
         var fields: RoomCommand.Object = ["name": name, "request": request, "side": side, "size": size,
                                            "time": time(start), "until": time(end)]
         if !weekdays.isEmpty { fields["days"] = weekdays.sorted().map { PanelNotice.dayNames[$0 - 1] }.joined(separator: ",") }
