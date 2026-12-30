@@ -176,6 +176,79 @@ final class DisplayPriorityTests: XCTestCase {
         return room
     }
 
+    @MainActor private func restoredMemoRoom() -> RoomController {
+        let room = RoomController(installFeatures: { _, _ in })
+        room.foreground = true
+        let bus = room.bus
+        bus.link.vaultAccess = .ready
+        bus.widgets = [RoomWidget(id: "agenda", name: "agenda", right: true),
+                       RoomWidget(id: "clouds", name: "clouds")]
+        bus.memo = "Saved here"
+        bus.saveMemo = { [weak room] text in room?.bus.memo = text }
+        room.resumeSchedule()
+        return room
+    }
+
+    @MainActor func testClearingAnAutomaticallyOpenedMemoShowsItsEmptyCardUntilTheIdleDeadline() async throws {
+        for scheduled in [false, true] {
+            let room = restoredMemoRoom()
+            defer { room.phaseChanged(.background, protectedData: true) }
+            let bus = room.bus
+            XCTAssertEqual(bus.selectedWidget, NativeCard.memo)
+            room.present(.memo)
+            let access = try XCTUnwrap(room.memoAccess)
+            if scheduled {
+                bus.scheduledWidget = "agenda"
+                room.scheduleChanged() // The schedule changed underneath the editor.
+            }
+            let before = Date()
+            try await room.saveMemo("", for: access)
+            XCTAssertNil(room.overlay)
+            XCTAssertTrue(bus.memo.isEmpty)
+            room.scheduleChanged() // SwiftUI observes the cleared pin.
+            let deadline = try XCTUnwrap(room.idleDeadline)
+            XCTAssertGreaterThanOrEqual(deadline, before.addingTimeInterval(60))
+            room.restoreDisplay(at: deadline.addingTimeInterval(-1))
+            XCTAssertEqual(bus.panel, .widgets)
+            XCTAssertEqual(bus.selectedWidget, NativeCard.memo)
+            XCTAssertEqual(CardIndicator.entries(room).filter(\.selected).map(\.id), [NativeCard.memo])
+            room.restoreDisplay(at: deadline)
+            XCTAssertEqual(bus.panel, scheduled ? .chat : .center)
+            XCTAssertEqual(bus.selectedWidget, scheduled ? "agenda" : nil)
+            XCTAssertEqual(room.rightWidget, scheduled)
+        }
+    }
+
+    @MainActor func testMemoCancelResumesTheScheduleAndSaveNeverBlocksLaterExplicitNavigation() async throws {
+        let room = restoredMemoRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        room.present(.memo)
+        bus.scheduledWidget = "agenda"
+        room.scheduleChanged()
+        room.closeOverlay()
+        XCTAssertEqual(bus.memo, "Saved here")
+        XCTAssertEqual(bus.selectedWidget, "agenda")
+        bus.scheduledWidget = nil
+        room.scheduleChanged()
+        XCTAssertEqual(bus.selectedWidget, NativeCard.memo)
+        room.present(.memo)
+        let access = try XCTUnwrap(room.memoAccess)
+        try await room.saveMemo("Updated", for: access)
+        XCTAssertEqual(bus.memo, "Updated")
+        room.move(to: .chat, preferScheduled: false)
+        bus.scheduledWidget = "agenda"
+        room.scheduleChanged()
+        XCTAssertEqual(bus.panel, .chat)
+        XCTAssertNil(bus.selectedWidget)
+        XCTAssertTrue(bus.showWidget("clouds", 10))
+        XCTAssertEqual(bus.selectedWidget, "clouds")
+        let end = try XCTUnwrap(room.temporaryDeadline)
+        room.restoreDisplay(at: end)
+        XCTAssertEqual(bus.selectedWidget, "agenda")
+        XCTAssertTrue(room.rightWidget)
+    }
+
     @MainActor func testExpirationUnderSettingsBrowserAndRestRestoresDuePanelImmediately() throws {
         enum Surface: CaseIterable { case settings, browser, sleep }
         for surface in Surface.allCases {

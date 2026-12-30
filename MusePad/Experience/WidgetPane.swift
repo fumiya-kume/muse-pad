@@ -363,12 +363,16 @@ private struct MemoFace: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
     var body: some View {
+        let note = bus.memo.isEmpty
+            ? cabinText("Keep a short note here.", "ここに短いメモを残せます。", "在这里记下简短的备忘。", "在這裡記下簡短的備忘。")
+            : bus.memo
         VStack(alignment: .leading, spacing: 8) {
             CardScrollView {
-                Text(bus.memo.isEmpty ? cabinText("Keep a short note here.", "ここに短いメモを残せます。", "在这里记下简短的备忘。", "在這裡記下簡短的備忘。") : bus.memo)
+                Text(verbatim: note)
                     .font(.title3).lineSpacing(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("memo.text")
+                    .id(bus.memo.isEmpty)
             }
             Button { room.present(.memo) } label: {
                 Label(bus.memo.isEmpty ? cabinText("Write a memo", "メモを書く", "写备忘", "寫備忘") : cabinText("Edit", "編集", "编辑", "編輯"),
@@ -381,11 +385,41 @@ private struct MemoFace: View {
 struct MemoEditor: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var draft = ""
     @State private var access: MemoAccess?
     @State private var saving = false
     @State private var failure = false
     @FocusState private var focus: Bool
+
+    // Give Clear its own hit area inside the Form. The count is a separate
+    // read-only element, never a second way to erase the draft.
+    private var draftControls: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            Button(role: .destructive) {
+                guard !saving, let access, access == room.memoAccess else { return }
+                draft = ""
+                failure = false
+            } label: {
+                Text(cabinText("Clear", "消去", "清除", "清除"))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.bordered)
+            .disabled(draft.isEmpty || saving || access == nil || access != room.memoAccess)
+            .accessibilityIdentifier("memo.clear")
+            Text(verbatim: "\(draft.count) / 200")
+                .monospacedDigit().foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: typeSize.isAccessibilitySize ? .leading : .trailing)
+                .accessibilityIdentifier("memo.count")
+        }
+        .accessibilityElement(children: .contain)
+    }
+
     var body: some View {
         Form {
             Section {
@@ -394,12 +428,7 @@ struct MemoEditor: View {
                     .focused($focus)
                     .accessibilityLabel(cabinText("Memo", "メモ", "备忘", "備忘"))
                     .accessibilityIdentifier("memo.input")
-                HStack {
-                    Button(cabinText("Clear", "消去", "清除", "清除"), role: .destructive) { draft = "" }
-                        .accessibilityIdentifier("memo.clear")
-                    Spacer()
-                    Text("\(draft.count) / 200").foregroundStyle(.secondary).monospacedDigit()
-                }
+                draftControls
             } footer: {
                 Text(cabinText("Saved on this iPad and visible in the room.", "このiPadに保存して部屋に表示します。",
                         "保存在这台 iPad 上，房间里的人都能看到。", "儲存在這部 iPad 上，房間裡的人都能看到。"))

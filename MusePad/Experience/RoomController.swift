@@ -188,8 +188,17 @@ enum NativeCard {
 
     func saveMemo(_ text: String, for access: MemoAccess) async throws {
         guard !Task.isCancelled, access == memoAccess, let save = bus.saveMemo else { throw CancellationError() }
+        let visit = cardVisit
         try await save(text)
         guard !Task.isCancelled, access == memoAccess else { throw CancellationError() }
+        // A pinned memo can have opened automatically. Saving is a user
+        // choice too: show the result (including the empty card) through
+        // the usual inactivity interval before resuming the schedule.
+        if visit == cardVisit, bus.panel == .widgets, chosen == NativeCard.memo,
+           bus.selectedWidget == NativeCard.memo, temporary == nil {
+            chosenByUser = true
+            userInput()
+        }
         closeOverlay()
     }
 

@@ -5,8 +5,8 @@ import UIKit
 /// interval. Always make two observations, and give a late first valid frame
 /// one confirming sample. Never repeat a tap to obtain the desired outcome.
 @MainActor
-func stableTapTarget(_ name: String, observe: () -> CGRect?) -> Bool {
-    let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+func stableTapTarget(_ name: String, within seconds: Int = 15, observe: () -> CGRect?) -> Bool {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
     var previous: CGRect?
     var observations = 0
     var finalConfirmation = false
@@ -29,6 +29,7 @@ func stableTapTarget(_ name: String, observe: () -> CGRect?) -> Bool {
 final class RoomJourney: XCTestCase {
     private let app = XCUIApplication()
     private let sampleMemo = "714062853"
+    private let emptyMemo = "ここに短いメモを残せます。"
 
     private func eventually(_ seconds: TimeInterval, _ condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
@@ -50,7 +51,8 @@ final class RoomJourney: XCTestCase {
                 self.app.buttons["room.widgets"].exists || self.app.buttons["widgets.memo"].exists
             }, "Expected the room or its restored widget pane")
         } else {
-            XCTAssertTrue(app.buttons["room.pair"].waitForExistence(timeout: 15))
+            XCTAssertTrue(app.buttons["room.pair"].waitForExistence(timeout: 15),
+                          "Expected an unpaired test room with no pinned memo")
         }
     }
 
@@ -253,7 +255,7 @@ final class RoomJourney: XCTestCase {
     /// Correction changes both the keyboard and the Form's visible height.
     /// Sample the actual controls twice, then tap only the center of the
     /// stable button. Never log or snapshot the token's contents.
-    private func tapTokenControl(_ name: String, clearOf other: [XCUIElement]) -> Bool {
+    private func tapFormControl(_ name: String, clearOf other: [XCUIElement], diagnose: () -> Void) -> Bool {
         let target = app.buttons.matching(identifier: name)
         let close = app.buttons["sheet.close"]
         let keyboard = app.keyboards.firstMatch
@@ -280,7 +282,7 @@ final class RoomJourney: XCTestCase {
                   !other.contains(where: { $0.exists && $0.frame.intersects(frame) }) else { return nil }
             return frame
         }) else {
-            self.describeTokenControls()
+            diagnose()
             XCTFail("Expected one unobstructed and stable " + name + " above the keyboard")
             return false
         }
@@ -330,7 +332,7 @@ final class RoomJourney: XCTestCase {
         XCTAssertTrue(eventually(3) { count.exists && count.label == "8 / 48" },
                       "Backspace must leave the fixed prefix intact and typing must count it once")
         let cancel = app.buttons["setup.cancelEdit"]
-        guard tapTokenControl("setup.save", clearOf: [count, cancel, secure]) else { return }
+        guard tapFormControl("setup.save", clearOf: [count, cancel, secure], diagnose: describeTokenControls) else { return }
 
         // A validation failure must reveal itself. Do not scroll on behalf
         // of the owner until we have observed the post-submit layout.
@@ -366,7 +368,7 @@ final class RoomJourney: XCTestCase {
                       "Correction must return to the protected field without another scroll")
         XCTAssertTrue(reveal(cancel, forTap: true, fullTarget: true))
         XCTAssertEqual(cancel.label, "編集を取り消す")
-        guard tapTokenControl("setup.cancelEdit", clearOf: [count, save, secure, next]) else { return }
+        guard tapFormControl("setup.cancelEdit", clearOf: [count, save, secure, next], diagnose: describeTokenControls) else { return }
         guard stableTapTarget("setup.save after discard", observe: {
             // Read the save state even if a cancelled row has not yet left
             // the accessibility tree. All four conditions must hold together.
@@ -388,11 +390,49 @@ final class RoomJourney: XCTestCase {
         XCTAssertTrue(eventually(5) { !self.app.buttons["sheet.close"].exists })
     }
 
-    private func checkMemo(_ expected: String) {
+    private func describeMemoControls() {
+        // Diagnose the transition without including any note in the log.
+        for name in ["memo.edit", "memo.clear", "memo.save", "widgets.memo", "widgets.close", "room.pair"] {
+            describeButton(name)
+        }
         let memo = app.staticTexts["memo.text"]
-        XCTAssertTrue(eventually(8) {
-            !self.app.buttons["memo.save"].exists && memo.exists && memo.label == expected
-        }, "The room must display the exact saved memo")
+        let count = app.staticTexts["memo.count"]
+        print("MusePad memo", "on card", memo.exists, "empty hint", memo.exists && memo.label == emptyMemo,
+              "editing", app.textViews["memo.input"].exists, "zero count", count.exists && count.label == "0 / 200")
+    }
+
+    private func checkMemo(_ expected: String, after stage: String,
+                           file: StaticString = #filePath, line: UInt = #line) -> Bool {
+        let memo = app.staticTexts["memo.text"]
+        guard eventually(8, {
+            guard !self.app.buttons["memo.save"].exists, !self.app.buttons["sheet.close"].exists,
+                  memo.exists, let state = try? memo.snapshot() else { return false }
+            return state.label == expected && !state.frame.isEmpty && self.app.frame.contains(state.frame)
+        }) else {
+            describeMemoControls()
+            XCTFail("The room must display the exact saved memo after " + stage, file: file, line: line)
+            return false
+        }
+        return true
+    }
+
+    private func checkEmptyDraft(_ field: XCUIElement, after stage: String,
+                                 file: StaticString = #filePath, line: UInt = #line) -> Bool {
+        let clear = app.buttons["memo.clear"]
+        let count = app.staticTexts["memo.count"]
+        // An empty UITextView can expose nil or an empty string. Also check
+        // the live SwiftUI draft via its count and the disabled Clear button.
+        guard stableTapTarget("empty memo draft", observe: {
+            guard field.exists, let text = try? field.snapshot(), text.isEnabled,
+                  text.value == nil || (text.value as? String) == "",
+                  clear.exists, !clear.isEnabled, count.exists, count.label == "0 / 200" else { return nil }
+            return text.frame
+        }) else {
+            describeMemoControls()
+            XCTFail("Expected an empty memo editor after " + stage, file: file, line: line)
+            return false
+        }
+        return true
     }
 
     private func matches(_ size: CGSize, portrait: Bool) -> Bool {
@@ -525,29 +565,51 @@ final class RoomJourney: XCTestCase {
         tap("timer.cancel")
         XCTAssertTrue(app.buttons["timer.start"].waitForExistence(timeout: 5))
         chooseWidget("widgets.memo", expecting: "memo.edit")
+        // Never replace pre-existing content, even if it happens to match
+        // the synthetic text used by this journey.
+        guard checkMemo(emptyMemo, after: "opening a clean test room") else { return }
         tap("memo.edit")
         let field = app.textViews["memo.input"]
         XCTAssertTrue(reveal(field, forTap: true), "Find memo editor")
+        guard checkEmptyDraft(field, after: "opening the editor") else { return }
         field.tap()
         // A numeric test note avoids kana conversion, capitalization and suggestions.
         field.typeText(sampleMemo)
         XCTAssertTrue(eventually(5) { (field.value as? String) == self.sampleMemo },
                       "Finish typing the entire test memo before saving")
         tap("memo.save")
-        checkMemo(sampleMemo)
+        guard checkMemo(sampleMemo, after: "Save") else { return }
         app.terminate()
         launch(language: "ja", restoringMemo: true)
         if !app.buttons["widgets.memo"].exists { tap("room.widgets") }
         chooseWidget("widgets.memo", expecting: "memo.edit")
-        checkMemo(sampleMemo)
+        guard checkMemo(sampleMemo, after: "relaunch") else { return }
         tap("memo.edit")
         let reopened = app.textViews["memo.input"]
         XCTAssertTrue(reveal(reopened, forTap: true), "Reopen saved memo")
-        XCTAssertTrue(eventually(5) { (reopened.value as? String) == self.sampleMemo })
-        XCTAssertTrue(reveal(app.buttons["memo.clear"], forTap: true), "Reach Clear memo")
-        tap("memo.clear")
+        let clear = app.buttons["memo.clear"]
+        let count = app.staticTexts["memo.count"]
+        guard eventually(5, {
+            (reopened.value as? String) == self.sampleMemo && count.exists &&
+                count.label == "\(self.sampleMemo.count) / 200"
+        }) else {
+            describeMemoControls()
+            XCTFail("The reopened editor must contain the exact memo written by this test")
+            return
+        }
+        XCTAssertTrue(reveal(clear, forTap: true, fullTarget: true), "Reach Clear memo")
+        guard tapFormControl("memo.clear", clearOf: [count, reopened, app.buttons["memo.save"]],
+                             diagnose: describeMemoControls),
+              checkEmptyDraft(reopened, after: "one Clear tap") else { return }
         tap("memo.save")
-        checkMemo("ここに短いメモを残せます。")
+        guard checkMemo(emptyMemo, after: "saving the cleared draft") else { return }
+        tap("widgets.close")
+        XCTAssertTrue(app.buttons["room.pair"].waitForExistence(timeout: 4))
+        app.terminate()
+        launch(language: "ja")
+        tap("room.widgets")
+        chooseWidget("widgets.memo", expecting: "memo.edit")
+        guard checkMemo(emptyMemo, after: "relaunch following Clear") else { return }
         tap("widgets.close")
         XCTAssertTrue(app.buttons["room.pair"].waitForExistence(timeout: 4))
     }
