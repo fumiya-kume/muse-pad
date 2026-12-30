@@ -422,6 +422,12 @@ enum InvitationAnswer: Equatable {
             (words.contains("yes") && words.contains("or")) { return .unclear }
 
         let response = words.joined(separator: " ")
+        let callLater = ["call me", "calling me", "call again", "ring me", "try me", "reach me",
+                         "contact me", "get back to me", "phone me", "we talk", "we speak", "we chat",
+                         "do it", "do this", "take this call"].contains(where: response.contains) &&
+            words.contains { ["later", "tomorrow", "tonight", "after", "minute", "minutes", "hour", "hours",
+                              "week", "evening", "afternoon", "instead"].contains($0) }
+        if callLater { return .no }
         if ["wont talk", "will not talk", "wont take the call", "will not take the call",
             "wont answer", "will not answer", "wont chat", "will not chat", "dont call",
             "do not call", "call me tomorrow", "try again tomorrow", "talk another time",
@@ -431,9 +437,19 @@ enum InvitationAnswer: Equatable {
             "lets reschedule", "please reschedule", "cant answer", "cannot answer",
             "cant talk", "cannot talk", "cant take", "cannot take", "cant speak", "cannot speak",
             "dont have time", "do not have time", "no time", "not available", "bad time",
-            "not a good time", "not right now", "not today", "some other time"]
+            "not a good time", "not right now", "not today", "some other time", "please dont",
+            "i need a minute", "give me a minute", "hold on", "not at the moment"]
             .contains(where: response.contains) { return .no }
 
+        for time in ["また", "今度", "明日", "あした", "分後", "時間後", "後から", "時に"] {
+            guard let delay = key.range(of: time) else { continue }
+            var rest = key[delay.upperBound...]
+            for filler in ["に", "改めて", "また", "ご", "お"] where rest.hasPrefix(filler) {
+                rest = rest.dropFirst(filler.count)
+            }
+            if ["連絡して", "連絡ください", "電話して", "電話ください", "電話をかけて", "かけて",
+                "掛けて", "話そう", "話しましょう"].contains(where: { rest.hasPrefix($0) }) { return .no }
+        }
         let declines = ["ううん", "いいえ", "今はいい", "いまはいい", "今は無理", "今はむり",
                         "話せない", "あとで", "後で", "あとにして", "また今度", "またこんど",
                         "待って", "まって", "忙しい", "いそがしい", "やめて", "やめよう",
@@ -444,7 +460,8 @@ enum InvitationAnswer: Equatable {
                         "時間がない", "時間がありません", "時間ない", "手が離せ", "立て込んで",
                         "出られません", "出れません", "受けられません", "断ります", "お断り", "おことわり",
                         "後ほど", "のちほど", "かけ直して", "かけなおして", "掛け直して",
-                        "またにして", "見送ります", "延期して", "延期します", "都合が悪い"]
+                        "またにして", "見送ります", "延期して", "延期します", "都合が悪い",
+                        "忙しくて", "少し時間をください", "今は困る", "お待ちください", "後回しにして"]
         if declines.contains(where: key.hasPrefix) || ["いや", "嫌", "やだ", "だめ", "無理", "むり"].contains(key) ||
             ["no", "nope", "decline", "later", "wait", "busy"].contains(first) ||
             ["notnow", "notrightnow", "pleasedont", "maybelater", "icanttalk", "pleasewait",
@@ -458,7 +475,8 @@ enum InvitationAnswer: Equatable {
             let asking = ["what", "whats", "when", "where", "which", "how", "why", "who", "will", "is",
                           "could", "can", "would", "does", "do", "are", "did"].contains(tail.first ?? "")
             if tail.contains(where: { ["busy", "wait", "decline", "postpone", "reschedule"].contains($0) }) ||
-                (!asking && tail.contains("later")) || declines.contains(where: follow.contains) ||
+                (!asking && tail.contains("later") && (tail.count < 4 || tail.contains("but"))) ||
+                declines.contains(where: follow.contains) ||
                 key.contains("notnow") || key.contains("canttalk") || key.contains("nothanks") { return .no }
             if tail.contains(where: { ["cant", "couldnt", "wouldnt", "wont"].contains($0) }) ||
                 ["dontwant", "donotwant", "rathernot", "ratherwouldnt", "changedmymind", "nevermind",
@@ -467,9 +485,9 @@ enum InvitationAnswer: Equatable {
                                        "but", "unless", "doubt", "don", "dont", "cannot", "uncertain", "undecided",
                                        "hesitant", "depends", "might", "havent"].contains($0) }) ||
                 ["letmethink", "letmedecide", "needtothink", "thinkaboutit", "havetothink",
-                 "ineedtime", "givemeamoment", "canwewait", "imthinking"]
+                 "ineedtime", "ineedmoretime", "givemeamoment", "canwewait", "imthinking", "needtodecide"]
                     .contains(where: follow.contains) ||
-                text.dropFirst(first.count).first == "?" { return .unclear }
+                text.dropFirst(first.count).drop(while: { $0.isWhitespace }).first == "?" { return .unclear }
             let requests = ["tell", "show", "check", "help", "explain", "remind", "play", "read",
                             "find", "bring", "look", "start", "listen", "go", "let", "lets", "give",
                             "open", "continue", "talk", "speak", "please", "thanks", "thank", "okay"]
@@ -502,7 +520,7 @@ enum InvitationAnswer: Equatable {
         }
         // Punctuation is inserted by speech recognition. It is not evidence
         // that an unknown or hesitant continuation was an affirmative.
-        if rest.first == "?" { return .unclear }
+        if rest.drop(while: { $0.isWhitespace }).first == "?" { return .unclear }
         let follow = ["どうした", "どうしま", "どうぞ", "なに", "何", "教えて", "おしえて",
                       "いいよ", "お願い", "おねがい", "聞かせて", "きかせて",
                       "話して", "聞いて", "話そう", "相談が", "今から", "早速"]
@@ -562,33 +580,37 @@ struct ReplyLead {
 private extension InvitationAnswer {
     static func japaneseRequest(_ tail: String) -> Bool {
         ["教えて", "おしえて", "お願い", "おねがい", "聞かせて", "きかせて", "見せて", "確認して",
-         "調べて", "探して", "かけて", "開いて", "読んで", "まとめて", "ください", "くれる", "何時",
+         "調べて", "探して", "かけて", "開いて", "読んで", "読み上げて", "まとめて", "ください", "くれる", "何時",
          "何が", "どこ", "いつ", "どうなっ", "ありますか", "ですか", "ますか"].contains(where: tail.contains) ||
-        ["して", "したい", "は何", "はなに", "って何", "の予定は", "の天気は"].contains(where: tail.hasSuffix)
+        ["して", "したい", "知りたい", "聞きたい", "は何", "はなに", "って何", "の予定は", "の天気は"]
+            .contains(where: tail.hasSuffix)
     }
 
     static func chineseRequest(_ tail: String) -> Bool {
         ["告诉我", "告訴我", "帮我", "幫我", "几点", "幾點", "什么时候", "什麼時候", "怎么", "怎麼",
-         "天气", "天氣", "在哪", "如何", "会下雨", "會下雨", "請問", "请问"].contains(where: tail.contains)
+         "天气", "天氣", "在哪", "哪里", "哪裡", "什么", "什麼", "如何", "会下雨", "會下雨", "請問", "请问"]
+            .contains(where: tail.contains)
     }
 
     static func chinese(_ text: String, key: String) -> Self? {
         func postponed(_ phrase: String) -> Bool {
-            if ["晚一点", "晚一點", "晚一点吧", "晚一點吧", "晚一点再", "晚一點再"].contains(phrase) {
+            if ["晚一点", "晚一點", "晚一点吧", "晚一點吧", "晚一点再", "晚一點再",
+                "晚点", "晚點", "晚点吧", "晚點吧"].contains(phrase) {
                 return true
             }
             guard phrase.contains("再") else { return false }
-            for time in ["明天", "明日", "今晚", "下午", "晚上", "等下", "晚一点", "晚一點", "过会", "過會"] {
+            for time in ["明天", "明日", "今晚", "下午", "晚上", "等下", "晚一点", "晚一點", "过会", "過會",
+                         "晚点", "晚點", "分钟后", "分鐘後", "小时后", "小時後", "午后", "午後"] {
                 guard let range = phrase.range(of: time + "再") else { continue }
                 let rest = phrase[range.upperBound...]
-                if ["联系", "聯繫", "聯絡", "打", "聊", "说", "說", "接", "谈", "談"]
+                if ["联系", "联络", "聯繫", "聯絡", "打", "聊", "说", "說", "接", "谈", "談", "给我打", "給我打"]
                     .contains(where: { rest.hasPrefix($0) }) { return true }
             }
             return false
         }
         let declines = ["不行", "不要", "不用", "不了", "没空", "沒空", "不接", "不方便", "不想",
                         "没有时间", "沒有時間", "我很忙", "我在忙", "现在忙", "現在忙", "现在不", "現在不",
-                        "拒绝", "拒絕", "等一下", "等一等", "等会", "等會", "待会", "待會", "晚点", "晚點",
+                        "拒绝", "拒絕", "等一下", "等一等", "等会", "等會", "待会", "待會", "请等我", "請等我",
                         "以后再", "以後再", "稍后", "稍後", "下次", "改天", "先等等", "先别", "先別",
                         "没时间", "沒時間", "没有空", "沒有空", "接不了", "不能接", "不能说话", "不能說話",
                         "没法接", "沒法接", "没办法接", "沒辦法接", "改日", "先不接", "再打给我", "再打給我",
@@ -603,7 +625,8 @@ private extension InvitationAnswer {
         if tail.isEmpty { return text.contains("?") ? .unclear : .yes }
         if ["吗", "嗎", "么", "麼", "呢", "的意思", "还是", "還是", "或者", "是指", "不确定", "不確定",
             "不知道", "不一定", "说不准", "說不準", "想想", "可以吗", "可以嗎", "好不好", "不可以吗",
-            "不可以嗎", "再想想"].contains(where: tail.hasPrefix) || rest.first == "?" {
+            "不可以嗎", "再想想"].contains(where: tail.hasPrefix) ||
+            rest.drop(while: { $0.isWhitespace }).first == "?" {
             return .unclear
         }
         if ["不确定", "不確定", "不太确定", "不太確定", "不知道", "不一定"].contains(where: tail.contains) {

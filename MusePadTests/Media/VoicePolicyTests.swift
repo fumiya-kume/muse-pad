@@ -345,4 +345,21 @@ extension VoicePolicyTests {
             XCTAssertEqual(InvitationAnswer.classify(answer), .yes, answer)
         }
     }
+
+    func testARequestToCallLaterIsNotAnInvitationToTalkAboutLaterEvents() {
+        for reply in ["はい、また連絡してください", "はい、10分後に電話してください", "はい、少し時間をください",
+                      "Yes, could you call me in ten minutes?", "Okay, would you mind calling me later?",
+                      "Sure, can we do it later?", "好，请明天再给我打电话", "好，請十分鐘後再打",
+                      "好的，请等我一下", "好，請明天再給我打電話"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .no, reply)
+        }
+        for reply in ["はい、明日の予定を読み上げて", "はい、明日の朝にアラームをかけて",
+                      "はい、明日の予定を知りたい", "Yes, please tell me whether it will rain later",
+                      "好的，今天有什么安排？", "好，晚點會下雨嗎？", "好，明天有什麼安排？"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .yes, reply)
+        }
+        for reply in ["はい ？ 何ですか", "Yes ? What is this?", "好 ？ 告訴我"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .unclear, reply)
+        }
+    }
 }
