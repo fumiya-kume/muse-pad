@@ -1,4 +1,5 @@
 #if os(iOS)
+import SwiftUI
 import XCTest
 @testable import MusePad
 
@@ -251,6 +252,122 @@ final class MuseContentTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.root.path))
         try f.bus.eraseOwnerData()
         XCTAssertFalse(FileManager.default.fileExists(atPath: f.root.path))
+    }
+
+    /// Use the registered content commands with RoomController's real
+    /// display callbacks, including a hide while data is still arriving.
+    @MainActor func testRegisteredHideTwiceRestoresScheduleAndKeepsDismissedCallCardClosed() async throws {
+        let suite = "WidgetHide." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let noon = try XCTUnwrap(Calendar.autoupdatingCurrent.date(bySettingHour: 12, minute: 0, second: 0, of: .now))
+        let model = MuseContent(root: root, defaults: defaults, now: { noon })
+        let room = RoomController(defaults: defaults, installFeatures: { bus, _ in
+            model.install(in: bus)
+            RoomFixture.isolateContent(in: bus)
+        })
+        let bus = room.bus
+        defer {
+            bus.download = nil
+            room.phaseChanged(.background, protectedData: true)
+            bus.discardOwner()
+            XCTAssertNoThrow(try bus.eraseOwnerData())
+            defaults.removePersistentDomain(forName: suite)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        }
+        room.foreground = true
+        bus.link.owner = "widget-owner"
+        bus.link.status = .ready
+        bus.link.vaultAccess = .ready
+        room.sync()
+        let save = try XCTUnwrap(bus.commands["widget.save"])
+        let show = try XCTUnwrap(bus.commands["widget.show"])
+        let hide = try XCTUnwrap(bus.commands["widget.hide"])
+        let refresh = try XCTUnwrap(bus.commands["widget.save_data"])
+        let list = try XCTUnwrap(bus.commands["widget.list"])
+        bus.download = { path, _ in
+            if path == "agenda.html" { return Data("<p>Noon</p>".utf8) }
+            return WidgetFixtureFile.zip([WidgetFixtureFile("index.html", "<p>Weather</p>")])
+        }
+        _ = try await save.run(["name": "agenda", "path": "agenda.html", "side": "right",
+                                "from": "11:00", "to": "13:00"])
+        _ = try await save.run(["name": "weather", "path": "weather.zip"])
+        let original = model.library
+        room.scheduleChanged()
+        XCTAssertTrue(room.rightWidget)
+        XCTAssertEqual(bus.selectedWidget, "agenda")
+        @MainActor func hideTwice(inCall: Bool) async throws {
+            for expected in [true, false] {
+                let reply = try await hide.run([:])
+                XCTAssertEqual(reply["hidden"] as? Bool, expected)
+                XCTAssertNil(room.temporary)
+                XCTAssertNil(room.temporaryDeadline)
+                XCTAssertNil(room.secondary)
+                XCTAssertEqual(bus.media.inCall, inCall)
+                XCTAssertEqual(bus.panel, .chat)
+                XCTAssertEqual(room.rightWidget, !inCall)
+                XCTAssertEqual(bus.scheduledWidgetsBySide[.chat], "agenda")
+                XCTAssertEqual(bus.selectedWidget, inCall ? nil : "agenda")
+                let inventory = try await list.run([:])
+                if inCall { XCTAssertTrue(inventory["showing"] is NSNull) }
+                else { XCTAssertEqual(inventory["showing"] as? String, "agenda") }
+            }
+        }
+        _ = try await show.run(["name": "weather", "seconds": 60])
+        XCTAssertEqual(bus.panel, .widgets)
+        XCTAssertEqual(bus.selectedWidget, "weather")
+        let size = CGSize(width: 320, height: 640)
+        let drag = RoomPageDrag(room: room, size: size, scrolling: false)
+        try await hideTwice(inCall: false)
+        drag.finish(room: room, size: size, movement: .next)
+        XCTAssertEqual(bus.selectedWidget, "agenda")
+        XCTAssertEqual(CardIndicator.entries(room).filter(\.selected).map(\.id), ["agenda"])
+        bus.player = { AnyView(EmptyView()) }
+        bus.spotlightMusic?(15)
+        XCTAssertEqual(bus.selectedWidget, NativeCard.player)
+        try await hideTwice(inCall: false)
+        XCTAssertEqual(model.library, original)
+
+        let captions = [RoomLine(id: "line", speaker: .muse, text: "Forecast")]
+        bus.link.activeChat = "Main"
+        bus.lines = captions
+        bus.media.phase = .listen
+        room.sync()
+        let during = try await show.run(["name": "weather"])
+        XCTAssertEqual(during["seconds"] as? Int, 30)
+        XCTAssertEqual(room.secondary, "weather")
+        let staleClose = room.closeAction(for: "weather")
+        let updated = Data("[1]".utf8)
+        bus.download = { _, _ in
+            try await hideTwice(inCall: true)
+            return updated
+        }
+        let receipt = try await refresh.run(["name": "weather", "path": "update.json"])
+        XCTAssertEqual(receipt["shown_in_call"] as? Bool, false)
+        room.reconcileDeck()
+        room.sync()
+        XCTAssertNil(bus.selectedWidget)
+        XCTAssertNil(room.secondary)
+        XCTAssertEqual(bus.lines, captions)
+        XCTAssertEqual(bus.link.activeChat, "Main")
+        XCTAssertTrue(bus.media.inCall)
+        _ = try await show.run(["name": "agenda"])
+        XCTAssertEqual(room.secondary, "agenda")
+        _ = try await show.run(["name": "weather"])
+        let deadline = try XCTUnwrap(room.temporaryDeadline)
+        staleClose()
+        XCTAssertEqual(room.secondary, "weather")
+        XCTAssertEqual(room.temporaryDeadline, deadline)
+        try await hideTwice(inCall: true)
+        bus.media.phase = .idle
+        room.sync()
+        room.finishedActivity(deferred: false)
+        XCTAssertEqual(bus.selectedWidget, "agenda")
+        XCTAssertTrue(room.rightWidget)
+        XCTAssertEqual(model.library.panel("agenda"), original.panel("agenda"))
+        let weather = try XCTUnwrap(model.library.panel("weather"))
+        let archive = try XCTUnwrap(model.archive)
+        XCTAssertEqual(try WidgetSite.open(at: archive.file(weather.asset)).files["data.json"], updated)
     }
 
     @MainActor
