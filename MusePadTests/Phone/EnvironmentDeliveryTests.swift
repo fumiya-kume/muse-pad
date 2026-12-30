@@ -390,6 +390,73 @@ final class EnvironmentDeliveryTests: XCTestCase {
 
 #if os(iOS)
 extension EnvironmentDeliveryTests {
+    @MainActor func testOnlyANewStableSampleForTheSamePhoneRestoresASecondClockCorrection() async throws {
+        enum Action: CaseIterable { case measure, stop, replace, forget }
+        let base = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-02-13T21:05:00Z"))
+        let today = base.addingTimeInterval(2 * EnvironmentHistory.day)
+        for action in Action.allCases {
+            let source = RegistrationFixture()
+            var history = EnvironmentHistory()
+            history.record(.init(time: base, screen: 2, range: .unknown), now: base)
+            history.record(.init(time: today, screen: 37, range: .away), now: today,
+                           stableClock: true, elapsed: 60)
+            source.record?.environment = history
+            source.record?.preferences.reads[.light] = .ongoing
+            source.record?.preferences.reads[.proximity] = .ongoing
+            let (bus, phone) = source.make()
+            defer { withExtendedLifetime(bus) {} }
+            let monitor = phone.environment
+            var time = base.addingTimeInterval(540)
+            var instant = ContinuousClock.now
+            monitor.source.now = { time }
+            monitor.source.instant = { instant }
+            monitor.source.brightness = { 84 }
+            monitor.source.connection = { _ in .disconnected }
+            monitor.start(phone)
+            time.addTimeInterval(60)
+            instant = instant.advanced(by: .seconds(60))
+            await monitor.record(phone)
+            XCTAssertEqual(source.record?.environment?.rows.last?.screenPercent, 84)
+
+            // The clock returns to the newer day. A query and an abrupt
+            // clock jump cannot publish either day's readings on their own.
+            time = today.addingTimeInterval(600)
+            await monitor.record(phone)
+            let pending = try await phone.perform(.nearbyLog)
+            XCTAssertTrue(pending.authorized)
+            XCTAssertEqual(pending.payload["count"] as? Int, 0)
+            switch action {
+            case .measure: break
+            case .stop, .forget:
+                phone.enterSettings()
+                if action == .stop {
+                    phone.setEnvironmentLogging(false)
+                    phone.setEnvironmentLogging(true)
+                } else { phone.forget() }
+                phone.leaveSettings()
+            case .replace:
+                XCTAssertTrue(phone.commit {
+                    $0.trust = PhoneTrust(identity: .init(key: Data(repeating: 5, count: 32)),
+                                          routingHint: UUID(), lastProof: .now)
+                })
+            }
+            if action != .measure {
+                XCTAssertFalse(pending.authorized)
+                XCTAssertNil(source.record?.environment)
+                XCTAssertNil(phone.archive.environment)
+            }
+            monitor.source.brightness = { 39 }
+            time.addTimeInterval(600)
+            instant = instant.advanced(by: .seconds(600))
+            await monitor.record(phone)
+            XCTAssertFalse(pending.authorized)
+            pending.finish()
+            let saved = try XCTUnwrap(source.record?.environment)
+            XCTAssertEqual(saved.rows.compactMap(\.screenPercent), action == .measure ? [37, 39] : [39])
+            XCTAssertTrue(saved.visible(at: base.addingTimeInterval(1200), proximity: false).isEmpty)
+        }
+    }
+
     @MainActor func testLoggingOffAndPhoneReplacementEraseEveryClockRecoveryWindow() async throws {
         for replace in [false, true] {
             let source = RegistrationFixture()

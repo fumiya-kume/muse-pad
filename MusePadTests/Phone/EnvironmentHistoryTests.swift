@@ -215,6 +215,62 @@ extension EnvironmentHistoryTests {
         }
     }
 
+    func testAStartupClockReturningToAnOlderDayCannotEraseTheCorrectDay() throws {
+        for delay in [60.0, 600] {
+            var history = EnvironmentHistory()
+            let today = base.addingTimeInterval(2 * EnvironmentHistory.day)
+            let valid = EnvironmentEntry(time: today, screen: 37, range: .away)
+            history.record(.init(time: base, screen: 2, range: .unknown), now: base)
+            history.record(valid, now: today, stableClock: true, elapsed: 60)
+            // A later startup clock lands close to an older saved day.
+            // Test both an early sample and one eligible for a new row.
+            let wrong = base.addingTimeInterval(delay)
+            history.record(.init(time: wrong, screen: 84, range: .unknown), now: wrong,
+                           stableClock: true, elapsed: 60)
+            history = try JSONDecoder().decode(EnvironmentHistory.self, from: JSONEncoder().encode(history))
+            let fixed = today.addingTimeInterval(600)
+            let saved = history
+            for nearby in [false, true] {
+                XCTAssertTrue(history.visible(at: fixed, proximity: nearby).isEmpty)
+                XCTAssertEqual(history.result(at: fixed, logging: true, proximity: nearby)["count"] as? Int, 0)
+            }
+            history.record(.init(time: fixed, screen: 50, range: .away), now: fixed)
+            history.record(.init(time: fixed, screen: nil, range: nil), now: fixed, stableClock: true, elapsed: 60)
+            XCTAssertEqual(history, saved)
+            let next = EnvironmentEntry(time: fixed, screen: 39, range: .unknown)
+            history.record(next, now: fixed, stableClock: true, elapsed: 480)
+            XCTAssertEqual(history.rows, [valid, next])
+            for nearby in [false, true] {
+                XCTAssertEqual(history.visible(at: fixed, proximity: nearby), [valid, next])
+                XCTAssertTrue(history.visible(at: wrong, proximity: nearby).isEmpty)
+            }
+        }
+    }
+
+    func testRecoveryAfterASecondCorrectionHonorsObservedDayBoundaryAcrossRestart() throws {
+        for age in [EnvironmentHistory.day - 1, EnvironmentHistory.day] {
+            var history = EnvironmentHistory()
+            let day = base.addingTimeInterval(2 * EnvironmentHistory.day)
+            history.record(.init(time: base, screen: 10, range: .unknown), now: base)
+            history.record(.init(time: day, screen: 37, range: .away), now: day, stableClock: true, elapsed: 60)
+            let wrong = base.addingTimeInterval(600)
+            history.record(.init(time: wrong, screen: 81, range: .unknown), now: wrong,
+                           stableClock: true, elapsed: 60)
+            history = try JSONDecoder().decode(EnvironmentHistory.self, from: JSONEncoder().encode(history))
+            let fixed = day.addingTimeInterval(600)
+            history.record(.init(time: fixed, screen: 39, range: .away), now: fixed,
+                           stableClock: true, elapsed: age - 60)
+            let expected = age < EnvironmentHistory.day ? [37, 39] : [39]
+            XCTAssertEqual(history.visible(at: fixed, proximity: false).compactMap(\.screenPercent), expected)
+            history = try JSONDecoder().decode(EnvironmentHistory.self, from: JSONEncoder().encode(history))
+            let expired = fixed.addingTimeInterval(1)
+            XCTAssertEqual(history.visible(at: expired, proximity: true).compactMap(\.screenPercent), [39])
+            let next = fixed.addingTimeInterval(600)
+            history.record(.init(time: next, screen: 42, range: .away), now: next, stableClock: true, elapsed: 600)
+            XCTAssertEqual(history.rows.compactMap(\.screenPercent), [39, 42])
+        }
+    }
+
     func testRepeatedStartupClockChangesShareOneRecoveryRowLimit() throws {
         var history = EnvironmentHistory()
         for index in 0..<130 {
@@ -237,6 +293,20 @@ extension EnvironmentHistoryTests {
         XCTAssertEqual(history.visible(at: anchor, proximity: false).count, 130)
         let newest = base.addingTimeInterval(158 * EnvironmentHistory.day)
         XCTAssertEqual(history.visible(at: newest, proximity: true).map { $0.screenPercent }, [72])
+
+        // Exchange the large original window with one of the recent ones.
+        // The same total limit includes every undisclosed candidate.
+        for reference in [anchor, newest] {
+            let date = reference.addingTimeInterval(600)
+            history.record(.init(time: date, screen: 51, range: .away), now: date, stableClock: true, elapsed: 600)
+            let data = try JSONEncoder().encode(history)
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let first = try XCTUnwrap(object["prior"] as? [String: Any])
+            let others = object["additional"] as? [[String: Any]] ?? []
+            let stored = try ([first] + others).map { try XCTUnwrap($0["rows"] as? [Any]).count }
+            XCTAssertLessThanOrEqual(stored.reduce(0, +), 150)
+            XCTAssertEqual(history.rows.last?.screenPercent, 51)
+        }
     }
 
     func testRecoveryAfterARealDayCannotReviveDisplacedReadings() {

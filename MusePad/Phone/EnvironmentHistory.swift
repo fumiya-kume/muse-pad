@@ -53,6 +53,17 @@ struct EnvironmentEntry: Codable, Equatable, Sendable {
     let lightLux: Int?
     let screenPercent: Int?
     let proximity: PhoneRange?
+    // If a corrected clock shows less time than we actually observed,
+    // preserve the earlier expiry inside the same protected record.
+    private var earlierExpiry: Date?
+    fileprivate var expiry: Date {
+        let day = time.addingTimeInterval(EnvironmentHistory.day)
+        return min(day, earlierExpiry ?? day)
+    }
+
+    fileprivate mutating func shortenLifetime(by duration: TimeInterval) {
+        if duration > 0 { earlierExpiry = expiry.addingTimeInterval(-duration) }
+    }
 
     init(time: Date, lightLux: Int? = nil, screen: Int?, range: PhoneRange?) {
         self.time = time
@@ -79,12 +90,22 @@ struct EnvironmentHistory: Codable, Equatable, Sendable {
     private struct PriorWindow: Codable, Equatable, Sendable {
         var rows: [EnvironmentEntry]
         var elapsed: TimeInterval = 0
+        // A second correction may mean the first correction was itself
+        // wrong. Never expose the displaced readings on a query alone.
+        var requiresMeasurement: Bool?
 
         mutating func advance(_ seconds: TimeInterval) {
             guard let latest = rows.last else { return }
             elapsed += seconds
-            let cutoff = latest.time.addingTimeInterval(elapsed - EnvironmentHistory.day)
-            rows.removeAll { $0.time <= cutoff }
+            let observed = latest.time.addingTimeInterval(elapsed)
+            rows.removeAll { $0.expiry <= observed }
+        }
+
+        mutating func restore(at date: Date) {
+            guard let latest = rows.last else { return }
+            let difference = elapsed - max(0, date.timeIntervalSince(latest.time))
+            guard difference > 0 else { return }
+            for i in rows.indices { rows[i].shortenLifetime(by: difference) }
         }
     }
     // Keep the first displaced window across repeated clock corrections.
@@ -93,29 +114,34 @@ struct EnvironmentHistory: Codable, Equatable, Sendable {
     private var prior: PriorWindow?
     private var additional: [PriorWindow]?
 
-    private func recovery(at date: Date) -> PriorWindow? {
+    private var windows: [PriorWindow] {
+        get { [prior].compactMap { $0 } + (additional ?? []) }
+        set {
+            prior = newValue.first
+            additional = newValue.count > 1 ? Array(newValue.dropFirst()) : nil
+        }
+    }
+
+    private func recovery(at date: Date, measured: Bool = false) -> Int? {
         var distance = min(Self.day, rows.last.map { abs(date.timeIntervalSince($0.time)) } ?? Self.day)
-        var best: PriorWindow?
-        for window in [prior].compactMap({ $0 }) + (additional ?? []) {
-            guard let last = window.rows.last else { continue }
+        var best: Int?
+        for (index, window) in windows.enumerated() {
+            guard measured || window.requiresMeasurement != true, let last = window.rows.last else { continue }
             let gap = abs(date.timeIntervalSince(last.time))
             if gap < distance {
                 distance = gap
-                best = window
+                best = index
             }
         }
         return best
     }
 
     private mutating func preserveCurrentWindow() {
-        let window = PriorWindow(rows: rows)
-        guard prior != nil else { prior = window; return }
-        if additional == nil { additional = [] }
-        additional?.append(window)
+        windows.append(PriorWindow(rows: rows))
     }
 
     private mutating func ageWindows(by elapsed: TimeInterval) {
-        var windows = [prior].compactMap { $0 } + (additional ?? [])
+        var windows = self.windows
         for index in windows.indices { windows[index].advance(elapsed) }
         windows.removeAll { $0.rows.isEmpty }
         // All recovery candidates share a single day's row budget. Keep
@@ -129,8 +155,7 @@ struct EnvironmentHistory: Codable, Equatable, Sendable {
             if windows[index].rows.isEmpty { windows.remove(at: index) }
             excess -= remove
         }
-        prior = windows.first
-        additional = windows.count > 1 ? Array(windows.dropFirst()) : nil
+        self.windows = windows
     }
 
     static func plausible(_ date: Date) -> Bool {
@@ -143,13 +168,21 @@ struct EnvironmentHistory: Codable, Equatable, Sendable {
         guard Self.plausible(now), Self.plausible(entry.time), elapsed.isFinite, elapsed >= 0,
               (0...20).contains(now.timeIntervalSince(entry.time)),
               entry.screenPercent != nil || entry.lightLux != nil || entry.proximity != nil else { return }
-        if var previous = recovery(at: entry.time) {
-            // The clock returned to the protected window. Discard the
-            // provisional readings, even if this sample is too soon.
+        var remaining = elapsed
+        if let index = recovery(at: entry.time, measured: stableClock) {
+            // A clock reset can land on a real but older day. Retain the
+            // displaced day for another verified reading, even if this
+            // sample is too soon to append. Age every candidate exactly once.
+            var candidates = windows
+            var previous = candidates.remove(at: index)
+            if !rows.isEmpty { candidates.append(PriorWindow(rows: rows)) }
+            for i in candidates.indices { candidates[i].requiresMeasurement = true }
+            windows = candidates
+            ageWindows(by: elapsed)
+            remaining = 0
             previous.advance(elapsed)
+            previous.restore(at: entry.time)
             rows = previous.rows
-            prior = nil
-            additional = nil
         }
         if let last = rows.last {
             let gap = entry.time.timeIntervalSince(last.time)
@@ -168,17 +201,17 @@ struct EnvironmentHistory: Codable, Equatable, Sendable {
                 preserveCurrentWindow()
             }
         }
-        ageWindows(by: elapsed)
-        rows.removeAll { now.timeIntervalSince($0.time) >= Self.day }
+        ageWindows(by: remaining)
+        rows.removeAll { $0.expiry <= now }
         rows.append(entry)
         if rows.count > Self.rowLimit { rows.removeFirst(rows.count - Self.rowLimit) }
     }
 
     func visible(at now: Date, proximity: Bool) -> [EnvironmentEntry] {
         guard Self.plausible(now) else { return [] }
-        let readings = recovery(at: now)?.rows ?? rows
+        let readings = recovery(at: now).map { windows[$0].rows } ?? rows
         return readings.filter {
-            Self.plausible($0.time) && (0..<Self.day).contains(now.timeIntervalSince($0.time)) &&
+            Self.plausible($0.time) && $0.time <= now && now < $0.expiry &&
                 (!proximity || ($0.proximity != nil && $0.proximity != .unavailable))
         }.sorted { $0.time < $1.time }
     }
