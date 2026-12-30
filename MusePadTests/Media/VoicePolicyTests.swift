@@ -363,3 +363,35 @@ extension VoicePolicyTests {
         }
     }
 }
+
+extension VoicePolicyTests {
+    func testInvitationPostponementOverridesPoliteRequestsInAllLanguages() {
+        for reply in ["はい、来週にしてください", "来週にしてください", "うん、来月にお願いします",
+                      "はい、来週の朝に連絡してください", "はい、らいしゅうにして",
+                      "Yes, please try again later", "Sure, could you please try again next week?",
+                      "Yes, please give me a second", "Okay, give me a second please",
+                      "好，请稍等", "好的，请下周再联系我", "可以，请下个月再试",
+                      "好，請稍等", "好的，請下週再聯繫我", "可以，請下個月再試"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .no, reply)
+        }
+    }
+
+    func testInvitationHesitationAfterAnOpeningYesStillNeedsClarification() {
+        for reply in ["はい、今からはちょっと…", "はい、今から考えます",
+                      "Yes, please give me time to decide", "Sure, let me make up my mind",
+                      "好，请让我想一想", "好的，我想一下", "好，請讓我想一想", "好的，我想一下再決定"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .unclear, reply)
+        }
+    }
+
+    func testInvitationQuestionsKeepDatesAndMentionsOfWaitingInTheFirstTurn() {
+        for reply in ["はい、来週の予定を教えてください", "はい、会議を来週にしてください",
+                      "はい、今から何時まで空いていますか", "はい、来週の朝にアラームをかけて",
+                      "Yes, please give me a second opinion", "Yes, please tell me when to try again tomorrow",
+                      "Sure, can we talk about next week’s plans?",
+                      "好，请告诉我下周的安排", "好，请解释稍等是什么意思", "好，请告诉我下周再联系谁",
+                      "好，請告訴我下週的安排", "好，請解釋稍等是什麼意思", "好，請告訴我下週再聯繫誰"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .yes, reply)
+        }
+    }
+}
