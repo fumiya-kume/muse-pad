@@ -3,6 +3,43 @@ import XCTest
 @testable import MusePad
 
 final class ShortcutTests: XCTestCase {
+    func testWidgetNamesAndAliasesWinOverModifiersWithoutBypassingDisabledCards() {
+        let names = ["mynews": "mynews", "news": "news", "theater": "theater", "ater": "ater",
+                     "habit": "habit", "h": "h", "myforecast": "outlook", "forecast": "weather"]
+        for (word, target) in [("mynews", "mynews"), ("theater", "theater"), ("habit", "habit"),
+                               ("myforecast", "outlook")] {
+            var book = QuickBook()
+            let requests = ["Show " + word, word + "を見せて", "显示" + word, "顯示" + word]
+            for request in requests {
+                XCTAssertEqual(book.match(request, widget: { names[$0] }),
+                               [QuickStep(action: .show, name: target, seconds: 60)], request)
+            }
+            book.disabledWidgets.insert(target)
+            for request in requests + ["Hide " + word] {
+                XCTAssertNil(book.match(request, widget: { names[$0] }), request)
+            }
+            XCTAssertEqual(book.match("Show news", widget: { names[$0] })?.first?.name, "news")
+        }
+        var book = QuickBook()
+        book.disabledWidgets.insert("outlook")
+        XCTAssertNil(book.match("Show my forecast", widget: { names[$0] }))
+    }
+
+    func testOnlySeparateEnglishModifiersCanBeOmittedForWidgetLookup() {
+        let book = QuickBook()
+        let names = ["news": "news", "ater": "ater", "h": "h"]
+        for request in ["Show mynews", "Hide my-news", "Open theater", "Close the_ater",
+                        "Show habit", "显示mynews", "顯示theater"] {
+            XCTAssertNil(book.match(request, widget: { names[$0] }), request)
+        }
+        for request in ["Show my news", "Open the news", "Hey Muse, show the news please",
+                        "Ｓｈｏｗ　ｍｙ　ｎｅｗｓ", "ちょっとニュースを見せて"] {
+            XCTAssertEqual(book.match(request, widget: { $0 == "にゅーす" ? "news" : names[$0] }),
+                           [QuickStep(action: .show, name: "news", seconds: 60)], request)
+        }
+        XCTAssertEqual(book.match("Hide the news", widget: { names[$0] }), [QuickStep(action: .hide)])
+    }
+
     func testActionBoundaries() {
         var book = QuickBook()
         func match(_ text: String) -> QuickStep? {

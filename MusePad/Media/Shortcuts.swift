@@ -184,7 +184,18 @@ struct QuickBook: Codable, Equatable {
             guard !disabled.contains(result.action) else { return nil }
             return [result]
         }
-        let soft = ["少し", "ちょっと", "すこし", "alittle", "abit"]
+        // Keep word boundaries for English modifiers. Folding the spaces
+        // first would turn "theater" into "ater" and "habit" into "h".
+        let words = SpokenText.normalized(phrase).split {
+            !$0.isLetter && !$0.isNumber && $0 != "-" && $0 != "_"
+        }
+        func separateWords(_ first: String, _ second: String) -> Bool {
+            zip(words, words.dropFirst()).contains { $0.0 == first && $0.1 == second }
+        }
+        let namedRequest = body
+        var soft = ["少し", "ちょっと", "すこし"]
+        if separateWords("a", "little") { soft.append("alittle") }
+        if separateWords("a", "bit") { soft.append("abit") }
         let small = soft.contains { key.contains($0) }
         for filler in soft + ["一旦", "いったん"] {
             body = body.replacingOccurrences(of: filler, with: "")
@@ -220,21 +231,34 @@ struct QuickBook: Codable, Equatable {
             let endings = action == .show ? ["見せて", "出して", "開いて", "表示して"] : ["しまって", "閉じて", "消して", "隠して"]
             let starts = action == .show ? ["show", "open", "显示", "顯示", "打开", "打開", "展示", "查看"] :
                 ["hide", "close", "收起", "隐藏", "隱藏", "关闭", "關閉"]
-            var subject: String
-            if let end = endings.first(where: { body.hasSuffix($0) }) {
-                subject = String(body.dropLast(end.count))
-                if subject.hasSuffix("を") { subject.removeLast() }
-                if subject.hasSuffix("のうぃじぇっと") { subject.removeLast("のうぃじぇっと".count) }
-            } else if let start = starts.first(where: { body.hasPrefix($0) }) {
-                subject = String(body.dropFirst(start.count))
-                if subject.hasPrefix("my") { subject.removeFirst(2) }
-                if subject.hasPrefix("the") { subject.removeFirst(3) }
-            } else { continue }
-            guard !subject.isEmpty else { continue }
-            let generic = ["うぃじぇっと", "widget", "widgets", "卡片", "小组件", "小工具", "小元件"].contains(subject)
-            if generic && action == .hide { return [QuickStep(action: .hide)] }
-            guard let target = resolve(generic ? "" : subject), !disabledWidgets.contains(target) else { continue }
-            return [action == .hide ? QuickStep(action: .hide) : QuickStep(action: .show, name: target, seconds: 60)]
+            // A saved name or alias may itself contain a modifier. Try it
+            // intact first. A disabled match must never fall through.
+            var subjects = [String]()
+            for request in namedRequest == body ? [body] : [namedRequest, body] {
+                if let end = endings.first(where: { request.hasSuffix($0) }) {
+                    var subject = String(request.dropLast(end.count))
+                    if subject.hasSuffix("を") { subject.removeLast() }
+                    subjects.append(subject)
+                    if subject.hasSuffix("のうぃじぇっと") {
+                        subjects.append(String(subject.dropLast("のうぃじぇっと".count)))
+                    }
+                } else if let start = starts.first(where: { request.hasPrefix($0) }) {
+                    let subject = String(request.dropFirst(start.count))
+                    subjects.append(subject)
+                    if ["show", "open", "hide", "close"].contains(start),
+                       let article = ["my", "the"].first(where: { subject.hasPrefix($0) && separateWords(start, $0) }) {
+                        subjects.append(String(subject.dropFirst(article.count)))
+                    }
+                }
+            }
+            for subject in subjects where !subject.isEmpty {
+                let generic = ["うぃじぇっと", "widget", "widgets", "卡片", "小组件", "小工具", "小元件"].contains(subject)
+                let named = resolve(subject)
+                if named == nil, generic && action == .hide { return [QuickStep(action: .hide)] }
+                guard let target = named ?? (generic ? resolve("") : nil) else { continue }
+                guard !disabledWidgets.contains(target) else { return nil }
+                return [action == .hide ? QuickStep(action: .hide) : QuickStep(action: .show, name: target, seconds: 60)]
+            }
         }
         return nil
     }
