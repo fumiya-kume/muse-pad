@@ -1,4 +1,5 @@
 #if os(iOS)
+import CryptoKit
 import Foundation
 import SwiftUI
 import XCTest
@@ -171,6 +172,152 @@ final class MediaRevocationTests: XCTestCase {
         XCTAssertNil(media.saveIssue)
         let reopened = MediaStorage(container: path)
         XCTAssertEqual(try reopened.read(owner: owner), media.choices)
+        XCTAssertNil(reopened.saveIssue(owner: owner))
+    }
+
+    @MainActor func testFailedQuickReplacementKeepsPriorOrderAndDurableStopsTogether() async throws {
+        let path = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let original = try sample()
+        let store = MediaStorage(container: path)
+        try store.save(original, owner: owner)
+        var stops = MediaRevocations([.handsFree, .volume])
+        stops.disabled.insert(QuickBook.revocationKey("Snowy garden"))
+        try store.restrict(stops, owner: owner)
+        let before = stops.applying(to: original)
+        let phrase = "Green forest"
+        let steps: [RoomCommand.Object] = [["command": "media.next"], ["command": "media.play"]]
+        var after = before
+        _ = try after.shortcuts.register(phrase, rules: steps, widgets: [])
+        let request: RoomCommand.Object = ["phrase": phrase, "steps": steps]
+        var attempts = 0
+        let interrupted = MediaStorage(container: path, commit: { data, url in
+            attempts += 1
+            let bytes = attempts == 2 ? Data(data.dropLast()) : data
+            try bytes.write(to: url, options: [.atomic, .completeFileProtection])
+            if attempts == 1 { throw LinkFailure.storage }
+        })
+        let (bus, media) = mount(interrupted)
+        defer { bus.update(RoomConditions()) }
+        media.registerCommands()
+        let add = try XCTUnwrap(bus.commands["quick.add"])
+        for expected in 1...2 {
+            do {
+                _ = try await add.run(request)
+                XCTFail("An interrupted save must not replace the middle phrase.")
+            } catch let failure as RoomFailure {
+                XCTAssertEqual(failure.reason, "Cannot save the shortcut.")
+            }
+            XCTAssertEqual(attempts, expected)
+            XCTAssertEqual(media.choices, before)
+            let relaunched = MediaStorage(container: path)
+            XCTAssertEqual(try relaunched.read(owner: owner), before)
+            XCTAssertEqual(relaunched.saveIssue(owner: owner), .restrictionsSaved)
+            XCTAssertThrowsError(try relaunched.saveCurrent(original, owner: owner, localDecision: false))
+        }
+        let result = try await add.run(request)
+        XCTAssertEqual(result["saved"] as? String, phrase)
+        XCTAssertEqual(attempts, 3)
+        let reopened = MediaStorage(container: path)
+        XCTAssertEqual(try reopened.read(owner: owner), after)
+        XCTAssertNil(reopened.saveIssue(owner: owner))
+        XCTAssertFalse(after.handsFree || after.allowVolume)
+        XCTAssertNil(after.shortcuts.match("Snowy garden", widget: { _ in nil }))
+        XCTAssertEqual(after.shortcuts.saved.map(\.phrase), ["Snowy garden", phrase, "Autumn hill"])
+    }
+
+    func testNewStopDuringReplacementLeavesThePreviousBookAndBothRestrictions() throws {
+        let path = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let store = MediaStorage(container: path)
+        let original = try sample()
+        try store.save(original, owner: owner)
+        let first = MediaRevocations([.handsFree])
+        try store.restrict(first, owner: owner)
+        let before = first.applying(to: original)
+        var update = before
+        _ = try update.shortcuts.register("Green forest", rules: [["command": "media.next"]], widgets: [])
+        let second = MediaRevocations([.volume])
+        let principal = owner
+        let interrupted = MediaStorage(container: path, commit: { data, url in
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            try store.restrict(second, owner: principal)
+        })
+        XCTAssertThrowsError(try interrupted.saveCurrent(update, owner: owner, localDecision: false))
+        let reopened = MediaStorage(container: path)
+        XCTAssertEqual(try reopened.read(owner: owner), second.applying(to: before))
+        XCTAssertEqual(reopened.saveIssue(owner: owner), .restrictionsSaved)
+    }
+
+    func testRestartAfterCommitBeforeStopCleanupStillHonorsTheNextIdenticalStop() throws {
+        let path = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let store = MediaStorage(container: path)
+        let original = try sample()
+        try store.save(original, owner: owner)
+        let stop = MediaRevocations([.handsFree])
+        try store.restrict(stop, owner: owner)
+        let file = path.appendingPathComponent("Voice/revocations")
+        let previous = try Data(contentsOf: file)
+        XCTAssertFalse(try store.read(owner: owner).handsFree)
+        var confirmed = original
+        _ = try confirmed.shortcuts.register("Green forest", rules: [["command": "media.play"]], widgets: [])
+        try store.saveCurrent(confirmed, owner: owner, localDecision: true)
+        // Recreate the two files as they stood just after publication.
+        try previous.write(to: file, options: [.atomic, .completeFileProtection])
+        let reopened = MediaStorage(container: path)
+        XCTAssertEqual(try reopened.read(owner: owner), confirmed)
+        XCTAssertNil(reopened.saveIssue(owner: owner))
+        try reopened.restrict(stop, owner: owner)
+        let latest = MediaStorage(container: path)
+        XCTAssertEqual(try latest.read(owner: owner), stop.applying(to: confirmed))
+        XCTAssertEqual(latest.saveIssue(owner: owner), .restrictionsSaved)
+        XCTAssertThrowsError(try latest.saveCurrent(confirmed, owner: owner, localDecision: false))
+    }
+
+    func testIncompleteRevocationWriteCannotDestroyAnEarlierDurableStop() throws {
+        let path = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let original = try sample()
+        let store = MediaStorage(container: path)
+        try store.save(original, owner: owner)
+        let stop = MediaRevocations([.handsFree])
+        try store.restrict(stop, owner: owner)
+        let interrupted = MediaStorage(container: path, commitRestrictions: { data, url in
+            try Data(data.prefix(16)).write(to: url, options: [.atomic, .completeFileProtection])
+        })
+        let extra = MediaRevocations([.volume])
+        XCTAssertThrowsError(try interrupted.restrict(extra, owner: owner))
+        XCTAssertEqual(interrupted.saveIssue(owner: owner), .untilQuit)
+        XCTAssertEqual(try interrupted.read(owner: owner), extra.applying(to: stop.applying(to: original)))
+        let reopened = MediaStorage(container: path)
+        XCTAssertEqual(try reopened.read(owner: owner), stop.applying(to: original))
+        XCTAssertEqual(reopened.saveIssue(owner: owner), .restrictionsSaved)
+    }
+
+    func testVersionOneRevocationsStillApplyUntilIncludedInAConfirmedSave() throws {
+        let path = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let store = MediaStorage(container: path)
+        let original = try sample()
+        try store.save(original, owner: owner)
+        let stops = MediaRevocations([.handsFree, .volume])
+        let scope = Data(SHA256.hash(data: Data(owner.utf8)))
+        let payload = try JSONEncoder().encode(stops)
+        let legacy: [String: Any] = [
+            "version": 1, "scope": scope.base64EncodedString(), "payload": payload.base64EncodedString(),
+            "checksum": Data(SHA256.hash(data: scope + payload)).base64EncodedString()
+        ]
+        let file = path.appendingPathComponent("Voice/revocations")
+        try JSONSerialization.data(withJSONObject: legacy).write(to: file, options: [.atomic, .completeFileProtection])
+        let before = stops.applying(to: original)
+        XCTAssertEqual(try store.read(owner: owner), before)
+        XCTAssertThrowsError(try store.saveCurrent(original, owner: owner, localDecision: false))
+        var after = before
+        _ = try after.shortcuts.register("Green forest", rules: [["command": "media.next"]], widgets: [])
+        try store.saveCurrent(after, owner: owner, localDecision: false)
+        let reopened = MediaStorage(container: path)
+        XCTAssertEqual(try reopened.read(owner: owner), after)
         XCTAssertNil(reopened.saveIssue(owner: owner))
     }
 

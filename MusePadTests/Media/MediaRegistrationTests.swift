@@ -760,6 +760,83 @@ extension MediaRegistrationTests {
 
 #if os(iOS)
 extension MediaRegistrationTests {
+    @MainActor func testQuickAddCannotPublishAnUnverifiedReplacementEvenAcrossRelaunch() async throws {
+        enum Failure: CaseIterable { case afterWrite, truncated, mismatched, missing }
+        let phrase = "Spring garden"
+        let ordered: [RoomCommand.Object] = [
+            ["command": "media.pause"],
+            ["command": "audio.set_volume", "params": ["percent": 32]],
+            ["command": "display.brightness_up", "params": ["small": true]],
+            ["command": "media.next"],
+            ["command": "media.play"]
+        ]
+        let replacement: [RoomCommand.Object] = [["command": "media.previous"], ["command": "media.restart"]]
+        for failure in Failure.allCases {
+            let path = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: path) }
+            let owner = UUID().uuidString
+            var before = MediaChoices()
+            for name in ["Morning", phrase, "Evening"] {
+                _ = try before.shortcuts.register(name, rules: ordered, widgets: [])
+            }
+            before.shortcuts.enabled = false
+            try MediaStorage(container: path).save(before, owner: owner)
+            var fail = true
+            var writes = 0
+            let store = MediaStorage(container: path, commit: { bytes, url in
+                writes += 1
+                if fail && failure == .missing { return }
+                var data = fail && failure == .truncated ? Data(bytes.prefix(20)) : bytes
+                if fail && failure == .mismatched { data[data.count / 2] ^= 1 }
+                try data.write(to: url, options: [.atomic, .completeFileProtection])
+                // Even another reader opened before the writer returns only
+                // sees the previous, complete book.
+                XCTAssertEqual(try MediaStorage(container: path).read(owner: owner), before)
+                if fail && failure == .afterWrite { throw LinkFailure.storage }
+            })
+            let bus = RoomBus()
+            let media = MuseMedia(bus: bus, storage: store)
+            media.bind()
+            media.registerCommands()
+            bus.link.vaultAccess = .ready
+            bus.link.owner = owner
+            bus.link.status = .ready
+            bus.update(RoomConditions(foreground: true, muted: true, linked: true, ready: true, owner: owner))
+            defer { bus.update(RoomConditions()) }
+            XCTAssertEqual(media.choices, before)
+            let revision = media.revisions.shortcuts
+            let add = try XCTUnwrap(bus.commands["quick.add"])
+            let list = try XCTUnwrap(bus.commands["quick.list"])
+            let request: RoomCommand.Object = ["phrase": phrase, "steps": replacement]
+            do {
+                _ = try await add.run(request)
+                XCTFail("An unverified replacement must fail.")
+            } catch let failure as RoomFailure {
+                XCTAssertEqual(failure.reason, "Cannot save the shortcut.")
+            }
+            XCTAssertEqual(writes, 1)
+            XCTAssertEqual(media.revisions.shortcuts, revision)
+            XCTAssertEqual(media.choices, before)
+            let listed = try await list.run([:])
+            XCTAssertEqual(listed["enabled"] as? Bool, false)
+            let actions = try XCTUnwrap(listed["actions"] as? [RoomCommand.Object])
+            XCTAssertEqual(actions.compactMap { $0["phrase"] as? String }, ["Morning", phrase, "Evening"])
+            let middle = try XCTUnwrap(actions.first { $0["phrase"] as? String == phrase })
+            let steps = try XCTUnwrap(middle["steps"] as? [RoomCommand.Object])
+            XCTAssertEqual(try steps.map { try QuickStep.parse($0, widgets: []) }, before.shortcuts.saved[1].steps)
+            XCTAssertEqual(try MediaStorage(container: path).read(owner: owner), before)
+
+            fail = false
+            let saved = try await add.run(request)
+            XCTAssertEqual(saved["steps"] as? Int, 2)
+            var after = before
+            _ = try after.shortcuts.register(phrase, rules: replacement, widgets: [])
+            XCTAssertEqual(media.choices, after)
+            XCTAssertEqual(try MediaStorage(container: path).read(owner: owner), after)
+            XCTAssertEqual(writes, 2)
+        }
+    }
+
     @MainActor func testInterruptedShortcutReplacementRetainsTheLastCommittedBookOnRelaunch() throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
