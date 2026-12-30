@@ -15,7 +15,7 @@ import WebKit
         let guardSource = #"""
         (() => {
             const protectedInputs = new WeakSet();
-            const marked = text => /password|passcode|passkey|one[\s_-]*time|\bpwd\b|otp|暗証|パスワード|パスコード|確認コード/iu.test(text || "");
+            const marked = text => /password|passcode|passkey|one[\s_-]*time|\bpwd\b|otp|暗証|パスワード|パスコード|確認コード|\#(BrowserPrivacy.chineseMarker)/iu.test(String(text || "").normalize("NFKC"));
             const track = records => {
                 for (const change of records) {
                     const element = change.target;
@@ -132,7 +132,7 @@ import WebKit
         return {ok:true,settled:true,...current};
     }
     const plain = s => String(s || "").normalize("NFKC").replace(/\s+/gu, " ").trim();
-    const sensitive = s => /pass[\s_-]*(word|code|key)|\bpwd\b|secret|auth|token|bearer|cookie|session|log[\s_-]*in|sign[\s_-]*in|verification|verify|one[\s_-]*time|otp|\b(pin|cvv|cvc|ssn|2fa|mfa|totp)\b|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|birth[\s_-]*date|password|パス(ワード|キー|コード)|暗証|認証|確認コード|ワンタイム|ログイン|サインイン|秘密|トークン|口座|クレジット|カード番号|セキュリティコード|生年月日|電話番号|住所|氏名|メールアドレス|@|\d[\d ().+\-]{2,}\d|[A-Za-z0-9_\-]{24,}|(https?:\/\/|www\.)\S+/iu.test(plain(s));
+    const sensitive = s => /pass[\s_-]*(word|code|key)|\bpwd\b|secret|auth|token|bearer|cookie|session|log[\s_-]*in|sign[\s_-]*in|verification|verify|one[\s_-]*time|otp|\b(pin|cvv|cvc|ssn|2fa|mfa|totp)\b|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|birth[\s_-]*date|password|パス(ワード|キー|コード)|暗証|認証|確認コード|ワンタイム|ログイン|サインイン|秘密|トークン|口座|クレジット|カード番号|セキュリティコード|生年月日|電話番号|住所|氏名|メールアドレス|\#(BrowserPrivacy.chineseMarker)|@|\d[\d ().+\-]{2,}\d|[A-Za-z0-9_\-]{24,}|(https?:\/\/|www\.)\S+/iu.test(plain(s));
     const hints = el => ["name","id","placeholder","aria-label","autocomplete","title"].map(k => el.getAttribute(k) || "").join(" ");
     if (typeof globalThis.musePadPrivateInput !== "function") return denied;
     const privateInput = el => {

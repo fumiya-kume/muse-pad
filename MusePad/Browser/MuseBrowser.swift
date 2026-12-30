@@ -47,6 +47,7 @@ struct BrowserSiteClear: Equatable {
     @Published var progress = 0.0
     private(set) var owner: String?
     private var heartbeat: Task<Void, Never>?
+    private var rendererHealth = RendererHealth()
     private var playbackProbe: (id: UUID, deadline: ContinuousClock.Instant)?
     private var decisionTimer: Task<Void, Never>?
     private var pending: CheckedContinuation<Bool, Never>?
@@ -72,16 +73,8 @@ struct BrowserSiteClear: Equatable {
 
     var controlled: Bool { access.controller == .muse }
     var visible: Bool {
-        guard !recovering, let bus, bus.browserVisible, let web, let window = web.window,
-              !window.isHidden, window.windowScene?.activationState == .foregroundActive,
-              web.bounds.width > 0, web.bounds.height > 0,
-              window.bounds.intersects(web.convert(web.bounds, to: window)) else { return false }
-        var ancestor: UIView? = web
-        while let view = ancestor {
-            if view.isHidden || view.alpha <= 0.01 { return false }
-            ancestor = view.superview
-        }
-        return bus.conditions.foreground && UIApplication.shared.isProtectedDataAvailable &&
+        guard !recovering, let bus, bus.browserVisible, let web, RendererHealth.visible(web) else { return false }
+        return bus.conditions.foreground &&
             bus.link.owner == owner && !bus.phoneBusy && !bus.phoneCardVisible
     }
 
@@ -156,6 +149,7 @@ struct BrowserSiteClear: Equatable {
             siteClear = nil
         }
         if next.foreground { stores.resumeCleanup() }
+        else { rendererHealth.reset() }
         guard web != nil else { return }
         if owner != next.owner || next.phoneBusy || bus?.phoneCardVisible == true || next.manualRest || next.autoRest {
             close()
@@ -205,6 +199,7 @@ struct BrowserSiteClear: Equatable {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 self?.recoverIfReady()
                 self?.samplePlayback()
+                self?.checkRenderer(probe: RendererHealth.probe)
                 self?.expire()
             }
         }
@@ -290,7 +285,32 @@ struct BrowserSiteClear: Equatable {
         return true
     }
 
-    func pageLoaded() { recovery.loaded() }
+    func pageLoaded() {
+        rendererHealth.reset()
+        recovery.loaded()
+    }
+
+    private func focused(_ view: UIView) -> Bool {
+        view.isFirstResponder || view.subviews.contains(where: focused)
+    }
+
+    /// The playback response alone may be cached. Only retire an attached
+    /// document after sustained loss of replies from its own script context.
+    func checkRenderer(now: RendererHealth.Time = .now, probe: RendererHealth.Probe) {
+        guard let web, let bus, visible, web.window?.isKeyWindow == true, bus.link.registrationVerified,
+              !bus.conditions.manualRest, !bus.conditions.autoRest,
+              !bus.conditions.pendingDecision, bus.media.invitation == nil,
+              !editing, decision == nil, !controlled, !access.playing,
+              !web.scrollView.isTracking, !web.scrollView.isDecelerating,
+              !focused(web) else { rendererHealth.reset(); return }
+        switch rendererHealth.tick(eligible: true, now: now) {
+        case .idle: break
+        case .ask(let ticket):
+            probe(web) { [weak self] in self?.rendererHealth.responded(ticket) }
+        case .stalled:
+            pageStopped(web)
+        }
+    }
 
     func pageStopped(_ page: WKWebView) {
         guard page === web else {
@@ -320,6 +340,8 @@ struct BrowserSiteClear: Equatable {
     func recoverIfReady(now: ContinuousClock.Instant = .now) {
         guard recovering, let current = web, let bus, bus.browserVisible,
               bus.conditions.foreground, bus.link.registrationVerified, bus.link.owner == owner,
+              !bus.conditions.manualRest, !bus.conditions.autoRest,
+              !bus.conditions.pendingDecision, bus.media.invitation == nil,
               !bus.phoneBusy, !bus.phoneCardVisible, UIApplication.shared.isProtectedDataAvailable,
               let home = recovery.destination(now: now) else { return }
         let page = makePage(store: current.configuration.websiteDataStore)
@@ -385,6 +407,7 @@ struct BrowserSiteClear: Equatable {
     }
 
     func pageChanged() {
+        rendererHealth.reset()
         childRequest = nil
         delivery = nil
         latest = nil
@@ -446,7 +469,10 @@ struct BrowserSiteClear: Equatable {
         try stores.erase()
     }
 
-    func activity(muse: Bool = false) { access.activity(muse: muse) }
+    func activity(muse: Bool = false) {
+        rendererHealth.reset()
+        access.activity(muse: muse)
+    }
 
     func expire(now: BrowserAccess.Time = .now) {
         switch access.expiration(now: now, deciding: decision != nil) {
@@ -600,9 +626,6 @@ struct BrowserSiteClear: Equatable {
             return
         }
         if editing { endEditing(); return }
-        func focused(_ view: UIView) -> Bool {
-            view.isFirstResponder || view.subviews.contains(where: focused)
-        }
         if let web, focused(web) { web.endEditing(true); return }
         if let web, web.fullscreenState.rawValue != 0 {
             web.closeAllMediaPresentations(completionHandler: nil)

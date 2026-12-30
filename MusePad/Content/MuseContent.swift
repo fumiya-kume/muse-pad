@@ -462,7 +462,11 @@ import UIKit
         let captured = epoch
         let renderID = [captured.uuidString, panel.asset.id.uuidString, panel.access.allowed.joined(separator: ",")]
         let view = WidgetCanvas(panel: panel, url: archive.file(panel.asset), network: network,
-                                recovery: widgetRecovery) { [weak self] in
+                                recovery: widgetRecovery, monitorVisible: { [weak bus] in
+            guard let bus else { return false }
+            return bus.conditions.foreground && !bus.conditions.pendingDecision && !bus.browserVisible &&
+                !bus.phoneCardVisible && !bus.trainingVisible && bus.media.invitation == nil
+        }) { [weak self] in
             guard let self, self.epoch == captured else { return false }
             return self.mayServe(panel)
         }

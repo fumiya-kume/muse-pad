@@ -43,6 +43,11 @@ struct WidgetPage {
                      "webp": "image/webp", "gif": "image/gif", "svg": "image/svg+xml",
                      "woff": "font/woff", "woff2": "font/woff2", "ttf": "font/ttf", "otf": "font/otf"]
         guard let type = types[ext] else { return nil }
+        // Display thumbnails preserve alpha and use PNG even if the original
+        // JPEG, GIF or WebP path is referenced by author CSS or JavaScript.
+        if type.hasPrefix("image/"), data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) {
+            return (data, "image/png")
+        }
         return (data, type)
     }
 
@@ -50,14 +55,13 @@ struct WidgetPage {
         "default-src 'none'", "base-uri 'none'", "form-action 'none'", "object-src 'none'",
         "frame-src 'none'", "child-src 'none'", "worker-src 'none'", "media-src 'none'",
         "connect-src 'none'", "manifest-src 'none'", "script-src 'unsafe-inline' muse-panel:",
-        "style-src 'unsafe-inline' muse-panel:", "img-src muse-panel: data:", "font-src muse-panel: data:"
+        "style-src 'unsafe-inline' muse-panel:", "img-src muse-panel:", "font-src muse-panel: data:"
     ].joined(separator: "; ")
 
     static let rules = """
     [
       {"trigger":{"url-filter":".*"},"action":{"type":"block"}},
       {"trigger":{"url-filter":"^muse-panel://"},"action":{"type":"ignore-previous-rules"}},
-      {"trigger":{"url-filter":"^data:image/"},"action":{"type":"ignore-previous-rules"}},
       {"trigger":{"url-filter":"^data:font/"},"action":{"type":"ignore-previous-rules"}}
     ]
     """

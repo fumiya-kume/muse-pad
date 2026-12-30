@@ -15,6 +15,9 @@ struct WidgetSite: Codable, Equatable {
         try SpaceInput.checkSize(html, max: 2 * SpaceInput.mib)
         try SpaceInput.validateHTML(html)
         files = ["index.html": html]
+        #if os(iOS)
+        try RoomPictures.inspectSiteImages(files)
+        #endif
     }
 
     init(zip: Data) throws {
@@ -34,6 +37,9 @@ struct WidgetSite: Codable, Equatable {
         guard !files.keys.contains(where: { $0 != "data.json" && $0.lowercased() == "data.json" }) else {
             throw RoomFailure("Ambiguous data.json entry")
         }
+        #if os(iOS)
+        try RoomPictures.inspectSiteImages(["data.json": bytes])
+        #endif
         var revised = self
         revised.files["data.json"] = bytes
         guard revised.files.count <= 100,
@@ -48,11 +54,25 @@ struct WidgetSite: Codable, Equatable {
         return data
     }
 
-    static func open(at url: URL) throws -> Self {
-        guard let data = try? Data(contentsOf: url), data.count <= 13 * SpaceInput.mib,
-              let site = try? PropertyListDecoder().decode(Self.self, from: data),
-              site.files["index.html"] != nil else { throw RoomFailure("Missing widget content") }
+    /// A data refresh must work from the author's original bytes. Only the
+    /// renderer requests a bounded presentation with private image resources.
+    static func open(at url: URL, displayMaximum: Int? = nil) throws -> Self {
+        let missing = RoomFailure("Missing widget content")
+        guard url.isFileURL, let handle = try? FileHandle(forReadingFrom: url) else { throw missing }
+        defer { try? handle.close() }
+        let limit = 13 * SpaceInput.mib
+        guard let data = try? handle.read(upToCount: limit + 1) else { throw missing }
+        guard data.count <= limit else { throw SpaceInput.tooLarge }
+        guard let site = try? PropertyListDecoder().decode(Self.self, from: data),
+              site.files["index.html"] != nil else { throw missing }
+        guard site.files.count <= 100, site.files.values.reduce(0, { $0 + $1.count }) <= Self.expandedLimit
+        else { throw SpaceInput.tooLarge }
         #if os(iOS)
+        if let displayMaximum {
+            var presentation = site
+            presentation.files = try RoomPictures.widgetFiles(site.files, maximum: displayMaximum)
+            return presentation
+        }
         try RoomPictures.inspectSiteImages(site.files)
         #endif
         return site
@@ -66,6 +86,88 @@ struct WidgetSite: Codable, Equatable {
                 !name.isEmpty && name != "." && name != ".." && name.utf8.count <= 255 &&
                     name.first != " " && name.last != " " && name.last != "."
             }
+    }
+}
+
+/// Literal image URLs in author-supplied resources can be inspected without
+/// evaluating markup or script. The browser policy also blocks raw data images,
+/// including URLs assembled later by script. Do not interpret an ordinary plus
+/// sign in base64 as a form-encoded space.
+enum WidgetInlineImage {
+    static func map(_ bytes: Data, replace: (Data, String) throws -> String?) rethrows -> Data {
+        guard let text = String(data: bytes, encoding: .utf8) else { return bytes }
+        var cursor = text.startIndex
+        var copied = text.startIndex
+        var result = Data()
+        while let head = text.range(of: "data:image/", options: [.caseInsensitive, .literal],
+                                    range: cursor..<text.endIndex) {
+            cursor = head.upperBound
+            let header = text[cursor...].prefix(160)
+            guard let comma = header.firstIndex(of: ",") else { continue }
+            let fields = header[..<comma].lowercased().split(separator: ";")
+            guard let kind = fields.first else { continue }
+            let ext: String
+            switch kind {
+            case "png", "apng", "x-png": ext = "png"
+            case "jpeg", "jpg", "pjpeg": ext = "jpg"
+            case "gif", "webp": ext = String(kind)
+            case "svg+xml": ext = "svg"
+            default: continue
+            }
+
+            let start = text.index(after: comma)
+            let prior: Character? = head.lowerBound == text.startIndex ? nil : text[text.index(before: head.lowerBound)]
+            let quoted = prior == "'" || prior == "\"" || prior == "\u{60}"
+            let encoded = fields.last == "base64"
+            var body = text[start...].prefix { value in
+                if value == "#" || (encoded && value == ",") { return false }
+                if quoted { return value != prior }
+                return !value.isWhitespace && !"'\"\u{60})<>".contains(value)
+            }
+            // Keep width and density descriptors in an HTML srcset.
+            if encoded, quoted, let space = body.lastIndex(where: { $0.isWhitespace }),
+               let suffix = body.last, suffix == "w" || suffix == "x" {
+                let descriptor = body[body.index(after: space)...].dropLast()
+                if !descriptor.isEmpty && descriptor.allSatisfy({ $0.isNumber || $0 == "." }) {
+                    body = body[..<space]
+                }
+            }
+            cursor = body.endIndex
+            guard !body.isEmpty, var data = decode(body) else { continue }
+            if encoded {
+                var compact = Data(data.filter { $0 != 9 && $0 != 10 && $0 != 12 && $0 != 13 && $0 != 32 })
+                // HTML's base64 decoder also accepts an unpadded final group.
+                if compact.count % 4 == 2 { compact.append(61) }
+                if compact.count % 4 == 3 { compact.append(61) }
+                guard let decoded = Data(base64Encoded: compact), !decoded.isEmpty else { continue }
+                data = decoded
+            }
+            if let path = try replace(data, ext) {
+                result.append(contentsOf: text[copied..<head.lowerBound].utf8)
+                result.append(contentsOf: path.utf8)
+                copied = cursor
+            }
+        }
+        guard copied != text.startIndex else { return bytes }
+        result.append(contentsOf: text[copied...].utf8)
+        return result
+    }
+
+    private static func decode(_ body: Substring) -> Data? {
+        var source = body.utf8.makeIterator()
+        var data = Data()
+        data.reserveCapacity(body.utf8.count)
+        while let byte = source.next() {
+            if byte == 37 {
+                guard let one = source.next(), let two = source.next(),
+                      let high = Character(Unicode.Scalar(one)).hexDigitValue,
+                      let low = Character(Unicode.Scalar(two)).hexDigitValue else { return nil }
+                data.append(UInt8(high * 16 + low))
+            } else {
+                data.append(byte)
+            }
+        }
+        return data
     }
 }
 

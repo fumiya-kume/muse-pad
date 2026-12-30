@@ -29,6 +29,11 @@ struct WidgetFixtureFile {
         body = Data(text.utf8)
     }
 
+    init(_ name: String, bytes: Data) {
+        path = name
+        body = bytes
+    }
+
     // Build the IEEE checksum by a separate byte lookup table for the synthetic records.
     private var crc: Int {
         let table = (0...255).map { byte -> Int in
@@ -243,6 +248,54 @@ extension WidgetArchiveTests {
         XCTAssertNil(queue.deadline("sky"))
         f.change(owner: "new")
         XCTAssertFalse(f.model.widgetRecovery === queue)
+    }
+
+    @MainActor
+    func testSilentWidgetAfterSuccessfulLoadNeedsContinuousVisibleFailures() async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+        var scene: UIWindowScene?
+        repeat {
+            scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }
+            if scene != nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        } while ContinuousClock.now < deadline
+        let window = UIWindow(windowScene: try XCTUnwrap(scene))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.isHidden = false
+        let layout = try CardLayout([:])
+        let html = Data("<html><body><p>Morning</p></body></html>".utf8)
+        let panel = SavedPanel(name: "sky", asset: RoomAsset(.html, bytes: html.count), layout: layout,
+                               window: nil, words: [], access: WidgetAccess(requesting: []))
+        let page = WidgetPage(try WidgetSite(html: html), layout: layout)
+        let queue = WidgetRecovery()
+        var visible = false
+        var failures = 0
+        let sandbox = WidgetSandbox(page: page, panel: panel, network: WidgetNetwork(), recovery: queue,
+                                    monitorVisible: { visible }, current: { true }, failure: { failures += 1 })
+        let view = sandbox.open()
+        defer { sandbox.stop(); window.isHidden = true }
+        view.frame = host.view.bounds
+        host.view.addSubview(view)
+        window.layoutIfNeeded()
+        let limit = ContinuousClock.now.advanced(by: .seconds(20))
+        while !sandbox.loaded && failures == 0 && ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(sandbox.loaded)
+        XCTAssertTrue(RendererHealth.visible(view))
+        let start = ContinuousClock.now
+        var probes = 0
+        for second in 0...110 {
+            visible = second < 20 || second >= 65
+            sandbox.checkRenderer(now: start.advanced(by: .seconds(second))) { _, _ in probes += 1 }
+            if second < 95 { XCTAssertEqual(failures, 0) }
+        }
+        XCTAssertEqual(probes, 5)
+        XCTAssertEqual(failures, 1)
+        XCTAssertNil(view.navigationDelegate)
+        XCTAssertNotNil(queue.deadline(panel.name))
     }
 
     @MainActor

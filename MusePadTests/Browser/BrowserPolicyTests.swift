@@ -97,6 +97,21 @@ final class BrowserPolicyTests: XCTestCase {
         XCTAssertFalse(String(decoding: wire, as: UTF8.self).contains("HIDDEN"))
     }
 
+    func testChinesePrivateLabelsAreExcludedInBothScriptsRegardlessOfAppLanguage() throws {
+        for label in ["密码", "密碼", "验证码", "驗證碼", "确认码", "確認碼", "认证码", "認證碼",
+                      "动态码", "動態碼", "校验码", "校驗碼", "安全码", "安全碼", "登入口令", "密鑰",
+                      "手机号码", "手機號碼", "电子邮件", "電子郵件", "信用卡号", "信用卡號", "姓名"] {
+            XCTAssertTrue(BrowserPrivacy.sensitive(label), label)
+            XCTAssertEqual(BrowserPrivacy.line("Garden " + label), "", label)
+            let candidate = ["tag": "input", "label": label, "type": "text", "on_screen": true] as [String: Any]
+            XCTAssertTrue(BrowserPrivacy.items([candidate]).isEmpty, label)
+            let destination = try XCTUnwrap(BrowserAddress.destination("/garden/" + label))
+            XCTAssertEqual(BrowserPrivacy.address(destination), "https://muse.ai/", label)
+        }
+        XCTAssertEqual(BrowserPrivacy.line("花园里的小鸟"), "花园里的小鸟")
+        XCTAssertEqual(BrowserPrivacy.line("花園裡的小鳥"), "花園裡的小鳥")
+    }
+
     func testPaginationCountsSanitizedCharactersWithoutSplittingGraphemes() throws {
         let values = ["花🌸", "password HIDDEN", "  木    air  "]
         let result = try BrowserExcerpt(["from": 1, "max_chars": 1]).fields(values)

@@ -55,6 +55,7 @@ struct WidgetCanvas: View {
     let url: URL
     let network: WidgetNetwork
     let recovery: WidgetRecovery
+    let monitorVisible: @MainActor () -> Bool
     let current: @MainActor () -> Bool
     @Environment(\.displayScale) private var displayScale
     @State private var page: WidgetPage?
@@ -85,7 +86,8 @@ struct WidgetCanvas: View {
                         .frame(width: width, height: height)
                         .clipped()
                 } else if let page {
-                    PanelWebView(page: page, panel: panel, network: network, recovery: recovery, current: current) {
+                    PanelWebView(page: page, panel: panel, network: network, recovery: recovery,
+                                 monitorVisible: monitorVisible, current: current) {
                         guard current(), self.page?.home == page.home else { return }
                         self.page = nil
                         attempt = UUID()
@@ -105,10 +107,11 @@ struct WidgetCanvas: View {
         .accessibilityValue(status)
         .task(id: attempt) {
             guard !Task.isCancelled, current() else { return }
+            let edge = min(CGFloat(SpacePixels.displayLimit), CGFloat(CardLayout.width) * displayScale)
+            let maximum = Int(edge.rounded(.up))
             if panel.asset.kind == .image {
                 guard panel.asset.pixels?.safeForDisplay(panorama: false) != false else { failed = true; return }
-                let maximum = min(CGFloat(SpacePixels.displayLimit), CGFloat(CardLayout.width) * displayScale)
-                let result = await RoomPictures.image(url, maximum: Int(maximum.rounded(.up)), panorama: false)
+                let result = await RoomPictures.image(url, maximum: maximum, panorama: false)
                 guard !Task.isCancelled, current() else { return }
                 image = result
                 failed = result == nil
@@ -117,21 +120,34 @@ struct WidgetCanvas: View {
                     waiting = true
                     do { try await Task.sleep(until: due, clock: .continuous) } catch { return }
                     guard !Task.isCancelled, current() else { return }
+                    guard monitorVisible() else {
+                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                        continue
+                    }
                     if recovery.start(panel.name) { break }
                 }
                 waiting = false
-                let result = await Self.load(url)
-                guard !Task.isCancelled, current() else { return }
-                if let result { page = WidgetPage(result, layout: panel.layout) }
-                else {
-                    recovery.failed(panel.name)
-                    attempt = UUID()
+                do {
+                    let result = try await Self.load(url, maximum: maximum)
+                    guard !Task.isCancelled, current() else { return }
+                    page = WidgetPage(result, layout: panel.layout)
+                } catch {
+                    guard !Task.isCancelled, current() else { return }
+                    if (error as? RoomFailure)?.reason == SpaceInput.tooLarge.reason {
+                        // Reopening this revision cannot change its pixel count.
+                        failed = true
+                    } else {
+                        recovery.failed(panel.name)
+                        attempt = UUID()
+                    }
                 }
             }
         }
     }
 
-    private nonisolated static func load(_ url: URL) async -> WidgetSite? { try? WidgetSite.open(at: url) }
+    private nonisolated static func load(_ url: URL, maximum: Int) async throws -> WidgetSite {
+        try WidgetSite.open(at: url, displayMaximum: maximum)
+    }
 }
 
 private struct PanelWebView: UIViewRepresentable {
@@ -139,12 +155,13 @@ private struct PanelWebView: UIViewRepresentable {
     let panel: SavedPanel
     let network: WidgetNetwork
     let recovery: WidgetRecovery
+    let monitorVisible: @MainActor () -> Bool
     let current: @MainActor () -> Bool
     let failure: () -> Void
 
     func makeCoordinator() -> WidgetSandbox {
         WidgetSandbox(page: page, panel: panel, network: network, recovery: recovery,
-                      current: current, failure: failure)
+                      monitorVisible: monitorVisible, current: current, failure: failure)
     }
 
     func makeUIView(context: Context) -> WKWebView { context.coordinator.open() }
@@ -159,6 +176,9 @@ private struct PanelWebView: UIViewRepresentable {
     private let network: WidgetNetwork
     private let recovery: WidgetRecovery?
     private var watchdog: Task<Void, Never>?
+    private var health = RendererHealth()
+    private(set) var loaded = false
+    private let monitorVisible: @MainActor () -> Bool
     private let current: @MainActor () -> Bool
     private let failure: () -> Void
     private let id = UUID()
@@ -169,11 +189,13 @@ private struct PanelWebView: UIViewRepresentable {
     private var recent: [Date] = []
 
     init(page: WidgetPage, panel: SavedPanel, network: WidgetNetwork, recovery: WidgetRecovery? = nil,
+         monitorVisible: @escaping @MainActor () -> Bool = { true },
          current: @escaping @MainActor () -> Bool, failure: @escaping () -> Void) {
         self.page = page
         self.panel = panel
         self.network = network
         self.recovery = recovery
+        self.monitorVisible = monitorVisible
         self.current = current
         self.failure = failure
     }
@@ -211,12 +233,15 @@ private struct PanelWebView: UIViewRepresentable {
         view.isUserInteractionEnabled = false
         view.accessibilityElementsHidden = true
         watchdog = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(30)) } catch { return }
-            self?.fail()
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, self.renderer != nil else { return }
+                self.checkRenderer(probe: RendererHealth.probe)
+            }
         }
         // Fail closed before loading a single byte of author content.
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "MusePad.Widgets.Offline.v1", encodedContentRuleList: WidgetPage.rules
+            forIdentifier: "MusePad.Widgets.Offline.v2", encodedContentRuleList: WidgetPage.rules
         ) { [weak self, weak view] list, error in
             Task { @MainActor in
                 guard let self, let view, !self.stopped, self.current() else { return }
@@ -231,6 +256,7 @@ private struct PanelWebView: UIViewRepresentable {
     func stop() {
         guard !stopped else { return }
         stopped = true
+        health.reset()
         watchdog?.cancel()
         watchdog = nil
         network.revoke(page: id)
@@ -239,6 +265,21 @@ private struct PanelWebView: UIViewRepresentable {
         renderer?.navigationDelegate = nil
         renderer?.uiDelegate = nil
         renderer = nil
+    }
+
+    func checkRenderer(now: RendererHealth.Time = .now, probe: RendererHealth.Probe) {
+        guard !stopped, let view = renderer else { return }
+        let eligible = current() && monitorVisible() && RendererHealth.visible(view)
+        switch health.tick(eligible: eligible, now: now) {
+        case .idle: break
+        case .ask(let ticket):
+            // Before the offline document finishes, only its navigation
+            // completion can prove progress. Never probe a blank context.
+            guard loaded else { return }
+            probe(view) { [weak self] in self?.health.responded(ticket) }
+        case .stalled:
+            fail()
+        }
     }
 
     private func fail() {
@@ -336,8 +377,8 @@ private struct PanelWebView: UIViewRepresentable {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !stopped, renderer === webView, mainDelivered, webView.url == page.home else { return }
-        watchdog?.cancel()
-        watchdog = nil
+        health.reset()
+        loaded = true
         if current() { recovery?.loaded(panel.name) }
     }
 

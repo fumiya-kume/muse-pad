@@ -522,6 +522,52 @@ final class BrowserWebKitTests: XCTestCase {
         XCTAssertNil(f.service.web?.backForwardList.backItem)
     }
 
+    @MainActor func testSilentRendererOnlyRecoversAnIdleVisiblePageToAFreshHome() async throws {
+        let f = try await readyFixture()
+        var conditions = f.bus.conditions
+        conditions.modal = true // The room behind the browser is covered.
+        f.bus.update(conditions)
+        f.service.grant(control: true)
+        XCTAssertTrue(f.service.access.sharing)
+        f.service.activity()
+        let start = ContinuousClock.now
+        var probes = 0
+        let silent: RendererHealth.Probe = { _, _ in probes += 1 }
+        func tick(_ second: Int) {
+            f.service.checkRenderer(now: start.advanced(by: .seconds(second)), probe: silent)
+        }
+        f.service.editing = true
+        for second in 0..<45 { tick(second) }
+        f.service.editing = false
+        f.web.isHidden = true
+        for second in 45..<90 { tick(second) }
+        XCTAssertEqual(probes, 0)
+        f.web.isHidden = false
+        for second in 90..<150 {
+            if second == 110 || second == 130 { f.service.activity() }
+            tick(second)
+        }
+        XCTAssertGreaterThan(probes, 0)
+        XCTAssertFalse(f.service.recovering)
+        f.service.pageChanged()
+        for second in 150..<180 { tick(second) }
+        XCTAssertFalse(f.service.recovering)
+        tick(180)
+        XCTAssertTrue(f.service.recovering)
+        XCTAssertFalse(f.service.access.sharing)
+        XCTAssertNil(f.web.window)
+        XCTAssertTrue(f.recoveries.requests.isEmpty)
+        for second in 181...230 { tick(second) }
+        f.service.recoverIfReady(now: start.advanced(by: .seconds(240)))
+        f.service.recoverIfReady(now: start.advanced(by: .seconds(300)))
+        let request = try XCTUnwrap(f.recoveries.requests.first)
+        XCTAssertEqual(f.recoveries.requests.count, 1)
+        XCTAssertEqual(request.url, BrowserAddress.home)
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertNil(request.httpBody)
+        XCTAssertNil(request.httpBodyStream)
+    }
+
     @MainActor func testParentFailureIsDeferredAndCloseCancelsAQueuedRecovery() async throws {
         let f = try await readyFixture()
         let child = try XCTUnwrap(f.service.pushChild(over: f.web))
@@ -729,6 +775,55 @@ final class BrowserWebKitTests: XCTestCase {
         """)
         try f.begin("browser.type", ["id": 2, "text": "New"])
         try await f.expectRejection("sensitive field changed after approval")
+    }
+
+    @MainActor func testChineseTextFieldsStayPrivateAcrossLabelsRevealAndActionReview() async throws {
+        let f = try await readyFixture()
+        _ = try await f.web.evaluateJavaScript("""
+            const group = document.createElement("div");
+            group.innerHTML = '<label>密码<input type="text" value="Mossy"></label>' +
+                '<input type="text" name="密碼" placeholder="TestA" value="Grove">' +
+                '<input type="text" placeholder="验证码" value="Elmwood">' +
+                '<input type="text" aria-label="驗證碼" value="Lilac">' +
+                '<input type="text" name="動態碼" placeholder="TestB" value="Juniper">';
+            document.body.append(group);
+            group.querySelectorAll("input").forEach(field => {
+                const copy = document.createElement("p");
+                copy.textContent = "Copy " + field.value;
+                const link = document.createElement("a");
+                link.href = "/" + field.value;
+                link.textContent = "Details";
+                group.append(copy, link);
+            });
+            group.querySelector("[name='動態碼']").removeAttribute("name");
+            document.title = "Garden Grove";
+            true;
+        """)
+        f.service.grant(control: true)
+        func verify(_ snapshot: RoomCommand.Object) throws {
+            let bytes = try JSONSerialization.data(withJSONObject: snapshot)
+            let body = String(decoding: bytes, as: UTF8.self)
+            for privatePart in ["密码", "密碼", "验证码", "驗證碼", "TestA", "TestB",
+                                "Mossy", "Grove", "Elmwood", "Lilac", "Juniper"] {
+                XCTAssertFalse(body.contains(privatePart), privatePart)
+            }
+            let items = try XCTUnwrap(snapshot["items"] as? [RoomCommand.Object])
+            XCTAssertEqual(items.count, 4)
+            XCTAssertTrue(body.contains("Find a flower"))
+        }
+        let first = try await f.read()
+        try verify(first)
+        try f.begin("browser.type", ["id": 5, "text": "New"])
+        try await f.expectRejection("no private text input")
+        try f.begin("browser.click", ["id": 1])
+        try await f.approve("public action")
+        try await f.approve("checked page")
+        let receipt = try await f.result()
+        try verify(try XCTUnwrap(receipt["page"] as? RoomCommand.Object))
+        _ = try await f.web.evaluateJavaScript("document.getElementById('lookup').name = '安全碼'")
+        try f.begin("browser.type", ["id": 2, "text": "New"])
+        try await f.expectRejection("formerly public field is now private")
+        XCTAssertNil(f.service.decision)
     }
 
     @MainActor func testStaleReplacementSingleApprovedActionTypingAndScrolling() async throws {

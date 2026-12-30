@@ -3,6 +3,7 @@ import AVFoundation
 import Dispatch
 import ImageIO
 import UniformTypeIdentifiers
+import WebKit
 import XCTest
 @testable import MusePad
 
@@ -53,13 +54,17 @@ final class RoomPicturesTests: XCTestCase {
     }
 
     private func png(width: Int = 320, height: Int = 160) throws -> Data {
+        try still(.png, width: width, height: height)
+    }
+
+    private func still(_ format: UTType, width: Int, height: Int) throws -> Data {
         let bytes = NSMutableData()
         let canvas = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         canvas.setFillColor(red: 0.2, green: 0.42, blue: 0.38, alpha: 1)
         canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        let output = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil))
+        let output = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, format.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(output, try XCTUnwrap(canvas.makeImage()), nil)
         XCTAssertTrue(CGImageDestinationFinalize(output))
         return bytes as Data
@@ -126,6 +131,145 @@ final class RoomPicturesTests: XCTestCase {
         XCTAssertNil(f.model.library.day)
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         XCTAssertEqual(f.model.library.panel("sky"), previous.panel("sky"))
+    }
+
+    func testOversizedAnimationCanvasesAreRefusedEvenWithAnotherSuffix() throws {
+        var gif = Data("GIF89a".utf8)
+        gif.append(contentsOf: [255, 255, 255, 255])
+        var webp = Data("RIFF".utf8)
+        webp.append(contentsOf: [22, 0, 0, 0])
+        webp.append(contentsOf: "WEBPVP8X".utf8)
+        webp.append(contentsOf: [10, 0, 0, 0, 2, 0, 0, 0, 255, 255, 255, 0, 0, 0])
+        for image in [gif, webp] {
+            XCTAssertThrowsError(try RoomPictures.inspectSiteImages(["poster.svg": image])) {
+                XCTAssertEqual(($0 as? RoomFailure)?.reason, SpaceInput.tooLarge.reason)
+            }
+        }
+    }
+
+    @MainActor
+    func testInvalidWidgetImagesKeepCurrentRevisionAndOldUnsafeContentCanBeRemoved() async throws {
+        let f = RoomFixture()
+        defer { f.close() }
+        let home = WidgetFixtureFile("index.html", "<p>空</p>")
+        f.source["old.zip"] = WidgetFixtureFile.zip([home])
+        _ = try await f.command(.save, ["name": "sky", "path": "old.zip"])
+        _ = try await f.command(.show, ["name": "sky", "seconds": 30])
+        let prior = f.model.library
+        let panel = try XCTUnwrap(prior.panel("sky"))
+        let url = try XCTUnwrap(f.model.archive).file(panel.asset)
+        let original = try Data(contentsOf: url)
+
+        var large = Data(try png().prefix(24))
+        large.replaceSubrange(16..<24, with: Array(repeating: UInt8.max, count: 8))
+        let uri = "data:image/png;base64," + large.base64EncodedString()
+        let html = Data("<img src='\(uri)'>".utf8)
+        f.source["large.htm"] = html
+        f.source["file.zip"] = WidgetFixtureFile.zip([home, WidgetFixtureFile("art/a.png", bytes: large)])
+        f.source["style.zip"] = WidgetFixtureFile.zip([home, WidgetFixtureFile("art/w.css", "p{background:url(\(uri))}")])
+        f.source["huge.json"] = Data("[\"\(uri)\"]".utf8)
+        for path in ["large.htm", "file.zip", "style.zip", "huge.json"] {
+            do {
+                _ = try await f.command(path.hasSuffix("json") ? .refresh : .save, ["name": "sky", "path": path])
+                XCTFail("Accepted an oversized image from \(path)")
+            } catch let error as RoomFailure {
+                XCTAssertEqual(error.reason, SpaceInput.tooLarge.reason, path)
+            }
+            XCTAssertEqual(f.model.library, prior)
+            XCTAssertEqual(f.bus.selectedWidget, "sky")
+            XCTAssertEqual(try Data(contentsOf: url), original)
+        }
+
+        // Simulate a persisted revision from before inline images were checked.
+        let old = try PropertyListEncoder().encode(["files": ["index.html": html]])
+        try old.write(to: url, options: [.atomic, .completeFileProtection])
+        f.model.retry()
+        XCTAssertTrue(f.model.available)
+        XCTAssertNotNil(f.bus.contentSettings)
+        XCTAssertThrowsError(try WidgetSite.open(at: url, displayMaximum: 896)) {
+            XCTAssertEqual(($0 as? RoomFailure)?.reason, SpaceInput.tooLarge.reason)
+        }
+        _ = try await f.command(.delete, ["name": "sky"])
+        XCTAssertNil(f.model.library.panel("sky"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testWidgetImagesRespectDisplayScaleAndKeepOriginalHTMLAndZIPData() throws {
+        let wide = try png(width: 4608, height: 288)
+        let photo = try still(.jpeg, width: 4608, height: 288)
+        let icon = try png(width: 16, height: 16)
+        let uri = "data:image/png;base64," + wide.base64EncodedString()
+        let html = "<img src='\(uri)'><img src='art/sky.jpg'><img src='ok.png'>"
+        let site = try WidgetSite(zip: WidgetFixtureFile.zip([
+            WidgetFixtureFile("index.html", html),
+            WidgetFixtureFile("art/sky.jpg", bytes: photo),
+            WidgetFixtureFile("ok.png", bytes: icon),
+            WidgetFixtureFile("style/a.css", "p{background:url(\"\(uri)\")}")
+        ]))
+        let url = try inbox().appendingPathComponent("panel")
+        try site.payload().write(to: url, options: [.atomic, .completeFileProtection])
+        for (request, limit) in [(Int.max, 4096), (448, 448)] {
+            let display = try WidgetSite.open(at: url, displayMaximum: request)
+            let page = try WidgetPage(display, layout: CardLayout([:]))
+            let extra = Set(display.files.keys).subtracting(site.files.keys)
+            XCTAssertEqual(extra.count, 1)
+            let embedded = try XCTUnwrap(extra.first)
+            let document = try XCTUnwrap(page.resource(page.home, main: true))
+            let markup = String(decoding: document.0, as: UTF8.self)
+            XCTAssertTrue(markup.contains("src='/\(embedded)'"))
+            XCTAssertFalse(markup.contains("data:image/"))
+            let style = try XCTUnwrap(display.files["style/a.css"])
+            XCTAssertEqual(String(decoding: style, as: UTF8.self), "p{background:url(\"/\(embedded)\")}")
+            for path in [embedded, "art/sky.jpg"] {
+                let local = try XCTUnwrap(URL(string: "/" + path, relativeTo: page.home)?.absoluteURL)
+                let item = try XCTUnwrap(page.resource(local, main: false))
+                XCTAssertEqual(item.1, "image/png")
+                let source = try XCTUnwrap(CGImageSourceCreateWithData(item.0 as CFData, nil))
+                let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+                XCTAssertEqual(image.width, limit)
+                XCTAssertEqual(image.height, limit / 16)
+            }
+            XCTAssertEqual(display.files["ok.png"], icon)
+            XCTAssertEqual(try WidgetSite.open(at: url), site)
+        }
+        let refreshed = try WidgetSite.open(at: url).replacingData(Data("[1]".utf8))
+        XCTAssertEqual(refreshed.files["index.html"], Data(html.utf8))
+        XCTAssertEqual(refreshed.files["art/sky.jpg"], photo)
+    }
+
+    @MainActor
+    func testWebKitRendersValidatedStandaloneImageAndBlocksNewDataURLs() async throws {
+        let picture = try png(width: 512, height: 256)
+        let uri = "data:image/png;base64," + picture.base64EncodedString()
+        let html = Data("""
+        <img id="static" src="\(uri)"><img id="dynamic">
+        <script>document.getElementById('dynamic').src='data:'+'image/png;base64,\(picture.base64EncodedString())';</script>
+        """.utf8)
+        let url = try inbox().appendingPathComponent("standalone")
+        try WidgetSite(html: html).payload().write(to: url, options: [.atomic, .completeFileProtection])
+        let site = try WidgetSite.open(at: url, displayMaximum: 256)
+        let layout = try CardLayout([:])
+        let panel = SavedPanel(name: "sky", asset: RoomAsset(.html, bytes: html.count), layout: layout,
+                               window: nil, words: [], access: WidgetAccess(requesting: []))
+        var failed = false
+        let sandbox = WidgetSandbox(page: WidgetPage(site, layout: layout), panel: panel,
+                                    network: WidgetNetwork(), current: { true }, failure: { failed = true })
+        let view = sandbox.open()
+        defer { sandbox.stop() }
+        let probe = """
+        (() => {
+          const a = document.getElementById('static'), b = document.getElementById('dynamic');
+          return a?.complete && b?.complete && b.src ? [a.naturalWidth,a.naturalHeight,b.naturalWidth].join('|') : '';
+        })()
+        """
+        let deadline = Date().addingTimeInterval(10)
+        var result = ""
+        while !failed && result.isEmpty && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+            result = (try? await view.evaluateJavaScript(probe)) as? String ?? ""
+        }
+        XCTAssertFalse(failed)
+        XCTAssertEqual(result, "256|128|0")
     }
 
     func testStillFormatAndDisguisedMovie() async throws {

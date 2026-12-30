@@ -153,8 +153,11 @@ struct BrowserRecovery {
 /// A second, native pass over the already filtered, isolated-world output.
 /// Never copy an arbitrary page dictionary into a command response.
 enum BrowserPrivacy {
+    // Fixed source shared by the isolated reader, its attribute history and
+    // the native export filter. A page can use either script in any locale.
+    static let chineseMarker = #"密[码碼]|口令|通行[码碼]|通行密[钥鑰]|密[钥鑰]|私[钥鑰]|[验驗][证證][码碼]|[认認][证證][码碼]|[确確][认認][码碼]|校[验驗][码碼]|安全[码碼]|[动動][态態][码碼]|一次性|[简簡][讯訊][码碼]|令牌|憑證|凭证|登入|登[录錄]|[账帳][户戶号號]|身[份分][证證]|信用卡|[银銀]行卡|卡[号號]|出生日期|[电電][话話]|手[机機]|住址|地址|姓名|[邮郵]箱|[电電]子[邮郵]件|[电電]子信箱|[个個]人[资資]料|[个個]人信息"#
     private static let privateMarker = try! NSRegularExpression(pattern:
-        #"(?i)(?:pass[\s_-]*(?:word|code|key)|\bpwd\b|secret|access[\s_-]*key|api[\s_-]*key|token|bearer|auth(?:orization|entication)?\b|cookies?|\bsession\b|log[\s_-]*in|sign[\s_-]*in|verif(?:y|ication)|one[\s_-]*time|\b(?:otp|pin|cvv|cvc|ssn|2fa|mfa|totp)\b|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|personal[\s_-]*(?:details|data)|birth[\s_-]*date|address\s*[:=]|\bcode\s*[:=]|パス(?:ワード|コード|キー)|暗証|認証|確認コード|ワンタイム|ログイン|サインイン|秘密|トークン|口座|クレジット|カード番号|セキュリティコード|生年月日|電話番号|住所|氏名|メールアドレス|@[\p{L}\d.\-]+|[\p{Nd}][\p{Nd} ().+\-]{2,}[\p{Nd}]|[A-Za-z0-9_\-]{24,}|(?:https?://|www\.)\S+)"#)
+        #"(?i)(?:pass[\s_-]*(?:word|code|key)|\bpwd\b|secret|access[\s_-]*key|api[\s_-]*key|token|bearer|auth(?:orization|entication)?\b|cookies?|\bsession\b|log[\s_-]*in|sign[\s_-]*in|verif(?:y|ication)|one[\s_-]*time|\b(?:otp|pin|cvv|cvc|ssn|2fa|mfa|totp)\b|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|personal[\s_-]*(?:details|data)|birth[\s_-]*date|address\s*[:=]|\bcode\s*[:=]|パス(?:ワード|コード|キー)|暗証|認証|確認コード|ワンタイム|ログイン|サインイン|秘密|トークン|口座|クレジット|カード番号|セキュリティコード|生年月日|電話番号|住所|氏名|メールアドレス|\#(chineseMarker)|@[\p{L}\d.\-]+|[\p{Nd}][\p{Nd} ().+\-]{2,}[\p{Nd}]|[A-Za-z0-9_\-]{24,}|(?:https?://|www\.)\S+)"#)
     private static let spaces = try! NSRegularExpression(pattern: #"\s+"#)
 
     static func sensitive(_ input: String) -> Bool {

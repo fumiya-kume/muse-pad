@@ -8,6 +8,23 @@ import CoreGraphics
 /// Author-supplied pictures and local movies are verified before any index commit.
 /// Playback receives only the video track, even when a source also contains audio.
 enum RoomPictures {
+    private static func canvas(_ data: Data) throws -> SpacePixels? {
+        // A small first animation frame may sit on a much larger canvas.
+        if data.count >= 10, data.starts(with: "GIF87a".utf8) || data.starts(with: "GIF89a".utf8) {
+            let size = Array(data.dropFirst(6).prefix(4))
+            return try SpacePixels(Int(size[0]) + 256 * Int(size[1]), Int(size[2]) + 256 * Int(size[3]),
+                                   panorama: false)
+        }
+        if data.count >= 30, data.starts(with: "RIFF".utf8),
+           data.dropFirst(8).starts(with: "WEBPVP8X".utf8) {
+            func side(_ offset: Int) -> Int {
+                1 + data.dropFirst(offset).prefix(3).reversed().reduce(0) { $0 << 8 | Int($1) }
+            }
+            return try SpacePixels(side(24), side(27), panorama: false)
+        }
+        return nil
+    }
+
     private static func source(_ data: Data) throws -> CGImageSource {
         // Check the fixed PNG header first. ImageIO can decline extremely
         // long rows before making metadata available to the caller.
@@ -18,6 +35,7 @@ enum RoomPictures {
             }
             _ = try SpacePixels(number(16), number(20), panorama: false)
         }
+        _ = try canvas(data)
         guard let source = CGImageSourceCreateWithData(data as CFData,
                 [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) > 0, CGImageSourceGetStatus(source) == .statusComplete
@@ -34,11 +52,87 @@ enum RoomPictures {
     }
 
     static func inspectSiteImages(_ files: [String: Data]) throws {
-        for (file, data) in files {
-            let ext = (file as NSString).pathExtension.lowercased()
-            guard ext == "gif" || SpaceInput.imageFormats.contains(ext) else { continue }
-            _ = try dimensions(source(data), panorama: false)
+        _ = try widgetFiles(files, maximum: nil)
+    }
+
+    private static func widgetPixels(_ data: Data, ext: String) throws -> SpacePixels? {
+        // A raster signature still requires checking under a misleading file
+        // name. A standalone SVG has no bitmap pixel grid of its own.
+        guard ext == "gif" || SpaceInput.imageFormats.contains(ext) ||
+                data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) ||
+                data.starts(with: [255, 216, 255]) || data.starts(with: "GIF87a".utf8) ||
+                data.starts(with: "GIF89a".utf8) ||
+                (data.starts(with: "RIFF".utf8) && data.dropFirst(8).starts(with: "WEBP".utf8)) else {
+            return nil
         }
+        return try autoreleasepool {
+            let first = try dimensions(source(data), panorama: false)
+            if let full = try canvas(data), max(full.width, full.height) > max(first.width, first.height) {
+                return full
+            }
+            return first
+        }
+    }
+
+    /// All author bytes remain in the archive. Move static inline pictures
+    /// into the same virtual directory as ZIP pictures for metadata checks and
+    /// rendering. A data refresh never sees these temporary display resources.
+    static func widgetFiles(_ input: [String: Data], maximum: Int?) throws -> [String: Data] {
+        var files = input
+        var pictures = [String: SpacePixels]()
+        var inline = [String: [Data: String]]()
+        for (name, bytes) in input {
+            try Task.checkCancellation()
+            let ext = (name as NSString).pathExtension.lowercased()
+            if let pixels = try widgetPixels(bytes, ext: ext) {
+                pictures[name] = pixels
+                continue
+            }
+            guard ["html", "htm", "css", "js", "mjs", "json", "svg"].contains(ext) else { continue }
+            let document = try WidgetInlineImage.map(bytes) { image, kind in
+                try Task.checkCancellation()
+                if let path = inline[kind]?[image] { return maximum == nil ? nil : "/" + path }
+                let pixels = try widgetPixels(image, ext: kind)
+                guard maximum != nil else { return nil }
+                var path = UUID().uuidString + "." + kind
+                while files[path] != nil { path = UUID().uuidString + "." + kind }
+                inline[kind, default: [:]][image] = path
+                pictures[path] = pixels
+                files[path] = image
+                return "/" + path
+            }
+            if maximum != nil { files[name] = document }
+        }
+        guard let maximum else { return input }
+
+        // Bound the combined pixel cost as well as each edge. A page of tiny
+        // icons keeps its native resolution. A gallery of large photos cannot
+        // require one 4096-by-4096 buffer per file at the same time.
+        var edge = min(SpacePixels.displayLimit, max(1, maximum))
+        let budget = SpacePixels.displayLimit * SpacePixels.displayLimit
+        while edge > 1 && pictures.values.reduce(0, {
+            $0 + min($1.width, edge) * min($1.height, edge)
+        }) > budget {
+            edge /= 2
+        }
+        for (name, pixels) in pictures where max(pixels.width, pixels.height) > edge {
+            try Task.checkCancellation()
+            guard let original = files[name] else { throw SpaceInput.unsupported }
+            files[name] = try autoreleasepool {
+                guard let frame = thumbnail(try source(original), maximum: edge) else {
+                    throw RoomFailure("Damaged picture")
+                }
+                // A large animation uses its first frame. Small GIFs and
+                // transparent artwork that already fit are served byte-for-byte.
+                let result = NSMutableData()
+                guard let target = CGImageDestinationCreateWithData(result, UTType.png.identifier as CFString, 1, nil)
+                else { throw SpaceInput.unsupported }
+                CGImageDestinationAddImage(target, frame, nil)
+                guard CGImageDestinationFinalize(target) else { throw RoomFailure("Damaged picture") }
+                return result as Data
+            }
+        }
+        return files
     }
 
     static func inspectImage(_ data: Data, ext: String, panorama: Bool) async throws -> RoomAsset {
