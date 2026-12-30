@@ -32,6 +32,50 @@ final class CompactRoomTests: XCTestCase {
         return result
     }
 
+    @MainActor func testInitialAvatarStatusKeepsClockAndSettingsAndYieldsToRealMedia() {
+        let room = makeRoom()
+        let bus = room.bus
+        bus.link.owner = "new-owner"
+        bus.link.status = .ready
+        bus.panel = .center
+        let size = CGSize(width: 320, height: 694)
+        let layout = RoomPaneLayout(size: size, room: room, largeText: true)
+        for language in CabinLanguage.allCases {
+            let names = LinkAvatarSync.Phase.allCases.map { $0.caption(in: language) }
+            XCTAssertEqual(Set(names).count, 3)
+            XCTAssertFalse(names.contains(""))
+        }
+        for status in LinkAvatarSync.Phase.allCases {
+            bus.link.avatarSync = LinkAvatarSync(owner: "new-owner", phase: status)
+            XCTAssertEqual(CabinAvatarBadge.visible(in: bus), status)
+            _ = fitted(CabinAvatarBadge(status: status), room: room, width: 131, height: 131,
+                       type: .accessibility5)
+            let current = RoomPaneLayout(size: size, room: room, largeText: true)
+            XCTAssertTrue(current.showClock)
+            XCTAssertEqual(current.settings, .header)
+            XCTAssertEqual(current.headerTop, layout.headerTop)
+            XCTAssertEqual(current.settingsSize, layout.settingsSize)
+            room.present(.settings)
+            XCTAssertEqual(room.overlay, .settings)
+            room.closeOverlay()
+        }
+        bus.scene = { _, _, _, _ in AnyView(EmptyView()) }
+        bus.customScene = true
+        XCTAssertNil(CabinAvatarBadge.visible(in: bus))
+        bus.customScene = false
+        bus.media.video = true
+        XCTAssertNil(CabinAvatarBadge.visible(in: bus))
+        bus.media.video = false
+        bus.link.avatar = URL.temporaryDirectory.appendingPathComponent("local-still")
+        XCTAssertNil(CabinAvatarBadge.visible(in: bus))
+        bus.link.avatar = nil
+        bus.link.vaultAccess = .locked
+        XCTAssertNil(CabinAvatarBadge.visible(in: bus))
+        bus.link.vaultAccess = .ready
+        bus.link.owner = "different-owner"
+        XCTAssertNil(CabinAvatarBadge.visible(in: bus))
+    }
+
     @MainActor func testPairAndTourStackAtAccessibilitySizesAndShareOneRowOnWideDisplays() {
         let room = makeRoom()
         let wide = fitted(RoomWelcomeActions(), room: room, width: 850, height: 200, type: .large)

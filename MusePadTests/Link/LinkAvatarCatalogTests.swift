@@ -192,6 +192,8 @@ final class LinkAvatarCatalogTests: XCTestCase {
 }
 
 #if os(iOS)
+import UIKit
+
 /// Synthetic, already committed catalog entries. Only an isolated temporary
 /// directory and an in-memory service peer are used.
 @MainActor private final class MountedAvatarFixture {
@@ -282,6 +284,94 @@ final class LinkAvatarCatalogTests: XCTestCase {
 }
 
 extension LinkAvatarCatalogTests {
+    @MainActor func testFirstPortraitLoadingEmptyFailureAndRetryKeepTheLastGoodPicture() async throws {
+        let f = try MountedAvatarFixture()
+        defer { f.close() }
+        try FileManager.default.removeItem(at: f.index)
+        let avatar = try f.mount()
+        defer { avatar.stop() }
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 3, height: 3)).pngData { canvas in
+            UIColor.systemTeal.setFill()
+            canvas.fill(CGRect(x: 0, y: 0, width: 3, height: 3))
+        }
+        let empty = try LinkWire.line(["ok": true, "result": ["avatar": ["image": NSNull()]]])
+        let ready = try LinkWire.line(["ok": true, "result": ["avatar": ["image": ["light": f.image.path]]]])
+        var count = 0
+        f.peer.handle = { [weak f] request in
+            guard let f, request.kind == 2 else { return }
+            if request.path == f.image.path {
+                XCTAssertEqual(f.bus.link.pendingAvatar, .loading)
+                try f.peer.send(request.stream, status: 200, body: image, end: true)
+                return
+            }
+            XCTAssertEqual(request.path, "/api/gadget/identity")
+            count += 1
+            if count <= 3 { XCTAssertEqual(f.bus.link.pendingAvatar, .loading) }
+            else { XCTAssertNil(f.bus.link.pendingAvatar) }
+            switch count {
+            case 1, 5: try f.peer.send(request.stream, status: 200, body: empty, end: true)
+            case 3: try f.peer.send(request.stream, status: 200, body: ready, end: true)
+            default: try f.peer.send(request.stream, status: 503, end: true)
+            }
+        }
+
+        avatar.connect(f.peer.mux)
+        XCTAssertEqual(f.bus.link.pendingAvatar, .loading)
+        try await f.settle(avatar)
+        XCTAssertEqual(f.bus.link.pendingAvatar, .notSet)
+        avatar.refresh(force: true)
+        XCTAssertEqual(f.bus.link.pendingAvatar, .loading)
+        try await f.settle(avatar)
+        XCTAssertEqual(f.bus.link.pendingAvatar, .failed)
+        avatar.refresh(force: true)
+        try await f.settle(avatar)
+        XCTAssertNil(f.bus.link.pendingAvatar)
+        let cached = try XCTUnwrap(f.bus.link.avatar)
+        XCTAssertEqual(try Data(contentsOf: cached), image)
+        for _ in 0..<2 {
+            avatar.refresh(force: true)
+            XCTAssertNil(f.bus.link.pendingAvatar)
+            try await f.settle(avatar)
+            XCTAssertEqual(f.bus.link.avatar, cached)
+            XCTAssertNil(f.bus.link.pendingAvatar)
+        }
+        XCTAssertEqual(count, 5)
+        XCTAssertFalse(LinkAvatarSync.noImage(in: ["result": ["avatar": ["image": ["light": "bad"]]]]))
+    }
+
+    @MainActor func testPortraitStatusRetiresOnStopRemovalAndOwnerChange() async throws {
+        for keepPairing in [false, true] {
+            let f = try MountedAvatarFixture()
+            defer { f.close() }
+            try FileManager.default.removeItem(at: f.index)
+            let avatar = try f.mount()
+            defer { avatar.stop() }
+            avatar.connect(f.peer.mux)
+            XCTAssertEqual(f.bus.link.pendingAvatar, .loading)
+            avatar.stop()
+            XCTAssertNil(f.bus.link.pendingAvatar)
+            f.beforeReply = { [weak f] in
+                guard let f else { return }
+                XCTAssertEqual(f.bus.link.pendingAvatar, .loading)
+                f.bus.link.owner = keepPairing ? f.other : nil
+                XCTAssertNil(f.bus.link.pendingAvatar)
+                f.bus.link = RoomLinkState()
+                if keepPairing {
+                    f.bus.link.owner = f.other
+                    f.bus.link.vaultAccess = .ready
+                    f.bus.link.status = .ready
+                    f.bus.link.avatarSync = LinkAvatarSync(owner: f.other, phase: .notSet)
+                }
+            }
+            avatar.connect(f.peer.mux)
+            try await f.settle(avatar)
+            XCTAssertEqual(f.requests, 1)
+            XCTAssertEqual(f.bus.link.pendingAvatar, keepPairing ? .notSet : nil)
+            XCTAssertNil(f.bus.link.avatar)
+            XCTAssertNil(f.bus.link.avatarVideo)
+        }
+    }
+
     @MainActor func testFolderIndexAndServiceCanFailInSuccessionOnOneRegistration() async throws {
         let f = try MountedAvatarFixture()
         defer { f.close() }

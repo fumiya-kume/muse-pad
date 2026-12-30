@@ -5,6 +5,33 @@ import AVFoundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// A pending image is different from a failed download. This is an ephemeral
+/// indication for one mounted owner, never evidence that a file can be used.
+struct LinkAvatarSync: Equatable {
+    enum Phase: CaseIterable, Equatable { case loading, notSet, failed }
+    let owner: String
+    let phase: Phase
+
+    /// A missing image can mean the owner has not finished creating it.
+    /// A malformed destination or a refused transfer is a load failure.
+    static func noImage(in response: LinkObject) -> Bool {
+        guard let result = response["result"] as? LinkObject else { return false }
+        guard let raw = result["avatar"], !(raw is NSNull) else { return true }
+        guard let avatar = raw as? LinkObject else { return false }
+        guard let image = avatar["image"], !(image is NSNull) else { return true }
+        guard let slots = image as? LinkObject else { return false }
+        return ["light", "dark"].allSatisfy { slots[$0] == nil || slots[$0] is NSNull }
+    }
+}
+
+extension RoomLinkState {
+    var pendingAvatar: LinkAvatarSync.Phase? {
+        guard let avatarSync, verifiedMediaOwner == avatarSync.owner,
+              avatar == nil, avatarVideo == nil else { return nil }
+        return avatarSync.phase
+    }
+}
+
 enum LinkOwnerStore {
     static func scope(_ account: LinkAccount) throws -> String {
         guard let vm = account.boundVM else { throw LinkFailure.unavailable }
@@ -62,7 +89,16 @@ enum LinkOwnerStore {
         night = bus.conditions.night
         phase = bus.conditions.phase
         do { try restore() }
-        catch { startTimer() }
+        catch {
+            indicate(.failed)
+            startTimer()
+        }
+    }
+
+    private func indicate(_ phase: LinkAvatarSync.Phase?) {
+        guard let bus, bus.link.verifiedMediaOwner == scope else { return }
+        let next = phase.map { LinkAvatarSync(owner: scope, phase: $0) }
+        if bus.link.avatarSync != next { bus.link.avatarSync = next }
     }
 
     /// A protected file that exists but cannot be read must never be treated
@@ -83,6 +119,7 @@ enum LinkOwnerStore {
     var checking: Bool { running != nil }
 
     func stop() {
+        if running != nil { indicate(nil) }
         cadence.stop()
         running?.cancel()
         running = nil
@@ -139,6 +176,7 @@ enum LinkOwnerStore {
         var updated = bus.link
         updated.avatar = visible.still.map { folder.appendingPathComponent($0) }
         updated.avatarVideo = visible.movie.map { folder.appendingPathComponent($0) }
+        if updated.avatar != nil { updated.avatarSync = nil }
         if bus.link != updated { bus.link = updated }
     }
 
@@ -152,6 +190,7 @@ enum LinkOwnerStore {
         if folder == nil {
             do { try restore() }
             catch {
+                indicate(.failed)
                 cadence.finish(request, success: false, now: instant())
                 return
             }
@@ -163,6 +202,7 @@ enum LinkOwnerStore {
             return
         }
         let selected = night
+        if bus.link.avatar == nil { indicate(.loading) }
         let current = { [weak self, weak link] in
             guard let self, let link else { return false }
             return !Task.isCancelled && self.cadence.active == request && self.mux === link &&
@@ -173,8 +213,11 @@ enum LinkOwnerStore {
         running = Task { @MainActor [weak self] in
             guard let self else { return }
             var success = false
+            var outcome: LinkAvatarSync.Phase? = .failed
             defer {
                 if self.cadence.active == request {
+                    if current(), self.bus?.link.avatar == nil { self.indicate(outcome) }
+                    else { self.indicate(nil) }
                     self.running = nil
                     if self.night != selected {
                         self.cadence.stop()
@@ -191,8 +234,15 @@ enum LinkOwnerStore {
                 let result = try response.checked()
                 let plan = try LinkAvatarPlan(result, night: selected, target: 1024)
                 let other = try LinkAvatarPlan(result, night: !selected, target: 1024)
+                if LinkAvatarSync.noImage(in: result) {
+                    outcome = .notSet
+                    // Keep the last complete local revision. Use the same
+                    // backoff as any incomplete identity until a still arrives.
+                    return
+                }
                 try await self.install(plan, opposite: other, night: selected, link: link, current: current)
                 success = true
+                outcome = nil
             } catch {
                 // Preserve the last complete display and retry on the local
                 // avatar schedule. The registered link remains usable.

@@ -47,6 +47,7 @@ struct RoomLinkState: Equatable {
     var name = "Muse"
     var avatar: URL?
     var avatarVideo: URL?
+    var avatarSync: LinkAvatarSync?
     var tokenSuffix: String?
     var deviceName: String?
     var pairingEnds: Date?

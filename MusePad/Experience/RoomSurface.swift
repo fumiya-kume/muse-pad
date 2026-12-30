@@ -122,8 +122,10 @@ private struct CabinArt: View {
         let edge = min(size.width, size.height) * 0.41
         VStack(spacing: 16) {
             Group {
-                if bus.link.vaultAccess == .ready, let url = bus.link.avatar {
+                if bus.link.verifiedMediaOwner != nil, let url = bus.link.avatar {
                     CabinPortrait(url: url).id(url)
+                } else if let status = CabinAvatarBadge.visible(in: bus) {
+                    CabinAvatarBadge(status: status)
                 } else {
                     Image(systemName: "person.crop.circle.fill")
                         .resizable().scaledToFit().foregroundStyle(CabinPaint.cream)
@@ -131,7 +133,7 @@ private struct CabinArt: View {
             }
             .frame(width: edge, height: edge)
             .overlay {
-                if bus.link.vaultAccess == .ready, let clip = bus.link.avatarVideo {
+                if bus.link.verifiedMediaOwner != nil, let clip = bus.link.avatarVideo {
                     ContentAvatarClip(url: clip, active: room.foreground && !bus.browserVisible && !reduced)
                         .id(bus.link.owner)
                 }
@@ -146,23 +148,75 @@ private struct CabinArt: View {
     }
 }
 
+extension LinkAvatarSync.Phase {
+    func caption(in language: CabinLanguage = .current) -> String {
+        switch self {
+        case .loading: return language.select("Loading image", "画像を読込中", "正在加载头像", "正在載入頭像")
+        case .notSet: return language.select("No image yet", "画像未設定", "尚未设置头像", "尚未設定頭像")
+        case .failed: return language.select("Load failed", "画像取得失敗", "头像加载失败", "頭像載入失敗")
+        }
+    }
+}
+
+/// Keep the clock and all controls outside the existing portrait area.
+struct CabinAvatarBadge: View {
+    let status: LinkAvatarSync.Phase
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    @MainActor static func visible(in bus: RoomBus) -> LinkAvatarSync.Phase? {
+        guard !bus.media.video, !bus.customScene || bus.scene == nil else { return nil }
+        return bus.link.pendingAvatar
+    }
+
+    var body: some View {
+        GeometryReader { box in
+            let edge = min(box.size.width, box.size.height)
+            let icon = min(50, edge * 0.24)
+            VStack(spacing: 6) {
+                Group {
+                    if status == .loading && !reduced {
+                        ProgressView().tint(CabinPaint.cream)
+                    } else {
+                        Image(systemName: status == .failed ? "exclamationmark.icloud" :
+                                (status == .loading ? "hourglass" : "person.crop.circle"))
+                            .resizable().scaledToFit().foregroundStyle(CabinPaint.cream)
+                    }
+                }
+                .frame(width: icon, height: icon)
+                if edge >= 112 {
+                    Text(status.caption())
+                        .font(.subheadline.weight(.medium)).dynamicTypeSize(...DynamicTypeSize.large)
+                        .lineLimit(2).minimumScaleFactor(0.85).multilineTextAlignment(.center)
+                        .foregroundStyle(.white)
+                }
+            }
+            .frame(width: edge * 0.78, height: edge * 0.72)
+            .position(x: box.size.width / 2, y: box.size.height / 2)
+        }
+        .background(Circle().fill(.black.opacity(0.22)))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(status.caption())
+    }
+}
+
 private struct CabinPortrait: View {
     let url: URL
     @State private var image: CGImage?
+    @State private var failed = false
 
     var body: some View {
         Group {
             if let image {
                 Image(decorative: image, scale: 1).resizable().scaledToFill()
             } else {
-                Image(systemName: "person.crop.circle.fill")
-                    .resizable().scaledToFit().foregroundStyle(CabinPaint.cream)
+                CabinAvatarBadge(status: failed ? .failed : .loading)
             }
         }
         .task(id: url) {
             let thumbnail = await RoomPictures.image(url, maximum: 1024, panorama: false)
             guard !Task.isCancelled else { return }
             image = thumbnail
+            failed = thumbnail == nil
         }
     }
 }
@@ -724,6 +778,7 @@ struct RoomSurface: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(room.local ? cabinText("Pair with Muse", "Museとペアリング", "与 Muse 配对", "與 Muse 配對") :
                                      cabinText("Talk to Muse", "Museと話す", "与 Muse 交谈", "與 Muse 交談"))
+                .accessibilityValue(CabinAvatarBadge.visible(in: bus)?.caption() ?? "")
                 .accessibilityIdentifier("room.avatar")
                 sideTarget(panel: .chat, width: (size.width - centerWidth) * 0.5)
             }

@@ -589,6 +589,7 @@ import CoreBluetooth
         if linked.owner != owner {
             linked.avatar = nil
             linked.avatarVideo = nil
+            linked.avatarSync = nil
             linked.unavailableSince = nil
             linked.suspended = false
             recovery = LinkNetworkRecovery()
