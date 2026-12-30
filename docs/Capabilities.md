@@ -40,4 +40,6 @@
 
 ## 実装と試験を調べる
 
+[操作と関連試験の索引](OperationChecks.md)から、上の64種類、音声操作に使う4種類、受け付けない4種類に関係する試験を探せます。
+
 [操作一覧の結合試験](../MusePadTests/Experience/AssemblyTests.swift)はアプリに登録した種類と利用できない操作を確認します。[学習の公開範囲の試験](../MusePadTests/Media/TrainingRegistrationTests.swift)は、接続中に許可や利用条件が変わる場合も確認します。操作ごとの通信形式は[仕様書](spec/README.md)にあります。実際のアカウント、通信、声や端末が必要な確認は[実機での動作確認](DeviceChecks.md)を参照してください。
