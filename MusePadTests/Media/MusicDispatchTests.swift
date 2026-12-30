@@ -44,6 +44,63 @@ final class MusicDispatchTests: XCTestCase {
         XCTAssertEqual(issued, Array(repeating: .restart, count: 5))
     }
 
+    func testRestartAndPreviousFromSpokenCommandThroughPermissionDispatchAndReceipt() throws {
+        let book = QuickBook()
+        let restart = try XCTUnwrap(book.match("今の曲を頭から", widget: { _ in nil })?.first)
+        let back = try XCTUnwrap(book.match("前の曲にして", widget: { _ in nil })?.first)
+        XCTAssertEqual(restart.action.rawValue, "media.restart")
+        XCTAssertEqual(back.action.rawValue, "media.previous")
+        var issued = [MusicRequest]()
+        func run(_ step: QuickStep, at position: Double, control: Bool = true,
+                 input: RoomCommand.Object? = nil) throws -> MusicDispatch {
+            let arguments = try XCTUnwrap(step.object["params"] as? RoomCommand.Object)
+            let action = try MusicRequest.checked(step.action.rawValue, input: input ?? arguments,
+                permitted: control, count: 0, currentList: false) { _ in
+                    XCTFail("Neither command selects a queue position")
+                    return false
+                }
+            return MusicDispatch(request: action, state: "playing", position: position, before: start) {
+                issued.append($0)
+            }
+        }
+        for command in [restart, back] {
+            XCTAssertThrowsError(try run(command, at: 12, control: false)) {
+                XCTAssertEqual(($0 as? RoomFailure)?.reason, "Allow Music control in Settings.")
+            }
+            XCTAssertThrowsError(try run(command, at: 12, input: ["index": 1])) {
+                XCTAssertEqual(($0 as? RoomFailure)?.reason, "This Music action takes no parameters.")
+            }
+        }
+        let early = try run(restart, at: 2).response(source: "iPad Music", observed: nil)
+        XCTAssertEqual(early as? [String: String], ["source": "iPad Music", "result": "already at the start"])
+        XCTAssertTrue(issued.isEmpty)
+        let rewind = try run(restart, at: 18)
+        let result = rewind.response(source: "iPad Music", observed: start)
+        XCTAssertEqual(result["result"] as? String, "sent")
+        XCTAssertEqual(result["title"] as? String, start.title)
+        XCTAssertEqual(result["artist"] as? String, start.artist)
+        XCTAssertEqual(Set(result.keys), ["source", "result", "title", "artist"])
+        XCTAssertNil(rewind.confirmed(previous))
+        let queue = UUID()
+        let grants = MusicPermissions()
+        func mayDisclose(_ reply: RoomCommand.Object, sharing: Bool) -> Bool {
+            MusicDisclosure(command: restart.action.rawValue, result: reply, permissions: grants, queue: queue)
+                .permits(grants, queue: queue, connected: true, library: true, sharing: sharing, playback: true)
+        }
+        XCTAssertTrue(mayDisclose(early, sharing: false))
+        XCTAssertFalse(mayDisclose(result, sharing: false))
+        XCTAssertTrue(mayDisclose(result, sharing: true))
+        let move = try run(back, at: 2)
+        XCTAssertNil(move.confirmed(start))
+        XCTAssertEqual(move.confirmed(previous), previous)
+        XCTAssertEqual(issued, [.restart, .previous])
+
+        let receipt = try XCTUnwrap(ShortcutCompletion(restart.action.rawValue, arguments: [:], result: result))
+        var done = ExecutedShortcuts()
+        done.add(receipt, now: 4)
+        XCTAssertEqual(done.remaining([back, restart, restart], now: 5), [back, restart])
+    }
+
     func testMetadataLagAndRewindCannotCauseASecondSkipOrReportTheOldLabel() {
         for direction: MusicRequest in [.previous, .next] {
             var issued = [MusicRequest]()
