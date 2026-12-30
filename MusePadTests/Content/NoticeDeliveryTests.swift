@@ -566,3 +566,79 @@ extension NoticeDeliveryTests {
     }
 }
 #endif
+
+#if os(iOS)
+extension NoticeDeliveryTests {
+    @MainActor func testArchiveWithDamagedDayAndProofSendsOnlyFreshAndProvablyUnsentRows() async throws {
+        let clock = NoticeClock()
+        let room = clock.room()
+        defer { room.close() }
+        let thread = UUID()
+        let names = ["accepted", "unknown", "badday", "badproof", "allowed", "fresh"]
+        for name in names {
+            var fields = clock.fields
+            fields["name"] = name
+            fields["request"] = "Fixture " + name
+            _ = try await room.command(.schedule, fields)
+        }
+        try room.model.commit { library in
+            library.deviceChat = thread
+            for notice in library.notices where notice.name != "fresh" {
+                library.attempted[notice.name] = 20260105
+                if ["allowed", "badday", "badproof"].contains(notice.name) {
+                    library.setPending(PendingNotice(revision: notice.id, day: 20260105, previous: nil,
+                                                     attempts: 2, retryAfter: clock.sunday.addingTimeInterval(30)),
+                                       for: notice.name)
+                }
+            }
+        }
+        let index = room.root.appendingPathComponent("Library.plist")
+        let bytes = try Data(contentsOf: index)
+        var envelope = try XCTUnwrap(PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any])
+        var library = try XCTUnwrap(envelope["library"] as? [String: Any])
+        var days = try XCTUnwrap(library["attempted"] as? [String: Any])
+        days["badday"] = "lost"
+        var proofs = try XCTUnwrap(library["pendingNotices"] as? [String: Any])
+        proofs["badproof"] = ["attempts": -1]
+        library["attempted"] = days
+        library["pendingNotices"] = proofs
+        envelope["library"] = library
+        let changed = try PropertyListSerialization.data(fromPropertyList: envelope, format: .binary, options: 0)
+        try changed.write(to: index, options: .atomic)
+
+        var sent = [String]()
+        let disk = RoomArchive(root: room.root, scope: "one")
+        room.bus.postDevice = { text, actual, permitted, submit in
+            let name = try XCTUnwrap(names.first { text.hasSuffix("Fixture " + $0) })
+            XCTAssertEqual(actual, thread)
+            XCTAssertTrue(permitted())
+            let saved = try disk.load()
+            XCTAssertEqual(saved.attempted[name], 20260105)
+            XCTAssertNil(saved.pendingNotices?[name])
+            try submit()
+            sent.append(name)
+            if name == "allowed" { throw LinkFailure.http(429, 30) }
+        }
+
+        clock.offset = 0
+        room.model.retry()
+        try await settle { !room.model.delivery.busy }
+        XCTAssertTrue(room.model.available)
+        XCTAssertEqual(sent, ["fresh"])
+        XCTAssertEqual(room.model.library.pendingNotices?["allowed"]?.attempts, 2)
+        XCTAssertNil(room.model.library.pendingNotices?["badproof"])
+        XCTAssertNil(room.model.library.pendingNotices?["badday"])
+        for offset in [29.0, 30, 60, 0, 3600] {
+            clock.offset = offset
+            room.model.retry()
+            try await settle { !room.model.delivery.busy }
+            XCTAssertEqual(sent, offset == 29 ? ["fresh"] : ["fresh", "allowed"])
+        }
+        let final = try disk.load()
+        XCTAssertNil(final.pendingNotices, "The third attempted send must exhaust the retry budget")
+        for name in ["accepted", "unknown", "badproof", "allowed", "fresh"] {
+            XCTAssertEqual(final.attempted[name], 20260105)
+        }
+    }
+}
+#endif

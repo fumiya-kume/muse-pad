@@ -85,14 +85,27 @@ struct PendingNotice: Codable, Equatable {
     let attempts: Int
     let retryAfter: Date
 
+    fileprivate static func validDay(_ day: Int) -> Bool {
+        guard (10101...99991231).contains(day) else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let date = DateComponents(year: day / 10000, month: day / 100 % 100, day: day % 100)
+        return date.isValidDate(in: calendar)
+    }
+
     func matches(_ notice: PanelNotice, after lastDay: Int?) -> Bool {
         revision == notice.id && (0..<3).contains(attempts) &&
+            Self.validDay(day) && (previous.map(Self.validDay) ?? true) &&
             (lastDay == day || lastDay == previous) && day > (previous ?? 0) &&
             retryAfter.timeIntervalSinceReferenceDate.isFinite
     }
 }
 
 struct RoomLibrary: Codable, Equatable {
+    private enum CodingKeys: String, CodingKey {
+        case memo, day, night, actions, panels, notices, deviceChat, attempted, pendingNotices
+    }
+
     var memo = ""
     var day: RoomAsset?
     var night: RoomAsset?
@@ -229,6 +242,72 @@ struct RoomLibrary: Codable, Equatable {
         attempted[notice.name] = event.day
         setPending(nil, for: notice.name)
         return true
+    }
+}
+
+/// Each dictionary value is decoded separately. Even a broken retry may
+/// still identify a reserved display day, but it can never authorize a send.
+private struct StoredDeliveryEntry<Value: Decodable>: Decodable {
+    private enum Field: String, CodingKey { case day }
+    let value: Value?
+    var reservedDay: Int?
+
+    init(from decoder: Decoder) throws {
+        value = try? Value(from: decoder)
+        if value == nil, let fields = try? decoder.container(keyedBy: Field.self) {
+            reservedDay = try? fields.decode(Int.self, forKey: .day)
+        }
+    }
+}
+
+extension RoomLibrary {
+    init(from decoder: Decoder) throws {
+        self.init()
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        memo = try fields.decode(String.self, forKey: .memo)
+        day = try fields.decodeIfPresent(RoomAsset.self, forKey: .day)
+        night = try fields.decodeIfPresent(RoomAsset.self, forKey: .night)
+        actions = try fields.decode([String: RoomAsset].self, forKey: .actions)
+        panels = try fields.decode([SavedPanel].self, forKey: .panels)
+        _notices = try fields.decodeIfPresent(StoredNotices.self, forKey: .notices) ?? StoredNotices(wrappedValue: [])
+        deviceChat = try fields.decodeIfPresent(UUID.self, forKey: .deviceChat)
+
+        // The original format already stored closed days, but no retry map.
+        // A missing or unreadable day ledger cannot prove any schedule is new.
+        guard let days = try? fields.decode([String: StoredDeliveryEntry<Int>].self, forKey: .attempted) else {
+            notices = []
+            return
+        }
+        var damaged = Set<String>()
+        for (name, row) in days {
+            guard let day = row.value, PendingNotice.validDay(day) else {
+                damaged.insert(name)
+                continue
+            }
+            attempted[name] = day
+        }
+        notices.removeAll { damaged.contains($0.name) }
+        guard fields.contains(.pendingNotices) else { return }
+        guard let retries = try? fields.decode([String: StoredDeliveryEntry<PendingNotice>].self,
+                                               forKey: .pendingNotices) else {
+            let closed = Set(attempted.keys)
+            notices.removeAll { !closed.contains($0.name) }
+            return
+        }
+        for notice in notices {
+            let name = notice.name
+            guard let row = retries[name] else { continue }
+            if let retry = row.value, retry.matches(notice, after: attempted[name]) {
+                setPending(retry, for: name)
+            } else if let day = row.value?.day ?? row.reservedDay, PendingNotice.validDay(day) {
+                // In a pre-send clock rollback, attempted can still be the
+                // preceding day. Losing proof must never reopen this one.
+                attempted[name] = max(attempted[name] ?? 0, day)
+            } else if attempted[name] == nil {
+                damaged.insert(name)
+            }
+        }
+        notices.removeAll { damaged.contains($0.name) }
     }
 }
 

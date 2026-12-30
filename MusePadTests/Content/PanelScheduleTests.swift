@@ -162,3 +162,125 @@ final class PanelScheduleTests: XCTestCase {
                                             at: .now))
     }
 }
+
+extension PanelScheduleTests {
+    private func noticeLedger() throws -> RoomLibrary {
+        var library = RoomLibrary()
+        library.memo = "Local memo"
+        library.deviceChat = UUID()
+        let created = date("2026-01-01T00:00:00Z")
+        for name in ["accepted", "damaged", "waiting", "fresh"] {
+            let notice = try PanelNotice(["name": name, "request": "weather", "time": "00:05"], at: created)
+            try library.put(notice)
+            if name == "fresh" { continue }
+            library.attempted[name] = 20260105
+            if name == "accepted" { continue }
+            library.setPending(PendingNotice(revision: notice.id, day: 20260105, previous: 20260104,
+                                             attempts: 1, retryAfter: date("2026-01-04T23:55:30Z")), for: name)
+        }
+        return library
+    }
+
+    /// Exercise the real binary archive representation and a second, clean
+    /// save/load. A decision lost on the next save would permit a duplicate.
+    private func reloadLedger(_ original: RoomLibrary,
+                              changing edit: (inout [String: Any]) throws -> Void) throws -> RoomLibrary {
+        let data = try PropertyListEncoder().encode(original)
+        var fields = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        try edit(&fields)
+        let damaged = try PropertyListSerialization.data(fromPropertyList: fields, format: .binary, options: 0)
+        let loaded = try PropertyListDecoder().decode(RoomLibrary.self, from: damaged)
+        let rewritten = try PropertyListEncoder().encode(loaded)
+        let again = try PropertyListDecoder().decode(RoomLibrary.self, from: rewritten)
+        XCTAssertEqual(again, loaded)
+        XCTAssertEqual(again.memo, original.memo)
+        XCTAssertEqual(again.deviceChat, original.deviceChat)
+        return again
+    }
+
+    func testInvalidClosedDayCannotReopenAReservationOrDisableItsNeighbors() throws {
+        let old = try noticeLedger()
+        let invalid: [Any] = ["20260105", -1, 0, 20260229, 20260431, 20261301, Int.max, ["bad": 1]]
+        for value in invalid {
+            var saved = try reloadLedger(old) { fields in
+                var days = try XCTUnwrap(fields["attempted"] as? [String: Any])
+                days["damaged"] = value
+                fields["attempted"] = days
+            }
+            XCTAssertEqual(saved.notices.map(\.name), ["accepted", "waiting", "fresh"])
+            XCTAssertEqual(saved.attempted, ["accepted": 20260105, "waiting": 20260105])
+            XCTAssertNil(saved.pendingNotices?["damaged"])
+            XCTAssertEqual(saved.pendingNotices?["waiting"], old.pendingNotices?["waiting"])
+            let when = date("2026-01-04T23:55:00Z")
+            XCTAssertFalse(saved.claim(old.notices[0], at: when, zone: utc))
+            XCTAssertFalse(saved.claim(old.notices[1], at: when, zone: utc))
+            XCTAssertTrue(saved.claim(old.notices[3], at: when, zone: utc))
+        }
+    }
+
+    func testMissingOrMalformedRetryProofKeepsTheDayClosedAndOtherRetryIntact() throws {
+        let old = try noticeLedger()
+        let damaged = old.notices[1]
+        let changes: [(String, Any)] = [
+            ("attempts", "one"), ("attempts", 3), ("attempts", -1), ("previous", 20251307),
+            ("day", 20251035), ("revision", UUID().uuidString), ("retryAfter", "not a date")
+        ]
+        for (field, value) in changes {
+            var saved = try reloadLedger(old) { fields in
+                var rows = try XCTUnwrap(fields["pendingNotices"] as? [String: Any])
+                var broken = try XCTUnwrap(rows["damaged"] as? [String: Any])
+                broken[field] = value
+                rows["damaged"] = broken
+                fields["pendingNotices"] = rows
+            }
+            XCTAssertEqual(saved.notices, old.notices)
+            XCTAssertEqual(saved.attempted, old.attempted)
+            XCTAssertNil(saved.pendingNotices?["damaged"])
+            XCTAssertEqual(saved.pendingNotices?["waiting"], old.pendingNotices?["waiting"])
+            let when = date("2026-01-04T23:55:00Z")
+            XCTAssertFalse(saved.claim(damaged, at: when, zone: utc))
+            let replacement = try PanelNotice(["name": "damaged", "request": "updated", "time": "00:05"],
+                                              at: date("2026-01-01T00:00:00Z"))
+            try saved.put(replacement)
+            XCTAssertFalse(saved.claim(replacement, at: when, zone: utc))
+            XCTAssertTrue(saved.claim(replacement, at: date("2026-01-05T23:55:00Z"), zone: utc))
+        }
+    }
+
+    func testLegacyLedgerAndEarlyClockRollbackRequirePositiveRetryEvidence() throws {
+        var old = try noticeLedger()
+        let legacy = try reloadLedger(old) { $0.removeValue(forKey: "pendingNotices") }
+        XCTAssertEqual(legacy.attempted, old.attempted)
+        XCTAssertEqual(legacy.notices, old.notices)
+        XCTAssertNil(legacy.pendingNotices)
+        let notice = old.notices[1]
+        for previous: Int? in [nil, 20260104] {
+            old.attempted["damaged"] = previous
+            let unsubmitted = PendingNotice(revision: notice.id, day: 20260105, previous: previous, attempts: 0,
+                                            retryAfter: date("2026-01-04T23:00:00Z"))
+            old.setPending(unsubmitted, for: "damaged")
+            let valid = try reloadLedger(old) { _ in }
+            XCTAssertEqual(valid.pendingNotices?["damaged"], unsubmitted)
+            XCTAssertEqual(valid.attempted["damaged"], previous)
+            let damaged = try reloadLedger(old) { fields in
+                var rows = try XCTUnwrap(fields["pendingNotices"] as? [String: Any])
+                rows["damaged"] = ["day": 20260105]
+                fields["pendingNotices"] = rows
+            }
+            XCTAssertEqual(damaged.attempted["damaged"], 20260105)
+            XCTAssertNil(damaged.pendingNotices?["damaged"])
+            XCTAssertEqual(damaged.pendingNotices?["waiting"], old.pendingNotices?["waiting"])
+        }
+        old.attempted["damaged"] = nil
+        let unknown = try reloadLedger(old) { fields in
+            var rows = try XCTUnwrap(fields["pendingNotices"] as? [String: Any])
+            rows["damaged"] = "unreadable"
+            fields["pendingNotices"] = rows
+        }
+        XCTAssertEqual(unknown.notices.map(\.name), ["accepted", "waiting", "fresh"])
+        XCTAssertNil(unknown.pendingNotices?["damaged"])
+        let noLedger = try reloadLedger(old) { $0.removeValue(forKey: "attempted") }
+        XCTAssertTrue(noLedger.notices.isEmpty)
+        XCTAssertNil(noLedger.pendingNotices)
+    }
+}
