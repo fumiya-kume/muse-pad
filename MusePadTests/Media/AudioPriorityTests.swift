@@ -17,12 +17,14 @@ final class AudioPriorityTests: XCTestCase {
     @MainActor func testNoteCannotBeginAfterLosingChatOrOwner() async {
         let bus = RoomBus()
         let id = UUID()
-        let target = VoiceNoteDestination(owner: "scope", bus: bus, generation: id)
+        var target = VoiceNoteDestination(owner: "scope", bus: bus, generation: id)
         bus.panel = .chat
         bus.link.vaultAccess = .ready
         bus.link.status = .ready
         bus.link.owner = "scope"
         bus.update(RoomConditions(owner: "scope"))
+        XCTAssertFalse(target.matches(bus, generation: id), "A request made before registration cannot become valid")
+        target = VoiceNoteDestination(owner: "scope", bus: bus, generation: id)
         XCTAssertTrue(target.matches(bus, generation: id))
         bus.panel = .center
         XCTAssertFalse(target.matches(bus, generation: id))
@@ -30,6 +32,9 @@ final class AudioPriorityTests: XCTestCase {
         bus.link.selection = "other"
         XCTAssertFalse(target.matches(bus, generation: id))
         bus.link.selection = "Main"
+        XCTAssertFalse(target.matches(bus, generation: id))
+        target = VoiceNoteDestination(owner: "scope", bus: bus, generation: id)
+        XCTAssertTrue(target.matches(bus, generation: id))
         bus.link.owner = "replacement"
         XCTAssertFalse(target.matches(bus, generation: id))
         bus.link.owner = "scope"
@@ -43,11 +48,14 @@ final class AudioPriorityTests: XCTestCase {
         XCTAssertFalse(target.matches(bus, generation: id))
         bus.link.selection = "Other"
         bus.link.selectionID = UUID()
-        let fresh = VoiceNoteDestination(owner: "scope", bus: bus, generation: id)
+        var fresh = VoiceNoteDestination(owner: "scope", bus: bus, generation: id)
         XCTAssertTrue(fresh.matches(bus, generation: id))
         bus.link.selectionID = UUID()
         XCTAssertFalse(fresh.matches(bus, generation: id))
         bus.link.selectionID = fresh.thread
+        XCTAssertFalse(fresh.matches(bus, generation: id))
+        fresh = VoiceNoteDestination(owner: "scope", bus: bus, generation: id)
+        XCTAssertTrue(fresh.matches(bus, generation: id))
         bus.link.chatGeneration &+= 1
         XCTAssertFalse(fresh.matches(bus, generation: id))
     }

@@ -55,6 +55,7 @@ struct VoiceNoteDestination: Equatable {
     let chat: String
     let thread: UUID?
     let chatGeneration: UInt64
+    private let selectionRevision: UInt64
     let permission: UInt64
     let generation: UUID
     let composer: VoiceNoteComposer?
@@ -66,6 +67,9 @@ struct VoiceNoteDestination: Equatable {
         chat = bus.link.selection
         thread = bus.link.selectionID
         chatGeneration = bus.link.chatGeneration
+        // Bind the first tap, including any system permission wait and all
+        // silent intervals before recording ends, to one uninterrupted route.
+        selectionRevision = bus.shortcutDestinationRevision
         permission = bus.chatPermissionRevision
     }
     @MainActor func matches(_ bus: RoomBus, generation: UUID) -> Bool {
@@ -80,6 +84,7 @@ struct VoiceNoteDestination: Equatable {
         bus.selectedWidget == nil && composer?.visible(in: bus) != false &&
         bus.conditions.owner == owner && bus.link.selection == chat && bus.link.selectionID == thread &&
         bus.link.chatStorage == .ready && bus.link.chatGeneration == chatGeneration &&
+        bus.shortcutDestinationRevision == selectionRevision &&
         bus.chatAllowed && bus.chatPermissionRevision == permission &&
         !bus.browserVisible && !bus.phoneCardVisible && !bus.trainingVisible &&
         !bus.phonePromptVisible && bus.spokenPromptID == nil && !bus.conditions.autoRest
@@ -169,20 +174,31 @@ extension MuseMedia {
         }
         let current = generation
         let aloud = choices.spokenNotes
+        // An interruption can retire this upload without changing the
+        // registration or the visible chat. Never reuse a write decision.
+        let upload = UUID()
+        noteUploadID = upload
+        let mayWrite: @MainActor () -> Bool = { [weak self] in
+            guard let self, self.noteUploadID == upload, self.noteTask?.isCancelled == false,
+                  let bus = self.bus, self.canCall else { return false }
+            return original.mayContinueUpload(bus, generation: self.generation)
+        }
         noteTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.noteUploadID == upload {
+                    self?.noteUploadID = nil
+                    self?.noteTask = nil
+                }
+            }
+            guard mayWrite() else { return }
             let wave = await Task.detached(priority: .userInitiated) { VoicePCM.note(capture.samples) }.value
-            guard let self, self.generation == current else { return }
-            defer { self.noteTask = nil }
-            guard !Task.isCancelled, self.canCall, self.bus.map({ original.matches($0, generation: self.generation) }) == true,
+            guard mayWrite(), self?.bus?.link.sending == false,
                   let wave, wave.count <= 2_097_152 else { return }
             do {
-                try await deliver(wave, aloud && self.choices.spokenNotes) { [weak self] in
-                    guard let self, let bus = self.bus, self.canCall else { return false }
-                    return original.mayContinueUpload(bus, generation: self.generation)
-                }
+                try await deliver(wave, aloud && self?.choices.spokenNotes == true, mayWrite)
             } catch {
-                if !Task.isCancelled && self.generation == current {
-                    self.bus?.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
+                if !Task.isCancelled, self?.generation == current, self?.noteUploadID == upload {
+                    self?.bus?.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
                                               "送信を確認できません。再試行前にチャットを確認してください。",
                  "无法确认是否已送达。再次发送前请检查聊天。", "無法確認是否已送達。再次傳送前請檢查聊天。"))
                 }
@@ -190,9 +206,13 @@ extension MuseMedia {
         }
     }
 
+    private func mayPlayReply(_ id: UUID?) -> Bool {
+        speechID == id && canCall && choices.spokenNotes && volume > 0 && call == nil &&
+            sound == nil && !recordingNote && practice == nil
+    }
+
     func playReply(_ data: Data?, text: String) async {
-        guard canCall, choices.spokenNotes, volume > 0, !Task.isCancelled, call == nil, sound == nil, !recordingNote,
-              speechID == nil, practice == nil else { return }
+        guard mayPlayReply(nil), !Task.isCancelled else { return }
         let clip = data.flatMap { $0.count <= 8_388_608 ? Self.mp3($0) : nil }
         guard clip != nil || (choices.syntheticBackup && !text.isEmpty) else {
             bus?.notify(cabinText("Spoken reply unavailable. Read the caption.", "音声を再生できません。字幕をご覧ください。",
@@ -212,10 +232,9 @@ extension MuseMedia {
                    let adjusted = try? AVAudioPlayer(data: wave) {
                     output = adjusted
                 }
-                guard speechID == id, !Task.isCancelled, volume > 0, canCall, call == nil,
-                      sound == nil, !recordingNote, practice == nil else { return }
+                guard mayPlayReply(id), !Task.isCancelled else { return }
                 try device.playClip(output, purpose: .reply)
-                while device.effectPlaying && speechID == id && !Task.isCancelled {
+                while device.effectPlaying && mayPlayReply(id) && !Task.isCancelled {
                     try await Task.sleep(nanoseconds: 50_000_000)
                 }
             } else {
@@ -249,8 +268,7 @@ extension MuseMedia {
     func playLocalReply(_ feed: LocalSpeechFeed, id: UUID,
                         output: (AVAudioPCMBuffer, @escaping @MainActor () -> Void) throws -> Void) async throws {
         var burst = 0
-        while speechID == id, localSpeech === feed, choices.spokenNotes, choices.syntheticBackup,
-              canCall, call == nil, sound == nil, !recordingNote, practice == nil, volume > 0 {
+        while mayPlayReply(id), localSpeech === feed, choices.syntheticBackup {
             try Task.checkCancellation()
             switch try feed.next(at: now, latency: device.outputLatency) {
             case .play(let packet):
@@ -338,7 +356,6 @@ struct VoiceNoteActions: View {
     private let reply: UUID
     private let target: VoiceNoteDestination
     private let session: UUID
-    private let destination: UInt64
     private let permission: TrainingReviewAccess?
     private var active = true
 
@@ -346,7 +363,6 @@ struct VoiceNoteActions: View {
         guard media.bus === room.bus, let owner = media.owner else { return nil }
         self.reply = reply
         session = room.accessSession
-        destination = room.bus.shortcutDestinationRevision
         target = VoiceNoteDestination(owner: owner, bus: room.bus, generation: media.generation, composer: composer)
         permission = room.settingsAllowed
             ? TrainingReviewAccess(room.bus, locallyUnlocked: room.unlocked, settingsSession: room.accessSession) : nil
@@ -355,7 +371,6 @@ struct VoiceNoteActions: View {
 
     func visible(_ room: RoomController, _ media: MuseMedia) -> Bool {
         active && room.foreground && room.accessSession == session && media.speechID == reply &&
-            room.bus.shortcutDestinationRevision == destination &&
             media.owner == target.owner && media.canCall && media.call == nil && media.sound == nil &&
             room.bus.media.announcement && target.mayContinueUpload(room.bus, generation: media.generation)
     }

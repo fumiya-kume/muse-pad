@@ -76,6 +76,10 @@ import XCTest
     }
 
     func syntheticReply() throws -> (UUID, LocalSpeechFeed) {
+        try Self.syntheticReply(on: media)
+    }
+
+    static func syntheticReply(on media: MuseMedia) throws -> (UUID, LocalSpeechFeed) {
         let id = UUID()
         let feed = LocalSpeechFeed()
         media.choices.spokenNotes = true
@@ -243,6 +247,34 @@ final class VoiceNoteComposerTests: XCTestCase {
         XCTAssertTrue(f.posted.isEmpty)
     }
 
+    @MainActor func testReleasingTheRoomDuringPlaybackStopsTheCurrentReplyBeforeTheNextBuffer() async throws {
+        var bus: RoomBus? = RoomBus()
+        weak var live = bus
+        let owner = UUID().uuidString
+        bus?.link.owner = owner
+        bus?.link.vaultAccess = .ready
+        bus?.link.status = .ready
+        bus?.update(RoomConditions(foreground: true, linked: true, ready: true, owner: owner))
+        let media = MuseMedia(bus: try XCTUnwrap(bus))
+        media.owner = owner
+        media.volume = 45
+        let (id, feed) = try NoteRoom.syntheticReply(on: media)
+        var scheduled = 0
+        try await media.playLocalReply(feed, id: id) { _, played in
+            scheduled += 1
+            bus = nil
+            XCTAssertNil(live)
+            played()
+        }
+        XCTAssertEqual(scheduled, 1)
+        for _ in 0..<100 where media.owner != nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertNil(media.owner)
+        XCTAssertNil(media.speechID)
+        XCTAssertFalse(media.localRead)
+        XCTAssertThrowsError(try feed.next(at: media.now))
+        try await media.playLocalReply(feed, id: id) { _, _ in XCTFail("No room to receive a late reply") }
+    }
+
     @MainActor func testMuteLossOfOutputPhoneAndConsentCannotRequeueAReply() async throws {
         let f = try NoteRoom()
         let old = UserDefaults.standard.object(forKey: "voice.gain")
@@ -377,6 +409,119 @@ final class VoiceNoteComposerTests: XCTestCase {
         XCTAssertEqual(f.aloud, [true, true])
         XCTAssertFalse(f.bus.media.noteRecording)
         XCTAssertFalse(f.bus.media.capturing)
+    }
+
+    @MainActor func testInterruptedUploadCannotAuthorizeAgainOrReleaseTheNextUpload() async throws {
+        let f = try NoteRoom()
+        defer { f.close() }
+        var firstCheck: (@MainActor () -> Bool)?
+        var secondCheck: (@MainActor () -> Bool)?
+        var next: Task<Void, Never>?
+        f.bus.linkAudio.sendNote = { [weak f] _, _, allowed in
+            guard let f else { return XCTFail("Room released during the simulated upload") }
+            XCTAssertTrue(allowed())
+            if let firstCheck {
+                XCTAssertFalse(firstCheck())
+                XCTAssertNotNil(f.media.noteTask, "The previous completion cannot release this task")
+                XCTAssertNil(secondCheck)
+                secondCheck = allowed
+                return
+            }
+            firstCheck = allowed
+            f.media.halt()
+            XCTAssertFalse(allowed())
+            XCTAssertNil(f.media.noteTask)
+            // A fresh request in the same room before the old completion returns.
+            f.granted(try f.request())
+            f.speak()
+            f.media.stopNote(send: true)
+            next = try XCTUnwrap(f.media.noteTask)
+            XCTAssertFalse(allowed())
+        }
+        f.granted(try f.request())
+        f.speak()
+        f.media.stopNote(send: true)
+        let first = try XCTUnwrap(f.media.noteTask)
+        await first.value
+        XCTAssertTrue(first.isCancelled)
+        let second = try XCTUnwrap(next)
+        await second.value
+        XCTAssertFalse(second.isCancelled)
+        XCTAssertFalse(try XCTUnwrap(firstCheck)())
+        XCTAssertFalse(try XCTUnwrap(secondCheck)())
+        XCTAssertNil(f.media.noteTask)
+        XCTAssertNil(f.media.noteUploadID)
+        XCTAssertEqual(f.started, 2)
+    }
+
+    @MainActor func testSameNameSwitchDuringPermissionWaitOrQuietRecordingRetiresOnlyThatNote() async throws {
+        let f = try NoteRoom()
+        defer { f.close() }
+        @MainActor func changeThreadAndReturn() {
+            let original = f.bus.link.selectionID
+            f.bus.link.selectionID = UUID()
+            f.bus.link.selectionID = original
+        }
+        let waiting = try f.request()
+        f.media.requestAccess(microphone: false, transcription: false) { f.granted(waiting) }
+        let permission = try XCTUnwrap(f.media.permissionTask)
+        changeThreadAndReturn()
+        await permission.value
+        XCTAssertEqual(f.started, 0)
+        XCTAssertFalse(f.media.recordingNote)
+        XCTAssertFalse(waiting.matches(f.bus, generation: f.media.generation))
+
+        for finishByButton in [false, true] {
+            let request = try f.request()
+            f.granted(request)
+            f.speak()
+            XCTAssertTrue(f.media.recordingNote)
+            changeThreadAndReturn() // No microphone callbacks during the change.
+            if finishByButton {
+                f.media.stopNote(send: true)
+            } else {
+                f.media.record(f.voice)
+                XCTAssertFalse(f.media.recordingNote, "Discard before accepting the next sample")
+                f.media.stopNote(send: true)
+            }
+            XCTAssertFalse(f.media.recordingNote)
+            XCTAssertFalse(f.bus.media.capturing)
+            XCTAssertTrue(f.media.note.samples.isEmpty)
+            XCTAssertNil(f.media.noteTarget)
+            XCTAssertNil(f.media.noteTask)
+            XCTAssertTrue(f.posted.isEmpty)
+        }
+        f.granted(try f.request())
+        f.speak()
+        f.media.stopNote(send: true)
+        let fresh = try XCTUnwrap(f.media.noteTask)
+        await fresh.value
+        XCTAssertEqual(f.posted.count, 1)
+        changeThreadAndReturn()
+        f.media.stopNote(send: true)
+        XCTAssertNil(f.media.noteTask)
+        XCTAssertEqual(f.posted.count, 1)
+    }
+
+    @MainActor func testQueuedNoteCannotFollowARoundTripThroughAnotherChat() async throws {
+        let f = try NoteRoom()
+        defer { f.close() }
+        f.granted(try f.request())
+        f.speak()
+        f.media.stopNote(send: true)
+        let queued = try XCTUnwrap(f.media.noteTask)
+        let original = f.bus.link.selectionID
+        f.bus.link.selectionID = UUID()
+        f.bus.link.selectionID = original
+        await queued.value
+        XCTAssertTrue(f.posted.isEmpty)
+        XCTAssertNil(f.media.noteTask)
+        f.granted(try f.request())
+        f.speak()
+        f.media.stopNote(send: true)
+        let fresh = try XCTUnwrap(f.media.noteTask)
+        await fresh.value
+        XCTAssertEqual(f.posted.count, 1)
     }
 
     @MainActor func testHidingTheComposerRevokesEvenAnUploadWaitingToWrite() async throws {

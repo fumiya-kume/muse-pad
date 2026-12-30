@@ -211,6 +211,49 @@ final class MediaRegistrationTests: XCTestCase {
         bus.update(RoomConditions())
     }
 
+    @MainActor func testClosedVoiceSettingsCannotStartAnOldRequestAfterReopening() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let bus = RoomBus()
+        let media = lifetimeRoom(bus, at: path)
+        var settings = bus.conditions
+        settings.modal = true
+        bus.update(settings)
+        var started = 0
+        for mode in 0..<4 {
+            media.requestAccess(microphone: false, transcription: false) { started += 1 }
+            let old = try XCTUnwrap(media.permissionTask)
+            XCTAssertTrue(media.permissionWaiting)
+            var next = settings
+            switch mode {
+            case 0: next.modal = false
+            case 1: next.authorized = false
+            case 2: next.pendingDecision = true
+            default: media.leaveVoiceSettings() // A different page within Settings.
+            }
+            bus.update(next)
+            bus.update(settings)
+            XCTAssertTrue(old.isCancelled)
+            XCTAssertNil(media.permissionTask)
+            XCTAssertFalse(media.permissionWaiting)
+            await old.value
+            XCTAssertEqual(started, 0)
+            XCTAssertFalse(media.device.capturing)
+        }
+        media.requestAccess(microphone: false, transcription: false) { started += 1 }
+        let fresh = try XCTUnwrap(media.permissionTask)
+        var sheet = settings
+        sheet.foreground = false
+        sheet.authorized = false
+        bus.update(sheet)
+        XCTAssertTrue(media.permissionWaiting)
+        bus.update(settings)
+        await fresh.value
+        XCTAssertEqual(started, 1)
+        XCTAssertFalse(media.permissionWaiting)
+        bus.update(RoomConditions())
+    }
+
     @MainActor func testTemporaryInactivityPreservesRoomAndAllowsFreshAccess() async throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }

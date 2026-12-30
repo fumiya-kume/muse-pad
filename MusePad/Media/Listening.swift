@@ -58,9 +58,15 @@ extension MuseMedia {
         permissionWaiting = false
     }
 
+    func leaveVoiceSettings() {
+        if permissionWaiting && permissionFromSettings { cancelPendingAccess() }
+        if testing { endTest(matched: false) }
+    }
+
     func requestAccess(microphone: Bool, transcription: Bool,
                        then action: @escaping @MainActor () -> Void) {
         guard let bus, !permissionWaiting, hasCurrentOwner, let scope = owner, conditions.foreground,
+              !conditions.modal || conditions.authorized,
               !conditions.pendingDecision, !conditions.phoneBusy, !bus.phoneBusy,
               !bus.phoneCardVisible, !conditions.manualRest, call == nil, !recordingNote,
               !testing, !practicing, training == nil else { return }
@@ -68,6 +74,7 @@ extension MuseMedia {
         let presence = bus.chatPermissionRevision
         let inSettings = conditions.modal
         permissionID = ticket
+        permissionFromSettings = inSettings
         permissionWaiting = true
         stopStandby()
         permissionTask = Task { @MainActor [weak self] in

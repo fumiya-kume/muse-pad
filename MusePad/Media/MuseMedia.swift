@@ -90,6 +90,7 @@ private final class MediaRoomLifetime {
     var generation = UUID()
     var permissionID = UUID()
     var permissionTask: Task<Void, Never>?
+    var permissionFromSettings = false
     var gainRequest: Task<Void, Never>?
     var wakeDeliveries: [UUID: Task<Void, Error>] = [:]
     var interrupted = false
@@ -125,6 +126,7 @@ private final class MediaRoomLifetime {
     var note = VoiceNoteBuffer()
     var noteTarget: VoiceNoteDestination?
     var noteTask: Task<Void, Never>?
+    var noteUploadID: UUID?
     @Published var speechID: UUID?
     var activeTask: Task<Void, Never>?
     var pendingAction: Task<Void, Never>?
@@ -405,6 +407,12 @@ private final class MediaRoomLifetime {
     }
 
     func reconcile(_ state: RoomConditions) {
+        // A permission sheet can deactivate the scene. Only a real change
+        // of screen or authority retires the action that opened it.
+        if permissionWaiting && (state.modal != permissionFromSettings || state.pendingDecision ||
+                                 (permissionFromSettings && state.foreground && !state.authorized)) {
+            cancelPendingAccess()
+        }
         if !state.modal || state.phoneBusy || state.manualRest || state.autoRest ||
             (state.foreground && !state.authorized) { cancelGainRequest() }
         if !state.modal || state.phoneBusy || state.pendingDecision || state.manualRest || state.autoRest ||
@@ -496,6 +504,7 @@ private final class MediaRoomLifetime {
         if call != nil { finishCall(cue: false) }
         cancelPractice()
         stopNote(send: false)
+        noteUploadID = nil
         noteTask?.cancel()
         noteTask = nil
         pendingAction?.cancel()

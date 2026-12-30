@@ -48,7 +48,10 @@ struct VoiceSettings: View {
                          cabinText("Conversation", "会話",
                  "对话", "對話"))
         .onAppear { phrase = media.choices.personalText; refreshLanguages() }
-        .onDisappear { if !showPhraseFirst { media.cancelGainRequest() } }
+        .onDisappear {
+            media.leaveVoiceSettings()
+            if !showPhraseFirst { media.cancelGainRequest() }
+        }
         .onChange(of: phase) { _, now in if now == .active { refreshLanguages() } }
         .onChange(of: media.permissionWaiting) { _, waiting in if !waiting { refreshLanguages() } }
         .alert(cabinText("Delete private practice?", "端末内の練習データを消去しますか？",
@@ -375,8 +378,7 @@ private struct PracticeView: View {
                  "个人练习", "個人練習"))
         .onDisappear {
             media.cancelPractice()
-            media.permissionID = UUID()
-            media.permissionWaiting = false
+            media.leaveVoiceSettings()
         }
     }
 
