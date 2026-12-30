@@ -12,7 +12,7 @@ struct LinkInstant: Equatable {
     #if canImport(Darwin)
     private static let secondsPerTick: Double = {
         var scale = mach_timebase_info_data_t()
-        mach_timebase_info(&scale)
+        _ = mach_timebase_info(&scale)
         return Double(scale.numer) / Double(scale.denom) / 1_000_000_000
     }()
     #endif
@@ -46,12 +46,21 @@ struct LinkCooldown: Codable {
 /// Both the service API and the control stream use HTTP Retry-After.
 /// Parse delta-seconds without overflow and honor HTTP dates in UTC.
 enum LinkRetryAfter {
-    static func parse(_ header: String?, now: Date = Date()) -> TimeInterval? {
+    static func parse(_ header: String?, responseDate: String? = nil, now: Date = Date()) -> TimeInterval? {
         guard let raw = header?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
         if raw.utf8.allSatisfy({ (48...57).contains($0) }) {
             return TimeInterval(raw.utf8.reduce(0) { min(3600, $0 * 10 + Int($1 - 48)) })
         }
-        guard raw.utf8.count <= 64 else { return nil }
+        guard let target = httpDate(raw) else { return nil }
+        // Both timestamps came from one response. A corrected device clock
+        // cannot shorten the server's requested interval between them.
+        return min(3600, max(0, target.timeIntervalSince(httpDate(responseDate) ?? now)))
+    }
+
+    private static func httpDate(_ header: String?) -> Date? {
+        guard let raw = header?.trimmingCharacters(in: .whitespaces), !raw.isEmpty, raw.utf8.count <= 64 else {
+            return nil
+        }
         let date = DateFormatter()
         date.locale = Locale(identifier: "en_US_POSIX")
         date.timeZone = TimeZone(secondsFromGMT: 0)
@@ -59,9 +68,7 @@ enum LinkRetryAfter {
         for format in ["EEE, dd MMM yyyy HH:mm:ss 'GMT'", "EEEE, dd-MMM-yy HH:mm:ss 'GMT'",
                        "EEE MMM d HH:mm:ss yyyy"] {
             date.dateFormat = format
-            if let target = date.date(from: raw) {
-                return min(3600, max(0, target.timeIntervalSince(now)))
-            }
+            if let value = date.date(from: raw) { return value }
         }
         return nil
     }

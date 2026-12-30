@@ -241,6 +241,25 @@ final class LinkStreamTests: XCTestCase {
         }
     }
 
+    @MainActor func testRetryDateUsesTheResponseClockEvenWhenTheDeviceClockIsWrong() async throws {
+        let sent = "Thu, 01 Jan 1970 00:02:00 GMT"
+        let retry = "Thu, 01 Jan 1970 00:05:00 GMT"
+        for adjustment: TimeInterval in [3_600, -3_600] {
+            let local = Date(timeIntervalSince1970: 120 + adjustment)
+            XCTAssertEqual(LinkRetryAfter.parse(retry, responseDate: sent, now: local), 180)
+            XCTAssertEqual(LinkRetryAfter.parse("240", responseDate: sent, now: local), 240)
+        }
+        let peer = LinkTestService()
+        defer { peer.mux.close() }
+        peer.handle = { [weak peer] frame in
+            guard frame.kind == 2 else { return }
+            try peer?.send(frame.stream, status: 503, headers: [("Retry-After", retry), ("Date", sent)], end: true)
+        }
+        let rejection = LinkRejection()
+        _ = try await peer.mux.request(LinkRequest("/check"), rejection: rejection)
+        XCTAssertEqual(rejection.cooldown, .http(503, 180))
+    }
+
     func testResponseDelayParsesDeltaSecondsAndDatesAndRejectsInvalidValues() {
         let now = Date(timeIntervalSince1970: 0)
         XCTAssertEqual(LinkRetryAfter.parse(" 0120 "), 120)

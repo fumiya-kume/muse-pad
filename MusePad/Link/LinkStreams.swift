@@ -115,7 +115,8 @@ import Foundation
         case .reply(let reply, let end) where !receivedHeaders:
             if (400..<500).contains(reply.status) { rejection?.status = reply.status }
             if let rejection, reply.status == 429 || reply.status == 503,
-               let interval = LinkRetryAfter.parse(try? reply.header("Retry-After")) {
+               let interval = LinkRetryAfter.parse(try? reply.header("Retry-After"),
+                                                   responseDate: try? reply.header("Date")) {
                 rejection.cooldown = .http(reply.status, interval)
                 rejection.onCooldown?(interval)
             }

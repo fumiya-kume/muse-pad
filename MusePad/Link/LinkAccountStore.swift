@@ -253,7 +253,9 @@ final class LinkRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable
     }
 
     static func failure(_ response: HTTPURLResponse) -> LinkFailure {
-        .http(response.statusCode, LinkRetryAfter.parse(response.value(forHTTPHeaderField: "Retry-After")))
+        let after = LinkRetryAfter.parse(response.value(forHTTPHeaderField: "Retry-After"),
+                                         responseDate: response.value(forHTTPHeaderField: "Date"))
+        return .http(response.statusCode, after)
     }
 }
 
