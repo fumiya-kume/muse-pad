@@ -11,6 +11,21 @@ enum RoomOverlay: String, Identifiable {
 enum CabinRest { case awake, automatic, manual }
 enum LocalTour { case off, widgets, sample }
 
+extension RoomConditions {
+    /// Opening even the local release details changes the room's input and
+    /// audio policy. Consult live signals as well as the room's snapshot so a
+    /// last-moment recording or approval wins over a previously rendered tap.
+    @MainActor func allowsReleaseTransition(on bus: RoomBus) -> Bool {
+        foreground && !inCall && !phoneBusy && !preparingConversation && !pendingDecision &&
+            !preserveCall && !bus.phoneBusy && !bus.phoneCardVisible && !bus.phonePromptVisible &&
+            !bus.browserDecisionVisible && !bus.trainingVisible && bus.spokenPromptID == nil &&
+            !bus.media.inCall && !bus.media.announcement && !bus.media.noteRecording &&
+            !bus.media.capturing && bus.media.invitation == nil && bus.media.phase != .incoming &&
+            !bus.link.sending && !bus.link.chatCreating && bus.link.activeChat == nil &&
+            !bus.link.closingCall && !bus.link.awaitingCallEnd
+    }
+}
+
 struct MemoAccess: Equatable {
     let session: UUID
     let owner: String?
@@ -1041,6 +1056,7 @@ enum NativeCard {
         guard !protection.previewOnly else { return }
         #endif
         guard registrationAvailable || value == .settings,
+              value != .updates || currentConditions().allowsReleaseTransition(on: bus),
               !deciding, !bus.browserVisible, overlay == nil, (!rightOccupied || value == .nextChat),
               resting == .awake else { return }
         touch()

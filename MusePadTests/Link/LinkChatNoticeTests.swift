@@ -311,3 +311,70 @@ final class LinkChatNoticeTests: XCTestCase {
         XCTAssertEqual(peer.seen.filter { $0.kind == 2 }.map(\.path), ["/ordinary"])
     }
 }
+
+extension LinkChatNoticeTests {
+    @MainActor func testOnlyActualMessageRefusalsPermitRetryEvenWhenResponseBodyIsLost() async throws {
+        for code in [400, 401, 403, 404, 405, 410, 413, 415, 422, 429, 200, 408, 409, 500, 503] {
+            for dropped in [false, true] {
+                let f = try NoticeFixture()
+                let peer = LinkTestService()
+                defer { peer.mux.close() }
+                peer.handle = { [weak peer] request in
+                    guard let peer, request.kind == 2 else { return }
+                    if request.path == "/chat/subscribe" {
+                        try peer.send(request.stream, status: 200)
+                        return
+                    }
+                    XCTAssertEqual(request.path, "/chat/stream")
+                    XCTAssertEqual(f.committed, [1])
+                    try peer.send(request.stream, status: code, body: Data("{}".utf8),
+                                  headers: [("retry-after", "91")], end: !dropped)
+                    if dropped { peer.mux.close() }
+                }
+                do { try await f.post(peer); XCTFail("Missing valid receipt") }
+                catch {
+                    if [200, 408, 409, 500, 503].contains(code) {
+                        XCTAssertEqual(error as? LinkFailure, .uncertain)
+                    } else {
+                        XCTAssertEqual(error as? LinkFailure, .http(code, code == 429 ? 91 : nil))
+                    }
+                }
+                XCTAssertEqual(f.confirmations, 1)
+                XCTAssertEqual(peer.seen.filter { $0.path == "/chat/stream" }.count, 1)
+            }
+        }
+    }
+}
+
+extension LinkChatNoticeTests {
+    @MainActor func testSubscriptionCooldownIsNeverConfusedWithAPostRefusalOrPostReceipt() async throws {
+        for code in [429, 503] {
+            for afterReceipt in [false, true] {
+                let f = try NoticeFixture()
+                let peer = LinkTestService()
+                defer { peer.mux.close() }
+                var sent = false
+                peer.handle = { [weak peer] request in
+                    guard let peer, request.kind == 2 else { return }
+                    if request.path == "/chat/stream" {
+                        sent = true
+                        let receipt: LinkObject = ["message_id": "one", "session_id": f.thread.uuidString.lowercased(),
+                                                   "is_thread": true]
+                        try peer.send(request.stream, status: 200, body: LinkWire.encode(receipt), end: true)
+                    } else if afterReceipt && !sent {
+                        try peer.send(request.stream, status: 404, end: true)
+                    } else {
+                        try peer.send(request.stream, status: code, headers: [("Retry-After", "85")], end: true)
+                    }
+                }
+                if afterReceipt { try await f.post(peer) }
+                else {
+                    do { try await f.post(peer); XCTFail("Subscription refused") }
+                    catch { XCTAssertEqual(error as? LinkFailure, .http(code, 85)) }
+                }
+                XCTAssertEqual(sent, afterReceipt)
+                XCTAssertEqual(f.confirmations, afterReceipt ? 1 : 0)
+            }
+        }
+    }
+}

@@ -18,6 +18,17 @@ import Foundation
     }
 }
 
+/// Timeouts, conflicts and server errors can follow successful delivery.
+/// Only these explicit rejections on the POST stream permit another attempt.
+enum LinkDevicePost {
+    static func wasRejected(_ status: Int) -> Bool {
+        switch status {
+        case 400, 401, 403, 404, 405, 410, 413, 415, 422, 429: return true
+        default: return false
+        }
+    }
+}
+
 @MainActor struct LinkChatClient {
     let mux: LinkMultiplexer
     let node: String
@@ -31,15 +42,22 @@ import Foundation
         var object = LinkObject()
         object["session_id"] = destination.thread
         let request = try LinkRequest.post("/chat/subscribe", json: object, headers: [("Accept", "application/x-ndjson")])
-        let stream = try await mux.open(request, timeout: 60, capacity: 524_288, authorized: authorized)
+        let rejection = LinkRejection()
+        var channel: LinkStream?
         do {
+            let stream = try await mux.open(request, timeout: 60, capacity: 524_288,
+                                            rejection: rejection, authorized: authorized)
+            channel = stream
             let reply = try await stream.headers()
             guard reply.success else { throw LinkFailure.http(reply.status, nil) }
             guard stream.receiving else { throw LinkFailure.closed }
             stream.limit(nil)
             return Subscription(stream: stream, initial: reply.body)
         } catch {
-            stream.cancel()
+            channel?.cancel()
+            // Preserve the delay even if this subscription closed
+            // immediately after the service sent its headers.
+            if let cooldown = rejection.cooldown { throw cooldown }
             throw error
         }
     }
@@ -48,7 +66,7 @@ import Foundation
     /// order, without dispatching any events before the matching IDs are known.
     func post(_ post: LinkPost, creating: Bool, authorized: (() -> Bool)? = nil,
               uploadAllowed: (() -> Bool)? = nil, admission: LinkMultiplexer.Admission? = nil,
-              beforePost: () throws -> Void = {}) async throws
+              devicePost: Bool = false, beforePost: () throws -> Void = {}) async throws
         -> (LinkReceipt, Subscription?) {
         // A voice note or spoken request needs permission until its last
         // outgoing byte. Only the original chat can receive the reply.
@@ -64,6 +82,7 @@ import Foundation
         // Recheck when the writer actually takes each envelope off its queue.
         // After the POST the source may legitimately end before its receipt.
         let source = subscription?.stream
+        let refusal = devicePost ? LinkRejection() : nil
         let maySend = { [weak mux] in mux?.closed == false && posting() && source?.receiving != false }
         do {
             try Task.checkCancellation()
@@ -78,7 +97,8 @@ import Foundation
         do {
             try Task.checkCancellation()
             guard maySend() else { throw LinkFailure.refused }
-            let reply = try await mux.request(request, timeout: 60, admission: admission, authorized: maySend)
+            let reply = try await mux.request(request, timeout: 60, rejection: refusal,
+                                              admission: admission, authorized: maySend)
             guard authorized?() != false else { throw LinkFailure.uncertain }
             let receipt = try LinkReceipt(reply.checked(), destination: post.destination)
             if subscription == nil {
@@ -93,7 +113,13 @@ import Foundation
             // A scheduled request still waiting in the writer did not reach
             // the transport. Once handed off its delivery can be uncertain.
             if admission?.started == false { throw error }
+            // The exact stream can carry a refusal just before disconnect.
+            // Other streams and transport errors cannot authorize a retry.
+            if let refusal, let code = refusal.status, LinkDevicePost.wasRejected(code) {
+                throw refusal.cooldown ?? LinkFailure.http(code, nil)
+            }
             if error is CancellationError { throw CancellationError() }
+            if devicePost { throw LinkFailure.uncertain }
             if case LinkFailure.http(let status, _) = error, [404, 410].contains(status) { throw error }
             throw LinkFailure.uncertain
         }

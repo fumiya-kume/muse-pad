@@ -62,13 +62,16 @@ private struct CapturedBlock {
     private var spoken = SpokenPlayback()
     private var loop: Task<Void, Never>?
     private var shortPlayer: AVAudioPlayer?
-    private var configured = false
     private var route = AudioRouteWatch()
     private var captureID = UUID()
     private var boundary = CaptureBoundary()
     /// Reject delayed buffers whose hardware interval began before the gate
     /// reopened. A partial block held by the converter is excluded as well.
     func discardCaptured(before instant: Double) { boundary.discard(before: instant) }
+    func heardReply(release: Double, gap: Double) { boundary.heardReply(release: release, gap: gap) }
+    func interruptReply(at now: Double, release: Double) {
+        boundary.interruptReply(at: now, release: release)
+    }
     private var mix = AudioMix()
     var ducking: Bool { mix.ducking }
     private(set) var installed = false
@@ -140,7 +143,7 @@ private struct CapturedBlock {
         if purpose.duckOthers { options.insert(.duckOthers) }
         try session.setCategory(input ? .playAndRecord : .playback, mode: .default, options: options)
         try session.setActive(true)
-        configured = true
+        mix.activate(purpose)
         let active = currentRoute()
         // Reusing the standby tap is safe only with its original input and
         // timing. An engine built for a different route must not be reused.
@@ -149,7 +152,6 @@ private struct CapturedBlock {
             throw RoomFailure("Audio route changed.")
         }
         route.set(active)
-        mix.activate(purpose)
     }
 
     /// The caller decides if it may keep a running input across a standby-to-call
@@ -302,9 +304,21 @@ private struct CapturedBlock {
         engine = nil
         player = nil
         playbackFormat = nil
-        if configured { try? session.setActive(false, options: .notifyOthersOnDeactivation) }
-        configured = false
-        mix.release()
+        releaseSession()
+    }
+
+    private func releaseSession(retrying prior: AudioMix.ReleaseRetry? = nil) {
+        let audio = session
+        let pending = mix.deactivate(retrying: prior) {
+            try audio.setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        guard let pending else { return }
+        // Other app audio must recover even if this owner has signed out
+        // and the room's periodic media task is no longer running.
+        Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(pending.delay)) } catch { return }
+            self?.releaseSession(retrying: pending)
+        }
     }
 }
 #endif

@@ -494,12 +494,18 @@ extension MuseMedia {
         run.phoneVoice.playback()
         run.widgetVoice.playback()
         let pcm = VoicePCM.samples(bytes)
-        let audible = VoicePCM.rms(pcm) >= 300
-        // The transport cannot tell if a decoded reply will reach the speaker.
-        // Revoke pending video microphone blocks before scheduling the first
-        // audible buffer, once per gate closure, including in-flight encodes.
-        if run.video && audible && run.gate.permits(now) { run.session?.discardInput() }
-        guard let id = run.gate.enqueue(samples: pcm.count, audible: audible) else {
+        // Use exactly the same blocks as the output level adjustment.
+        // A short word in a long quiet delta can otherwise be amplified
+        // while whole-delta RMS still says it is safe to listen.
+        let step = VoicePCM.block
+        let portions = stride(from: 0, to: pcm.count, by: step).map { offset in
+            let part = pcm.count <= step ? pcm : Array(pcm[offset..<min(offset + step, pcm.count)])
+            return (samples: part, audible: VoicePCM.rms(part) >= 300)
+        }
+        let audibleCount = portions.reduce(0) { $0 + ($1.audible ? $1.samples.count : 0) }
+        let audible = audibleCount > 0
+        if audible && run.gate.permits(now) { run.session?.discardInput() }
+        guard let id = run.gate.enqueue(samples: pcm.count, audibleCount: audibleCount) else {
             finishCall(cue: false)
             return
         }
@@ -515,21 +521,19 @@ extension MuseMedia {
         // progress in 20 ms steps from the player’s actual playback callbacks.
         // A stalled device cannot make room merely by the passage of time.
         do {
-            let step = 480
-            for offset in stride(from: 0, to: pcm.count, by: step) {
+            for (part, hasVoice) in portions {
                 guard call === run, run.gate.epoch == id else { return }
-                let count = min(step, pcm.count - offset)
-                let part = count == pcm.count ? pcm : Array(pcm[offset..<(offset + count)])
+                let count = part.count
                 var retired = false
                 try schedule(part) { [weak self, weak run] in
                     guard let self, let run, self.call === run, run.gate.epoch == id, !retired else { return }
                     retired = true
-                    run.gate.played(samples: count, audible: audible, epoch: id, now: self.now)
-                    if audible {
+                    run.gate.played(samples: count, audible: hasVoice, epoch: id, now: self.now)
+                    if hasVoice {
                         // Preserve a short pause between sentences even when
                         // playback has consumed the last network buffer.
                         run.replyGapUntil = self.now + 0.55
-                        self.device.discardCaptured(before: run.gate.releaseTime)
+                        self.device.heardReply(release: run.gate.releaseTime, gap: run.replyGapUntil)
                     }
                 }
             }
@@ -703,9 +707,10 @@ extension MuseMedia {
         }
     }
     func flush(_ run: LiveAudioCall) {
+        let instant = now
         run.replyGapUntil = 0
-        run.gate.flush(now: now)
-        device.discardCaptured(before: run.gate.releaseTime)
+        run.gate.flush(now: instant)
+        device.interruptReply(at: instant, release: run.gate.releaseTime)
         run.pacer.discard()
         device.flush()
     }

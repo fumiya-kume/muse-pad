@@ -103,8 +103,20 @@ struct CallClock {
 /// partially converted 20 ms block from the preceding hardware buffer.
 struct CaptureBoundary {
     private var cutoff = 0.0
+    private var sentenceGap = 0.0
     mutating func discard(before instant: Double) { cutoff = max(cutoff, instant) }
-    func permits(start: Double) -> Bool { start.isFinite && start >= cutoff }
+
+    // A delayed audio buffer still belongs to the interval in which it
+    // was captured. A tap ends the gap, never the actual hardware tail.
+    mutating func heardReply(release: Double, gap: Double) {
+        discard(before: release)
+        sentenceGap = max(sentenceGap, gap)
+    }
+    mutating func interruptReply(at now: Double, release: Double) {
+        discard(before: max(now, release))
+        sentenceGap = 0
+    }
+    func permits(start: Double) -> Bool { start.isFinite && start >= max(cutoff, sentenceGap) }
 
     static func firstBlock(delivered: Double, duration: Double, inputLatency: Double,
                            hardware: Double?) -> Double {
@@ -140,9 +152,13 @@ struct PlaybackGate {
     }
 
     mutating func enqueue(samples: Int, audible: Bool) -> Int? {
-        guard (1...96_000).contains(samples), queuedSamples <= 120_000 - samples else { return nil }
+        enqueue(samples: samples, audibleCount: audible ? samples : 0)
+    }
+    mutating func enqueue(samples: Int, audibleCount: Int) -> Int? {
+        guard (1...96_000).contains(samples), queuedSamples <= 120_000 - samples,
+              (0...samples).contains(audibleCount) else { return nil }
         queuedSamples += samples
-        if audible { audibleSamples += samples }
+        audibleSamples += audibleCount
         return epoch
     }
     mutating func played(samples: Int, audible: Bool, epoch id: Int, now: Double) {
@@ -394,7 +410,10 @@ enum InvitationAnswer: Equatable {
         let key = SpokenText.key(text)
         guard !key.isEmpty, text.first?.isLetter == true else { return .unclear }
         if let answer = chinese(text, key: key) { return answer }
-        let words = text.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        // Keep English contractions in one token without merging separate
+        // words such as "can travel" into a negative answer.
+        let words = text.filter { $0 != "'" && $0 != "’" }
+            .split { !$0.isLetter && !$0.isNumber }.map(String.init)
         let first = words.first ?? ""
         if key.contains("はいかいいえ") || key.contains("はいといいえ") || key.contains("はいとかいいえ") ||
             key.contains("どっち") || key.contains("わからない") || key.contains("分からない") ||
@@ -402,10 +421,18 @@ enum InvitationAnswer: Equatable {
             key.hasPrefix("noproblem") || key.hasPrefix("notsure") ||
             (words.contains("yes") && words.contains("or")) { return .unclear }
 
+        let response = words.joined(separator: " ")
+        if ["wont talk", "will not talk", "wont take the call", "will not take the call",
+            "wont answer", "will not answer", "wont chat", "will not chat", "dont call",
+            "do not call", "call me tomorrow", "try again tomorrow", "talk another time",
+            "lets postpone", "lets talk tomorrow"].contains(where: response.contains) { return .no }
+
         let declines = ["ううん", "いいえ", "今はいい", "いまはいい", "今は無理", "今はむり",
                         "話せない", "あとで", "後で", "あとにして", "また今度", "またこんど",
                         "待って", "まって", "忙しい", "いそがしい", "やめて", "やめよう",
-                        "むりです", "無理です", "断る", "辞退", "遠慮します", "結構です"]
+                        "むりです", "無理です", "断る", "辞退", "遠慮します", "結構です",
+                        "後にして", "明日にして", "あしたにして", "今度にして", "今日はちょっと",
+                        "きょうはちょっと", "またの機会に", "別の機会に"]
         if declines.contains(where: key.hasPrefix) || ["いや", "嫌", "やだ", "だめ", "無理", "むり"].contains(key) ||
             ["no", "nope", "decline", "later", "wait", "busy"].contains(first) ||
             ["notnow", "notrightnow", "pleasedont", "maybelater", "icanttalk", "pleasewait",
@@ -416,10 +443,11 @@ enum InvitationAnswer: Equatable {
             let tail = words.dropFirst()
             if tail.contains(where: { ["later", "busy", "wait", "decline"].contains($0) }) ||
                 key.contains("notnow") || key.contains("canttalk") || key.contains("nothanks") { return .no }
-            if ["dontwant", "donotwant", "rathernot", "ratherwouldnt", "cant", "couldnt",
-                "changedmymind", "nevermind", "nothank", "wouldnt"].contains(where: key.contains) { return .no }
+            if tail.contains(where: { ["cant", "couldnt", "wouldnt", "wont"].contains($0) }) ||
+                ["dontwant", "donotwant", "rathernot", "ratherwouldnt", "changedmymind", "nevermind",
+                 "nothank"].contains(where: key.contains) { return .no }
             if tail.contains(where: { ["maybe", "perhaps", "possibly", "unsure", "or", "if", "no", "not", "never",
-                                       "but", "unless", "doubt", "don", "cannot"].contains($0) }) ||
+                                       "but", "unless", "doubt", "don", "dont", "cannot"].contains($0) }) ||
                 (tail.isEmpty && text.contains("?")) { return .unclear }
             return .yes
         }
@@ -434,7 +462,8 @@ enum InvitationAnswer: Equatable {
             "やっぱりやめ", "やめます", "やめとく", "しないで", "今はちょっと", "いまはちょっと",
             "話したくない", "出られない", "できない", "だめ"].contains(where: tail.contains) { return .no }
         if ["たら", "ならば", "かも", "迷って", "迷う", "良ければ", "よければ", "もしかしたら",
-            "気が向", "まだ決め", "そうだな", "微妙"].contains(where: tail.contains) { return .unclear }
+            "気が向", "まだ決め", "そうだな", "微妙", "保留", "やっぱり", "ちょっと考え"]
+            .contains(where: tail.contains) { return .unclear }
         if ["かな", "だっけ", "とか", "かどうか", "たぶん", "多分", "でも", "だけど",
             "けど", "と言", "って", "とは", "ですか", "なら", "じゃない"].contains(where: tail.hasPrefix) {
             return .unclear
@@ -499,11 +528,25 @@ struct ReplyLead {
 
 private extension InvitationAnswer {
     static func chinese(_ text: String, key: String) -> Self? {
+        func postponed(_ phrase: String) -> Bool {
+            if ["晚一点", "晚一點", "晚一点吧", "晚一點吧", "晚一点再", "晚一點再"].contains(phrase) {
+                return true
+            }
+            guard phrase.contains("再") else { return false }
+            for time in ["明天", "明日", "今晚", "下午", "晚上", "等下", "晚一点", "晚一點", "过会", "過會"] {
+                guard let range = phrase.range(of: time + "再") else { continue }
+                let rest = phrase[range.upperBound...]
+                if ["联系", "聯繫", "聯絡", "打", "聊", "说", "說", "接", "谈", "談"]
+                    .contains(where: { rest.hasPrefix($0) }) { return true }
+            }
+            return false
+        }
         let declines = ["不行", "不要", "不用", "不了", "没空", "沒空", "不接", "不方便", "不想",
                         "没有时间", "沒有時間", "我很忙", "我在忙", "现在忙", "現在忙", "现在不", "現在不",
                         "拒绝", "拒絕", "等一下", "等一等", "等会", "等會", "待会", "待會", "晚点", "晚點",
                         "以后再", "以後再", "稍后", "稍後", "下次", "改天", "先等等", "先别", "先別"]
-        if ["不", "否", "算了", "等等"].contains(key) || declines.contains(where: key.hasPrefix) { return .no }
+        if ["不", "否", "算了", "等等"].contains(key) || declines.contains(where: key.hasPrefix) ||
+            postponed(key) { return .no }
         let starts = ["没问题", "沒問題", "我愿意", "我願意", "我接受", "可以的", "可以", "好的",
                       "好啊", "好呀", "好吧", "好", "是的", "是", "行啊", "行", "嗯嗯", "嗯", "接听", "接聽"]
         guard let start = starts.first(where: text.hasPrefix) else { return nil }
@@ -515,12 +558,14 @@ private extension InvitationAnswer {
             "不可以嗎", "再想想"].contains(where: tail.hasPrefix) || rest.first == "?" {
             return .unclear
         }
-        if declines.contains(where: tail.contains) || ["我不", "不可以", "算了", "别打", "別打", "别接", "別接"].contains(where: tail.contains) {
+        if postponed(tail) || declines.contains(where: tail.contains) ||
+            ["我不", "不可以", "算了", "别打", "別打", "别接", "別接"].contains(where: tail.contains) {
             return .no
         }
         if ["的话", "的話", "和不", "或不", "是不是", "好像", "也许", "也許", "可能", "假如", "如果", "但是",
             "可是", "不过", "不過", "看情况", "看情況", "先看看", "考虑", "考慮", "再说", "再說", "maybe",
-            "notnow", "いいえ", "やっぱり", "保留", "等一会", "等一會", "改主意"].contains(where: tail.contains) ||
+            "notnow", "いいえ", "やっぱり", "保留", "等一会", "等一會", "改主意", "再想一", "再想想"]
+            .contains(where: tail.contains) ||
             ["不", "否", "看", "no", "wait", "later"].contains(tail) || tail.hasPrefix("但") { return .unclear }
         if rest.first?.isWhitespace == true || rest.first?.isPunctuation == true { return .yes }
         let follow = ["怎么", "怎麼", "什么", "什麼", "请", "請", "说吧", "說吧", "告诉我", "告訴我",

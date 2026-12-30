@@ -508,3 +508,61 @@ final class NoticeDeliveryTests: XCTestCase {
     }
 }
 #endif
+
+#if os(iOS)
+extension NoticeDeliveryTests {
+    @MainActor
+    func testRealDevicePostHonorsRetryAfterAndNeverRepeatsUncertainDelivery() async throws {
+        for code in [429, 403, 410, 408, 409, 503, 200, 0] {
+            let time = NoticeClock()
+            let room = time.room()
+            let peer = LinkTestService()
+            defer { room.close(); peer.mux.close() }
+            var chatFile: Data?
+            let storage = LinkChatStorage(read: { chatFile }, write: { chatFile = $0 })
+            storage.load(newPairing: true)
+            let client = LinkChatClient(mux: peer.mux, node: "notice-test")
+            var threads = [String]()
+            peer.handle = { [weak peer] request in
+                guard let peer, request.kind == 2 else { return }
+                let fields = try LinkWire.object(request.body)
+                let id = try XCTUnwrap(fields["session_id"] as? String)
+                if request.path == "/chat/subscribe" {
+                    try peer.send(request.stream, status: 200)
+                    return
+                }
+                XCTAssertEqual(request.path, "/chat/stream")
+                threads.append(id)
+                if code == 0 { peer.mux.close(); return }
+                if threads.count == 1 {
+                    try peer.send(request.stream, status: code, body: Data("{}".utf8),
+                                  headers: [("Retry-After", "90")], end: true)
+                    return
+                }
+                let receipt: LinkObject = ["message_id": "accepted", "session_id": id, "is_thread": true]
+                try peer.send(request.stream, status: 200, body: LinkWire.encode(receipt), end: true)
+            }
+            room.bus.postDevice = { message, thread, permitted, write in
+                try await storage.postNotice(message, thread: thread, client: client,
+                                             authorized: permitted, beforeWrite: write)
+            }
+            _ = try await room.command(.schedule, time.fields)
+            for offset in [0.0, 30, 89, 90, 180, 600, 0, 300] {
+                time.offset = offset
+                room.model.retry()
+                try await settle { !room.model.delivery.busy }
+                if code == 429 && (offset == 30 || offset == 89) { XCTAssertEqual(threads.count, 1) }
+                if [0, 200, 408, 409, 503].contains(code) {
+                    XCTAssertNil(room.model.library.pendingNotices)
+                }
+            }
+            XCTAssertEqual(threads.count, [403, 410, 429].contains(code) ? 2 : 1)
+            if code == 410 { XCTAssertNotEqual(threads.first, threads.last) }
+            else { XCTAssertEqual(threads.first, threads.last) }
+            XCTAssertNil(room.model.library.pendingNotices)
+            XCTAssertEqual(try storage.active(), .main)
+            XCTAssertEqual(room.bus.link.selection, "Main")
+        }
+    }
+}
+#endif

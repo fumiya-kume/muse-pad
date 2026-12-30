@@ -304,7 +304,10 @@ enum RoomStandbyAction: Equatable {
               room.attention == nil else { return nil }
         if bus.media.playing, bus.player != nil, let title = bus.media.playerTitle, !title.isEmpty,
            bus.selectedWidget != NativeCard.player { return .track(title) }
-        return releases.state == .newer ? .updates : nil
+        guard releases.state == .newer, room.currentConditions().allowsReleaseTransition(on: bus) else {
+            return nil
+        }
+        return .updates
     }
 
     @MainActor func perform(in room: RoomController, releases: RoomReleases) {

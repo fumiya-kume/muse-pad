@@ -250,6 +250,7 @@ extension ReleaseServiceTests {
             { bus.link.closingCall = $0 }, { bus.link.awaitingCallEnd = $0 },
             { bus.phoneBusy = $0 }, { bus.phonePromptVisible = $0 }, { bus.phoneCardVisible = $0 },
             { bus.media.announcement = $0 }, { bus.trainingVisible = $0 }, { bus.media.noteRecording = $0 },
+            { bus.media.capturing = $0 }, { bus.media.phase = $0 ? .incoming : .idle },
             { bus.media.invitation = $0 ? "invitation" : nil },
             { bus.media.phase = $0 ? .connect : .idle },
             { bus.update(RoomConditions(foreground: true, pendingDecision: $0)) },

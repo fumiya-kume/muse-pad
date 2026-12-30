@@ -200,7 +200,7 @@ import Foundation
                 // A missing dedicated session or an explicit rejection proves
                 // the message was not accepted. A server error does not.
                 retiredThread = status == 404 || status == 410
-                retry = !attempt.submitted || retiredThread || [400, 403, 413, 422, 429].contains(status)
+                retry = !attempt.submitted || LinkDevicePost.wasRejected(status)
                 if let delay, delay.isFinite { retryDelay = max(retryDelay, delay) }
             } catch LinkFailure.uncertain {
                 attempt.submitted = true

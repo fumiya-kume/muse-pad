@@ -184,6 +184,7 @@ struct ReleaseConsent: Codable, Equatable {
     var last: String
     var thread: UUID
     private(set) var announced: Set<String>?
+    private(set) var retryAfter: Date?
 
     init(owner: String, last: String, thread: UUID) {
         self.owner = owner
@@ -201,8 +202,25 @@ struct ReleaseConsent: Codable, Equatable {
         guard needsNotice(for: current), let version = CabinVersion(current) else { return nil }
         var copy = self
         copy.last = current
+        copy.retryAfter = nil
         copy.announced = (announced ?? []).union([version.text])
         return copy
+    }
+
+    /// Restore only the exact grant the writer started from. A 503 can
+    /// defer an unsent subscription, never revoke a POST receipt.
+    func recovering(_ current: String, saved: Self, failure: Error, now: Date) -> Self? {
+        guard let sent = submitted(current), saved == self || saved == sent,
+              case LinkFailure.http(let code, let delay) = failure,
+              LinkDevicePost.wasRejected(code) || (saved == self && code == 503) else { return nil }
+        var retry = self
+        if code == 404 || code == 410 { retry.thread = UUID() }
+        if code == 429 || code == 503, let delay, delay.isFinite {
+            retry.retryAfter = now.addingTimeInterval(min(3600, max(30, delay)))
+        } else {
+            retry.retryAfter = nil
+        }
+        return retry
     }
 
     func notice(_ current: String) -> String {

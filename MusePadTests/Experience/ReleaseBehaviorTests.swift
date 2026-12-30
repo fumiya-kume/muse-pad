@@ -142,3 +142,36 @@ extension ReleaseBehaviorTests {
         XCTAssertFalse(cold.notice("1.3").contains("unit"))
     }
 }
+
+extension ReleaseBehaviorTests {
+    func testOnlyACertainRefusalCanUndoTheExactVersionMarkerAndOnlyMissingThreadsRotate() throws {
+        let time = Date(timeIntervalSinceReferenceDate: 500)
+        let original = ReleaseConsent(owner: "room", last: "1", thread: UUID())
+        let grant = try XCTUnwrap(original.submitted("2"))
+        let sent = try XCTUnwrap(grant.submitted("3"))
+        for code in [400, 403, 404, 410, 413, 422, 429] {
+            let failure = LinkFailure.http(code, 90)
+            let retry = try XCTUnwrap(grant.recovering("3", saved: sent, failure: failure, now: time))
+            XCTAssertEqual(retry.last, "2")
+            XCTAssertTrue(retry.needsNotice(for: "3"))
+            XCTAssertNil(retry.submitted("2"))
+            XCTAssertEqual(retry.thread == grant.thread, code != 404 && code != 410)
+            XCTAssertEqual(retry.retryAfter, code == 429 ? time.addingTimeInterval(90) : nil)
+            let cold = try JSONDecoder().decode(ReleaseConsent.self, from: JSONEncoder().encode(retry))
+            XCTAssertEqual(cold, retry)
+            XCTAssertNil(try XCTUnwrap(cold.submitted("3")).retryAfter)
+            XCTAssertNil(grant.recovering("3", saved: original, failure: failure, now: time))
+            var other = sent
+            other.thread = UUID()
+            XCTAssertNil(grant.recovering("3", saved: other, failure: failure, now: time))
+        }
+        for uncertain: LinkFailure in [.uncertain, .timeout, .closed, .refused, .http(408, nil),
+                                       .http(409, nil), .http(500, nil), .http(503, 120)] {
+            XCTAssertNil(grant.recovering("3", saved: sent, failure: uncertain, now: time))
+        }
+        let waiting = grant.recovering("3", saved: grant, failure: LinkFailure.http(503, 12), now: time)
+        XCTAssertEqual(waiting?.retryAfter, time.addingTimeInterval(30))
+        let throttled = grant.recovering("3", saved: sent, failure: LinkFailure.http(429, 6000), now: time)
+        XCTAssertEqual(throttled?.retryAfter, time.addingTimeInterval(3600))
+    }
+}

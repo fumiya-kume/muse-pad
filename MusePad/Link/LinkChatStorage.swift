@@ -212,7 +212,7 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
             }
             let post = LinkPost(destination: LinkDestination(name: "", id: thread), text: message)
             let (_, subscription) = try await client.post(post, creating: first, authorized: permitted,
-                                                          admission: admission)
+                                                          admission: admission, devicePost: true)
             subscription?.stream.cancel()
         } onCancel: {
             cancellation.cancel()

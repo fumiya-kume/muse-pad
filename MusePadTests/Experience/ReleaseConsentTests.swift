@@ -25,12 +25,12 @@ import XCTest
         try? FileManager.default.removeItem(at: directory)
     }
 
-    func launch(_ version: String, connected: Bool = true,
+    func launch(_ version: String, connected: Bool = true, now: @escaping () -> Date = { Date() },
                 remove: @escaping RoomReleases.Remove = { try FileManager.default.removeItem(at: $0) })
         -> (bus: RoomBus, releases: RoomReleases) {
         let bus = RoomBus()
         let releases = RoomReleases(current: version, record: record, preferences: preferences,
-                                    remove: remove, load: { [] })
+                                    remove: remove, now: now, load: { [] })
         releases.install(in: bus)
         XCTAssertEqual(bus.ownerEraseAreas, [.updates])
         for area in RoomBus.OwnerDataArea.allCases where area != .updates { bus.onOwnerErase(area) {} }
@@ -407,6 +407,111 @@ extension ReleaseConsentTests {
             XCTAssertEqual(bus.link.selectionID, selection)
             bus.update(RoomConditions())
         }
+    }
+}
+#endif
+
+#if os(iOS)
+extension ReleaseConsentTests {
+    @MainActor func testDeviceTransportRetriesOnlyRefusedVersionsOnAnAuthorizedNewConnection() async throws {
+        for code in [403, 410, 429, 200, 409, 503, 0] {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            try store.grantOriginalVersion()
+            var clock = Date(timeIntervalSinceReferenceDate: 500)
+            let upgrade = store.launch("1.1", connected: false, now: { clock })
+            let bus = upgrade.bus
+            var chatFile: Data?
+            let chats = LinkChatStorage(read: { chatFile }, write: { chatFile = $0 })
+            chats.load(newPairing: true)
+            let peer = LinkTestService()
+            defer { peer.mux.close() }
+            let client = LinkChatClient(mux: peer.mux, node: "update-test")
+            let declined = expectation(description: "First attempt complete")
+            let retryable = [403, 410, 429].contains(code)
+            let delivered = retryable ? expectation(description: "Second attempt accepted") : nil
+            var threads = [String]()
+            peer.handle = { [weak peer] request in
+                guard let peer, request.kind == 2 else { return }
+                let fields = try LinkWire.object(request.body)
+                let thread = try XCTUnwrap(fields["session_id"] as? String)
+                if request.path == "/chat/subscribe" {
+                    try peer.send(request.stream, status: 200)
+                    return
+                }
+                XCTAssertEqual(request.path, "/chat/stream")
+                XCTAssertEqual(try store.lastVersion(), "1.1")
+                threads.append(thread)
+                if code == 0 { peer.mux.close(); return }
+                if threads.count == 1 {
+                    try peer.send(request.stream, status: code, body: Data("{}".utf8),
+                                  headers: [("Retry-After", "90")], end: true)
+                } else {
+                    let receipt: LinkObject = ["message_id": "version", "session_id": thread, "is_thread": true]
+                    try peer.send(request.stream, status: 200, body: LinkWire.encode(receipt), end: true)
+                }
+            }
+            bus.postUpdate = { message, thread, allowed, submit in
+                defer { if threads.count == 1 { declined.fulfill() } }
+                try await chats.postUpdate(message, thread: thread, client: client,
+                                           authorized: allowed, beforePost: submit)
+                delivered?.fulfill()
+            }
+            store.connect(bus)
+            await fulfillment(of: [declined], timeout: 2)
+            for _ in 0..<6 { await Task.yield() }
+            XCTAssertEqual(try store.lastVersion(), retryable ? "1.0" : "1.1")
+            if code == 429 {
+                let record = try JSONDecoder().decode(ReleaseConsent.self, from: Data(contentsOf: store.record))
+                XCTAssertEqual(record.retryAfter, clock.addingTimeInterval(90))
+                bus.link.status = .reconnecting
+                bus.link.status = .ready
+                for _ in 0..<6 { await Task.yield() }
+                XCTAssertEqual(threads.count, 1)
+                clock.addTimeInterval(91)
+            }
+            bus.link.status = .reconnecting
+            bus.link.status = .ready
+            if let delivered { await fulfillment(of: [delivered], timeout: 2) }
+            for _ in 0..<6 { await Task.yield() }
+            XCTAssertEqual(threads.count, retryable ? 2 : 1)
+            XCTAssertEqual(threads.first == threads.last, code != 410)
+            XCTAssertEqual(try store.lastVersion(), "1.1")
+            XCTAssertEqual(try chats.active(), .main)
+            bus.update(RoomConditions())
+        }
+    }
+}
+#endif
+
+#if os(iOS)
+extension ReleaseConsentTests {
+    @MainActor func testLateDefiniteRefusalCannotRecreateWithdrawnPermission() async throws {
+        let store = try ConsentSandbox()
+        defer { store.dispose() }
+        try store.grantOriginalVersion()
+        let upgrade = store.launch("1.1", connected: false)
+        let releases = upgrade.releases
+        let bus = upgrade.bus
+        let returned = expectation(description: "Response after withdrawal")
+        var sends = 0
+        bus.postUpdate = { [weak releases] _, _, allowed, submitted in
+            sends += 1
+            try submitted()
+            releases?.optIn(false)
+            XCTAssertFalse(allowed())
+            returned.fulfill()
+            throw LinkFailure.http(429, 60)
+        }
+        store.connect(bus)
+        await fulfillment(of: [returned], timeout: 2)
+        bus.link.status = .reconnecting
+        bus.link.status = .ready
+        for _ in 0..<6 { await Task.yield() }
+        XCTAssertEqual(sends, 1)
+        XCTAssertFalse(releases.refreshOptIn)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.record.path))
+        bus.update(RoomConditions())
     }
 }
 #endif

@@ -225,3 +225,45 @@ extension ReplyPlaybackTests {
     }
 }
 #endif
+
+#if os(iOS)
+@MainActor private final class SpeechPlaybackSession: LinkVoiceSession {
+    var discarded = 0
+    func discardInput() { discarded += 1 }
+    func send(_ frame: Data) {}
+    func interrupt() {}
+    func close() {}
+}
+
+extension ReplyPlaybackTests {
+    @MainActor func testBriefAmplifiedWordInAQuietReplyRevokesMicrophoneAndRetiresOnlyItsOwnBlocks() {
+        let p = ReplyPlayback()
+        let session = SpeechPlaybackSession()
+        p.call.session = session
+        p.call.pacer.add([Int16](repeating: 500, count: 480))
+        let word = [Int16](repeating: 300, count: 480)
+        let pcm = [Int16](repeating: 0, count: 480) + word + [Int16](repeating: 5, count: 5_003)
+        XCTAssertLessThan(VoicePCM.rms(pcm), 300)
+        var output = SpokenPlayback()
+        XCTAssertGreaterThan(VoicePCM.rms(output.level(word)), 300)
+        p.receive(VoicePCM.bytes(pcm))
+        XCTAssertEqual(p.portions.flatMap { $0 }, pcm)
+        XCTAssertEqual(session.discarded, 1)
+        XCTAssertEqual(p.call.pacer.count, 0)
+        XCTAssertTrue(p.call.voiced)
+        XCTAssertEqual(p.call.gate.audibleSamples, 480)
+        XCTAssertFalse(p.call.acceptsInput(at: .greatestFiniteMagnitude))
+        p.done.first?()
+        XCTAssertEqual(p.call.gate.audibleSamples, 480)
+        p.done.dropFirst().first?()
+        let release = max(p.call.gate.releaseTime, p.call.replyGapUntil)
+        XCTAssertEqual(p.call.gate.audibleSamples, 0)
+        XCTAssertEqual(p.call.gate.queuedSamples, 5_003)
+        XCTAssertFalse(p.call.acceptsInput(at: release - 0.01))
+        XCTAssertTrue(p.call.acceptsInput(at: release))
+        for finish in p.done.dropFirst(2) { finish() }
+        XCTAssertEqual(p.call.gate.queuedSamples, 0)
+        XCTAssertEqual(max(p.call.gate.releaseTime, p.call.replyGapUntil), release)
+    }
+}
+#endif

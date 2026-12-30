@@ -39,6 +39,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private var consent: Consent?
     private typealias Consent = ReleaseConsent
     private var retryOnReconnect = false
+    private var connection = UUID()
     private struct ChatAvailability: Equatable {
         let owner: String?
         let generation: UInt64
@@ -134,7 +135,10 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         cancelRefresh()
         // A fast disconnect and reconnect can be coalesced into one
         // RoomConditions observation. Ordinary chat activity is not a retry.
-        if !next.connected { retryOnReconnect = false }
+        if !next.connected {
+            connection = UUID()
+            retryOnReconnect = false
+        }
         guard next.available, next.owner != nil else { return }
         chatRecovery = Task { @MainActor [weak self] in
             guard !Task.isCancelled, let self, let bus = self.bus,
@@ -192,6 +196,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         let ticket = UUID()
         let permission = bus.chatPermissionRevision
         let generation = bus.link.chatGeneration
+        let connection = self.connection
         refreshID = ticket
         refresh = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -209,7 +214,13 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                       self.bus?.link.chatGeneration == generation else { return false }
                 return self.consent?.owner == choice.owner && self.consent?.thread == choice.thread
             }
-            guard !Task.isCancelled, authorized(), self.versionChanged else { return }
+            if let retry = choice.retryAfter {
+                let wait = min(3600, retry.timeIntervalSince(self.now()))
+                if wait > 0 {
+                    do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+                }
+            }
+            guard !Task.isCancelled, authorized(), self.versionChanged, self.consent == choice else { return }
             guard let sent = choice.submitted(self.current) else { return }
             do {
                 try await send(choice.notice(self.current), choice.thread, authorized) {
@@ -222,20 +233,26 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                     self.consent = sent
                 }
             } catch {
-                guard !Task.isCancelled, authorized() else { return }
-                self.retryOnReconnect = true
-                // Only an explicit invalid-thread response can revoke the
-                // writer's marker. A fresh device-only destination will be
-                // verified on the next connection through the same checks.
-                guard case LinkFailure.http(let code, _) = error, [404, 410].contains(code),
-                      let saved = self.consent, saved == choice || saved == sent,
-                      self.recordMatches(saved) else { return }
-                var replacement = choice
-                replacement.thread = UUID()
+                if !Task.isCancelled, authorized() { self.retryOnReconnect = true }
+                // A disconnect can cancel this operation just after a refusal
+                // arrived. Permit repair of the exact stored choice, without
+                // reauthorizing the cancelled writer or any withdrawn grant.
+                guard self.refreshID == nil || self.refreshID == ticket,
+                      !self.awaitingOwnerErase, !self.cleanupPending, self.refreshOptIn,
+                      !self.preferences.bool(forKey: Self.pendingKey),
+                      let bus = self.bus, bus.chatAllowed, bus.chatPermissionRevision == permission,
+                      self.owner == choice.owner, bus.link.verifiedMediaOwner == choice.owner,
+                      let saved = self.consent, self.recordMatches(saved),
+                      let retry = choice.recovering(self.current, saved: saved, failure: error, now: self.now())
+                else { return }
                 do {
-                    try self.persist(replacement)
-                    self.consent = replacement
+                    try self.persist(retry)
+                    self.consent = retry
                 } catch { return }
+                self.retryOnReconnect = self.connection == connection
+                if !self.retryOnReconnect, self.refreshID == nil {
+                    self.changed(bus.conditions)
+                }
             }
         }
     }
@@ -297,14 +314,8 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     }
 
     private var safeToLeave: Bool {
-        guard canCheck, let bus else { return false }
-        let state = bus.conditions
-        return !state.preparingConversation && !state.pendingDecision && !state.preserveCall &&
-            !bus.phoneCardVisible && !bus.phonePromptVisible && !bus.browserDecisionVisible &&
-            !bus.trainingVisible && !bus.media.announcement && bus.spokenPromptID == nil &&
-            bus.media.invitation == nil && bus.media.phase != .incoming && !bus.media.noteRecording &&
-            !bus.link.sending && !bus.link.chatCreating && bus.link.activeChat == nil &&
-            !bus.link.closingCall && !bus.link.awaitingCallEnd
+        guard let bus else { return false }
+        return bus.conditions.allowsReleaseTransition(on: bus)
     }
 
     typealias OpenPage = @MainActor (URL, @escaping @MainActor (Bool) -> Void) -> Void

@@ -303,3 +303,26 @@ extension VoicePolicyTests {
         XCTAssertTrue(SpokenText.questionEnding("需要我幫忙嗎"))
     }
 }
+
+extension VoicePolicyTests {
+    func testInvitationRefusalOrPostponementOverridesAnOpeningYesInEveryLanguage() {
+        let declined = ["Yes, I won't talk now", "Yes, I won’t talk now", "Sure, I will not answer",
+                        "Yes, please call me tomorrow", "Yes, but let's postpone",
+                        "はい、明日にして", "うん、今日はちょっと", "はい、またの機会に",
+                        "好的，明天再联系", "好，晚一点", "好的，晚一点再聊", "好啊，下午再说",
+                        "好的，明天再聯絡", "好，晚一點", "好，明天再聯繫", "好，晚上再談"]
+        for reply in declined { XCTAssertEqual(InvitationAnswer.classify(reply), .no, reply) }
+        for reply in ["Yes, I'm not sure", "はい、やっぱり…", "はい、ちょっと考えます", "好，我再想一下", "好，先保留"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .unclear, reply)
+        }
+    }
+
+    func testClearInvitationFollowUpsCanStillAskAboutTomorrowOrLaterEvents() {
+        for reply in ["Yes, what is on my calendar tomorrow?", "Yes, I can travel tomorrow",
+                      "はい、明日の予定を確認して", "はい、明日何時に出発するの？",
+                      "好的，告诉我明天的安排", "好，晚一点会下雨吗？",
+                      "好的，明天的天氣如何？", "好，晚一點會下雨嗎？"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .yes, reply)
+        }
+    }
+}

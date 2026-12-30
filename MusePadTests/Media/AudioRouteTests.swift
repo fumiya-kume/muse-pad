@@ -191,3 +191,46 @@ extension AudioRouteTests {
         XCTAssertEqual(mix.gain, 0.33)
     }
 }
+
+extension AudioRouteTests {
+    func testFailedSessionReleaseRetriesOnceAndRestoresWithoutChangingTheNewOwnerLevel() throws {
+        enum Temporary: Error { case busy }
+        var mix = AudioMix()
+        mix.activate(.reply)
+        mix.gain = 0.60
+        let retry = try XCTUnwrap(mix.deactivate { throw Temporary.busy })
+        XCTAssertTrue(mix.ducking)
+        XCTAssertEqual(retry.delay, 1)
+        XCTAssertNil(mix.deactivate { XCTFail("Repeated stop must share a single retry") })
+        mix.gain = 0
+        var releases = 0
+        XCTAssertNil(mix.deactivate(retrying: retry) { releases += 1 })
+        XCTAssertNil(mix.deactivate(retrying: retry) { releases += 1 })
+        XCTAssertEqual(releases, 1)
+        XCTAssertNil(mix.purpose)
+        XCTAssertFalse(mix.ducking)
+        XCTAssertEqual(mix.gain, 0)
+    }
+
+    func testRepeatedReleaseFailuresBackOffAndCannotDeactivateAnyReplacementSession() throws {
+        enum Temporary: Error { case busy }
+        var mix = AudioMix()
+        mix.activate(.conversation)
+        var ticket = try XCTUnwrap(mix.deactivate { throw Temporary.busy })
+        for delay in [2.0, 4, 8, 16, 32, 60, 60] {
+            let retired = ticket
+            ticket = try XCTUnwrap(mix.deactivate(retrying: retired) { throw Temporary.busy })
+            XCTAssertEqual(ticket.delay, delay)
+            XCTAssertNil(mix.deactivate(retrying: retired) { XCTFail("Old retry still active") })
+        }
+        mix.activate(.conversation)
+        XCTAssertNil(mix.deactivate(retrying: ticket) { XCTFail("New conversation was interrupted") })
+        XCTAssertTrue(mix.ducking)
+        let failed = try XCTUnwrap(mix.deactivate { throw Temporary.busy })
+        XCTAssertEqual(failed.delay, 1)
+        mix.activate(.standby)
+        XCTAssertNil(mix.deactivate(retrying: failed) { XCTFail("New listener was interrupted") })
+        XCTAssertEqual(mix.purpose, .standby)
+        XCTAssertFalse(mix.ducking)
+    }
+}

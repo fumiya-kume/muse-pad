@@ -101,6 +101,35 @@ struct AudioMix {
     var gain: Float = 1
     var ducking: Bool { purpose?.duckOthers == true }
 
-    mutating func activate(_ purpose: Purpose) { self.purpose = purpose }
-    mutating func release() { purpose = nil }
+    struct ReleaseRetry: Equatable {
+        let id = UUID()
+        let delay: TimeInterval
+    }
+    private var pending: ReleaseRetry?
+
+    mutating func activate(_ purpose: Purpose) {
+        pending = nil
+        self.purpose = purpose
+    }
+
+    mutating func release() {
+        pending = nil
+        purpose = nil
+    }
+
+    /// Only one retry can own a failed deactivation. A new activation
+    /// retires the previous ticket even when its purpose is identical.
+    mutating func deactivate(retrying prior: ReleaseRetry? = nil,
+                             operation: () throws -> Void) -> ReleaseRetry? {
+        guard purpose != nil, pending == prior else { return nil }
+        do {
+            try operation()
+            release()
+            return nil
+        } catch {
+            let next = ReleaseRetry(delay: min(60, (prior?.delay ?? 0.5) * 2))
+            pending = next
+            return next
+        }
+    }
 }

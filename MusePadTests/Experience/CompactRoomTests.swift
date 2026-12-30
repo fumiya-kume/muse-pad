@@ -473,6 +473,74 @@ final class CompactRoomTests: XCTestCase {
         XCTAssertEqual(room.destination(for: .unlock), .updates)
     }
 
+    @MainActor func testReleaseBadgeCannotCancelAudioOrPreparationBeforeOwnerUnlock() async throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        let release = PublishedBuild(version: try XCTUnwrap(CabinVersion("2")), date: "2025-03-01", changes: [])
+        let store = RoomReleases(current: "1", load: { [release] })
+        store.install(in: bus)
+        bus.link.owner = "owner"
+        bus.link.status = .ready
+        bus.panel = .chat
+        bus.passcodeSet = true
+        room.sync()
+        await store.lookup()
+        let badge = try XCTUnwrap(RoomStandbyAction.visible(in: room, releases: store))
+        XCTAssertEqual(badge, .updates)
+        let session = room.accessSession
+        var endings = 0
+        bus.endCall = { endings += 1 }
+
+        func rejectTransition() {
+            XCTAssertNil(RoomStandbyAction.visible(in: room, releases: store))
+            badge.perform(in: room, releases: store)
+            room.present(.updates)
+            XCTAssertNil(room.overlay)
+            XCTAssertEqual(room.accessSession, session)
+            XCTAssertFalse(bus.conditions.modal)
+            XCTAssertEqual(endings, 0)
+        }
+
+        // The SwiftUI snapshot can still be from the previous idle frame.
+        bus.media.announcement = true
+        bus.media.phase = .speak
+        rejectTransition()
+        XCTAssertTrue(bus.media.announcement)
+        bus.media.phase = .idle
+        bus.media.announcement = false
+        bus.media.noteRecording = true
+        rejectTransition()
+        XCTAssertTrue(bus.media.noteRecording)
+        bus.media.noteRecording = false
+        bus.media.capturing = true
+        rejectTransition()
+        bus.media.capturing = false
+        let request = try XCTUnwrap(RoomCallRequest(room))
+        room.preparingConversation = request
+        rejectTransition()
+        XCTAssertEqual(room.preparingConversation?.id, request.id)
+        room.cancelPreparedConversation()
+        bus.link.closingCall = true
+        rejectTransition()
+        bus.link.closingCall = false
+        bus.link.sending = true
+        rejectTransition()
+        bus.link.sending = false
+        bus.trainingVisible = true
+        rejectTransition()
+        bus.trainingVisible = false
+        room.sync()
+        XCTAssertNil(room.overlay)
+        let restored = try XCTUnwrap(RoomStandbyAction.visible(in: room, releases: store))
+        restored.perform(in: room, releases: store)
+        XCTAssertEqual(room.overlay, .unlock)
+        XCTAssertEqual(room.destination(for: .unlock), .unlock)
+        XCTAssertTrue(room.acceptUnlock(try XCTUnwrap(room.unlockTarget)))
+        XCTAssertEqual(room.destination(for: .unlock), .updates)
+        XCTAssertEqual(endings, 0)
+    }
+
     func testTranscriptLatestDisappearsAtBottomOrWhenResizingRevealsIt() {
         var position = TranscriptPosition()
         position.resize(200)
