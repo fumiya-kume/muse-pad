@@ -76,6 +76,9 @@ enum LinkCommands {
         func cancel() { work.cancel(); expiry.cancel() }
     }
     private let commands: [String: RoomCommand]
+    private let availableTraining: () -> Set<String>
+    private(set) var offeredTraining: Set<String> = []
+    private var pendingResults = Set<String>()
     private let registrationID = UUID().uuidString
     private var stream: LinkStream?
     private var running = [String: Running]()
@@ -84,18 +87,55 @@ enum LinkCommands {
     private(set) var registered = false
     private var valid = true
     var onReady: () -> Void = {}
-    var onAction: (String) -> Void = { _ in }
+    /// Capture the interested call when the invocation arrives. A completion
+    /// received after an asynchronous command cannot attach to a newer call.
+    var onAction: (String, LinkObject) -> ((LinkObject) -> Void)? = { _, _ in nil }
     var onRemoval: () -> Void = {}
+    var onCooldown: ((TimeInterval) -> Void)?
 
-    init(commands: [String: RoomCommand]) { self.commands = LinkCommands.advertise(commands) }
+    init(commands: [String: RoomCommand], availableTraining: @escaping () -> Set<String> = { [] }) {
+        self.commands = LinkCommands.advertise(commands)
+        self.availableTraining = availableTraining
+    }
+
+    /// Refresh is an explicit local reconnect, never a new registration on
+    /// this stream. Preserve pending prompts, split records and unsent results.
+    var idleForRegistration: Bool {
+        valid && registered && running.isEmpty && pendingResults.isEmpty &&
+        !decoder.hasPartialRecord && stream?.aloneAndWaiting == true
+    }
+
+    private func permits(_ name: String) -> Bool {
+        !name.hasPrefix("wakeword.") || (offeredTraining.contains(name) && availableTraining().contains(name))
+    }
 
     func run(_ mux: LinkMultiplexer, node: String) async throws {
+        let rejection = LinkRejection()
+        rejection.onCooldown = onCooldown
+        do {
+            try await register(mux, node: node, rejection: rejection)
+        } catch {
+            // A reset can interrupt open/write or clear buffered headers,
+            // but never cancels an authenticated server deadline.
+            if let cooldown = rejection.cooldown { throw cooldown }
+            throw error
+        }
+    }
+
+    private func register(_ mux: LinkMultiplexer, node: String, rejection: LinkRejection) async throws {
         let request = LinkRequest("/api/gadget/control", service: .gadget, method: "POST")
-        let channel = try await mux.open(request, duplex: true, timeout: 20, capacity: 4_194_308)
+        let channel = try await mux.open(request, duplex: true, timeout: 20, capacity: 4_194_308,
+                                         rejection: rejection)
         guard valid else { channel.cancel(); throw LinkFailure.closed }
         stream = channel
         defer { stop() }
-        let registration = LinkCommands.register(id: registrationID, node: node, commands: commands)
+        if let cooldown = rejection.cooldown { throw cooldown }
+        // Snapshot the menu immediately before encoding. A subsequent grant
+        // cannot admit anything missing from this authenticated registration.
+        let available = availableTraining()
+        let offered = commands.filter { !$0.key.hasPrefix("wakeword.") || available.contains($0.key) }
+        offeredTraining = Set(offered.keys.filter { $0.hasPrefix("wakeword.") })
+        let registration = LinkCommands.register(id: registrationID, node: node, commands: offered)
         try await channel.write(LinkRecords.encode(registration))
         let headers = try await channel.headers()
         guard headers.success else { throw LinkFailure.http(headers.status, nil) }
@@ -113,20 +153,35 @@ enum LinkCommands {
         stream = nil
     }
 
-    private func process(_ bytes: Data) throws {
+    private func records(_ bytes: Data) throws -> [LinkObject] {
+        guard valid else { throw LinkFailure.closed }
+        let values = try decoder.read(bytes)
+        // A coalesced registration outcome must never hide an authenticated
+        // removal or briefly grant access when the same batch revokes it.
         let removals = ["link.unpaired", "node.unpaired"]
-        for object in try decoder.read(bytes) {
+        if values.contains(where: { record in
+            removals.contains(record["method"] as? String ?? "") ||
+            removals.contains(record["event"] as? String ?? "")
+        }) {
+            stop()
+            onRemoval()
+            throw LinkFailure.revoked
+        }
+        return values
+    }
+
+    private func process(_ bytes: Data) throws {
+        for object in try records(bytes) {
             guard valid else { throw LinkFailure.closed }
             let method = object["method"] as? String
-            let event = object["event"] as? String
-            if removals.contains(method ?? "") || removals.contains(event ?? "") {
-                stop()
-                onRemoval()
-                throw LinkFailure.revoked
-            }
             if !registered {
                 if object["id"] as? String == registrationID, object["method"] == nil {
-                    guard LinkWire.validReply(object) else { throw LinkFailure.refused }
+                    guard LinkWire.validReply(object) else {
+                        // Only terminal removals matter once registration
+                        // fails. Buffered commands can never run on this path.
+                        while let received = stream?.takeBufferedData() { _ = try records(received) }
+                        throw LinkFailure.refused
+                    }
                     stream?.limit(nil)
                     registered = true
                     onReady()
@@ -143,58 +198,102 @@ enum LinkCommands {
         if let name = LinkWire.identifier(id, maximum: 512) { key = "s" + name }
         else if let number = LinkWire.integer(id) { key = "n" + String(number) }
         else { return }
-        guard running[key] == nil, !past.contains(key) else { return }
+        guard running[key] == nil, !pendingResults.contains(key), !past.contains(key) else { return }
         past.append(key)
         if past.count > 512 { past.removeFirst() }
-        guard let name = record["command"] as? String, let command = commands[name] else {
-            send(id, error: "Command unavailable")
+        guard let name = record["command"] as? String, let command = commands[name], permits(name) else {
+            send(id, key: key, error: "Command unavailable")
             return
         }
         let params = record["params"] ?? LinkObject()
         guard let args = params as? LinkObject, LinkCommands.accepts(command, args: args),
               let budget = LinkWire.integer(record["timeout_ms"] ?? command.timeoutMS), budget > 0 else {
-            send(id, error: "Invalid parameters")
+            send(id, key: key, error: "Invalid parameters")
             return
         }
         let ordinary = name != "device.guide"
         guard running.count < 12, !ordinary || running.values.filter({ $0.ordinary }).count < 4 else {
-            send(id, error: "Device busy")
+            send(id, key: key, error: "Device busy")
             return
         }
         let duration = min(budget, command.timeoutMS)
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(duration))
+        let observed = ShortcutCompletion.localArguments(name, input: args)
+        let completion = observed.flatMap { onAction(name, $0) }
         let work = Task { @MainActor [weak self] in
             guard let self, self.valid, !Task.isCancelled else { return }
             do {
-                let answer = try await command.run(args)
-                guard !Task.isCancelled, self.valid, let active = self.running.removeValue(forKey: key) else { return }
+                guard self.permits(name) else { throw RoomFailure("Command unavailable") }
+                let reply = try await command.prepare(args)
+                guard !Task.isCancelled, self.valid, let active = self.running.removeValue(forKey: key) else {
+                    reply.finish()
+                    return
+                }
                 active.expiry.cancel()
-                if LinkWire.bool(answer["already_done"]) != true { self.onAction(name) }
-                self.send(id, payload: answer)
+                // The device action has taken place. Record that fact once,
+                // independently of when the protected response can be written.
+                // The full payload still needs authorization at every send.
+                if let completion, let observed, reply.authorized,
+                   let receipt = ShortcutCompletion.localReceipt(name, arguments: observed, result: reply.payload) {
+                    completion(receipt)
+                }
+                self.send(id, key: key, reply: reply, deadline: deadline)
             } catch {
                 guard !Task.isCancelled, self.valid, let active = self.running.removeValue(forKey: key) else { return }
                 active.expiry.cancel()
                 let reason = (error as? RoomFailure)?.reason ?? "Action failed"
-                self.send(id, error: String(reason.prefix(180)))
+                self.send(id, key: key, error: String(reason.prefix(180)))
             }
         }
         let expiry = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(duration)) } catch { return }
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             guard let self, self.valid, let active = self.running.removeValue(forKey: key) else { return }
             active.work.cancel()
-            self.send(id, error: "Action timed out")
+            self.send(id, key: key, error: "Action timed out")
         }
         running[key] = Running(work: work, expiry: expiry, ordinary: ordinary)
     }
 
-    private func send(_ id: Any, payload: LinkObject? = nil, error: String? = nil) {
-        var result: LinkObject = ["method": "link.result", "id": id, "ok": payload != nil]
-        result["payload"] = payload
+    private func send(_ id: Any, key: String, reply: RoomReply? = nil,
+                      deadline: ContinuousClock.Instant? = nil, error: String? = nil) {
+        var result: LinkObject = ["method": "link.result", "id": id, "ok": reply != nil]
+        result["payload"] = reply?.payload
         result["error"] = error
-        let fallback: LinkObject = ["method": "link.result", "id": id, "ok": false, "error": "Result unavailable"]
-        guard let encoded = (try? LinkRecords.encode(result)) ?? (try? LinkRecords.encode(fallback)) else { return }
+        let failure: LinkObject = ["method": "link.result", "id": id, "ok": false, "error": "Result unavailable"]
+        guard let fallback = try? LinkRecords.encode(failure) else { reply?.finish(); return }
+        let encoded = try? LinkRecords.encode(result)
+        pendingResults.insert(key)
         Task { @MainActor [weak self] in
+            defer {
+                reply?.finish()
+                self?.pendingResults.remove(key)
+            }
             guard let self, self.valid, let stream = self.stream else { return }
-            do { try await stream.write(encoded) } catch { self.stop() }
+            do {
+                guard let reply, reply.isProtected else {
+                    try await stream.write(encoded ?? fallback)
+                    return
+                }
+                guard let deadline, let encoded else {
+                    reply.finish()
+                    try await stream.write(fallback)
+                    return
+                }
+                let allowed: () -> Bool = { [weak self, weak stream] in
+                    guard let self, let stream else { return false }
+                    return self.valid && self.stream === stream && stream.receiving &&
+                        ContinuousClock.now < deadline && reply.authorized
+                }
+                do {
+                    try await stream.write(encoded, revalidate: reply.revalidate, authorized: allowed)
+                } catch LinkFailure.refused {
+                    // A preflight refusal left the payload unsent. If the sink
+                    // failed after starting a write, the mux is already closed.
+                    guard self.valid, self.stream === stream, stream.receiving else { return }
+                    reply.finish()
+                    try await stream.write(fallback)
+                }
+            } catch { self.stop() }
         }
     }
 }

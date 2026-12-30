@@ -9,6 +9,7 @@ import XCTest
         let service: UInt64
         let kind: Int
         let path: String
+        let headers: [String: String]
         let body: Data
         let closed: Bool
     }
@@ -20,8 +21,16 @@ import XCTest
         let frame = try LinkProto(outer.bytes(2))
         let kind = try XCTUnwrap(frame.fields.first(where: { (2...5).contains($0.0) })?.0)
         let payload = try LinkProto(frame.bytes(kind))
+        var headers = [String: String]()
+        if kind == 2 {
+            for (number, item) in payload.fields where number == 3 {
+                guard case .data(let raw) = item else { throw LinkFailure.invalid }
+                let header = try LinkProto(raw)
+                headers[try header.text(1).lowercased()] = try header.text(2)
+            }
+        }
         let request = Request(stream: try frame.number(1), service: try outer.number(1), kind: kind,
-                              path: kind == 2 ? try payload.text(2) : "",
+                              path: kind == 2 ? try payload.text(2) : "", headers: headers,
                               body: kind == 5 ? Data() : try payload.bytes(kind == 2 ? 4 : 1),
                               closed: kind == 5 ? true : try payload.number(kind == 2 ? 5 : 2) != 0)
         self.seen.append(request)
@@ -124,6 +133,117 @@ final class LinkStreamTests: XCTestCase {
         XCTAssertTrue(removed)
         XCTAssertFalse(control.registered)
         peer.mux.close()
+    }
+
+    @MainActor func testRemovalWinsOverRegistrationRepliesRegardlessOfOrder() async throws {
+        for field in ["method", "event"] {
+            for name in ["link.unpaired", "node.unpaired"] {
+                for order in 0..<4 {
+                    let peer = LinkTestService()
+                    let control = LinkControl(commands: [:])
+                    var removed = 0
+                    control.onRemoval = { removed += 1 }
+                    control.onReady = { XCTFail("A revoked registration cannot publish ready") }
+                    peer.handle = { [weak peer] request in
+                        guard let peer, request.kind == 4 else { return }
+                        var decoder = LinkRecords()
+                        let id = try XCTUnwrap(decoder.read(request.body).first?["id"] as? String)
+                        let refusal = try LinkRecords.encode(["id": id, "ok": false])
+                        let removal = try LinkRecords.encode([field: name])
+                        switch order {
+                        case 0:
+                            try peer.send(request.stream, status: 200, body: refusal + removal, end: true)
+                        case 1:
+                            try peer.send(request.stream, status: 200, body: removal + refusal + removal, end: true)
+                        case 2:
+                            let rejection = try LinkRecords.encode(["id": id, "error": "rejected"])
+                            try peer.send(request.stream, status: 200, body: rejection + removal.prefix(2))
+                            try peer.send(request.stream, body: Data(removal.dropFirst(2)), end: true)
+                        default:
+                            let approval = try LinkRecords.encode(["id": id, "ok": true])
+                            try peer.send(request.stream, status: 200, body: approval + removal, end: true)
+                        }
+                    }
+                    do { try await control.run(peer.mux, node: "unit"); XCTFail() }
+                    catch { XCTAssertEqual(error as? LinkFailure, .revoked) }
+                    XCTAssertEqual(removed, 1)
+                    XCTAssertFalse(control.registered)
+                    peer.mux.close()
+                }
+            }
+        }
+    }
+
+    @MainActor func testRefusalAndUnauthenticatedResponseBodiesDoNotRevoke() async throws {
+        for status in [200, 403, 503] {
+            let peer = LinkTestService()
+            let control = LinkControl(commands: [:])
+            control.onReady = { XCTFail("Registration was refused") }
+            control.onRemoval = { XCTFail("No valid removal event") }
+            peer.handle = { [weak peer] request in
+                guard let peer, request.kind == 4 else { return }
+                var decoder = LinkRecords()
+                let id = try XCTUnwrap(decoder.read(request.body).first?["id"] as? String)
+                let body: LinkObject = status == 200
+                    ? ["id": id, "error": ["event": "link.unpaired"]]
+                    : ["method": "node.unpaired"]
+                try peer.send(request.stream, status: status, body: LinkRecords.encode(body), end: true)
+            }
+            do { try await control.run(peer.mux, node: "unit"); XCTFail() }
+            catch { XCTAssertEqual(error as? LinkFailure, status == 200 ? .refused : .http(status, nil)) }
+            peer.mux.close()
+        }
+    }
+
+    @MainActor func testServiceCooldownSurvivesEarlyReplyAndResetAndBlocksManualWake() async throws {
+        let now = Date(timeIntervalSince1970: 0)
+        for status in [429, 503] {
+            for step in [2, 4] {
+                for interrupted in [false, true] {
+                    let peer = LinkTestService()
+                    let control = LinkControl(commands: [:])
+                    var delays: [TimeInterval] = []
+                    control.onCooldown = { delays.append($0) }
+                    peer.handle = { [weak peer] request in
+                        guard let peer, request.kind == step else { return }
+                        try peer.send(request.stream, status: status, headers: [("rEtRy-AfTeR", "120")],
+                                      end: !interrupted)
+                        XCTAssertEqual(delays, [120])
+                        if interrupted { peer.mux.close() }
+                    }
+                    do { try await control.run(peer.mux, node: "unit"); XCTFail() }
+                    catch LinkFailure.http(let received, let retry) {
+                        XCTAssertEqual(received, status)
+                        XCTAssertEqual(retry, 120)
+                        var schedule = LinkBackoff()
+                        let seconds = schedule.delay(for: received, vm: "sample", retry: retry, uptime: 31)
+                        XCTAssertEqual(seconds, 120)
+                        let deadline = now.addingTimeInterval(seconds)
+                        var plan = LinkReconnect()
+                        plan.wait()
+                        XCTAssertFalse(plan.request(running: true, deadline: deadline,
+                                                    now: now.addingTimeInterval(119)))
+                        XCTAssertNil(plan.takeWake(status: received, vm: "sample", retry: retry))
+                        XCTAssertTrue(plan.request(running: true, deadline: deadline, now: deadline))
+                    }
+                    if step == 2 { XCTAssertFalse(peer.seen.contains { $0.kind == 4 }) }
+                    XCTAssertFalse(control.registered)
+                    peer.mux.close()
+                }
+            }
+        }
+    }
+
+    func testResponseDelayParsesDeltaSecondsAndDatesAndRejectsInvalidValues() {
+        let now = Date(timeIntervalSince1970: 0)
+        XCTAssertEqual(LinkRetryAfter.parse(" 0120 "), 120)
+        XCTAssertEqual(LinkRetryAfter.parse("Thu, 01 Jan 1970 00:02:00 GMT", now: now), 120)
+        XCTAssertEqual(LinkRetryAfter.parse(String(repeating: "9", count: 512)), 3600)
+        for bad in ["", "-5", "+5", "0.5", "NaN", "120 seconds", "120, 60"] {
+            XCTAssertNil(LinkRetryAfter.parse(bad, now: now))
+        }
+        var backoff = LinkBackoff()
+        XCTAssertEqual(backoff.delay(for: 429, vm: nil, retry: LinkRetryAfter.parse("0"), uptime: 0), 30)
     }
 
     @MainActor func testRegistrationRefusedAndBrokenSend() async throws {

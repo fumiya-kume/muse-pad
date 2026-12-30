@@ -75,6 +75,16 @@ struct VoiceSample {
     private var talking = false
 
     var detecting: Bool { talking }
+    var noiseReference: Double { noise }
+
+    /// A short cue-to-speech gap can contain no useful quiet blocks. Accept an
+    /// independently surveyed reference without treating its next block as the
+    /// entire ambient estimate.
+    mutating func calibrate(ambient: Double) {
+        guard !talking, ambient.isFinite else { return }
+        noise = min(1_500, max(40, ambient))
+        surveyed = 6
+    }
 
     mutating func measureNoise(_ samples: [Int16]) {
         let level = VoicePCM.rms(samples)
@@ -134,7 +144,12 @@ struct LocalPractice {
         for i in stride(from: 0, to: samples.count, by: 480) where i + 480 <= samples.count {
             if detector.feed(Array(samples[i..<(i + 480)])) { matched = true; break }
         }
-        if !matched { matched = detector.feed(Array(repeating: 0, count: 480)) }
+        if !matched {
+            let quiet = [Int16](repeating: 0, count: 480)
+            for _ in 0..<OfflineListener.quietTailBlocks {
+                if detector.feed(quiet) { matched = true; break }
+            }
+        }
         submit(shape, streamingMatch: matched)
     }
 

@@ -21,6 +21,10 @@ enum SpaceOperation: String, CaseIterable {
     case cancel = "notice.remove"
 
     func command(run: @escaping RoomCommand.Handler) -> RoomCommand {
+        protectedCommand { fields in RoomReply(try await run(fields)) }
+    }
+
+    func protectedCommand(prepare: @escaping RoomCommand.Prepare) -> RoomCommand {
         typealias Field = RoomCommand.Field
         let name = Field(.string, "1–32 ASCII letters, numbers, hyphens or underscores")
         let path = Field(.string, "File in the paired workspace")
@@ -97,8 +101,8 @@ enum SpaceOperation: String, CaseIterable {
             description = "Cancel a preparation schedule without changing its widget."
             required = ["name": name]
         }
-        return RoomCommand(rawValue, description, required: required, optional: optional,
-                           timeoutMS: budget * 1000, run: run)
+        return RoomCommand(protected: rawValue, description, required: required, optional: optional,
+                           timeoutMS: budget * 1000, prepare: prepare)
     }
 }
 
@@ -115,7 +119,7 @@ enum RoomDesign {
         return """
         MusePad room design · \(screen(half: half)).
         Draw a unified landscape in full color, at a stable 2:1 size. All positions are pixels from the upper left.
-        At rest the visible region is x \(px(341))–\(px(1707)), full height. Put Muse on x \(px(1024)), head near y \(px(92)), feet near y \(px(963)). Keep natural movement inside x \(px(830))–\(px(1218)). Keep face and body recognizable in a narrow center crop.
+        At rest the visible region is x \(px(341))–\(half ? 853 : 1707), full height. Put Muse on x \(px(1024)), head near y \(px(92)), feet near y \(px(963)). Keep natural movement inside x \(px(830))–\(px(1218)). Keep face and body recognizable in a narrow center crop.
         Reserve upper left x \(px(341))–\(px(855)), y 0–\(px(260)) for time and date, upper right x \(px(1530))–\(px(1707)), y 0–\(px(170)) for settings, and y \(px(875))–\(px(1024)) for the lower controls. A pan puts Muse on the open half. Keep left x 0–\(px(740)) and right x \(px(1308))–\(px(2048)) quiet for glass panels, conversation and tall cards. Avoid detailed objects behind captions, especially in the lower half of narrow views.
         Agree on setting, mood, light, furniture and first actions. Explain cost and get agreement before every generation or remake. First review the empty interior, then review the current avatar and room painted as one scene. Keep both stills for the owner. Wait for approval of both before making movies. Leave all UI, writing, captions, labels and reflections of controls out.
         Use the same full-color reference for each shot. Begin with no more than six daytime clips, usually a seamless 5–10 second H.264 MP4 idle loop plus connect, listen, think, speak and sleep. Later batches of six or fewer may add music, incoming, actions or -night variants on request. A new day background retires the night background.

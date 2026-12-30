@@ -2,12 +2,35 @@
 import Foundation
 import SwiftUI
 
+enum WakeDestination { case shortcut, chat }
+
 enum LinkStatus: Equatable {
-    case unpaired, enrolling, reconnecting, offline, unavailable, ready, damaged
+    case unpaired, enrolling, reconnecting, offline, ready, damaged
+    /// The paired VM was selected but its service did not connect.
+    case serviceUnavailable
+    /// The local registration is not established. Never mount the retained owner.
+    case unavailable
 }
 
 struct RoomLinkState: Equatable {
     var status = LinkStatus.unpaired
+    var vaultAccess = LinkVaultAccess.checking
+    /// A retry handle, never an authorization to begin a new removal.
+    var removalTicket: UUID?
+    /// Local features share this exact test, even while a restore is
+    /// publishing its fields. A retained owner name alone proves nothing.
+    var registrationVerified: Bool {
+        guard vaultAccess == .ready, removalTicket == nil else { return false }
+        switch status {
+        case .unpaired, .enrolling, .damaged: return owner == nil
+        case .ready, .offline, .reconnecting, .serviceUnavailable: return owner?.isEmpty == false
+        case .unavailable: return false
+        }
+    }
+    var verifiedMediaOwner: String? { registrationVerified ? owner : nil }
+    var waitingForService: Bool {
+        registrationVerified && (status == .reconnecting || status == .serviceUnavailable || status == .offline)
+    }
     /// Stable opaque pairing/workspace scope. Never a token or user-facing name.
     var owner: String?
     var name = "Muse"
@@ -18,7 +41,11 @@ struct RoomLinkState: Equatable {
     var pairingEnds: Date?
     var pairingDetail: String?
     var chatNames = ["Main"]
+    var chatStorage = LinkChatStorage.State.ready
+    var chatCreating = false
+    var chatGeneration: UInt64 = 0
     var selection = "Main"
+    var selectionID: UUID?
     var activeChat: String?
     var greeting = ""
     var sending = false
@@ -62,6 +89,13 @@ struct RoomConditions: Equatable {
     var manualRest = false
     var autoRest = false
     var modal = false
+    /// A protected sheet can keep a live session, never start another one.
+    var preserveCall = false
+    var holdInput = false
+    var pendingDecision = false
+    /// A browser approval may complete while the media service is still
+    /// holding input. Other simultaneous decisions always take precedence.
+    var browserDecisionOnly = false
     var authorized = false
     var phoneBusy = false
     var presenceAllowed = true
@@ -71,7 +105,17 @@ struct RoomConditions: Equatable {
     var inCall = false
     var owner: String?
     var phase = RoomPhase.idle
+
+    func permitsConversation(existing: Bool) -> Bool {
+        guard foreground, !muted, !manualRest, !phoneBusy, presenceAllowed,
+              linked, ready, owner != nil else { return false }
+        if modal { return preserveCall && inCall && existing }
+        return existing || (!pendingDecision && !holdInput)
+    }
 }
+
+/// A category, never the actual memo or the names of imported files.
+enum OfflineRoomContents: Equatable { case unknown, empty, memo, media, memoAndMedia }
 
 struct RoomWidget: Identifiable, Equatable {
     var id: String
@@ -83,16 +127,100 @@ struct RoomWidget: Identifiable, Equatable {
 /// One instance per process. Modules install callbacks before the foreground
 /// transition, keep mutable service state private, and publish display snapshots.
 @MainActor final class RoomBus: ObservableObject {
-    @Published var link = RoomLinkState()
+    @Published var link = RoomLinkState() {
+        didSet {
+            // Wait for assignment, not the publisher's willSet. Stopping a
+            // live audio session can itself clear link.activeChat.
+            if link.status != oldValue.status || link.verifiedMediaOwner != oldValue.verifiedMediaOwner ||
+                link.chatStorage != oldValue.chatStorage || link.chatGeneration != oldValue.chatGeneration ||
+                link.selection != oldValue.selection || link.selectionID != oldValue.selectionID ||
+                link.activeChat != oldValue.activeChat || link.chatCreating != oldValue.chatCreating {
+                // Never carry a partial local transcript into another chat,
+                // even if the selection returns before the recognition callback.
+                retireWakeRequest()
+            }
+            if link.verifiedMediaOwner != oldValue.verifiedMediaOwner { mediaRegistrationChanged() }
+        }
+    }
+    /// Name of the owner-scoped chat whose messages or call captions are on screen.
+    /// A selection made during a call applies to the next conversation.
+    var lineDestination: String?
     @Published var lines: [RoomLine] = []
-    @Published var media = RoomMediaState()
-    @Published var conditions = RoomConditions()
-    @Published var presenceAllowed = true
+    @Published var media = RoomMediaState() {
+        didSet {
+            if media.phase == .speak || media.playing || !media.inCall { phoneVoiceInput?.playback() }
+        }
+    }
+    @Published var conditions = RoomConditions() {
+        didSet {
+            if conditions.presenceAllowed != oldValue.presenceAllowed { chatPermissionRevision &+= 1 }
+            if oldValue.permitsConversation(existing: false) && !conditions.permitsConversation(existing: false) {
+                retireWakeRequest()
+            }
+            if !conditions.foreground || conditions.muted || !conditions.presenceAllowed ||
+                conditions.phoneBusy || conditions.manualRest || conditions.autoRest {
+                retireWidgetSpeech()
+                phoneVoiceInput?.cancel()
+            } else if conditions.modal || conditions.holdInput { retireWidgetSpeech() }
+        }
+    }
+    @Published var presenceAllowed = true {
+        didSet {
+            if oldValue != presenceAllowed { chatPermissionRevision &+= 1 }
+            if !presenceAllowed { holdVoiceInput() }
+        }
+    }
+    // Contact and notification permissions are separate from conversation access.
+    // A phone reconnect cannot revive an earlier pending send.
+    private(set) var chatPermissionRevision: UInt64 = 0
+    var chatAllowed: Bool { presenceAllowed && conditions.presenceAllowed }
     /// An audio route, unlocked screen or disabled call gate never proves companion identity.
-    @Published var trustedDevicePresent = false
-    @Published var phoneBusy = false
-    @Published var phoneCardVisible = false
-    @Published var browserVisible = false
+    @Published var trustedDevicePresent = false {
+        didSet {
+            guard trustedDevicePresent != oldValue else { return }
+            trainingPhoneRevision &+= 1
+            trainingAuthorityChanged()
+        }
+    }
+    @Published var phoneBusy = false {
+        didSet { if phoneBusy { holdVoiceInput() } }
+    }
+    @Published var phoneCardVisible = false {
+        didSet { if phoneCardVisible { holdVoiceInput() } }
+    }
+    /// Owned by the current call. The visible phone sheet closes the remote
+    /// microphone path synchronously, including before SwiftUI reconciliation.
+    weak var phoneVoiceInput: PhoneVoiceInput?
+    @Published var phonePromptVisible = false {
+        didSet {
+            if phonePromptVisible { retireWakeRequest(); retireWidgetSpeech() }
+            if oldValue != phonePromptVisible { phoneVoiceInput?.visibility(phonePromptVisible) }
+        }
+    }
+    @Published var trainingVisible = false {
+        didSet { if trainingVisible { holdVoiceInput() } }
+    }
+    var browserVideoFailure: (() -> Void)?
+    var refreshBrowserDecision: (() -> Void)?
+    @Published var browserDecisionVisible = false {
+        didSet {
+            guard oldValue != browserDecisionVisible else { return }
+            if browserDecisionVisible {
+                // Close the live input gate before the first decision frame.
+                refreshBrowserDecision?()
+            } else {
+                // Dismissal can occur inside another conditions transition.
+                // Recompute all holds after that transition has finished.
+                Task { @MainActor [weak self] in self?.refreshBrowserDecision?() }
+            }
+        }
+    }
+    @Published var browserVisible = false {
+        didSet {
+            if browserVisible { holdVoiceInput() }
+            else if browserDecisionVisible { browserDecisionVisible = false }
+        }
+    }
     @Published var widgets: [RoomWidget] = []
     @Published var memo = ""
     @Published var scheduledWidget: String?
@@ -100,10 +228,33 @@ struct RoomWidget: Identifiable, Equatable {
     @Published var customScene = false
     @Published var selectedWidget: String?
     @Published var panel = RoomPanel.center
-    @Published var passcodeSet = false
+    @Published var passcodeSet = false {
+        didSet {
+            if passcodeSet { phoneVoiceInput?.cancel() }
+            guard passcodeSet != oldValue else { return }
+            trainingPolicyRevision &+= 1
+            trainingAuthorityChanged()
+        }
+    }
 
     private var modules: [AnyObject] = []
+    /// Installed implementations are the inventory, including operations that
+    /// require an owner's equipment check or a completed enrollment.
     private(set) var commands: [String: RoomCommand] = [:]
+    var trainingDestination: () -> LinkDestination? = { nil }
+    var availableTraining: () -> Set<String> = { [] }
+    @Published var registeredTraining: Set<String> = []
+    var refreshTrainingRegistration: () -> Bool = { false }
+    var canRefreshTraining: Bool {
+        conditions.foreground && conditions.modal && conditions.authorized &&
+        conditions.ready && conditions.owner != nil && conditions.owner == link.verifiedMediaOwner &&
+        link.status == .ready && !link.sending && link.activeChat == nil &&
+        !conditions.inCall && !conditions.preserveCall && !conditions.pendingDecision &&
+        !media.inCall && !media.noteRecording && !media.capturing && !media.announcement &&
+        media.invitation == nil && !trainingVisible && !browserVisible &&
+        !phoneBusy && !conditions.phoneBusy && !phoneCardVisible && !phonePromptVisible &&
+        spokenPromptID == nil && registeredTraining != availableTraining()
+    }
     private var changes: [(RoomConditions) -> Void] = []
     private var resets: [() -> Void] = []
     var guides: [String: String] = [:]
@@ -114,6 +265,29 @@ struct RoomWidget: Identifiable, Equatable {
     }
     func onChange(_ handler: @escaping (RoomConditions) -> Void) { changes.append(handler) }
     func onReset(_ handler: @escaping () -> Void) { resets.append(handler) }
+
+    /// Registered before the first foreground transition. Unlike a one-time
+    /// memory reset, every operation must be safe to repeat after interruption.
+    enum OwnerDataArea: CaseIterable { case updates, media, phone, content, browser }
+    private var ownerErasers: [OwnerDataArea: () throws -> Void] = [:]
+    var ownerEraseAreas: Set<OwnerDataArea> { Set(ownerErasers.keys) }
+
+    func onOwnerErase(_ area: OwnerDataArea, _ erase: @escaping () throws -> Void) {
+        precondition(ownerErasers[area] == nil, "Duplicate owner data area")
+        ownerErasers[area] = erase
+    }
+
+    /// Only called for a confirmed removal. Missing coverage keeps the
+    /// removal pending, but cannot prevent cleanup in the other modules.
+    func eraseOwnerData() throws {
+        var failed = false
+        for area in OwnerDataArea.allCases {
+            guard let erase = ownerErasers[area] else { failed = true; continue }
+            do { try erase() } catch { failed = true }
+        }
+        if failed { throw LinkFailure.storage }
+    }
+
     func update(_ next: RoomConditions) {
         guard next != conditions else { return }
         conditions = next
@@ -122,12 +296,17 @@ struct RoomWidget: Identifiable, Equatable {
     /// Link calls synchronously before admitting any different owner and on revocation.
     func discardOwner() {
         endCall()
+        lineDestination = nil
+        registeredTraining = []
         lines = []
         media = RoomMediaState()
         trustedDevicePresent = false
         spokenPromptID = nil
         browserVisible = false
         phoneCardVisible = false
+        phonePromptVisible = false
+        phoneVoiceInput = nil
+        trainingVisible = false
         widgets = []
         memo = ""
         scheduledWidget = nil
@@ -140,43 +319,105 @@ struct RoomWidget: Identifiable, Equatable {
 
     // Link
     let linkAudio = LinkAudioPort()
-    var saveToken: ((String) async throws -> Void)?
-    var tokenDiffers: ((String) -> Bool)?
+    var reviewRegistration: ((LinkRegistrationRequest) async throws -> LinkRegistrationReview)?
+    var cancelRegistration: (LinkRegistrationReview) -> Void = { _ in }
+    var saveToken: ((String, LinkRegistrationReview, Bool) throws -> Void)?
     var confirmChat: ((String, String) async -> Bool)?
-    var startPairing: (() async throws -> Void)?
-    var stopPairing: () -> Void = {}
-    var unpair: (() async throws -> Void)?
+    let pairingAccess = LinkPairingAccess()
+    var startPairing: ((LinkPairingAccess.Approval) throws -> Void)?
+    func stopPairing() { pairingAccess.cancel() }
+    var unpair: ((LinkRegistrationReview, Bool) throws -> Void)?
     var reconnect: () -> Void = {}
+    var finishRemoval: ((UUID) -> Void)?
+    func canRetryRemoval(_ ticket: UUID) -> Bool {
+        finishRemoval != nil && link.removalTicket == ticket &&
+            link.status == .unavailable && link.vaultAccess == .locked &&
+            conditions.foreground && conditions.modal && conditions.authorized &&
+            !conditions.pendingDecision && !conditions.phoneBusy && !phoneBusy
+    }
+    func retryRemoval(_ ticket: UUID) {
+        guard canRetryRemoval(ticket) else { return }
+        finishRemoval?(ticket)
+    }
     var refreshAvatar: () -> Void = {}
     var sendText: ((String) async throws -> Void)?
+    /// The extra permission applies only through the last write, not to
+    /// receiving an already submitted message's text and captions.
+    var sendWakeText: ((String, @escaping @MainActor () -> Bool) async throws -> Void)?
     var switchChat: ((String) async throws -> Void)?
+    var reloadChats: (() throws -> Void)?
+    var reviewChatRepair: (() async throws -> LinkChatStorage.Review)?
+    var repairChats: ((LinkChatStorage.Review, Bool) throws -> Void)?
+    var cancelChatRepair: () -> Void = {}
     var createChat: ((String, Bool) async throws -> Void)?
     var download: ((String, Int) async throws -> Data)?
     var fileTransfer: (() -> AnyView)?
-    /// Post a device-only message to the given dedicated session ID.
-    var postDevice: ((String, UUID) async throws -> Void)?
+    /// A scheduled message stays bound to its owner, display day and revision.
+    /// Check eligibility on every write. Call the last closure once immediately
+    /// before the first POST bytes can leave, even after a subscription delay.
+    var postDevice: ((String, UUID, @escaping @MainActor () -> Bool,
+                      @escaping @MainActor () throws -> Void) async throws -> Void)?
+    var postUpdate: ((String, UUID, @escaping @MainActor () -> Bool, @MainActor () throws -> Void) async throws -> Void)?
 
     // Media
+    var mediaRegistrationChanged: () -> Void = {}
+    var revealWakeRequest: (WakeDestination) -> Bool = { _ in false }
+    var wakeRoomActive: () -> Bool = { false }
+    private(set) var wakeRequestRevision: UInt64 = 0
+    var stopTextListener: (() -> Void)?
+    private func holdVoiceInput() {
+        retireWakeRequest()
+        retireWidgetSpeech()
+        phoneVoiceInput?.cancel()
+    }
+    private func retireWakeRequest() {
+        wakeRequestRevision &+= 1
+        stopTextListener?()
+    }
+    /// Track changes request automatic focus. Explicit display and touches
+    /// receive the actual presentation decision and can renew an open player.
     var spotlightMusic: ((Int) -> Void)?
-    var spokenPromptID: UUID?
+    var requestMusic: (Int) -> Bool = { _ in false }
+    var widgetWindow: ((WidgetSurface) -> WidgetWindow?)?
+    private(set) var widgetPromptRevision: UInt64 = 0
+    private func retireWidgetSpeech() {
+        // A brief interruption may begin and end before SwiftUI redraws.
+        if spokenPromptID != nil { widgetPromptRevision &+= 1 }
+    }
+    @Published var spokenPromptID: UUID? {
+        didSet {
+            if oldValue != spokenPromptID { widgetPromptRevision &+= 1 }
+            if spokenPromptID != nil { retireWakeRequest(); phoneVoiceInput?.cancel() }
+        }
+    }
+    var prepareWidgetAnswer: ((UUID) -> WidgetSpeechReply)?
     var consumeSpokenAnswer: ((String, UUID) -> Bool)?
     var setWake: ((Bool) -> Void)?
     var voiceNote: (() -> AnyView)?
-    var remoteAction: (String) -> Void = { _ in }
+    var remoteAction: (String, RoomCommand.Object) -> ((RoomCommand.Object) -> Void)? = { _, _ in nil }
     var startCall: (() -> Void)?
     var endCall: () -> Void = {}
     var interrupt: () -> Void = {}
     var answer: ((Bool) -> Void)?
+    var enforcePhonePriority: () -> Void = {}
+    var trainingOverlay: (() -> AnyView)?
+    private(set) var trainingPhoneRevision: UInt64 = 0
+    private(set) var trainingPolicyRevision: UInt64 = 0
+    var trainingAuthorityChanged: () -> Void = {}
+    var trainingSettingsAccess: () -> TrainingReviewAccess? = { nil }
+    var reviewTraining: (() async -> TrainingReviewAccess?)?
+    var leaveTrainingSettings: () -> Bool = { false }
     var mediaSettings: (() -> AnyView)?
     var shortcutSettings: (() -> AnyView)?
     var musicSettings: (() -> AnyView)?
-    var player: (() -> AnyView)?
+    @Published var player: (() -> AnyView)?
     var videoSurface: (() -> AnyView)?
 
     // Content
     var saveMemo: ((String) async throws -> Void)?
     var scene: ((CGSize, RoomPanel, RoomPhase, Bool) -> AnyView)?
     var widget: ((String) -> AnyView)?
+    var offlineContents: () -> OfflineRoomContents = { .unknown }
     var contentSettings: (() -> AnyView)?
     var contentOverlay: (() -> AnyView)?
     var resolveWidget: ((String) -> String?)?

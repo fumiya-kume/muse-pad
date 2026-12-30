@@ -97,6 +97,54 @@ final class LinkCallTests: XCTestCase {
         XCTAssertTrue(try state.receive(caption).isEmpty)
     }
 
+    func testUnacceptedOldReplyCannotDisplaceAcceptedInterruptingTurn() throws {
+        let call = create()
+        var state = LinkVoiceConversation(admission: call)
+        let now = ContinuousClock().now
+        _ = try state.receive(session(call), at: now)
+        for item in ["a", "b"] {
+            _ = try state.receive(["type": "input_audio_buffer.speech_started", "item_id": item], at: now)
+        }
+        _ = try state.receive(["type": "hatch.voice.turn_started", "item_id": "b",
+                               "submission_message_id": "sb"], at: now)
+        _ = try state.receive(["type": "response.created",
+                               "response": ["id": "rb", "submission_message_id": "sb"]], at: now)
+        let interrupted: LinkObject = ["type": "response.created",
+                                       "response": ["id": "ra", "submission_message_id": "sa"]]
+        XCTAssertTrue(try state.receive(interrupted, at: now).isEmpty)
+        XCTAssertNil(state.pendingTurn)
+        XCTAssertTrue(try state.receive(["type": "response.audio.delta", "response_id": "ra",
+                                         "delta": "AQA="], at: now).isEmpty)
+        XCTAssertTrue(try state.receive(["type": "response.output_audio_transcript.done", "response_id": "ra",
+                                         "transcript": "old"], at: now).isEmpty)
+        let later = now.advanced(by: .milliseconds(3_001))
+        XCTAssertTrue(state.expirePending(at: later).isEmpty)
+        let audio: LinkObject = ["type": "response.audio.delta", "response_id": "rb", "delta": "AgA="]
+        XCTAssertEqual(try state.receive(audio, at: later), [.audio(Data([2, 0]))])
+        XCTAssertEqual(try state.receive(["type": "response.output_audio_transcript.done", "response_id": "rb",
+                                          "transcript": "new"], at: later),
+                       [.response(id: "rb", text: "new", final: true)])
+        XCTAssertEqual(state.interrupt(), "rb")
+    }
+
+    func testUnmatchedResponseExpiryDoesNotSuppressFreshInput() throws {
+        let call = create()
+        var state = LinkVoiceConversation(admission: call)
+        let now = ContinuousClock().now
+        _ = try state.receive(session(call), at: now)
+        _ = try state.receive(["type": "input_audio_buffer.speech_started", "item_id": "fresh"], at: now)
+        _ = try state.receive(["type": "response.created",
+                               "response": ["id": "old", "submission_message_id": "unknown"]], at: now)
+        XCTAssertEqual(state.waitingFor, "unknown")
+        XCTAssertTrue(state.expirePending(at: now.advanced(by: .milliseconds(2_999))).isEmpty)
+        let later = now.advanced(by: .seconds(3))
+        XCTAssertEqual(state.expirePending(at: later), [.pending(false), .thinking(false)])
+        XCTAssertNil(state.waitingFor)
+        let acceptance: LinkObject = ["type": "hatch.voice.turn_started", "item_id": "fresh",
+                                      "submission_message_id": "accepted"]
+        XCTAssertEqual(try state.receive(acceptance, at: later), [.pending(true), .thinking(true)])
+    }
+
     func testOverlappingAndLateCompletion() throws {
         let call = create()
         var state = LinkVoiceConversation(admission: call)

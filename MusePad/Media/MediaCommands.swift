@@ -5,31 +5,8 @@ extension MuseMedia {
     func registerCommands() {
         registerSounds()
         music.registerCommands()
-        bus.guides["wakeword"] = """
-        MusePad listens only after opt-in and microphone permission, in the foreground. Tap to talk is independent.
-        Hey Muse and custom text matching require available on-device Speech. They do not recognize a person.
-        For offline practice, the owner chooses a 4–12 beat Japanese phrase in Conversation settings.
-        Record five examples nearby and five at normal distance, then five ordinary phrases including a similar one.
-        A separate silent trial must pass before the owner presses Use. Practice never leaves the iPad.
-        Listening can be disabled or the profile deleted. Speech during a live conversation goes to the paired service.
-        No authorized external trainer and matching feature model are installed. Do not collect or request training files.
-        External enrollment would need verified equipment, separate consent to record 25 samples, send and change.
-        """
-        bus.register(RoomCommand("wakeword.status", "Describe the selected method without disclosing private local practice.") {
-            [weak self] _ in
-            guard let self else { throw RoomFailure("Listening settings unavailable.") }
-            try self.authorizedCommand()
-            let label: String
-            switch self.choices.method {
-            case .standard: label = "Hey Muse"
-            case .text: label = self.choices.personalText
-            case .practice: label = "Local practice"
-            case .paused: label = "Unavailable"
-            }
-            return ["wake_word": label, "owners_voice_only": false, "learned": NSNull(),
-                    "setup": "none", "setup_phrase": NSNull(), "recordings": 0]
-        })
-        bus.register(RoomCommand("audio.set_volume", "Change MusePad output only, with owner permission.",
+        registerTrainingCommands()
+        bus.register(mediaCommand("audio.set_volume", "Change MusePad output only, with owner permission.",
                                  required: ["percent": .init(.integer, "0 to 100")]) { [weak self] inputs in
             guard let self else { throw RoomFailure("Output unavailable.") }
             try self.authorizedCommand()
@@ -40,13 +17,13 @@ extension MuseMedia {
             self.applyGain(percent, feedback: true)
             return ["percent": percent, "level": self.volume, "max_level": 100]
         })
-        bus.register(RoomCommand("quick.list", "Read enabled state and saved shortcut steps.") { [weak self] _ in
+        bus.register(mediaCommand("quick.list", "Read enabled state and saved shortcut steps.") { [weak self] _ in
             guard let self else { throw RoomFailure("Shortcuts unavailable.") }
             try self.authorizedCommand()
             return ["enabled": self.choices.shortcuts.enabled,
                     "actions": self.choices.shortcuts.saved.map(\.object)]
         })
-        bus.register(RoomCommand("quick.add", "Save one phrase and up to five ordered local actions.",
+        bus.register(mediaCommand("quick.add", "Save one phrase and up to five ordered local actions.",
                                  required: ["phrase": .init(.string, "Up to 24 characters"),
                                             "steps": .init(.array, "Ordered command and params objects")]) {
             [weak self] data in
@@ -58,7 +35,7 @@ extension MuseMedia {
             guard self.save(copy) else { throw RoomFailure("Cannot save the shortcut.") }
             return ["saved": entry.phrase, "steps": entry.steps.count, "enabled": copy.shortcuts.enabled]
         })
-        bus.register(RoomCommand("quick.remove", "Delete one saved phrase.",
+        bus.register(mediaCommand("quick.remove", "Delete one saved phrase.",
                                  required: ["phrase": .init(.string, "Saved phrase")]) { [weak self] data in
             guard let self, let phrase = data["phrase"] as? String else { throw RoomFailure("Invalid shortcut.") }
             try self.authorizedCommand()
@@ -70,7 +47,7 @@ extension MuseMedia {
     }
 
     func authorizedCommand() throws {
-        guard let owner, conditions.owner == owner, conditions.linked, conditions.ready,
+        guard hasCurrentOwner, bus.link.status == .ready, conditions.linked, conditions.ready,
               conditions.foreground, !damaged, !Task.isCancelled else {
             throw RoomFailure("Paired session unavailable.")
         }
@@ -81,6 +58,7 @@ extension MuseMedia {
         device.gain = Float(volume) / 100
         UserDefaults.standard.set(volume, forKey: "voice.gain")
         if volume == 0 {
+            if let call { flush(call) }
             if sound != nil { cancelSound(error: RoomFailure("Audio muted.")) }
             stopReply()
             device.stopEffect()
@@ -120,35 +98,68 @@ extension MuseMedia {
         })?.name
     }
 
-    func tryShortcut(_ phrase: String, live: LiveAudioCall?) -> Bool {
+    func tryShortcut(_ phrase: String, live: LiveAudioCall?,
+                     wakeAllowed: (@MainActor () -> Bool)? = nil) -> Bool {
         guard let steps = choices.shortcuts.match(phrase, widget: widgetForPhrase), !steps.isEmpty,
               canCall, pendingAction == nil else { return false }
-        if let active = live, steps.contains(where: { active.remoteSuccess.contains($0.action.rawValue) }) {
-            finishCall(cue: false, preserve: true)
+        guard live == nil || live === call else { return false }
+        var remaining = live?.remoteSuccess.remaining(steps, now: now) ?? steps
+        if remaining.isEmpty {
+            if live != nil { finishCall(cue: false, preserve: true) }
             return true
         }
         // Disabled or missing built-ins remain conversation. A saved sequence
         // revalidates each individual step at the point where it is performed.
         let saved = choices.shortcuts.saved.contains { QuickBook.key($0.phrase) == QuickBook.key(phrase) }
-        if !saved, let first = steps.first {
+        if !saved, let first = remaining.first {
             if first.action.transport && !music.canControl { return false }
-            if first.action == .queue && !music.canList { return false }
+            if first.action == .queue && (!music.canList || !music.authorized ||
+                !MusicDeck.Origin.shortcut.allowsQueue(control: choices.controlMusic, share: choices.shareMusic)) {
+                return false
+            }
             if [.volume, .louder, .quieter].contains(first.action) && !choices.allowVolume { return false }
             if first.name == "music_player" && bus.player == nil &&
                 !bus.widgets.contains(where: { $0.name == "music_player" }) { return false }
         }
+        // A one-breath wake has no call phase. Reveal the room only after
+        // resolving a usable shortcut and before asking it to show a card.
+        if let wakeAllowed {
+            guard bus.revealWakeRequest(.shortcut), wakeAllowed() else { return true }
+        }
+        // Immediate settings and display steps check current permissions and
+        // return actual success while the temporary call can still continue.
+        if let first = remaining.first, !first.action.transport {
+            do { try runImmediate(first) }
+            catch {
+                live?.allowShortcuts = false
+                live?.intentUntil = nil
+                if saved {
+                    bus.notify(cabinText("Shortcut unavailable. Check access and display settings.",
+                                         "操作できません。アクセス権と表示設定を確認してください。"))
+                }
+                return false
+            }
+            remaining.removeFirst()
+        }
         if live != nil { finishCall(cue: false, preserve: true) }
+        if remaining.isEmpty { return true }
         let ticket = generation
         let owner = self.owner
+        let shortcuts = revisions.shortcuts
         pendingAction = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { if self.generation == ticket { self.pendingAction = nil } }
-            for step in steps {
-                guard self.generation == ticket, self.owner == owner, self.canCall, self.call == nil,
-                      !Task.isCancelled, self.choices.shortcuts.enabled else { return }
-                do { try await self.run(step) }
+            guard let self, !Task.isCancelled, let action = self.pendingAction else { return }
+            defer { if self.pendingAction == action { self.pendingAction = nil } }
+            let active: @MainActor () -> Bool = { [weak self] in
+                guard let self else { return false }
+                return self.generation == ticket && self.owner == owner && self.canCall && self.call == nil &&
+                    self.pendingAction == action && !action.isCancelled && self.choices.shortcuts.enabled &&
+                    self.revisions.shortcuts == shortcuts && wakeAllowed?() != false
+            }
+            for step in remaining {
+                guard active() else { return }
+                do { try await self.run(step, active: active) }
                 catch {
-                    if self.generation == ticket && !Task.isCancelled {
+                    if active() {
                         self.bus.notify(cabinText("Shortcut stopped. Review the action and permissions.",
                                                   "ショートカットを停止しました。操作と権限を確認してください。"))
                     }
@@ -159,12 +170,19 @@ extension MuseMedia {
         return true
     }
 
-    private func run(_ step: QuickStep) async throws {
+    private func run(_ step: QuickStep, active: @escaping @MainActor () -> Bool) async throws {
         let unavailable = RoomFailure("Shortcut unavailable.")
         switch step.action {
-        case .play, .pause, .next, .previous, .restart, .queue:
-            let result = try await music.perform(step.action.rawValue, input: [:], origin: .shortcut)
+        case .play, .pause, .next, .previous, .restart:
+            let result = try await music.perform(step.action.rawValue, input: [:], origin: .shortcut, active: active)
             if result["available"] as? Bool == false { throw unavailable }
+        default: try runImmediate(step)
+        }
+    }
+
+    private func runImmediate(_ step: QuickStep) throws {
+        let unavailable = RoomFailure("Shortcut unavailable.")
+        switch step.action {
         case .volume, .louder, .quieter:
             guard choices.allowVolume else { throw unavailable }
             let target = step.percent ?? step.action.level(current: volume, small: step.small ?? false)
@@ -173,26 +191,47 @@ extension MuseMedia {
             guard let change = bus.setBrightness else { throw unavailable }
             let target = step.percent ?? step.action.level(current: bus.brightnessPercent(), small: step.small ?? false)
             _ = try change(target)
+        case .queue:
+            let result = try music.presentQueue(origin: .shortcut)
+            guard result["result"] as? String == "shown" else { throw unavailable }
         case .show:
             guard let name = step.name else { throw unavailable }
             let seconds = min(43_200, max(5, step.seconds ?? 60))
             if let item = bus.widgets.first(where: { $0.name == name }) {
                 guard bus.showWidget(item.id, seconds) else { throw unavailable }
             } else if name == "music_player", bus.player != nil {
-                bus.spotlightMusic?(seconds)
+                guard bus.requestMusic(seconds) else { throw unavailable }
             } else { throw unavailable }
         case .hide:
             guard bus.hideWidget() else { throw unavailable }
+        default: throw unavailable
         }
     }
 
-    func remoteAction(_ command: String) {
-        guard let run = call, run.origin == .wake && !run.video && !run.voiced,
-              choices.shortcuts.enabled, run.speechStarts <= 1 && run.transcriptIDs.count <= 1,
-              SpokenAction(rawValue: command) != nil || command == "media.play_item" else { return }
-        run.remoteSuccess.insert(command)
-        if let deadline = run.intentUntil, now <= deadline {
-            finishCall(cue: false, preserve: true)
+    private func acceptsRemoteAction(_ run: LiveAudioCall) -> Bool {
+        call === run && run.origin == .wake && !run.video && !run.voiced &&
+        run.drainUntil == nil && !run.privacyHeld && !bus.trainingVisible &&
+        bus.spokenPromptID == nil && run.spokenPromptAtStart == nil &&
+        choices.shortcuts.enabled && (run.allowShortcuts || run.intentUntil != nil) &&
+        run.speechStarts <= 1 && run.transcriptIDs.count <= 1 &&
+        (run.speechStarts == 1 || !run.transcriptIDs.isEmpty) &&
+        (bus.link.activeChat == nil || bus.link.activeChat == run.chat) && canCall
+    }
+
+    func observeRemoteAction(_ name: String, input: RoomCommand.Object) -> ((RoomCommand.Object) -> Void)? {
+        guard SpokenAction(rawValue: name) != nil || name == "media.play_item",
+              let run = call, let owner, acceptsRemoteAction(run) else { return nil }
+        let epoch = generation
+        return { [weak self, weak run] result in
+            guard let self, let run, self.generation == epoch, self.owner == owner, self.bus.link.owner == owner,
+                  self.acceptsRemoteAction(run),
+                  let success = ShortcutCompletion(name, arguments: input, result: result) else { return }
+            let time = self.now
+            if let deadline = run.intentUntil {
+                if time <= deadline { self.finishCall(cue: false, preserve: true) }
+            } else {
+                run.remoteSuccess.add(success, now: time)
+            }
         }
     }
 }

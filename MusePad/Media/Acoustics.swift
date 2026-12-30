@@ -156,6 +156,7 @@ struct LocalWakeProfile: Equatable, Codable {
 /// Streaming practice and standby share the same feature extraction and decision.
 /// This type never retains an input buffer between calls.
 struct OfflineListener {
+    static let quietTailBlocks = 4
     let profile: LocalWakeProfile
     let sensitivity: WakeSensitivity
     private var stream = EnvelopeStream()
@@ -178,7 +179,7 @@ struct OfflineListener {
         if count == 0 && !active { return false }
         stream.add(samples)
         count += 1
-        guard count >= 16, quiet < 5, count % 4 == 0 || quiet == 1 else { return false }
+        guard count >= 16, quiet <= Self.quietTailBlocks, count % 4 == 0 || quiet == 1 else { return false }
         let current = SoundShape(frames: stream.frames)
         if profile.detects(current, sensitivity: sensitivity) {
             stream = EnvelopeStream()

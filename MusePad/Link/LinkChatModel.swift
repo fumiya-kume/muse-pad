@@ -15,6 +15,7 @@ struct LinkChatBook: Codable {
     private(set) var rooms = [LinkDestination]()
     private(set) var selected: UUID?
     private(set) var damaged = false
+    private var attemptedDeviceChats: Set<UUID>?
     var all: [LinkDestination] { [.main] + rooms }
 
     func active() throws -> LinkDestination {
@@ -25,6 +26,7 @@ struct LinkChatBook: Codable {
     }
 
     func proposed(_ raw: String) throws -> LinkDestination {
+        _ = try active()
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (1...32).contains(name.count), name.rangeOfCharacter(from: .controlCharacters) == nil,
               !LinkDestination.isMain(name), !rooms.contains(where: { $0.name == name }) else {
@@ -34,30 +36,60 @@ struct LinkChatBook: Codable {
     }
 
     mutating func insert(_ room: LinkDestination, select: Bool) throws {
-        guard let id = room.id, !rooms.contains(where: { $0.id == id }),
+        guard let id = room.id, attemptedDeviceChats?.contains(id) != true,
+              !rooms.contains(where: { $0.id == id }),
               try proposed(room.name).name == room.name else { throw LinkFailure.invalid }
         rooms.append(room)
-        if select { selected = room.id; damaged = false }
+        if select { selected = room.id }
+    }
+
+    /// Notices and release updates can reuse one dedicated ID for many days.
+    /// Reserve the 404 exception durably before the first attempt, including
+    /// when its eventual acknowledgement may be lost.
+    mutating func claimDeviceChat(_ id: UUID) throws -> Bool {
+        _ = try active()
+        guard !rooms.contains(where: { $0.id == id }) else { throw LinkFailure.invalid }
+        var attempts = attemptedDeviceChats ?? []
+        guard !attempts.contains(id) else { return false }
+        guard attempts.count < 512 else { throw LinkFailure.tooLarge }
+        attempts.insert(id)
+        attemptedDeviceChats = attempts
+        return true
     }
 
     mutating func choose(_ name: String) throws {
+        _ = try active()
         if LinkDestination.isMain(name) { selected = nil }
         else if let room = rooms.first(where: { $0.name == name }) { selected = room.id }
         else { throw LinkFailure.missing }
-        damaged = false
+    }
+
+    private static func records(_ data: Data) -> Self? {
+        guard let saved = try? JSONDecoder().decode(Self.self, from: data), !saved.damaged,
+              (saved.attemptedDeviceChats?.count ?? 0) <= 512 else { return nil }
+        var names = Set<String>()
+        var ids = saved.attemptedDeviceChats ?? []
+        let blank = LinkChatBook()
+        for room in saved.rooms {
+            guard let id = room.id, ids.insert(id).inserted, names.insert(room.name).inserted,
+                  (try? blank.proposed(room.name).name) == room.name else { return nil }
+        }
+        return saved
     }
 
     static func restore(_ data: Data) -> LinkChatBook {
-        if let stored = try? JSONDecoder().decode(Self.self, from: data) {
-            var checked = LinkChatBook()
-            do {
-                for room in stored.rooms { try checked.insert(room, select: false) }
-                return stored
-            } catch {}
-        }
+        if let saved = records(data), (try? saved.active()) != nil { return saved }
         var invalid = LinkChatBook()
         invalid.damaged = true
         return invalid
+    }
+
+    /// Preserve all validated names and one-time device reservations when
+    /// only the selected UUID has gone missing. Never used for normal loading.
+    static func resettingUnknownSelection(_ data: Data) -> Self? {
+        guard var saved = records(data), (try? saved.active()) == nil else { return nil }
+        saved.selected = nil
+        return saved
     }
 }
 
@@ -163,6 +195,16 @@ enum LinkCaption {
             row["channel"] as? String == "commentary" || row["to"] as? String == "commentary"
     }
 
+    static func concealed(_ row: LinkObject, id: String) -> Bool {
+        if hidden(row) { return true }
+        guard let transcript = row["transcript"] as? LinkObject,
+              let messages = transcript["messages"] as? [LinkObject] else { return false }
+        return messages.contains { message in
+            message["role"] as? String == "assistant" &&
+                canonical(message["id"] as? String ?? "") == canonical(id) && hidden(message)
+        }
+    }
+
     private static func content(_ value: Any?) -> String? {
         if let value = value as? String { return value }
         guard let array = value as? [LinkObject] else { return nil }
@@ -173,7 +215,7 @@ enum LinkCaption {
     }
 
     static func final(_ row: LinkObject, id: String) -> String? {
-        if hidden(row) { return "" }
+        if concealed(row, id: id) { return "" }
         if let text = row["display_text"] as? String { return text }
         if let text = row["transcript"] as? String { return text }
         if let transcript = row["transcript"] as? LinkObject, let rows = transcript["messages"] as? [LinkObject],
@@ -195,6 +237,16 @@ struct LinkChatEvent {
     let seq: Int?
     let session: String?
     let threaded: Bool?
+    let commentary: Bool
+
+    var assistant: Bool {
+        ["delta.message_start", "delta.text_append", "delta.message_done", "message.assistant"].contains(name)
+    }
+
+    var final: Bool {
+        name == "delta.message_done" ||
+            (name == "message.assistant" && LinkWire.bool(payload["display_text_ready"]) != false)
+    }
 
     init?(_ line: Data) {
         guard let value = try? LinkWire.object(line), value["type"] as? String == "event",
@@ -206,8 +258,12 @@ struct LinkChatEvent {
         self.threaded = LinkWire.bool(body["is_thread"] ?? value["is_thread"])
         self.name = name
         payload = body
-        message = LinkWire.identifier(body["message_id"] ?? value["message_id"] ?? body["id"], maximum: 512)
-        let reference = body["reply_to_message_id"] ?? body["parent_message_id"]
+        let server = LinkWire.identifier(body["message_id"] ?? value["message_id"] ?? body["id"], maximum: 512)
+        message = server
+        commentary = LinkCaption.hidden(value) || LinkCaption.concealed(body, id: server ?? "")
+        let reference: Any?
+        if let reply = body["reply_to_message_id"], !(reply is NSNull) { reference = reply }
+        else { reference = body["parent_message_id"] }
         parent = LinkWire.identifier(reference, maximum: 512).map(LinkCaption.canonical)
         if reference != nil && !(reference is NSNull) && parent == nil { return nil }
         task = LinkWire.identifier(body["task_id"], maximum: 512)
@@ -218,6 +274,22 @@ struct LinkChatEvent {
         if let thread = destination.thread { return session == thread && threaded != false }
         guard threaded != true else { return false }
         return session == nil || session == "" || session == "main" || session == accepted
+    }
+}
+
+/// Visibility belongs to a logical message, even if later packets omit
+/// metadata or change from the live ID to the persistent server ID.
+struct LinkChatVisibility {
+    private var hidden = Set<String>()
+
+    mutating func excludes(_ event: LinkChatEvent) throws -> Bool {
+        guard event.assistant, let server = event.message else { return false }
+        let key = LinkCaption.canonical(server)
+        if hidden.contains(key) { return true }
+        guard event.commentary else { return false }
+        guard hidden.count < 512 else { throw LinkFailure.tooLarge }
+        hidden.insert(key)
+        return true
     }
 }
 
@@ -233,8 +305,12 @@ struct LinkChatRow: Equatable {
 struct LinkTurn {
     let room: LinkDestination
     let receipt: LinkReceipt
-    private let retired: Set<String>
-    private var matchesUser = false
+    enum Reference: Hashable { case message(String), task(String) }
+    private var retired: Set<Reference>
+    private var matchesUser: Bool?
+    private var visibility = LinkChatVisibility()
+    private var foreignMessages = Set<String>()
+    private var silentCompletion = false
     private var known: Set<String>
     private var activeTasks = Set<String>()
     private var sequences = [String: Int]()
@@ -243,9 +319,16 @@ struct LinkTurn {
     private(set) var changed = Date()
     private(set) var ownerText: String?
     private(set) var rows = [LinkChatRow]()
-    private(set) var used = Set<String>()
+    private(set) var used: [Reference] = []
+    private var tracked = Set<Reference>()
 
-    init(room: LinkDestination, receipt: LinkReceipt, retired: Set<String> = []) {
+    private mutating func track(_ reference: Reference) throws {
+        guard tracked.insert(reference).inserted else { return }
+        guard used.count < 512 else { throw LinkFailure.tooLarge }
+        used.append(reference)
+    }
+
+    init(room: LinkDestination, receipt: LinkReceipt, retired: Set<Reference> = []) {
         self.room = room
         self.receipt = receipt
         self.retired = retired
@@ -256,29 +339,62 @@ struct LinkTurn {
         guard event.matches(room, accepted: receipt.session) else { return }
         let id = event.message.map(LinkCaption.canonical)
         let body = event.payload
+        if event.name != "message.user" {
+            if let id, retired.contains(.message(id)) { return }
+            if let task = event.task, retired.contains(.task(task)) {
+                // Later fragments often omit the task. Bind its replayed
+                // message alias now, even when this packet has no text.
+                if event.assistant, let id {
+                    retired.insert(.message(id))
+                    try track(.message(id))
+                    live[id] = nil
+                    rows.removeAll { $0.key == id }
+                }
+                return
+            }
+        }
+        // A late visibility or ancestry marker still applies to later
+        // fragments. Sequence numbers order the actual text and status.
+        let hidden = try visibility.excludes(event)
+        if event.assistant, let id {
+            if let parent = event.parent, !known.contains(parent) {
+                foreignMessages.insert(id)
+                guard foreignMessages.count <= 512 else { throw LinkFailure.tooLarge }
+            }
+            if hidden || foreignMessages.contains(id) {
+                live[id] = nil
+                rows.removeAll { $0.key == id }
+            }
+        }
         let lane = event.name.hasPrefix("delta.") ? "live" : event.name
         if let seq = event.seq, let previous = sequences[lane], seq <= previous { return }
-        if let id, retired.contains(id) { return }
-        if let task = event.task, retired.contains(task) { return }
         if event.name == "message.user" {
-            guard let author = event.message else { matchesUser = false; return }
             sequences[lane] = event.seq ?? sequences[lane]
+            guard let author = event.message else { matchesUser = false; return }
             matchesUser = receipt.ids.contains(author)
-            if matchesUser {
+            if matchesUser == true {
                 ownerText = LinkCaption.final(body, id: author).map { LinkCaption.clean($0) }
                 changed = now
             }
             return
         }
+        // A dedicated subscription may omit the initial owner row. After any
+        // author change, neither an implicit side chat nor a shared task ID
+        // proves that a new parentless answer belongs to the local sender.
+        let boundary = matchesUser ?? (room.id != nil)
+        let continuation = id.map { known.contains($0) } == true
+        let relatedTask = event.task.map { known.contains($0) } == true
         let attributable = event.parent.map { known.contains($0) } ??
-            (matchesUser || room.id != nil || id.map { known.contains($0) } == true ||
-             event.task.map { known.contains($0) } == true)
+            (boundary || continuation || (relatedTask && (!event.assistant || matchesUser != false)))
+        if event.assistant, let id {
+            if event.parent == nil && foreignMessages.contains(id) { return }
+            if event.parent != nil && attributable { foreignMessages.remove(id) }
+        }
         guard attributable else { return }
         if let seq = event.seq, sequences.count < 24 { sequences[lane] = seq }
-        guard used.count < 512 else { throw LinkFailure.tooLarge }
         if event.name == "task.status" || event.name == "agent.status" {
             let key = event.task ?? event.name
-            if event.task != nil { known.insert(key); used.insert(key) }
+            if event.task != nil { known.insert(key); try track(.task(key)) }
             let values = ["status", "activity_code", "activity_text"].compactMap { body[$0] as? String }
                 .map { $0.lowercased() }
             let failed = ["failed", "errored", "cancelled", "canceled"]
@@ -295,19 +411,20 @@ struct LinkTurn {
             changed = now
             return
         }
-        guard let id, !id.isEmpty, let server = event.message,
-              ["delta.message_start", "delta.text_append", "delta.message_done", "message.assistant"].contains(event.name)
-        else { return }
+        guard let id, !id.isEmpty, let server = event.message, event.assistant else { return }
+        known.insert(id)
+        try track(.message(id))
+        if let task = event.task { try track(.task(task)) }
+        if hidden {
+            if event.final { silentCompletion = true; changed = now }
+            return
+        }
         let index = rows.firstIndex { $0.key == id }
         if let index, rows[index].final, event.name != "message.assistant" { return }
         if let index, rows[index].final, LinkWire.bool(body["display_text_ready"]) == false { return }
-        let final = event.name == "delta.message_done" ||
-            (event.name == "message.assistant" && LinkWire.bool(body["display_text_ready"]) != false)
-        known.insert(id)
-        used.insert(id)
+        let final = event.final
         var raw = live[id] ?? index.map { rows[$0].text } ?? ""
-        if LinkCaption.hidden(body) { raw = "" }
-        else if event.name == "delta.text_append" { raw += body["text"] as? String ?? "" }
+        if event.name == "delta.text_append" { raw += body["text"] as? String ?? "" }
         else if let text = LinkCaption.final(body, id: server) { raw = text }
         guard raw.utf8.count <= 65_536, rows.count < 128 || index != nil else { throw LinkFailure.tooLarge }
         live[id] = final ? nil : raw
@@ -317,7 +434,7 @@ struct LinkTurn {
     }
 
     var settles: Date? {
-        guard activeTasks.isEmpty, rows.allSatisfy(\.final), terminal || !rows.isEmpty else { return nil }
+        guard activeTasks.isEmpty, rows.allSatisfy(\.final), terminal || silentCompletion || !rows.isEmpty else { return nil }
         return changed.addingTimeInterval(terminal ? 0.8 : 3)
     }
 }

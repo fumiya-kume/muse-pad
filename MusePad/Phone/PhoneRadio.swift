@@ -1,0 +1,321 @@
+#if os(iOS)
+import CoreBluetooth
+import Foundation
+import SwiftUI
+import UIKit
+
+struct PhoneTrust: Codable, Equatable {
+    let identity: NearbyIdentity
+    let routingHint: UUID
+    var lastProof: Date
+}
+
+/// Foreground central. Discovery names and identifiers help find a candidate,
+/// but can never satisfy either the conversation gate or owner verification.
+/// The central is initialized on the main queue. Its discovered peripherals
+/// use the same delegate queue, including reads, writes and invalidations.
+@MainActor final class PhoneRadio: NSObject, ObservableObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
+    struct Option: Identifiable, Equatable {
+        let id: UUID
+        let name: String
+    }
+
+    @Published private(set) var options: [Option] = []
+    @Published private(set) var comparison: String?
+    @Published private(set) var accepted = false
+    @Published private(set) var status = ""
+    @Published private(set) var live = false
+    @Published private(set) var lastSeen: Date?
+    @Published private(set) var running = false
+    @Published private(set) var deadline: Date?
+    @Published private(set) var needsSettings = false
+
+    var admit: (PhoneTrust) -> Bool = { _ in false }
+    var mayReceive: () -> Bool = { false }
+    var receive: (NearbyNote) -> Bool = { _ in false }
+    var withdraw: (UUID) -> Void = { _ in }
+    var stopped: () -> Void = {}
+
+    private let serviceID = CBUUID(string: NearbyWire.service)
+    private let channelID = CBUUID(string: NearbyWire.exchange)
+    private var manager: CBCentralManager?
+    private var nearby = [UUID: CBPeripheral]()
+    private var candidate: CBPeripheral?
+    private var channel: CBCharacteristic?
+    private var saved: PhoneTrust?
+    private var automatic = false
+    private var handshake: NearbyHandshake?
+    private var session: NearbySession?
+    private var chunks = [Data]()
+    private var waitingRead = false
+    private var sentAcceptance = false
+    private var permittedUntil: ContinuousClock.Instant?
+    private var sent: ContinuousClock.Instant?
+    private var lease = NearbyLease()
+    private var watch: Task<Void, Never>?
+    private var nextPoll: Task<Void, Never>?
+    private var receipt: UUID?
+
+    var verified: Bool {
+        live && running && lease.present(at: .now) && UIApplication.shared.isProtectedDataAvailable
+    }
+
+    private var valid: Bool {
+        guard running, UIApplication.shared.isProtectedDataAvailable,
+              UIApplication.shared.applicationState == .active else { return false }
+        if let permittedUntil, ContinuousClock.now >= permittedUntil { return false }
+        if let sent, ContinuousClock.now >= sent.advanced(by: NearbyWire.responseLimit) { return false }
+        return !live || verified
+    }
+
+    func start(saved: PhoneTrust?, automatic: Bool) {
+        guard !running, !automatic || saved != nil, UIApplication.shared.isProtectedDataAvailable,
+              UIApplication.shared.applicationState == .active else { return }
+        running = true
+        self.automatic = automatic
+        self.saved = saved
+        accepted = saved != nil
+        needsSettings = false
+        status = cabinText("Looking for MusePad on iPhone…", "iPhoneのMusePadを探しています…")
+        let seconds = automatic ? 15 : 120
+        permittedUntil = ContinuousClock.now.advanced(by: .seconds(seconds))
+        deadline = Date.now.addingTimeInterval(Double(seconds))
+        manager = CBCentralManager(delegate: self, queue: .main,
+                                   options: [CBCentralManagerOptionShowPowerAlertKey: false])
+        watch = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                self?.checkExpiry()
+            }
+        }
+    }
+
+    func stop(_ reason: String? = nil, forget: Bool = false) {
+        let wasRunning = running
+        running = false
+        live = false
+        lease.revoke()
+        if forget { lastSeen = nil }
+        watch?.cancel()
+        nextPoll?.cancel()
+        watch = nil
+        nextPoll = nil
+        let radio = manager
+        manager = nil
+        candidate?.delegate = nil
+        if radio?.state == .poweredOn {
+            radio?.stopScan()
+            if let candidate { radio?.cancelPeripheralConnection(candidate) }
+        }
+        radio?.delegate = nil
+        nearby.removeAll()
+        options.removeAll()
+        candidate = nil
+        channel = nil
+        accepted = false
+        saved = nil
+        comparison = nil
+        session = nil
+        handshake = nil
+        chunks.removeAll()
+        waitingRead = false
+        sentAcceptance = false
+        sent = nil
+        receipt = nil
+        permittedUntil = nil
+        deadline = nil
+        status = reason ?? cabinText("Disconnected", "未接続")
+        if wasRunning { stopped() }
+    }
+
+    func select(_ id: UUID) {
+        guard valid, let radio = manager, let peer = nearby[id], candidate == nil,
+              radio.state == .poweredOn else { return }
+        status = cabinText("Checking the iPhone…", "iPhoneを確認中…")
+        radio.stopScan()
+        options.removeAll()
+        candidate = peer
+        peer.delegate = self
+        radio.connect(peer, options: nil)
+    }
+
+    func confirm(_ code: String) {
+        guard valid, saved == nil, comparison == code, session?.comparison == code else { return }
+        accepted = true
+        status = cabinText("Waiting for confirmation on iPhone…", "iPhoneの確認を待っています…")
+    }
+
+    private func checkExpiry() {
+        if running && !valid {
+            stop(cabinText("Verification expired. Open MusePad on iPhone and reconnect.",
+                           "確認期限が切れました。iPhoneのMusePadを開いて再接続してください。"))
+        }
+    }
+
+    private func fail() {
+        stop(cabinText("Couldn’t verify the selected iPhone. Check both devices and try again.",
+                       "登録したiPhoneを確認できません。両方の端末を確認して再試行してください。"))
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard central === manager, running else { return }
+        switch central.state {
+        case .poweredOn:
+            if candidate == nil { central.scanForPeripherals(withServices: [serviceID], options: nil) }
+        case .poweredOff:
+            stop(cabinText("Turn on Bluetooth and reconnect.", "Bluetoothをオンにして再接続してください。"))
+        case .unauthorized:
+            needsSettings = true
+            stop(cabinText("Allow Bluetooth in iPad Settings.", "iPadの設定でBluetoothを許可してください。"))
+        case .unsupported:
+            stop(cabinText("This device does not provide Bluetooth LE.", "この端末ではBluetooth LEを使えません。"))
+        case .unknown, .resetting:
+            if candidate != nil { stop(cabinText("Bluetooth interrupted.", "Bluetoothが中断されました。")) }
+        @unknown default: fail()
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
+                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        let id = peripheral.identifier
+        guard central === manager, valid, candidate == nil, nearby[id] == nil else { return }
+        if automatic, id != saved?.routingHint { return }
+        guard nearby.count < 20 else { return }
+        nearby[id] = peripheral
+        if automatic {
+            select(id)
+        } else {
+            let hint = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+            let name: String
+            if let hint, hint.hasPrefix("MP-"), hint.count == 7,
+               hint.dropFirst(3).allSatisfy({ $0.isHexDigit }) {
+                name = hint
+            } else {
+                name = cabinText("Nearby session", "近くのセッション") + " " + String(id.uuidString.prefix(4))
+            }
+            options.append(Option(id: id, name: name))
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard central === manager, peripheral === candidate, valid else { return }
+        peripheral.discoverServices([serviceID])
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        if central === manager && peripheral === candidate { fail() }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        if central === manager && peripheral === candidate {
+            stop(cabinText("iPhone disconnected. Keep both apps open.", "iPhoneとの接続が切れました。両方のアプリを開いてください。"))
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+        if candidate === peripheral && invalidatedServices.contains(where: { $0.uuid == serviceID }) { fail() }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard peripheral === candidate, valid else { return }
+        guard error == nil, let service = peripheral.services?.first(where: { $0.uuid == serviceID }) else {
+            fail()
+            return
+        }
+        peripheral.discoverCharacteristics([channelID], for: service)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard peripheral === candidate, valid, service.uuid == serviceID else { return }
+        guard error == nil, channel == nil,
+              let endpoint = service.characteristics?.first(where: { $0.uuid == channelID }),
+              endpoint.properties.contains([.read, .write]) else { fail(); return }
+        channel = endpoint
+        let proposal = NearbyHandshake(role: .tablet, saved: saved?.identity)
+        handshake = proposal
+        do { try write(proposal.hello) } catch { fail() }
+    }
+
+    private func write(_ message: Data) throws {
+        guard valid, let candidate, channel != nil, sent == nil, !waitingRead, chunks.isEmpty else {
+            throw NearbyWire.Problem.unexpected
+        }
+        let capacity = min(candidate.maximumWriteValueLength(for: .withResponse),
+                           candidate.maximumWriteValueLength(for: .withoutResponse))
+        chunks = try NearbyWire.split(message, writeLimit: capacity)
+        sent = .now
+        writeNext()
+    }
+
+    private func writeNext() {
+        guard let channel, let candidate, valid else { fail(); return }
+        if chunks.isEmpty {
+            waitingRead = true
+            candidate.readValue(for: channel)
+        } else {
+            candidate.writeValue(chunks.removeFirst(), for: channel, type: .withResponse)
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === candidate, characteristic === channel, valid else { return }
+        guard error == nil, sent != nil, !waitingRead else { fail(); return }
+        writeNext()
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === candidate, characteristic === channel, valid else { return }
+        guard waitingRead, error == nil, let body = characteristic.value, let sent else { fail(); return }
+        waitingRead = false
+        self.sent = nil
+        do {
+            if let handshake {
+                let channel = try handshake.accept(body)
+                session = channel
+                self.handshake = nil
+                if saved == nil {
+                    comparison = channel.comparison
+                    status = cabinText("Compare all five groups with the iPhone.", "iPhoneと5組すべてを照合してください。")
+                }
+                try poll()
+                return
+            }
+            guard var link = session else { throw NearbyWire.Problem.unexpected }
+            let frame = try link.open(body)
+            try lease.prove(sent: sent, received: .now)
+            session = link
+            if live && !frame.accepted { throw NearbyWire.Problem.wrongPeer }
+            if frame.accepted && sentAcceptance {
+                let proof = PhoneTrust(identity: link.identity, routingHint: peripheral.identifier, lastProof: .now)
+                let first = !live
+                if first {
+                    comparison = nil
+                    deadline = nil
+                    permittedUntil = nil
+                    status = cabinText("Verified iPhone nearby", "登録したiPhoneを確認済み")
+                }
+                live = true
+                lastSeen = proof.lastProof
+                guard admit(proof), valid else { throw NearbyWire.Problem.wrongPeer }
+                if let note = frame.note, mayReceive(), receive(note) { receipt = note.id }
+                if let id = frame.withdrawn { withdraw(id) }
+            }
+            nextPoll = Task { [weak self] in
+                do { try await Task.sleep(for: NearbyWire.interval) } catch { return }
+                guard let self, self.valid else { return }
+                do { try self.poll() } catch { self.fail() }
+            }
+        } catch { fail() }
+    }
+
+    private func poll() throws {
+        guard var link = session, valid else { throw NearbyWire.Problem.expired }
+        sentAcceptance = accepted
+        let request = NearbyFrame(accepted: accepted, acceptsNotes: live && mayReceive(), receipt: receipt)
+        let bytes = try link.seal(request)
+        session = link
+        receipt = nil
+        try write(bytes)
+    }
+}
+#endif

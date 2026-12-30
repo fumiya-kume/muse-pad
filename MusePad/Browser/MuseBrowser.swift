@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 import WebKit
+import Combine
 import UIKit.UIGestureRecognizerSubclass
 
 struct BrowserDecision: Identifiable {
@@ -10,6 +11,13 @@ struct BrowserDecision: Identifiable {
     let detail: String
     let action: String
     let expires = Date().addingTimeInterval(35)
+    var offersControl = false
+}
+
+struct BrowserSiteClear: Equatable {
+    let id = UUID()
+    let session: UUID
+    let owner: String?
 }
 
 @MainActor final class MuseBrowser: NSObject, ObservableObject {
@@ -22,6 +30,7 @@ struct BrowserDecision: Identifiable {
     @Published private(set) var web: WKWebView?
     @Published private(set) var access = BrowserAccess()
     @Published private(set) var decision: BrowserDecision?
+    @Published var videoRecovery = false
     @Published var editing = false
     @Published var draft = ""
     @Published var location: URL?
@@ -33,7 +42,11 @@ struct BrowserDecision: Identifiable {
     private var decisionTimer: Task<Void, Never>?
     private var pending: CheckedContinuation<Bool, Never>?
     private var observations: [NSKeyValueObservation] = []
+    private var routeObservation: AnyCancellable?
+    private var ownerDiscarded = false
+    private var siteClear: BrowserSiteClear?
     var operation: UUID?
+    var delivery: UUID?
     var latest: BrowserTargets?
     var document = UUID()
     var requested: URL?
@@ -42,7 +55,13 @@ struct BrowserDecision: Identifiable {
     var visible: Bool {
         guard let bus, bus.browserVisible, let web, let window = web.window,
               !window.isHidden, window.windowScene?.activationState == .foregroundActive,
-              !web.isHidden, web.bounds.width > 0, web.bounds.height > 0 else { return false }
+              web.bounds.width > 0, web.bounds.height > 0,
+              window.bounds.intersects(web.convert(web.bounds, to: window)) else { return false }
+        var ancestor: UIView? = web
+        while let view = ancestor {
+            if view.isHidden || view.alpha <= 0.01 { return false }
+            ancestor = view.superview
+        }
         return bus.conditions.foreground && UIApplication.shared.isProtectedDataAvailable &&
             bus.link.owner == owner && !bus.phoneBusy && !bus.phoneCardVisible
     }
@@ -50,7 +69,11 @@ struct BrowserDecision: Identifiable {
     var canShare: Bool {
         guard let bus else { return false }
         return bus.conditions.foreground && bus.conditions.ready && bus.link.status == .ready &&
-            bus.conditions.presenceAllowed && bus.presenceAllowed && bus.link.owner != nil &&
+            bus.link.registrationVerified && bus.chatAllowed && bus.link.owner != nil &&
+            bus.link.chatStorage == .ready &&
+            !bus.conditions.phoneBusy && !bus.phonePromptVisible && !bus.trainingVisible &&
+            bus.spokenPromptID == nil && (!bus.conditions.pendingDecision ||
+                (bus.browserVisible && bus.conditions.browserDecisionOnly)) &&
             bus.conditions.owner == bus.link.owner && !bus.phoneBusy && !bus.phoneCardVisible &&
             !bus.conditions.manualRest && !bus.conditions.autoRest && bus.media.invitation == nil &&
             UIApplication.shared.isProtectedDataAvailable
@@ -69,12 +92,45 @@ struct BrowserDecision: Identifiable {
         }
         bus.openBrowser = { [weak self] in self?.openLocally() }
         bus.closeBrowser = { [weak self] in self?.close() }
+        bus.browserVideoFailure = { [weak self] in
+            // The keyboard or a resize can temporarily collapse the web view.
+            // Retain this non-private hint while the browser bar is present.
+            guard let self, let bus = self.bus, bus.browserVisible,
+                  bus.conditions.foreground, self.web != nil else { return }
+            self.videoRecovery = true
+        }
+        // Observe every route transition, including a switch away and back
+        // while the network writer is blocked. The old lease cannot revive.
+        routeObservation = bus.$link.map(BrowserRecipient.init).removeDuplicates().dropFirst()
+            .sink { [weak self] route in
+                guard let self else { return }
+                if route.verified && self.bus?.link.registrationVerified == false {
+                    self.ownerDiscarded = false
+                }
+                self.siteClear = nil
+                if self.web != nil { self.takeBack(stop: true) }
+            }
         bus.onChange { [weak self] next in self?.changed(next) }
-        bus.onReset { [weak self] in _ = self?.forgetSites() }
+        bus.onReset { [weak self] in
+            guard let self else { return }
+            self.ownerDiscarded = true
+            self.stores.detach()
+            self.close()
+        }
+        bus.onOwnerErase(.browser) { [weak self] in
+            guard let self, self.ownerDiscarded, self.web == nil else {
+                throw BrowserStoreFailure.blocked
+            }
+            try self.stores.erase()
+        }
         installCommands(in: bus)
     }
 
     private func changed(_ next: RoomConditions) {
+        if !next.foreground || !next.authorized || !next.modal || next.pendingDecision ||
+            next.phoneBusy || next.owner != bus?.link.owner {
+            siteClear = nil
+        }
         if next.foreground { stores.resumeCleanup() }
         guard web != nil else { return }
         if owner != next.owner || next.phoneBusy || bus?.phoneCardVisible == true || next.manualRest || next.autoRest {
@@ -93,6 +149,10 @@ struct BrowserDecision: Identifiable {
         do {
             try present()
             navigate(BrowserAddress.home)
+        } catch is BrowserStoreFailure {
+            bus.notify(cabinText(
+                "Site sessions are unavailable. To sign out and try again, choose Clear website data in Settings › Shared browser.",
+                "サイトのセッションを利用できません。設定の「共有ブラウザ」で「サイトデータを消去」を選び、ログアウトしてから再度お試しください。"))
         } catch {
             bus.notify(cabinText("The browser is unavailable. Unlock your iPad and try again.",
                                  "ブラウザを使用できません。iPadのロックを解除してからお試しください。"))
@@ -100,15 +160,18 @@ struct BrowserDecision: Identifiable {
     }
 
     func present() throws {
-        guard let bus, bus.conditions.foreground, !bus.phoneBusy, !bus.phoneCardVisible,
+        guard let bus, bus.conditions.foreground, !bus.phoneBusy, !bus.phoneCardVisible, !bus.trainingVisible,
               !bus.conditions.manualRest, !bus.conditions.autoRest, bus.media.invitation == nil,
-              !bus.conditions.modal, bus.link.owner != nil || bus.link.status == .unpaired,
+              !bus.conditions.modal, bus.link.registrationVerified,
+              bus.link.owner != nil || bus.link.status == .unpaired,
               UIApplication.shared.isProtectedDataAvailable, web == nil else {
             throw RoomFailure("Browser unavailable")
         }
-        owner = bus.link.owner
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = try stores.open(for: owner)
+        configuration.websiteDataStore = try stores.open(for: bus.link.owner)
+        owner = bus.link.owner
+        ownerDiscarded = false
+        siteClear = nil
         configuration.userContentController = WKUserContentController()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.allowsInlineMediaPlayback = true
@@ -157,12 +220,14 @@ struct BrowserDecision: Identifiable {
     }
 
     func pageChanged() {
+        delivery = nil
         latest = nil
         document = UUID()
         decline()
     }
 
     func close() {
+        siteClear = nil
         heartbeat?.cancel()
         heartbeat = nil
         takeBack(stop: true)
@@ -177,6 +242,7 @@ struct BrowserDecision: Identifiable {
         location = nil
         owner = nil
         requested = nil
+        videoRecovery = false
         loading = false
         progress = 0
         message = nil
@@ -184,9 +250,33 @@ struct BrowserDecision: Identifiable {
         bus?.browserVisible = false
     }
 
-    @discardableResult func forgetSites() -> Bool {
+    private var mayClearSites: Bool {
+        guard let bus else { return false }
+        return bus.conditions.foreground && bus.conditions.modal && bus.conditions.authorized &&
+            !bus.conditions.pendingDecision && !bus.conditions.phoneBusy && !bus.phoneBusy && !bus.phoneCardVisible &&
+            bus.link.registrationVerified && bus.conditions.owner == bus.link.owner &&
+            !bus.browserVisible && web == nil && UIApplication.shared.isProtectedDataAvailable
+    }
+
+    func reviewSiteClear(session: UUID) -> BrowserSiteClear? {
+        guard mayClearSites else { siteClear = nil; return nil }
+        let review = BrowserSiteClear(session: session, owner: bus?.link.owner)
+        siteClear = review
+        return review
+    }
+
+    func cancelSiteClear(_ review: BrowserSiteClear) {
+        if siteClear == review { siteClear = nil }
+    }
+
+    func forgetSites(_ review: BrowserSiteClear, session: UUID) throws {
+        guard review == siteClear else { throw BrowserStoreFailure.blocked }
+        siteClear = nil
+        guard mayClearSites, review.session == session, review.owner == bus?.link.owner else {
+            throw BrowserStoreFailure.blocked
+        }
         close()
-        do { try stores.erase(); return true } catch { return false }
+        try stores.erase()
     }
 
     func activity(muse: Bool = false) { access.activity(muse: muse) }
@@ -201,9 +291,28 @@ struct BrowserDecision: Identifiable {
         }
     }
 
+    // Keep the call controls, Close and Back reachable during a handoff.
+    // Use the same owner-only approval and cancellation as command requests.
+    func offerControl() {
+        guard visible, canShare, !controlled, decision == nil, !editing, operation == nil else { return }
+        activity()
+        delivery = nil
+        latest = nil
+        showDecision(BrowserDecision(
+            title: cabinText("Give Muse control?", "操作をMuseに任せますか？"),
+            explanation: cabinText(
+                "Muse can scroll and request actions. Review every click, text entry and excerpt.",
+                "Museはスクロールや操作の依頼ができます。クリック、入力、共有内容は毎回確認します。"),
+            detail: cabinText(
+                "Back returns control to you immediately. Use Stop sharing to end all access.",
+                "「戻る」でいつでも操作を取り戻せます。「共有を停止」でアクセスを終了します。"),
+            action: cabinText("Give control", "操作を任せる"), offersControl: true))
+    }
+
     func grant(control: Bool) {
         guard visible, canShare, decision == nil, !editing else { return }
         web?.endEditing(true)
+        delivery = nil
         latest = nil
         access.share(control: control)
         updateInput()
@@ -212,6 +321,7 @@ struct BrowserDecision: Identifiable {
     func takeBack(stop: Bool = false) {
         let wasControlled = controlled
         decline()
+        delivery = nil
         latest = nil
         operation = nil
         access.takeBack(stopSharing: stop)
@@ -220,6 +330,9 @@ struct BrowserDecision: Identifiable {
     }
 
     private func updateInput() {
+        let deciding = decision != nil
+        if bus?.browserDecisionVisible != deciding { bus?.browserDecisionVisible = deciding }
+        // Updating the call can revoke a request synchronously.
         let locked = controlled || decision != nil
         web?.isUserInteractionEnabled = !locked
         web?.accessibilityElementsHidden = locked
@@ -229,6 +342,8 @@ struct BrowserDecision: Identifiable {
     func edit() {
         guard !controlled, decision == nil else { return }
         activity()
+        delivery = nil
+        latest = nil
         draft = location?.absoluteString.removingPercentEncoding ?? location?.absoluteString ?? ""
         web?.endEditing(true)
         editing = true
@@ -281,18 +396,22 @@ struct BrowserDecision: Identifiable {
         } else { close() }
     }
 
+    private func showDecision(_ prompt: BrowserDecision) {
+        web?.endEditing(true)
+        decision = prompt
+        decisionTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(35)) } catch { return }
+            self?.respond(false, id: prompt.id)
+        }
+        updateInput()
+    }
+
     func ask(_ prompt: BrowserDecision) async -> Bool {
         guard !Task.isCancelled, decision == nil, canShare, visible else { return false }
-        web?.endEditing(true)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { response in
                 pending = response
-                decision = prompt
-                updateInput()
-                decisionTimer = Task { [weak self] in
-                    do { try await Task.sleep(for: .seconds(35)) } catch { return }
-                    self?.respond(false, id: prompt.id)
-                }
+                showDecision(prompt)
             }
         } onCancel: {
             Task { @MainActor [weak self] in self?.respond(false, id: prompt.id) }
@@ -308,6 +427,7 @@ struct BrowserDecision: Identifiable {
         let completion = pending
         pending = nil
         decision = nil
+        if current.offersControl && accepted { grant(control: true) }
         updateInput()
         activity()
         completion?.resume(returning: accepted)

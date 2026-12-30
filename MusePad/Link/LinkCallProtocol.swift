@@ -50,7 +50,7 @@ struct LinkAdmission {
 struct LinkEndNotice: Equatable {
     // Copies used for retransmission retain this token. A different immutable
     // request, even with a reused call ID, cannot unblock this notice.
-    fileprivate let token = UUID()
+    let token = UUID()
     let id: String
     let scope: String
     let body: Data
@@ -94,9 +94,17 @@ struct LinkEndQueue {
     var paused: Bool { manual || !blocked.isEmpty }
 
     mutating func failed(_ notice: LinkEndNotice, status: Int?) {
+        let retryable = notice.retries < 3 && !(400..<500).contains(status ?? 0)
+        if notice.retries > 0 {
+            // Keep retries in their original slots. An old response cannot
+            // restore an evicted call, replace a newer attempt or revoke a
+            // subsequent explicit choice to resume wake listening.
+            if !retryable { pending.removeAll { $0 == notice } }
+            return
+        }
         blocked[notice.id] = notice.token
         pending.removeAll { $0.id == notice.id }
-        if notice.retries < 3 && !(400..<500).contains(status ?? 0) { pending.append(notice) }
+        if retryable { pending.append(notice) }
         if pending.count > 4 { pending.removeFirst() }
         if blocked.count > 4 {
             manual = true
@@ -105,17 +113,18 @@ struct LinkEndQueue {
     }
 
     mutating func next(scope: String, now: Date, skipping: Set<String> = []) -> LinkEndNotice? {
-        pending.removeAll { now.timeIntervalSince($0.end) >= 600 || $0.retries >= 3 }
-        guard let index = pending.firstIndex(where: { $0.scope == scope && !skipping.contains($0.id) }) else {
-            return nil
-        }
-        var notice = pending.remove(at: index)
-        notice.retries += 1
-        return notice
+        expire(at: now)
+        guard let index = pending.firstIndex(where: {
+            $0.scope == scope && $0.retries < 3 && !skipping.contains($0.id)
+        }) else { return nil }
+        pending[index].retries += 1
+        return pending[index]
     }
 
     mutating func confirmed(_ notice: LinkEndNotice) {
-        pending.removeAll { $0.id == notice.id && $0.scope == notice.scope && $0.body == notice.body }
+        if let pendingAttempt = pending.first(where: { $0.token == notice.token }),
+           pendingAttempt != notice { return }
+        pending.removeAll { $0 == notice }
         if blocked[notice.id] == notice.token { blocked[notice.id] = nil }
     }
 
@@ -185,8 +194,14 @@ struct LinkVoiceConversation {
     private var active: String?
     private var activeKnown = false
     private var provider: String?
-    private var pendingSubmission: String?
-    var waitingFor: String? { pendingSubmission }
+    struct PendingTurn: Equatable {
+        let submission: String
+        let response: String
+        let deadline: ContinuousClock.Instant
+    }
+
+    private(set) var pendingTurn: PendingTurn?
+    var waitingFor: String? { pendingTurn?.submission }
     private var outstanding: String?
     private var silenceLate = false
     private var transcript = ""
@@ -204,7 +219,7 @@ struct LinkVoiceConversation {
         active = nil
         activeKnown = false
         provider = nil
-        pendingSubmission = nil
+        pendingTurn = nil
         responseDone = false
         finalCaption = false
         transcript = ""
@@ -224,7 +239,7 @@ struct LinkVoiceConversation {
     }
 
     private mutating func deliver(_ event: LinkVoiceEvent) throws -> [LinkVoiceEvent] {
-        guard pendingSubmission != nil else { return [event] }
+        guard pendingTurn != nil else { return [event] }
         switch event {
         case .audio(let data): waitingBytes += data.count
         case .response(_, let text, _):
@@ -258,8 +273,24 @@ struct LinkVoiceConversation {
         return !responseDone
     }
 
-    mutating func receive(_ object: LinkObject) throws -> [LinkVoiceEvent] {
+    /// An unaccepted response can expire without suppressing the current
+    /// microphone item. The latter can still acquire its own accepted turn.
+    mutating func expirePending(at now: ContinuousClock.Instant) -> [LinkVoiceEvent] {
+        guard let pendingTurn, now >= pendingTurn.deadline else { return [] }
+        retire()
+        silenceLate = true
+        return [.pending(false), .thinking(false)]
+    }
+
+    mutating func receive(_ object: LinkObject,
+                          at now: ContinuousClock.Instant = ContinuousClock().now) throws -> [LinkVoiceEvent] {
         guard !stopped, let kind = object["type"] as? String else { return [] }
+        let expired = expirePending(at: now)
+        return try expired + process(kind, object, at: now)
+    }
+
+    private mutating func process(_ kind: String, _ object: LinkObject,
+                                  at now: ContinuousClock.Instant) throws -> [LinkVoiceEvent] {
         if kind == "error" {
             let error = object["error"] as? LinkObject
             if !ready || error?["code"] as? String == "session_dead" { throw LinkFailure.refused }
@@ -330,13 +361,13 @@ struct LinkVoiceConversation {
             outstanding = submission
             silenceLate = false
             var events: [LinkVoiceEvent] = [.pending(true), .thinking(true)]
-            if let pending = pendingSubmission {
+            if let pending = pendingTurn?.submission {
                 if pending == submission {
                     events += waiting
                     waiting.removeAll()
                     waitingBytes = 0
                     waitingText = 0
-                    pendingSubmission = nil
+                    pendingTurn = nil
                     if responseDone { retire() }
                 } else { retire() }
             }
@@ -356,21 +387,35 @@ struct LinkVoiceConversation {
             guard !retired.contains(id), active != id else { return [] }
             let submission = LinkWire.identifier(reply["submission_message_id"])
             if reply["submission_message_id"] != nil, submission == nil { throw LinkFailure.invalid }
-            if let submission, let accepted = submissions.first(where: { $0.submission == submission }),
-               accepted.item != item || suppressed.contains(accepted.item) { retired.insert(id); return [] }
+            if let submission {
+                // Validate in both directions before touching the active output.
+                // A late, never-accepted submission has no reverse lookup but
+                // still cannot replace an already accepted, different turn.
+                let accepted = submissions.first { $0.submission == submission }
+                let current = submissions.last { $0.item == item }
+                if let accepted, accepted.item != item || suppressed.contains(accepted.item) {
+                    retired.insert(id)
+                    return []
+                }
+                if let current, current.submission != submission {
+                    retired.insert(id)
+                    return []
+                }
+            }
             if silenceLate, item == nil { retired.insert(id); return [] }
             retire()
             active = id
             activeKnown = true
             silenceLate = false
             if let submission, !submissions.contains(where: { $0.submission == submission }) {
-                pendingSubmission = submission
+                pendingTurn = PendingTurn(submission: submission, response: id,
+                                          deadline: now.advanced(by: .seconds(3)))
             }
             return [.pending(true)]
         case "response.done", "response.completed":
             guard let response = object["response"] as? LinkObject, let id = LinkWire.identifier(response["id"]),
                   id == active else { return [] }
-            if pendingSubmission != nil { responseDone = true; return [] }
+            if pendingTurn != nil { responseDone = true; return [] }
             retire()
             silenceLate = true
             return [.thinking(false), .pending(outstanding != nil)]

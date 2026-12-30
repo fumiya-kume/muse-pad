@@ -45,6 +45,40 @@ struct PanoramaFrame: Equatable {
     }
 }
 
+/// Keep the system hour cycle, numeral system and localized order. Separate
+/// the day period only for typography, never infer it from the UI language.
+struct CabinTime: Equatable {
+    let digits: String
+    let period: String?
+    let prefix: Bool
+
+    init(_ date: Date) {
+        let system = DateFormatter()
+        system.locale = .autoupdatingCurrent
+        system.timeZone = .autoupdatingCurrent
+        system.dateStyle = .none
+        system.timeStyle = .short
+        self.init(date, using: system)
+    }
+
+    init(_ date: Date, using formatter: DateFormatter) {
+        let text = formatter.string(from: date).trimmingCharacters(in: .whitespacesAndNewlines)
+        let periods: [String?] = [formatter.amSymbol, formatter.pmSymbol]
+        for case let symbol? in periods where !symbol.isEmpty {
+            let leading = text.hasPrefix(symbol)
+            guard leading || text.hasSuffix(symbol) else { continue }
+            let time = leading ? text.dropFirst(symbol.count) : text.dropLast(symbol.count)
+            digits = String(time).trimmingCharacters(in: .whitespacesAndNewlines)
+            period = symbol
+            prefix = leading
+            return
+        }
+        digits = text
+        period = nil
+        prefix = false
+    }
+}
+
 enum CabinLight: String, CaseIterable {
     case automatic, day, night
     func night(at date: Date, calendar: Calendar = .autoupdatingCurrent) -> Bool {

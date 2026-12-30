@@ -1,0 +1,254 @@
+#if os(iOS)
+import Foundation
+import XCTest
+@testable import MusePad
+
+final class LinkChatPermissionTests: XCTestCase {
+    @MainActor func testTextGreetingAndRecordedNoteRefuseBeforeAccessingTheService() async throws {
+        let bus = RoomBus()
+        // Install callbacks only. No foreground transition or microphone access.
+        MuseLink().install(in: bus)
+        bus.presenceAllowed = false
+        let send = try XCTUnwrap(bus.sendText)
+        let wake = try XCTUnwrap(bus.sendWakeText)
+        let create = try XCTUnwrap(bus.createChat)
+        let note = try XCTUnwrap(bus.linkAudio.sendNote)
+        let expected = cabinText("Reconnect the required phone to send messages.",
+                                 "メッセージを送るには、指定したスマートフォンを再接続してください。")
+        do { try await send("Hello"); XCTFail() }
+        catch let reason as RoomFailure { XCTAssertEqual(reason.reason, expected) }
+        do { try await wake("Question", { false }); XCTFail() }
+        catch LinkFailure.refused {}
+        do { try await wake("Question", { true }); XCTFail() }
+        catch let reason as RoomFailure { XCTAssertEqual(reason.reason, expected) }
+        do { try await create("Test", true); XCTFail() }
+        catch let reason as RoomFailure { XCTAssertEqual(reason.reason, expected) }
+        do { try await note(Data([1]), true, { true }); XCTFail() }
+        catch let reason as RoomFailure { XCTAssertEqual(reason.reason, expected) }
+        XCTAssertFalse(bus.link.sending)
+        XCTAssertNil(bus.link.owner)
+    }
+
+    @MainActor func testBothPresenceUpdatesRevokePendingSendWithoutGrantingOtherAccess() async throws {
+        let bus = RoomBus()
+        let original = try bus.chatPermission()
+        XCTAssertTrue(original())
+        bus.presenceAllowed = false
+        XCTAssertFalse(original())
+        bus.presenceAllowed = true
+        XCTAssertFalse(original())
+        let current = try bus.chatPermission()
+        bus.update(RoomConditions(presenceAllowed: false))
+        XCTAssertThrowsError(try bus.chatPermission())
+        bus.update(RoomConditions(presenceAllowed: true))
+        XCTAssertFalse(current())
+        XCTAssertTrue(try bus.chatPermission()())
+        XCTAssertFalse(bus.trustedDevicePresent)
+        XCTAssertFalse(bus.conditions.authorized)
+        XCTAssertFalse(bus.conditions.linked)
+    }
+
+    @MainActor func testPresenceRevokedAtSubscriptionCannotResumeAnOldPost() async throws {
+        for kind in ["text", "greeting", "note"] {
+            let bus = RoomBus()
+            let peer = LinkTestService()
+            peer.handle = { [weak peer] request in
+                guard let peer, request.kind == 2 else { return }
+                XCTAssertEqual(request.path, "/chat/subscribe")
+                bus.presenceAllowed = false
+                bus.presenceAllowed = true
+                try peer.send(request.stream, status: 200)
+            }
+            let api = LinkChatClient(mux: peer.mux, node: "test")
+            let permission = try bus.chatPermission()
+            var saved = try JSONEncoder().encode(LinkChatBook())
+            let routes = LinkChatStorage(read: { saved }, write: { saved = $0 })
+            routes.load()
+            do {
+                if kind == "greeting" {
+                    try await routes.create("Other", select: true, greeting: "Opening", client: api,
+                                            authorized: permission, confirm: { _, _ in true })
+                } else {
+                    let attachment = LinkAttachment(file: "voice_note.wav", mime: "audio/wav", bytes: Data([1]))
+                    let post = LinkPost(destination: .main, text: kind == "text" ? "Text" : "",
+                                        attachment: kind == "note" ? attachment : nil)
+                    _ = try await api.post(post, creating: false, authorized: permission)
+                }
+                XCTFail()
+            } catch {}
+            XCTAssertFalse(permission())
+            XCTAssertTrue(bus.chatAllowed)
+            XCTAssertEqual(peer.seen.filter { $0.kind == 2 }.map(\.path), ["/chat/subscribe"])
+            XCTAssertEqual(LinkChatBook.restore(saved).all, [.main])
+            peer.mux.close()
+        }
+    }
+
+    @MainActor func testLossDuringLongVoiceNoteStopsAllLaterBodyChunks() async throws {
+        let bus = RoomBus()
+        let peer = LinkTestService()
+        peer.handle = { [weak peer] request in
+            guard let peer else { return }
+            if request.path == "/chat/subscribe" {
+                try peer.send(request.stream, status: 200)
+            } else if request.kind == 4 {
+                bus.presenceAllowed = false
+                bus.presenceAllowed = true
+            }
+        }
+        let api = LinkChatClient(mux: peer.mux, node: "test")
+        let item = LinkAttachment(file: "voice_note.wav", mime: "audio/wav", bytes: Data(count: 80_000))
+        let post = LinkPost(destination: .main, text: "", attachment: item)
+        do {
+            _ = try await api.post(post, creating: false, authorized: bus.chatPermission())
+            XCTFail()
+        } catch LinkFailure.uncertain {}
+        XCTAssertEqual(peer.seen.filter { $0.path == "/chat/stream" }.count, 1)
+        XCTAssertEqual(peer.seen.filter { $0.kind == 4 }.map { $0.body.count }, [16_384])
+        XCTAssertFalse(peer.seen.contains { $0.kind == 4 && $0.closed })
+        peer.mux.close()
+    }
+
+    @MainActor func testWakeQuestionCannotLeaveQueueAfterPriorPermissionIsLost() async throws {
+        for interruption in ["mute", "muteAndRestore", "manualRest", "owner", "phone", "cancel"] {
+            let bus = RoomBus()
+            bus.link.owner = "room"
+            bus.link.vaultAccess = .ready
+            bus.link.status = .ready
+            bus.link.sending = true
+            bus.update(RoomConditions(foreground: true, autoRest: true, linked: true, ready: true, owner: "room"))
+            let presence = try bus.chatPermission()
+            let revision = bus.wakeRequestRevision
+            let peer = LinkTestService()
+            defer { peer.mux.close() }
+            let blocker = try await peer.mux.open(LinkRequest("/hold"), duplex: true)
+            let api = LinkChatClient(mux: peer.mux, node: "test")
+            let subscribed = expectation(description: "Waiting for response headers")
+            var subscription: UInt64 = 0
+            peer.handle = { [weak peer] request in
+                if request.path == "/chat/subscribe" {
+                    subscription = request.stream
+                    subscribed.fulfill()
+                } else if request.path == "/chat/stream" {
+                    XCTFail("An invalidated wake request reached the service")
+                    try peer?.send(request.stream, status: 403, end: true)
+                }
+            }
+            var queued = false
+            var pending: Task<Void, Error>?
+            let job = Task { @MainActor in
+                let post = LinkPost(destination: .main, text: "Question")
+                _ = try await api.post(post, creating: false, authorized: {
+                    presence() && bus.link.verifiedMediaOwner == "room"
+                }, uploadAllowed: {
+                    pending?.isCancelled == false && bus.wakeRequestRevision == revision &&
+                        bus.conditions.permitsConversation(existing: false)
+                }, beforePost: { queued = true })
+            }
+            pending = job
+            await fulfillment(of: [subscribed], timeout: 2)
+            try await blocker.write(Data([1]), revalidate: {
+                do { try peer.send(subscription, status: 200) }
+                catch { XCTFail("Synthetic subscription failed"); return false }
+                let limit = ContinuousClock.now.advanced(by: .seconds(2))
+                while !queued && ContinuousClock.now < limit { await Task.yield() }
+                XCTAssertTrue(queued)
+                switch interruption {
+                case "mute": bus.conditions.muted = true
+                case "muteAndRestore":
+                    bus.conditions.muted = true
+                    bus.conditions.muted = false
+                    XCTAssertTrue(bus.conditions.permitsConversation(existing: false))
+                    XCTAssertNotEqual(bus.wakeRequestRevision, revision)
+                case "manualRest": bus.conditions.manualRest = true
+                case "owner": bus.link.vaultAccess = .locked
+                case "phone":
+                    bus.presenceAllowed = false
+                    bus.presenceAllowed = true
+                default: job.cancel()
+                }
+                return true
+            })
+            do { try await job.value; XCTFail(interruption) } catch {}
+            pending = nil
+            XCTAssertFalse(peer.seen.contains { $0.path == "/chat/stream" })
+        }
+    }
+
+    @MainActor func testWakeTextRequiresTheOriginalOwnerButNotAnOpenMicAfterUpload() async throws {
+        for removed in [false, true] {
+            let bus = RoomBus()
+            bus.link.owner = "original"
+            bus.link.vaultAccess = .ready
+            bus.link.status = .ready
+            bus.update(RoomConditions(foreground: true, autoRest: true, linked: true, ready: true, owner: "original"))
+            let peer = LinkTestService()
+            defer { peer.mux.close() }
+            let api = LinkChatClient(mux: peer.mux, node: "test")
+            let question = "What is the weather?"
+            let caption = try LinkWire.line(["type": "event", "event": "message.assistant",
+                "payload": ["id": "answer", "parent_message_id": "owner", "content": "Reply"]])
+            var stream: UInt64 = 0
+            peer.handle = { [weak peer] request in
+                guard let peer, request.kind == 2 else { return }
+                if request.path == "/chat/subscribe" {
+                    stream = request.stream
+                    try peer.send(stream, status: 200)
+                } else {
+                    XCTAssertEqual(request.path, "/chat/stream")
+                    let body = try LinkWire.object(request.body)
+                    XCTAssertEqual(body["message"] as? String, question)
+                    XCTAssertEqual(body["output_modality"] as? String, "text")
+                    XCTAssertNil(body["items"])
+                    // The entire text is already at the service.
+                    bus.conditions.muted = true
+                    if removed { bus.link.owner = "other" }
+                    try peer.send(stream, body: caption + caption, end: true)
+                    try peer.send(request.stream, status: 200,
+                                  body: LinkWire.encode(["message_id": "owner"]), end: true)
+                }
+            }
+            let permission = try bus.chatPermission()
+            do {
+                let (receipt, source) = try await api.post(LinkPost(destination: .main, text: question),
+                    creating: false, authorized: { permission() && bus.link.verifiedMediaOwner == "original" },
+                    uploadAllowed: { bus.conditions.permitsConversation(existing: false) })
+                XCTAssertFalse(removed)
+                let turn = LinkTurn(room: .main, receipt: receipt)
+                let result = try await api.replies(turn, stream: XCTUnwrap(source)) { _ in }
+                XCTAssertEqual(result.rows.map { $0.text }, ["Reply"])
+            } catch LinkFailure.uncertain { XCTAssertTrue(removed) }
+            XCTAssertEqual(peer.seen.filter { $0.path == "/chat/stream" }.count, 1)
+        }
+    }
+
+    @MainActor func testPresenceLossDuringGreetingApprovalDoesNotSendOrBlockLocalSelection() async throws {
+        let bus = RoomBus()
+        let peer = LinkTestService()
+        peer.handle = { _ in XCTFail(); throw LinkFailure.refused }
+        let api = LinkChatClient(mux: peer.mux, node: "test")
+        var list = LinkChatBook()
+        let side = try list.proposed("Local")
+        try list.insert(side, select: false)
+        var saved = try JSONEncoder().encode(list)
+        let routes = LinkChatStorage(read: { saved }, write: { saved = $0 })
+        routes.load()
+        let permission = try bus.chatPermission()
+        do {
+            try await routes.create("Other", select: true, greeting: "Hello", client: api, authorized: permission) {
+                _, _ in
+                bus.presenceAllowed = false
+                return true
+            }
+            XCTFail()
+        } catch {}
+        XCTAssertTrue(peer.seen.isEmpty)
+        XCTAssertFalse(routes.creating)
+        try routes.choose(side.name)
+        XCTAssertEqual(try routes.active(), side)
+        XCTAssertTrue(try routes.claimDeviceChat(UUID()))
+        XCTAssertFalse(bus.chatAllowed)
+        peer.mux.close()
+    }
+}
+#endif

@@ -1,0 +1,270 @@
+#if os(iOS) && DEBUG
+import SwiftUI
+import XCTest
+@testable import MusePad
+
+/// No media bindings, microphone, Link connection or music controller.
+@MainActor private final class TextWakeRoom {
+    let room: RoomController
+    let media: MuseMedia
+    var bus: RoomBus { room.bus }
+    var devicePermits = true
+    var attempts = 0
+    var sent = [String]()
+    var fail = false
+    var disconnect = false
+    var beforeWrite: (() -> Void)?
+    var afterWrite: (() -> Void)?
+    let question = "明日の予定を教えて"
+
+    init() {
+        let room = RoomController(display: RoomPreviewScreen(), defaults: RoomPreviewDefaults.isolated(),
+                                  installFeatures: { _, _ in })
+        self.room = room
+        media = MuseMedia(bus: room.bus)
+        room.foreground = true
+        room.resting = .automatic
+        bus.link.owner = "synthetic-listener"
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
+        bus.update(room.currentConditions())
+        media.owner = bus.link.owner
+        media.choices.enabled = true
+        bus.media.wakeEnabled = true
+        bus.sendText = { _ in XCTFail("A wake request needs a revocable upload permission") }
+        bus.sendWakeText = { [weak self] text, allowed in
+            guard let self else { return }
+            self.attempts += 1
+            self.bus.link.sending = true
+            defer { self.bus.link.sending = false }
+            XCTAssertTrue(allowed(), "A request may continue its own upload")
+            self.beforeWrite?()
+            guard allowed() else { throw CancellationError() }
+            if self.disconnect { self.bus.link.status = .offline }
+            if self.fail { throw RoomFailure("Synthetic failure") }
+            self.sent.append(text)
+            self.afterWrite?()
+            try Task.checkCancellation()
+            self.bus.lines = [RoomLine(id: "answer", speaker: .muse, text: "Sample reply")]
+        }
+    }
+
+    func arm() -> TextWakeAdmission {
+        bus.media.wakeListening = true
+        var admission = TextWakeAdmission(media)
+        admission.simulatedPermissions = { [weak self] in self?.devicePermits == true }
+        return admission
+    }
+
+    func recognize(_ phrase: String? = nil, admission: TextWakeAdmission? = nil) {
+        media.receivedWakeText(phrase ?? question, admission: admission ?? arm())
+    }
+
+    func close() {
+        media.pendingAction?.cancel()
+        beforeWrite = nil
+        afterWrite = nil
+        room.phaseChanged(.background, protectedData: true)
+    }
+}
+
+final class TextWakeTests: XCTestCase {
+    @MainActor func testOneRequestRevealsChatAbovePreviousRightWidgetAndRenewsActivity() async throws {
+        let f = TextWakeRoom()
+        defer { f.close() }
+        f.room.wake()
+        f.bus.widgets = [RoomWidget(id: "right", name: "Calendar", right: true)]
+        XCTAssertTrue(f.bus.showWidget("right", 60))
+        XCTAssertTrue(f.room.rightWidget)
+        f.room.sleep(manual: false)
+        XCTAssertTrue(f.room.restingCoverVisible)
+        XCTAssertNil(f.room.idleDeadline)
+        let admission = f.arm()
+        f.recognize(admission: admission)
+        f.recognize(admission: admission)
+        let delivery = try XCTUnwrap(f.media.pendingAction)
+        XCTAssertEqual(f.room.resting, .awake)
+        XCTAssertFalse(f.bus.conditions.autoRest)
+        XCTAssertEqual(f.bus.panel, .chat)
+        XCTAssertFalse(f.room.rightWidget)
+        XCTAssertNil(f.bus.selectedWidget)
+        XCTAssertNil(f.room.temporary)
+        XCTAssertFalse(f.bus.media.wakeListening)
+        XCTAssertFalse(f.bus.media.inCall)
+        await delivery.value
+        XCTAssertEqual(f.attempts, 1)
+        XCTAssertEqual(f.sent, [f.question])
+        XCTAssertEqual(f.bus.lines.last?.text, "Sample reply")
+        XCTAssertNil(f.media.pendingAction)
+        let deadline = try XCTUnwrap(f.room.idleDeadline)
+        XCTAssertGreaterThan(deadline.timeIntervalSinceNow, 55)
+        f.room.scheduleChanged()
+        XCTAssertEqual(f.bus.panel, .chat)
+    }
+
+    @MainActor func testFailureAppearsInAwakeRoomWithoutAnAutomaticRetry() async throws {
+        for disconnect in [false, true] {
+            let f = TextWakeRoom()
+            defer { f.close() }
+            f.fail = true
+            f.disconnect = disconnect
+            f.recognize()
+            let delivery = try XCTUnwrap(f.media.pendingAction)
+            await delivery.value
+            XCTAssertFalse(f.room.restingCoverVisible)
+            XCTAssertEqual(f.bus.panel, .chat)
+            XCTAssertNotNil(f.room.toast)
+            XCTAssertEqual(f.attempts, 1)
+            XCTAssertTrue(f.sent.isEmpty)
+            XCTAssertNil(f.media.pendingAction)
+        }
+    }
+
+    @MainActor func testDismissalKeepsRestAndDisplayShortcutCanShowItsCardWithoutChat() {
+        let f = TextWakeRoom()
+        defer { f.close() }
+        for dismissal in ["キャンセル", "never mind", "stop"] {
+            f.recognize(dismissal)
+            XCTAssertEqual(f.room.resting, .automatic)
+            XCTAssertNil(f.room.idleDeadline)
+            XCTAssertNil(f.media.pendingAction)
+            XCTAssertEqual(f.bus.panel, .center)
+        }
+        f.bus.widgets = [RoomWidget(id: "sky", name: "Weather")]
+        f.recognize("show weather")
+        XCTAssertEqual(f.room.resting, .awake)
+        XCTAssertEqual(f.bus.selectedWidget, "sky")
+        XCTAssertEqual(f.bus.panel, .widgets)
+        XCTAssertEqual(f.room.temporary, "sky")
+        XCTAssertNotNil(f.room.idleDeadline)
+        XCTAssertNil(f.media.pendingAction)
+        XCTAssertTrue(f.sent.isEmpty)
+    }
+
+    @MainActor func testStaleOrBlockedRecognitionCannotWakeOrRunAShortcut() {
+        enum Block: CaseIterable {
+            case manual, muted, background, protectedData, presence, phone, unlockedAgain, changedOwner
+            case permission, disabled, changedPhrase, newSession, staleChat, damagedChat, settings, browser
+        }
+        for block in Block.allCases {
+            let f = TextWakeRoom()
+            defer { f.close() }
+            let admission = f.arm()
+            switch block {
+            case .manual: f.room.resting = .manual
+            case .muted: f.room.muted = true
+            case .background: f.room.foreground = false
+            case .protectedData: f.bus.link.vaultAccess = .locked
+            case .presence: f.bus.presenceAllowed = false
+            case .phone: f.bus.phoneBusy = true
+            case .unlockedAgain: f.room.muted = true; f.room.muted = false
+            case .changedOwner: f.bus.link.owner = "new"
+            case .permission: f.devicePermits = false
+            case .disabled: f.media.choices.enabled = false
+            case .changedPhrase: f.media.choices.method = .text; f.media.choices.method = .standard
+            case .newSession: f.media.generation = UUID()
+            case .staleChat: f.bus.link.selection = "Other"; f.bus.link.selection = "Main"
+            case .damagedChat: f.bus.link.chatStorage = .damaged
+            case .settings: f.room.overlay = .settings
+            case .browser: f.bus.browserVisible = true
+            }
+            let rest = f.room.resting
+            f.bus.widgets = [RoomWidget(id: "sky", name: "Weather")]
+            for phrase in [f.question, "show weather"] {
+                f.bus.media.wakeListening = true
+                f.recognize(phrase, admission: admission)
+                XCTAssertEqual(f.room.resting, rest, String(describing: block))
+                XCTAssertEqual(f.bus.panel, .center)
+                XCTAssertNil(f.media.pendingAction)
+                XCTAssertNil(f.bus.selectedWidget)
+                XCTAssertEqual(f.attempts, 0)
+            }
+        }
+    }
+
+    @MainActor func testQueuedQuestionCannotFollowAReplacedDestinationOrReenabledPermission() async throws {
+        enum Change: CaseIterable { case presence, chatID, repaired, lock, method, enabled, owner, away }
+        for change in Change.allCases {
+            let f = TextWakeRoom()
+            defer { f.close() }
+            f.recognize()
+            let delivery = try XCTUnwrap(f.media.pendingAction)
+            switch change {
+            case .presence: f.bus.presenceAllowed = false; f.bus.presenceAllowed = true
+            case .chatID: f.bus.link.selectionID = UUID(); f.bus.link.selectionID = nil
+            case .repaired: f.bus.link.chatGeneration &+= 1
+            case .lock: f.room.muted = true; f.room.muted = false
+            case .method: f.media.choices.method = .paused; f.media.choices.method = .standard
+            case .enabled: f.media.choices.enabled = false; f.media.choices.enabled = true
+            case .owner: f.bus.link.owner = "replacement"; f.bus.link.owner = "synthetic-listener"
+            case .away: f.room.phaseChanged(.background, protectedData: false)
+            }
+            await delivery.value
+            XCTAssertEqual(f.attempts, 0, String(describing: change))
+            XCTAssertTrue(f.sent.isEmpty)
+            XCTAssertNil(f.media.pendingAction)
+        }
+    }
+
+    @MainActor func testRetiringInputStopsQueuedWritesButLeavesAcceptedReplyReadable() async throws {
+        for accepted in [false, true] {
+            let f = TextWakeRoom()
+            defer { f.close() }
+            let interrupt = { [weak f] in
+                guard let f else { return }
+                f.room.muted = true
+                f.media.halt()
+            }
+            if accepted { f.afterWrite = interrupt }
+            else { f.beforeWrite = interrupt }
+            f.recognize()
+            let delivery = try XCTUnwrap(f.media.pendingAction)
+            await delivery.value
+            XCTAssertEqual(f.attempts, 1)
+            XCTAssertEqual(f.sent, accepted ? [f.question] : [])
+            XCTAssertEqual(f.bus.lines.last?.text, accepted ? "Sample reply" : nil)
+            XCTAssertNil(f.room.toast)
+            XCTAssertNil(f.media.pendingAction)
+            XCTAssertTrue(f.room.muted)
+            XCTAssertFalse(f.bus.media.wakeListening)
+        }
+    }
+
+    @MainActor func testDelayedShortcutStopsWhenInputPermissionExpires() async throws {
+        let f = TextWakeRoom()
+        defer { f.close() }
+        var applied = [Int]()
+        f.bus.setBrightness = { applied.append($0); return $0 }
+        let steps: [RoomCommand.Object] = [30, 70].map {
+            ["command": "display.set_brightness", "params": ["percent": $0]]
+        }
+        _ = try f.media.choices.shortcuts.register("reading time", rules: steps, widgets: [])
+        f.recognize("reading time")
+        XCTAssertEqual(f.room.resting, .awake)
+        XCTAssertEqual(applied, [30])
+        let action = try XCTUnwrap(f.media.pendingAction)
+        f.devicePermits = false
+        await action.value
+        XCTAssertEqual(applied, [30])
+        XCTAssertNil(f.media.pendingAction)
+        XCTAssertTrue(f.sent.isEmpty)
+    }
+
+    @MainActor func testTrackChangeWaitChecksRevocationEvenOnFinalTick() async throws {
+        for revokedAt in [1, 45] {
+            var ticks = 0
+            do {
+                try await MusicDeck.waitForTrackChange(pending: { ticks < revokedAt },
+                                                        active: { ticks < revokedAt },
+                                                        pause: { ticks += 1 })
+                XCTFail("A revoked shortcut resumed after the previous track changed")
+            } catch is CancellationError {}
+            XCTAssertEqual(ticks, revokedAt)
+        }
+        var ticks = 0
+        try await MusicDeck.waitForTrackChange(pending: { ticks < 2 }, active: { true },
+                                                pause: { ticks += 1 })
+        XCTAssertEqual(ticks, 2)
+    }
+}
+#endif

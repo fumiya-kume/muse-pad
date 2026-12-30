@@ -40,9 +40,9 @@ import Foundation
             for line in try lines.read(data ?? Data(), final: data == nil) {
                 guard !closed else { return }
                 let object = try LinkWire.object(line)
-                let old = state.waitingFor
+                let old = state.pendingTurn
                 let events = try state.receive(object)
-                if state.waitingFor != old { armAcceptance() }
+                if state.pendingTurn != old { armAcceptance() }
                 for event in events {
                     guard !closed else { return }
                     switch event {
@@ -50,9 +50,9 @@ import Foundation
                         channel.limit(nil)
                         onThread(state.acceptedThread)
                     case .hold(true):
-                        discard()
+                        discardInput()
                     case .audio(let bytes):
-                        if Self.audible(bytes) { discard() }
+                        if Self.audible(bytes) { discardInput() }
                     case .speechStarted:
                         if let id = LinkWire.identifier(object["item_id"]) { onSpeechItem(id) }
                     default: break
@@ -71,13 +71,14 @@ import Foundation
 
     private func armAcceptance() {
         acceptanceTimer?.cancel()
-        guard let id = state.waitingFor else { return }
+        guard let expected = state.pendingTurn else { return }
         acceptanceTimer = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            guard let self, !self.closed, self.state.waitingFor == id else { return }
-            _ = self.state.interrupt()
-            self.onEvent(.pending(false))
-            self.onEvent(.thinking(false))
+            do { try await Task.sleep(until: expected.deadline, clock: .continuous) } catch { return }
+            guard let self, !Task.isCancelled, !self.closed, self.state.pendingTurn == expected else { return }
+            for event in self.state.expirePending(at: ContinuousClock().now) {
+                guard !self.closed else { return }
+                self.onEvent(event)
+            }
         }
     }
 
@@ -93,7 +94,7 @@ import Foundation
         return energy >= 90_000 * Double(pcm.count / 2)
     }
 
-    private func discard() {
+    func discardInput() {
         generation = UUID()
         backlog.removeAll()
     }
@@ -102,7 +103,7 @@ import Foundation
         guard !closed else { return }
         closed = true
         acceptanceTimer?.cancel()
-        discard()
+        discardInput()
     }
 
     func halfClose() async {
@@ -135,7 +136,7 @@ import Foundation
 
     func interrupt() {
         guard !closed, state.ready else { return }
-        discard()
+        discardInput()
         acceptanceTimer?.cancel()
         let output = state.interrupt()
         onEvent(.pending(false))
@@ -154,16 +155,113 @@ import Foundation
     }
 }
 
+/// Only completed chat replies enter the call. Live fragments, canonical
+/// persistent rows and retractions share one ID throughout the admission.
+struct LinkSupplementRows {
+    private struct Message {
+        var text = ""
+        var completed = false
+        var excluded = false
+        var gap = false
+        var liveSequence: Int?
+        var savedSequence: Int?
+    }
+
+    private let destination: LinkDestination
+    private let startMS: Double
+    private var messages = [String: Message]()
+    private var bytes = 0
+
+    init(_ call: LinkAdmission) {
+        destination = call.destination
+        startMS = (call.start.timeIntervalSince1970 * 1000).rounded(.down)
+    }
+
+    /// Retry can resume after lost packets. Never finalize a partial sentence
+    /// across that gap without a fresh start or an authoritative full body.
+    mutating func interrupted() {
+        for id in Array(messages.keys) {
+            guard var row = messages[id], !row.completed, !row.excluded else { continue }
+            bytes -= row.text.utf8.count
+            row.text = ""
+            row.gap = true
+            messages[id] = row
+        }
+    }
+
+    mutating func receive(_ event: LinkChatEvent) throws -> LinkVoiceEvent? {
+        guard event.assistant, event.matches(destination), let message = event.message else { return nil }
+        let id = LinkCaption.canonical(message)
+        guard !id.isEmpty else { return nil }
+        guard messages[id] != nil || messages.count < 512 else { throw LinkFailure.tooLarge }
+        var row = messages[id] ?? Message()
+        guard !row.excluded else { return nil }
+        let oldText = row.completed ? row.text : ""
+        let oldBytes = row.text.utf8.count
+        let body = event.payload
+        let stamp = body["created_at_ms"] ?? body["timestamp_ms"]
+        let historical = stamp.map { value in
+            guard let ms = LinkWire.integer(value) else { return true }
+            return Double(ms) < startMS
+        } ?? false
+        // Visibility and call-period markers apply even on a late or repeated
+        // sequence. Once private, later fragments cannot reopen the message.
+        if event.commentary || historical {
+            bytes -= oldBytes
+            row.text = ""
+            row.excluded = true
+            messages[id] = row
+            return oldText.isEmpty ? nil : .supplemental(id: id, text: "")
+        }
+        let persistent = event.name == "message.assistant"
+        guard persistent || !row.completed else { return nil }
+        let previous = persistent ? row.savedSequence : row.liveSequence
+        if let seq = event.seq, let previous, seq <= previous { return nil }
+        if persistent {
+            guard event.final else { return nil }
+            row.savedSequence = event.seq ?? row.savedSequence
+        } else {
+            row.liveSequence = event.seq ?? row.liveSequence
+        }
+        let final = event.final && LinkWire.bool(body["display_text_ready"]) != false
+        if event.name == "delta.message_start" {
+            row.gap = false
+            row.text = LinkCaption.final(body, id: message) ?? ""
+        } else if event.name == "delta.text_append" {
+            if !row.gap, let part = body["text"] as? String { row.text += part }
+        } else if let supplied = LinkCaption.final(body, id: message) {
+            row.gap = false
+            row.text = supplied
+        }
+        guard row.text.utf8.count <= 65_536 else { throw LinkFailure.tooLarge }
+        if final && !row.gap {
+            let clean = LinkCaption.clean(row.text).replacingOccurrences(of: "**", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            row.completed = true
+            row.text = String(clean.prefix(600)) + (clean.count > 600 ? "…" : "")
+        }
+        let size = bytes - oldBytes + row.text.utf8.count
+        guard size <= 1_048_576 else { throw LinkFailure.tooLarge }
+        bytes = size
+        messages[id] = row
+        guard row.completed, row.text != oldText else { return nil }
+        return .supplemental(id: id, text: row.text)
+    }
+}
+
 /// Only the matching, current subscription is eligible for captions. No history
 /// endpoints are requested. Media owns the spoken-caption overlap filter.
 @MainActor enum LinkSupplement {
     static func follow(_ client: LinkChatClient, call: LinkAdmission,
+                       wait: () async throws -> Void = { try await Task.sleep(for: .seconds(3)) },
                        emit: @escaping (LinkVoiceEvent) -> Void) async {
-        var seen = [String]()
+        var rows = LinkSupplementRows(call)
         for attempt in 0...5 {
             guard !Task.isCancelled, !client.mux.closed else { return }
             if attempt > 0 {
-                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                rows.interrupted()
+                do { try await wait() } catch { return }
+                guard !Task.isCancelled, !client.mux.closed else { return }
             }
             do {
                 let source = try await client.subscribe(call.destination)
@@ -172,23 +270,15 @@ import Foundation
                 var bytes: Data? = source.initial
                 while !Task.isCancelled {
                     for line in try lines.read(bytes ?? Data(), final: bytes == nil) {
-                        guard let event = LinkChatEvent(line), event.matches(call.destination),
-                              ["message.assistant", "delta.message_done"].contains(event.name),
-                              let message = event.message, LinkWire.bool(event.payload["display_text_ready"]) != false,
-                              let text = LinkCaption.final(event.payload, id: message), !text.isEmpty else { continue }
-                        if let ms = LinkWire.integer(event.payload["created_at_ms"] ?? event.payload["timestamp_ms"]),
-                           Double(ms) / 1000 < call.start.timeIntervalSince1970 { continue }
-                        let id = LinkCaption.canonical(message)
-                        guard !seen.contains(id), !Task.isCancelled else { continue }
-                        seen.append(id)
-                        if seen.count > 128 { seen.removeFirst() }
-                        let clean = LinkCaption.clean(text).replacingOccurrences(of: "**", with: "")
-                        if !clean.isEmpty { emit(.supplemental(id: id, text: clean)) }
+                        guard let event = LinkChatEvent(line), let update = try rows.receive(event) else { continue }
+                        guard !Task.isCancelled else { return }
+                        emit(update)
                     }
                     if bytes == nil { break }
                     bytes = try await source.stream.data()
                 }
             } catch is CancellationError { return }
+            catch LinkFailure.tooLarge { return }
             catch { continue }
         }
     }

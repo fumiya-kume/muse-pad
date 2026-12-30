@@ -1,0 +1,151 @@
+import Foundation
+
+/// No preference object means restoration is not complete. Opening a gate is
+/// independent of proving proximity and of authorizing that proof for access.
+struct PhoneAdmission: Equatable {
+    let conversationAllowed: Bool
+    let ownerVerified: Bool
+
+    init(preferences: PhonePreferences?, pinned: Bool, liveProof: Bool, passcode: Bool) {
+        let present = pinned && liveProof
+        conversationAllowed = preferences.map { !$0.requiresPhone || present } ?? false
+        ownerVerified = passcode && present && preferences?.allowOwnerAccess == true
+    }
+}
+
+struct PhoneLookupPermit {
+    let ticket: UUID
+    let identifiers: Set<String>
+
+    func permits(_ active: UUID?, allowed: Set<String>, authorized: Bool) -> Bool {
+        authorized && active == ticket && !identifiers.isEmpty && identifiers.count <= 32 && identifiers == allowed
+    }
+}
+
+/// This snapshot is local to one pending disclosure. The recipient revision
+/// changes even when a chat is switched away and then immediately restored.
+struct PhoneReadPermit {
+    struct State {
+        var ticket: UUID?
+        var owner: String?
+        var recipient: UUID
+        var preferences: PhonePreferences
+        var history: PhoneHistory
+        var passcode: Bool
+        var trusted: Bool
+        var nearby: Bool
+    }
+
+    let state: State
+    let scope: PhoneScope
+    let review: PhoneReview
+    let approvedOnce: Bool
+
+    func permits(_ now: State, admitted: Bool, contactsAllowed: Bool, date: Date = .now,
+                 instant: ContinuousClock.Instant = .now) -> Bool {
+        guard admitted, state.ticket != nil, state.ticket == now.ticket,
+              state.owner != nil, state.owner == now.owner, state.recipient == now.recipient,
+              state.passcode == now.passcode, state.trusted == now.trusted,
+              !state.nearby || now.nearby, !now.trusted || now.nearby,
+              state.preferences == now.preferences, !now.preferences.requiresPhone || now.nearby,
+              review.operation?.readScope == scope, date >= review.created,
+              date < review.deadline, instant < review.limit else { return false }
+        switch now.preferences.reads[scope] {
+        case .blocked: return false
+        case .ask: guard approvedOnce else { return false }
+        case .ongoing: break
+        }
+        let earliest = date.addingTimeInterval(-PhoneHistory.maximumAge)
+        switch scope {
+        case .contacts:
+            return contactsAllowed && (1...32).contains(now.preferences.selectedContacts.count)
+        case .notifications:
+            return state.history.notices == now.history.notices &&
+                now.history.notices.allSatisfy { $0.time > earliest && $0.time <= date }
+        case .calls:
+            return state.history.calls == now.history.calls &&
+                now.history.calls.allSatisfy { $0.time > earliest && $0.time <= date }
+        }
+    }
+}
+
+struct PhoneReview: Identifiable {
+    let id = UUID()
+    let operation: PhoneOperation?
+    let choices: [PhoneChoice]
+    let created: Date
+    let limit: ContinuousClock.Instant
+    var locked: Bool
+    var deadline: Date { created.addingTimeInterval(40) }
+    var current: Bool { ContinuousClock.now < limit && Date.now < deadline }
+    var local: Bool { operation == nil }
+
+    init(operation: PhoneOperation?, choices: [PhoneChoice], locked: Bool,
+         created: Date = .now, instant: ContinuousClock.Instant = ContinuousClock.now) {
+        self.operation = operation
+        self.choices = choices
+        self.locked = locked
+        self.created = created
+        self.limit = instant.advanced(by: .seconds(40))
+    }
+
+    func permits(_ answer: PhoneAnswer, id: UUID, date: Date = .now,
+                 instant: ContinuousClock.Instant = ContinuousClock.now) -> Bool {
+        guard self.id == id, instant < limit, date < deadline else { return false }
+        if answer == .declined { return true }
+        guard !locked else { return false }
+        switch answer {
+        case .once, .ongoing:
+            return choices.isEmpty && operation?.readScope != nil
+        case .dial(let selected):
+            guard (1...8).contains(choices.count), choices.contains(selected) else { return false }
+            if case .call? = operation { return true }
+            return local
+        default: return false
+        }
+    }
+}
+
+enum PhoneAnswer: Equatable {
+    case once, ongoing, dial(PhoneChoice), declined, timeout, cancelled
+}
+
+extension PhonePermissions {
+    mutating func record(_ answer: PhoneAnswer, for scope: PhoneScope) {
+        switch answer {
+        case .declined, .timeout: self[scope] = .blocked
+        case .ongoing:
+            if self[scope] == .ask { self[scope] = .ongoing }
+        case .once, .cancelled, .dial: break
+        }
+    }
+}
+
+#if os(iOS)
+/// An old owner string may legitimately survive a failed vault read. Only a
+/// verified registration with a settled owner/status pair can mount an archive.
+enum PhoneRegistration: Equatable {
+    case unavailable
+    case verified(String?)
+
+    init(_ link: RoomLinkState) {
+        self = link.registrationVerified ? .verified(link.owner) : .unavailable
+    }
+}
+
+/// Notify media only at the first blocking edge. Further observations from the
+/// same call (including duplicates and hold transitions) do not mean hang-up.
+@MainActor enum PhonePriority {
+    static func apply(_ archive: PhoneArchive?, liveProof: Bool, busy: Bool, to bus: RoomBus) {
+        let ready = PhoneRegistration(bus.link) == .verified(archive?.owner) ? archive : nil
+        let next = PhoneAdmission(preferences: ready?.preferences, pinned: ready?.trust != nil,
+                                  liveProof: liveProof, passcode: bus.passcodeSet)
+        let observable = ready != nil && busy
+        let previouslyClear = bus.presenceAllowed && !bus.phoneBusy
+        if bus.trustedDevicePresent != next.ownerVerified { bus.trustedDevicePresent = next.ownerVerified }
+        if bus.presenceAllowed != next.conversationAllowed { bus.presenceAllowed = next.conversationAllowed }
+        if bus.phoneBusy != observable { bus.phoneBusy = observable }
+        if previouslyClear && (observable || !next.conversationAllowed) { bus.enforcePhonePriority() }
+    }
+}
+#endif

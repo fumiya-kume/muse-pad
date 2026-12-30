@@ -23,3 +23,19 @@ SigningSecrets/
 !Build/
 !Build/*.sh
 !Build/Info.plist
+
+# Private wake enrollment, trainer output and extracted sample audio
+*.mrwake
+*.mrwake.*
+wake-word-voice*.zip
+wake-word-voice*/
+*.wav
+*.WAV
+about.json
+
+# Local trainer environment and Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/

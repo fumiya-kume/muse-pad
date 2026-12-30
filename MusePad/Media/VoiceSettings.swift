@@ -12,6 +12,7 @@ struct VoiceSettings: View {
         case .standard: return "Hey Muse"
         case .text: return media.choices.personalText
         case .practice: return media.choices.profile?.label.phrase ?? "—"
+        case .trained: return media.choices.trained?.label.phrase ?? "—"
         case .paused: return cabinText("Paused", "停止中")
         }
     }
@@ -103,6 +104,11 @@ struct VoiceSettings: View {
             } label: {
                 Label(cabinText("Practice only on this iPad", "このiPadだけで覚える"), systemImage: "ipad")
             }
+            NavigationLink {
+                TrainerSettings(media: media)
+            } label: {
+                Label(cabinText("Train on an approved computer or VM", "承認したPCまたはVMで学習"), systemImage: "desktopcomputer")
+            }
             if let profile = media.choices.profile {
                 LabeledContent(cabinText("Practiced phrase", "練習した言葉"), value: profile.label.phrase).privacySensitive()
                 if media.choices.method != .practice {
@@ -128,8 +134,8 @@ struct VoiceSettings: View {
         } header: {
             Text(cabinText("Choose a method", "呼びかけ方法"))
         } footer: {
-            Text(cabinText("Standard and custom text matching need on-device Speech Recognition. They match words, not identity. No approved external trainer or compatible model is installed. Private practice uses only the microphone.",
-                           "標準と好きな言葉の照合には端末内の音声認識が必要です。話者の本人確認はできません。承認済みの外部学習先と互換モデルは未導入です。このiPadだけの練習にはマイクだけで十分です。"))
+            Text(cabinText("Text matching requires on-device Speech Recognition. Private practice uses just the microphone. External learning requires a checked trainer and separate approvals. No wake phrase verifies the speaker’s identity.",
+                           "言葉の照合には端末内の音声認識が必要です。端末内の練習にはマイクだけで十分です。外部学習には学習環境の確認と個別の承認が必要です。どの方法も本人確認には使えません。"))
         }
         .disabled(media.owner == nil || media.permissionWaiting)
         .onDisappear { if media.testing { media.endTest(matched: false) } }

@@ -90,6 +90,24 @@ final class LinkWireTests: XCTestCase {
         XCTAssertThrowsError(try LinkAccount(provision: fields, node: "unused"))
     }
 
+    func testWakeReservationSurvivesRefreshAndKeepsAccountsSeparate() throws {
+        let fields: LinkObject = ["ssid": "", "password": "", "token_type": "device",
+                                  "access_token": UUID().uuidString, "refresh_token": UUID().uuidString]
+        let time = Date(timeIntervalSince1970: 1_770_000_000)
+        var account = try LinkAccount(provision: fields, node: "test")
+        account.boundVM = "test"
+        XCTAssertTrue(account.reserveWake("test", at: time))
+        try account.commitRefresh(["access_token": UUID().uuidString, "refresh_token": UUID().uuidString],
+                                  now: time.addingTimeInterval(1))
+        var resumed = try JSONDecoder().decode(LinkAccount.self, from: JSONEncoder().encode(account))
+        XCTAssertFalse(resumed.reserveWake("test", at: time.addingTimeInterval(29.999)))
+        XCTAssertFalse(resumed.reserveWake("wrong", at: time.addingTimeInterval(30)))
+        XCTAssertTrue(resumed.reserveWake("test", at: time.addingTimeInterval(30)))
+        var replacement = try LinkAccount(provision: fields, node: "other")
+        replacement.boundVM = "test"
+        XCTAssertTrue(replacement.reserveWake("test", at: time))
+    }
+
     func testReconnectLimits() {
         var state = LinkBackoff()
         XCTAssertEqual(state.delay(for: nil, vm: nil, retry: nil, uptime: 0, jitter: 1), 2)

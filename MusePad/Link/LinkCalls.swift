@@ -1,5 +1,110 @@
-#if os(iOS)
 import Foundation
+
+/// Keep an unreadable directory distinct from an actual outstanding call.
+/// No call, thread, voice or timing data is stored in the pause marker.
+@MainActor final class LinkWakeArchive {
+    private let endings: LinkEndOperations
+    private let folder: @MainActor (String) throws -> URL
+    private var scope: String?
+    private var marker: URL?
+    private var stored = false
+
+    init(endings: LinkEndOperations, folder: @escaping @MainActor (String) throws -> URL) {
+        self.endings = endings
+        self.folder = folder
+    }
+
+    var paused: Bool { endings.paused || (scope != nil && marker == nil) }
+
+    func reset() {
+        scope = nil
+        marker = nil
+        stored = false
+        endings.reset()
+    }
+
+    private static func exists(_ url: URL) throws -> Bool {
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else { throw LinkFailure.storage }
+            return true
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            return false
+        }
+    }
+
+    func load(_ owner: String) {
+        let changed = scope != owner
+        guard changed || marker == nil else { return }
+        if changed {
+            scope = owner
+            marker = nil
+            stored = false
+        }
+        var priorPause = false
+        do {
+            let location = try folder(owner).appendingPathComponent("wake-pause")
+            let present = try Self.exists(location)
+            priorPause = present && !stored
+            stored = present
+            marker = location
+        } catch {
+            // Retry this same owner on reconnection or explicit admission.
+            // The absent URL continues to block unattended listening.
+            marker = nil
+        }
+        if changed {
+            endings.load(owner, restorePause: priorPause)
+        } else if marker != nil {
+            // Preserve in-flight cleanup and immutable retries for this VM.
+            if priorPause { endings.restorePause() }
+            endings.onChange()
+        }
+    }
+
+    func prepare(_ owner: String) throws {
+        guard scope == owner else { throw LinkFailure.closed }
+        load(owner)
+        guard marker != nil else { throw LinkFailure.locked }
+    }
+
+    func markAdmission(_ owner: String) throws {
+        try prepare(owner)
+        guard let marker else { throw LinkFailure.locked }
+        do {
+            #if os(iOS)
+            try Data([1]).write(to: marker, options: [.atomic, .completeFileProtection])
+            #else
+            try Data([1]).write(to: marker, options: .atomic)
+            #endif
+            stored = true
+        } catch {
+            self.marker = nil
+            endings.onChange()
+            throw LinkFailure.storage
+        }
+    }
+
+    func explicitResume(_ owner: String) {
+        do { try prepare(owner) } catch { return }
+        endings.explicitResume()
+    }
+
+    func clearIfResolved(active: Bool) {
+        guard !active, !endings.closing, !endings.paused, stored, let marker else { return }
+        do {
+            try FileManager.default.removeItem(at: marker)
+            stored = false
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            stored = false
+        } catch {
+            self.marker = nil
+            endings.restorePause()
+        }
+    }
+}
+
+#if os(iOS)
 import AVFAudio
 import UIKit
 
@@ -8,17 +113,19 @@ import UIKit
 @MainActor final class LinkCalls {
     private(set) weak var link: MuseLink?
     private var active: LinkMediaLease?
-    private var queue = LinkEndQueue()
-    private var cleanup: Task<Void, Never>?
-    private var retry: Task<Void, Never>?
-    private var retryID = UUID()
-    private var generation = UUID()
+    private let endings = LinkEndOperations()
+    private var cleanups = [UUID: Task<Void, Never>]()
+    var idleForRegistration: Bool {
+        active == nil && cleanups.isEmpty && !endings.closing && endings.retryCount == 0
+    }
+    private var notifiedPause = false
+    private var notifiedClosing = false
     private var expiry: Task<Void, Never>?
-    private var loaded: String?
-    private var marker: URL?
+    private lazy var wake = LinkWakeArchive(endings: endings, folder: LinkOwnerStore.folder)
 
     func install(_ owner: MuseLink, bus: RoomBus) {
         link = owner
+        endings.onChange = { [weak self] in self?.publishEndState() }
         bus.linkAudio.openVoice = { [weak self] greeting, events in
             guard let self else { throw LinkFailure.closed }
             let session = try self.reserve(video: false, events: events)
@@ -29,11 +136,9 @@ import UIKit
             guard let self else { throw LinkFailure.closed }
             return try self.reserve(video: true, events: events)
         }
-        bus.linkAudio.resumeWake = { [weak self, weak bus] in
-            guard let self, self.active == nil, self.cleanup == nil else { return }
-            self.queue.explicitResume()
-            self.storeState()
-            bus?.linkAudio.wakePaused(self.queue.paused)
+        bus.linkAudio.resumeWake = { [weak self] in
+            guard let self, self.active == nil, let scope = self.link?.scope else { return }
+            self.wake.explicitResume(scope)
         }
         bus.onReset { [weak self] in self?.reset() }
         bus.onChange { [weak self] state in
@@ -43,28 +148,26 @@ import UIKit
         }
     }
 
-    /// Only a pause marker survives termination. No call, thread, voice or
-    /// timing data is written to disk. Retries exist solely in volatile memory.
-    func load(scope: String) {
-        guard loaded != scope else { return }
-        loaded = scope
-        marker = try? LinkOwnerStore.folder(scope).appendingPathComponent("wake-pause")
-        if marker == nil || marker.map({ FileManager.default.fileExists(atPath: $0.path) }) == true {
-            queue.restorePause()
-            link?.bus?.linkAudio.wakePaused(true)
-        }
-    }
+    func load(scope: String) { wake.load(scope) }
 
     fileprivate func markAdmission(_ lease: LinkMediaLease) throws {
-        guard let marker, active === lease, link?.scope == lease.call.scope else { throw LinkFailure.closed }
-        try Data([1]).write(to: marker, options: [.atomic, .completeFileProtection])
+        guard active === lease, link?.scope == lease.call.scope else { throw LinkFailure.closed }
+        try wake.markAdmission(lease.call.scope)
     }
 
-    private func storeState() {
-        guard !queue.paused, active == nil, let marker else { return }
-        do {
-            if FileManager.default.fileExists(atPath: marker.path) { try FileManager.default.removeItem(at: marker) }
-        } catch { queue.restorePause() }
+    private func publishEndState() {
+        wake.clearIfResolved(active: active != nil)
+        // On failure establish the durable pause before lifting the temporary
+        // one. This leaves no window for unattended microphone activation.
+        if notifiedPause != wake.paused {
+            notifiedPause = wake.paused
+            link?.bus?.linkAudio.wakePaused(notifiedPause)
+        }
+        if notifiedClosing != endings.closing {
+            notifiedClosing = endings.closing
+            link?.bus?.linkAudio.wakeClosing(notifiedClosing)
+        }
+        scheduleExpiry()
     }
 
     private func reserve(video: Bool, events: @escaping LinkAudioPort.Events) throws -> LinkMediaLease {
@@ -74,6 +177,7 @@ import UIKit
               !bus.conditions.muted, !bus.conditions.phoneBusy,
               AVAudioApplication.shared.recordPermission == .granted else { throw LinkFailure.unavailable }
         let destination = try link.chats.destination()
+        try wake.prepare(scope)
         let call = LinkAdmission(scope: scope, node: account.node, destination: destination)
         let lease = LinkMediaLease(origin: self, call: call, video: video, events: events)
         active = lease
@@ -82,12 +186,13 @@ import UIKit
     }
 
     func authorize(_ lease: LinkMediaLease) async throws -> LinkSocket {
-        await cleanup?.value
-        if let mux = link?.registered, retry == nil, !queue.pending.isEmpty { authorized(mux) }
-        await retry?.value
-        try Task.checkCancellation()
-        guard active === lease, let link, let authority = link.authority, let account = authority.entry.account,
-              lease.call.scope == link.scope, let control = link.registered else { throw LinkFailure.closed }
+        guard active === lease, let link, let control = link.registered else { throw LinkFailure.closed }
+        let scope = lease.call.scope
+        try await endings.prepare(control, scope: scope) { [weak link, weak control] in
+            control != nil && link?.registered === control && link?.scope == scope
+        }
+        guard active === lease, let authority = link.authority, let account = authority.entry.account,
+              scope == link.scope, link.registered === control else { throw LinkFailure.closed }
         let vm = try await authority.discover()
         try Task.checkCancellation()
         guard vm.id == account.boundVM, active === lease, link.registered === control else { throw LinkFailure.closed }
@@ -101,19 +206,19 @@ import UIKit
 
     func disconnected() {
         active?.end("disconnected")
-        retryID = UUID()
-        retry?.cancel()
-        retry = nil
+        endings.disconnectRetries()
     }
 
     private func reset() {
         disconnected()
-        generation = UUID()
+        for task in cleanups.values { task.cancel() }
+        cleanups.removeAll()
         expiry?.cancel()
-        queue = LinkEndQueue()
-        marker = nil
-        loaded = nil
+        wake.reset()
+        notifiedPause = false
+        notifiedClosing = false
         link?.bus?.linkAudio.wakePaused(false)
+        link?.bus?.linkAudio.wakeClosing(false)
     }
 
     /// Do not cancel cleanup on foreground loss. It needs no microphone and
@@ -123,32 +228,39 @@ import UIKit
         guard active === lease else { media?.close(); return }
         active = nil
         link?.bus?.link.activeChat = nil
-        guard let media, admissionSent else { media?.close(); return }
+        link?.bus?.reconcileChatLines()
+        guard let media, admissionSent else { media?.close(); publishEndState(); return }
         let call = lease.call
-        let stamp = generation
         let fallback = link?.registered
-        guard let notice = try? LinkEndNotice(call: call, thread: thread, now: Date()) else {
+        guard let notice = try? LinkEndNotice(call: call, thread: thread, now: Date()),
+              endings.begin(notice) else {
             media.close()
-            link?.bus?.linkAudio.wakePaused(true)
+            endings.restorePause()
+            publishEndState()
             return
         }
         let app = UIApplication.shared
         let background = app.beginBackgroundTask(withName: "Finish MusePad conversation") {
             Task { @MainActor in media.close() }
         }
-        cleanup = Task { @MainActor [weak self] in
+        cleanups[notice.token] = Task { @MainActor [weak self] in
             defer {
                 media.close()
                 if background != .invalid { app.endBackgroundTask(background) }
-                if self?.generation == stamp { self?.cleanup = nil }
+                self?.cleanups.removeValue(forKey: notice.token)
             }
             let channel = media.mux.closed ? fallback : media.mux
             let reply: LinkReply?
+            let rejection = LinkRejection()
             if let channel {
-                reply = try? await channel.request(notice.request, timeout: 9, cap: 65_536)
+                reply = try? await channel.request(notice.request, timeout: 9, cap: 65_536,
+                                                   rejection: rejection, authorized: { [weak self] in
+                    self?.endings.inProgress(notice) == true && self?.link?.scope == call.scope
+                })
             } else { reply = nil }
-            guard let self, self.generation == stamp, self.link?.scope == call.scope else { return }
-            self.record(notice, reply: reply)
+            guard let self, !Task.isCancelled, self.link?.scope == call.scope,
+                  self.endings.inProgress(notice) else { return }
+            self.endings.finish(notice, reply: reply, rejection: rejection)
             if !media.mux.closed, let stream {
                 let bound = Task {
                     do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
@@ -160,50 +272,23 @@ import UIKit
         }
     }
 
-    private func record(_ notice: LinkEndNotice, reply: LinkReply?) {
-        let previous = queue.paused
-        if let reply, LinkEndNotice.confirmed(reply) {
-            queue.confirmed(notice)
-        } else {
-            queue.failed(notice, status: reply?.status)
-            if !previous {
-                link?.bus?.notify(cabinText("Couldn’t confirm the call ended. Wake listening is paused. Re-enable it in Settings.",
-                                            "通話終了を確認できず、呼びかけ待機を停止しました。設定から再開できます。"))
-            }
-        }
-        storeState()
-        if previous != queue.paused { link?.bus?.linkAudio.wakePaused(queue.paused) }
-        scheduleExpiry()
-    }
-
     private func scheduleExpiry() {
         expiry?.cancel()
-        guard let first = queue.pending.map(\.end).min() else { return }
+        guard let first = endings.queue.pending.map(\.end).min() else { return }
         let delay = max(0.01, first.addingTimeInterval(600).timeIntervalSinceNow)
         expiry = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
-            self?.queue.expire(at: Date())
-            self?.scheduleExpiry()
+            guard let self, !Task.isCancelled else { return }
+            self.endings.expire()
+            self.scheduleExpiry()
         }
     }
 
     func authorized(_ mux: LinkMultiplexer) {
-        guard retry == nil, let scope = link?.scope, !queue.pending.isEmpty else { return }
-        let token = UUID()
-        retryID = token
-        retry = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer {
-                if token == self.retryID { self.retry = nil }
-            }
-            var seen = Set<String>()
-            while !Task.isCancelled, self.link?.scope == scope, self.link?.registered === mux,
-                  let item = self.queue.next(scope: scope, now: Date(), skipping: seen) {
-                seen.insert(item.id)
-                let reply = try? await mux.request(item.request, timeout: 9, cap: 65_536)
-                guard self.link?.scope == scope else { return }
-                self.record(item, reply: reply)
-            }
+        guard let scope = link?.scope else { return }
+        wake.load(scope)
+        endings.retry(mux, scope: scope) { [weak self, weak mux] in
+            mux != nil && self?.link?.scope == scope && self?.link?.registered === mux
         }
     }
 }
@@ -286,12 +371,13 @@ typealias LinkVideoTicket = LinkMediaLease
         try Task.checkCancellation()
         guard let origin else { throw LinkFailure.closed }
         try origin.markAdmission(self)
+        // Once join can leave the iPad, cleanup must retain the authorized
+        // destination even if the reply never arrives or cannot be decoded.
+        thread = call.destination.thread
         admitted = true
         let response = try await session.mux.request(request, timeout: 35, cap: 65_536)
         guard !ended else { throw LinkFailure.closed }
-        let answer = try LinkAdmission.videoAnswer(response)
-        thread = call.destination.thread
-        return answer
+        return try LinkAdmission.videoAnswer(response)
     }
 
     var threadID: String? { call.destination.thread }
@@ -315,6 +401,7 @@ typealias LinkVideoTicket = LinkMediaLease
     }
 
     func send(_ frame: Data) { if !ended { pipe?.send(frame) } }
+    func discardInput() { if !ended { pipe?.discardInput() } }
     func interrupt() { if !ended { pipe?.interrupt() } }
     func close() { end() }
 

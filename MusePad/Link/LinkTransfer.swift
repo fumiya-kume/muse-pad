@@ -34,10 +34,13 @@ struct LinkTransferFile {
     let target: Target
     let scope: String
     private weak var channel: LinkMultiplexer?
+    private let access: LinkTransferAccess
     private var used = false
     private var granted = false
 
-    init(file: LinkTransferFile, target: Target, scope: String, channel: LinkMultiplexer) throws {
+    init(file: LinkTransferFile, target: Target, scope: String, channel: LinkMultiplexer,
+         access: LinkTransferAccess) throws {
+        guard !channel.closed, access.permits() else { throw LinkFailure.refused }
         switch target {
         case .chat(_, let text):
             guard file.bytes.count <= 2_097_152, text.utf8.count <= 65_536 else { throw LinkFailure.tooLarge }
@@ -48,29 +51,61 @@ struct LinkTransferFile {
         self.target = target
         self.scope = scope
         self.channel = channel
+        self.access = access
+    }
+
+    func revoke() {
+        used = true
+        granted = false
+        access.invalidate()
     }
 
     func consume(approved: Bool, owner: String, session: LinkMultiplexer,
                  current: LinkDestination?) throws -> Target {
         guard !used else { throw LinkFailure.refused }
         used = true
-        guard approved, scope == owner, channel === session, !session.closed else { throw LinkFailure.refused }
+        guard approved, scope == owner, channel === session, !session.closed, access.permits() else {
+            throw LinkFailure.refused
+        }
         if case .chat(let room, _) = target, room != current { throw LinkFailure.refused }
         granted = true
         return target
     }
 
+    /// The transport retains this check while queued and calls it again
+    /// for each upload chunk and each encrypted envelope fragment.
+    private func start(_ session: LinkMultiplexer) throws -> () -> Bool {
+        guard granted, channel === session else { throw LinkFailure.refused }
+        granted = false
+        guard !session.closed, access.permits() else { throw LinkFailure.refused }
+        return { [weak session, access] in session?.closed == false && access.permits() }
+    }
+
+    func sendChat(channel: LinkMultiplexer,
+                  deliver: @MainActor (String, LinkAttachment, @escaping () -> Bool) async throws -> Void) async throws {
+        guard case .chat(_, let text) = target else { throw LinkFailure.refused }
+        let authorized = try start(channel)
+        defer { revoke() }
+        try Task.checkCancellation()
+        let item = LinkAttachment(file: file.name, mime: file.mime, bytes: file.bytes)
+        try await deliver(text, item, authorized)
+        try Task.checkCancellation()
+        guard authorized() else { throw LinkFailure.uncertain }
+    }
+
     func upload(_ path: String, overwrite: Bool, channel: LinkMultiplexer) async throws {
         guard granted, self.channel === channel, case .workspace(let approved, let replace) = target,
               approved == path, replace == overwrite else { throw LinkFailure.refused }
-        granted = false
-        self.channel = nil
+        let authorized = try start(channel)
+        defer { revoke() }
+        try Task.checkCancellation()
         let request = try LinkPaths.upload(path, data: file.bytes, filename: file.name, mime: file.mime,
                                            approved: true, overwrite: overwrite)
         do {
             try Task.checkCancellation()
-            let result = try await channel.request(request, timeout: 120)
-            guard result.success else { throw LinkFailure.refused }
+            let result = try await channel.request(request, timeout: 120, authorized: authorized)
+            try Task.checkCancellation()
+            guard authorized(), result.success else { throw LinkFailure.refused }
             if !result.body.isEmpty {
                 let json = try result.checked()
                 if let inner = json["result"] as? LinkObject, !LinkWire.validReply(inner) { throw LinkFailure.refused }
@@ -82,6 +117,7 @@ struct LinkTransferFile {
 
 #if os(iOS)
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 private extension LinkTransferFile {
@@ -118,27 +154,43 @@ extension MuseLink {
         }
     }
 
-    func review(_ file: LinkTransferFile, target: LinkTransferIntent.Target) throws -> LinkTransferIntent {
-        guard let registered, let scope, canTransfer else { throw LinkFailure.closed }
-        return try LinkTransferIntent(file: file, target: target, scope: scope, channel: registered)
-    }
-
-    private var canTransfer: Bool {
-        guard let bus else { return false }
-        return bus.conditions.foreground && bus.conditions.presenceAllowed && bus.conditions.authorized &&
-            !bus.conditions.phoneBusy && !bus.conditions.inCall && !bus.link.sending
+    func review(_ file: LinkTransferFile, target: LinkTransferIntent.Target,
+                in room: RoomController) throws -> LinkTransferIntent {
+        guard let registered, let scope, let bus, room.bus === bus else { throw LinkFailure.closed }
+        let recipient: LinkDestination?
+        if case .chat(let expected, _) = target { recipient = expected }
+        else { recipient = nil }
+        let session = room.accessSession
+        let settings = LinkTransferAccess.Settings(
+            foreground: room.$foreground, overlay: room.$overlay, entry: room.overlay,
+            destination: { [weak room] in room?.destination(for: $0) },
+            unlocked: room.$unlocked, verifiedLocally: room.unlocked)
+        let access = try LinkTransferAccess.review(in: bus, settings: settings, owner: scope, target: target) {
+            [weak self, weak room, weak registered] in
+            guard let self, let registered, self.registered === registered, self.scope == scope,
+                  let room, room.accessSession == session, room.foreground,
+                  room.settingsAllowed,
+                  UIApplication.shared.isProtectedDataAvailable, UIApplication.shared.applicationState == .active
+            else { return false }
+            if let recipient { return (try? self.chats.destination()) == recipient }
+            return true
+        }
+        return try LinkTransferIntent(file: file, target: target, scope: scope, channel: registered, access: access)
     }
 
     func sendSelected(_ request: LinkTransferIntent) async throws {
-        guard canTransfer, let registered, let scope else { throw LinkFailure.closed }
+        defer { request.revoke() }
+        guard let registered, let scope, bus?.link.sending == false else { throw LinkFailure.closed }
         try Task.checkCancellation()
-        let target = try request.consume(approved: true, owner: scope, session: registered,
-                                         current: try? chats.destination())
+        let current: LinkDestination?
+        if case .chat = request.target { current = try chats.destination() }
+        else { current = nil }
+        let target = try request.consume(approved: true, owner: scope, session: registered, current: current)
         switch target {
-        case .chat(_, let text):
-            let file = request.file
-            let attachment = LinkAttachment(file: file.name, mime: file.mime, bytes: file.bytes)
-            try await chats.send(text: text, attachment: attachment)
+        case .chat:
+            try await request.sendChat(channel: registered) { text, attachment, authorized in
+                try await chats.send(text: text, attachment: attachment, authorized: authorized)
+            }
         case .workspace(let path, let replace):
             try await request.upload(path, overwrite: replace, channel: registered)
         }
@@ -148,6 +200,7 @@ extension MuseLink {
 
 @MainActor private struct LinkFileScreen: View {
     @ObservedObject var bus: RoomBus
+    @EnvironmentObject private var room: RoomController
     let link: MuseLink
     @State private var selecting = false
     @State private var chat = true
@@ -156,6 +209,7 @@ extension MuseLink {
     @State private var destination = ""
     @State private var file: LinkTransferFile?
     @State private var review: LinkTransferIntent?
+    @State private var sending: LinkTransferIntent?
     @State private var confirm = false
     @State private var status = ""
     @State private var operation: Task<Void, Never>?
@@ -165,7 +219,11 @@ extension MuseLink {
     var body: some View {
         Form {
             Section {
-                Button { selectionOwner = bus.link.owner; selecting = true } label: {
+                Button {
+                    invalidateApproval()
+                    selectionOwner = bus.link.owner
+                    selecting = true
+                } label: {
                     Label(cabinText("Choose from Files", "ファイルから選択"), systemImage: "folder")
                 }
                 if let file {
@@ -177,18 +235,18 @@ extension MuseLink {
                                "選択したファイルだけを読み取ります。共有前に内容とメタデータを確認してください。"))
             }
             Section {
-                Picker(cabinText("Destination", "送信先"), selection: $chat) {
+                Picker(cabinText("Destination", "送信先"), selection: editing($chat)) {
                     Text(cabinText("Chat", "チャット")).tag(true)
                     Text(cabinText("Workspace", "ワークスペース")).tag(false)
                 }.pickerStyle(.segmented)
                 if chat {
                     LabeledContent(cabinText("Chat", "チャット"), value: bus.link.selection)
-                    TextField(cabinText("Optional message", "メッセージ（任意）"), text: $note, axis: .vertical)
+                    TextField(cabinText("Optional message", "メッセージ（任意）"), text: editing($note), axis: .vertical)
                 } else {
                     Text("workspace/").font(.caption.monospaced())
-                    TextField(cabinText("Folder and filename", "フォルダ名とファイル名"), text: $destination)
+                    TextField(cabinText("Folder and filename", "フォルダ名とファイル名"), text: editing($destination))
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Toggle(cabinText("Replace an existing file", "同名のファイルを置き換える"), isOn: $overwrite)
+                    Toggle(cabinText("Replace an existing file", "同名のファイルを置き換える"), isOn: editing($overwrite))
                 }
             } footer: {
                 Text(chat ? cabinText("Up to 2 MiB. The attachment becomes part of this conversation.",
@@ -198,7 +256,12 @@ extension MuseLink {
             }
             Section {
                 Button(cabinText("Review transfer", "送信内容を確認"), action: prepare)
-                    .disabled(file == nil || bus.link.status != .ready || bus.link.sending)
+                    .disabled(file == nil || bus.link.status != .ready || bus.link.sending ||
+                              !bus.chatAllowed || !room.settingsAllowed)
+                if !bus.chatAllowed {
+                    Text(cabinText("Reconnect the required phone before sharing a file.",
+                                   "ファイルを送るには、指定したスマートフォンを再接続してください。"))
+                }
                 if operation != nil { ProgressView() }
                 if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
             }
@@ -206,7 +269,8 @@ extension MuseLink {
         .disabled(operation != nil)
         .navigationTitle(cabinText("Send a file", "ファイルを送る"))
         .fileImporter(isPresented: $selecting, allowedContentTypes: [.data]) { result in
-            guard let url = try? result.get(), let owner = selectionOwner, owner == bus.link.owner else { return }
+            guard let url = try? result.get(), let owner = selectionOwner, owner == bus.link.owner,
+                  room.foreground, room.settingsAllowed, bus.chatAllowed else { return }
             let id = UUID()
             attempt = id
             file = nil
@@ -214,7 +278,8 @@ extension MuseLink {
                 defer { if attempt == id { operation = nil } }
                 do {
                     let selected = try await LinkTransferFile.read(url)
-                    guard !Task.isCancelled, id == attempt, owner == bus.link.owner else { return }
+                    guard !Task.isCancelled, id == attempt, owner == bus.link.owner,
+                          room.foreground, room.settingsAllowed, bus.chatAllowed else { return }
                     file = selected
                     destination = selected.name
                     status = ""
@@ -227,14 +292,35 @@ extension MuseLink {
             }
         }
         .alert(cabinText("Send this file?", "このファイルを送りますか？"), isPresented: $confirm, presenting: review) { intent in
-            Button(cabinText("Cancel", "キャンセル"), role: .cancel) { review = nil }
+            Button(cabinText("Cancel", "キャンセル"), role: .cancel) { invalidateApproval() }
             Button(cabinText("Send once", "今回のみ送信")) { submit(intent) }
         } message: { intent in Text(details(intent)) }
         .onChange(of: bus.link.owner) { _, _ in clear() }
         .onChange(of: bus.conditions.foreground) { _, active in if !active { clear() } }
-        .onChange(of: bus.conditions.presenceAllowed) { _, allowed in if !allowed { clear() } }
-        .onChange(of: bus.link.selection) { _, _ in confirm = false; review = nil }
+        .onChange(of: bus.chatPermissionRevision) { _, _ in clear() }
+        .onChange(of: bus.conditions.authorized) { _, allowed in if !allowed { clear() } }
+        .onChange(of: bus.link.selection) { _, _ in invalidateApproval() }
+        .onChange(of: bus.link.selectionID) { _, _ in invalidateApproval() }
         .onDisappear { clear() }
+    }
+
+    /// A change followed by an immediate undo still needs a new decision.
+    private func editing<Value: Equatable>(_ binding: Binding<Value>) -> Binding<Value> {
+        Binding(get: { binding.wrappedValue }, set: { value in
+            guard binding.wrappedValue != value else { return }
+            invalidateApproval()
+            binding.wrappedValue = value
+        })
+    }
+
+    private func invalidateApproval() {
+        review?.revoke()
+        review = nil
+        confirm = false
+        if let sending {
+            sending.revoke()
+            operation?.cancel()
+        }
     }
 
     private func details(_ intent: LinkTransferIntent) -> String {
@@ -251,12 +337,13 @@ extension MuseLink {
     }
 
     private func prepare() {
-        guard let file else { return }
+        guard let file, operation == nil else { return }
+        invalidateApproval()
         do {
             let target: LinkTransferIntent.Target
             if chat { target = .chat(try link.chats.destination(), note) }
             else { target = .workspace("workspace/" + destination, overwrite: overwrite) }
-            review = try link.review(file, target: target)
+            review = try link.review(file, target: target, in: room)
             confirm = true
         } catch {
             status = cabinText("Check the file size, connection and destination.",
@@ -265,12 +352,14 @@ extension MuseLink {
     }
 
     private func submit(_ intent: LinkTransferIntent) {
+        guard review === intent, operation == nil, sending == nil else { return }
+        sending = intent
         let id = UUID()
         attempt = id
         review = nil
         status = cabinText("Sending…", "送信中です…")
         operation = Task { @MainActor in
-            defer { if attempt == id { operation = nil } }
+            defer { if attempt == id { operation = nil; sending = nil } }
             do {
                 try await link.sendSelected(intent)
                 guard id == attempt else { return }
@@ -289,10 +378,11 @@ extension MuseLink {
 
     private func clear() {
         attempt = UUID()
+        invalidateApproval()
         operation?.cancel()
         operation = nil
-        confirm = false
-        review = nil
+        sending = nil
+        selectionOwner = nil
         note = ""
         destination = ""
         file = nil

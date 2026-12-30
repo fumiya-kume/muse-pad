@@ -76,6 +76,39 @@ final class LinkAccountTests: XCTestCase {
         XCTAssertFalse(stored.account?.refresh == account.refresh)
     }
 
+    @MainActor func testWakeThrottleSurvivesFailedRequestAndForegroundRestoration() async throws {
+        let (account, sdk) = try synthetic()
+        var stored = LinkVault.Entry(installation: UUID(), sdk: sdk, account: account)
+        stored.account?.boundVM = "fixture"
+        var time = Date(timeIntervalSince1970: 1_770_000_010)
+        var sends = 0
+        let api = LinkAPI { request in
+            XCTAssertEqual(request.url?.path, "/vm/wake")
+            XCTAssertEqual(stored.account?.lastWake, time)
+            sends += 1
+            throw LinkFailure.http(502, nil)
+        }
+        let prior = LinkAuthority(entry: stored, api: api, now: { time }) { stored = $0 }
+        await prior.wakeIfNeeded("fixture")
+        XCTAssertEqual(sends, 1)
+        prior.invalidate()
+        let restored = try JSONDecoder().decode(LinkVault.Entry.self, from: JSONEncoder().encode(stored))
+        let next = LinkAuthority(entry: restored, api: api, now: { time }) { stored = $0 }
+        time.addTimeInterval(29)
+        await next.wakeIfNeeded("fixture")
+        XCTAssertEqual(sends, 1)
+        time.addTimeInterval(1)
+        await next.wakeIfNeeded("other")
+        XCTAssertEqual(sends, 1)
+        await next.wakeIfNeeded("fixture")
+        XCTAssertEqual(sends, 2)
+        next.invalidate()
+        time.addTimeInterval(31)
+        let locked = LinkAuthority(entry: stored, api: api, now: { time }) { _ in throw LinkFailure.locked }
+        await locked.wakeIfNeeded("fixture")
+        XCTAssertEqual(sends, 2)
+    }
+
     @MainActor func testInterruptedRotationCannotReplayOnRestart() async throws {
         let (account, sdk) = try synthetic()
         var stored = LinkVault.Entry(installation: UUID(), sdk: sdk, account: account)

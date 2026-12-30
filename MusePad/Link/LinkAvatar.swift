@@ -17,9 +17,8 @@ enum LinkOwnerStore {
         return try LinkVault.folder("LinkOwner/" + scope)
     }
 
-    @MainActor static func clear() throws {
-        let directory = try LinkVault.folder("LinkOwner")
-        try FileManager.default.removeItem(at: directory)
+    @MainActor static func clear(in container: URL = .applicationSupportDirectory) throws {
+        try LinkVault.removeIfPresent(container.appendingPathComponent("LinkOwner", isDirectory: true))
     }
 
     static func space(_ bytes: Int, at url: URL) -> Bool {
@@ -32,38 +31,33 @@ enum LinkOwnerStore {
 /// Each committed index points at unique immutable files. A failed or interrupted
 /// transfer cannot replace a working still or movie with partial data.
 @MainActor final class LinkAvatar {
-    private struct Entry: Codable {
-        let path: String
-        let filename: String
-        let revision: Int?
-        let etag: String?
-    }
     private let folder: URL
     private let index: URL
-    private var entries = [String: Entry]()
+    private var catalog: LinkAvatarCatalog
+    private var cadence: LinkAvatarCadence
     private weak var bus: RoomBus?
     private let scope: String
     private var mux: LinkMultiplexer?
     private var running: Task<Void, Never>?
     private var timer: Task<Void, Never>?
-    private var failures = 0
-    private var lastCheck = Date.distantPast
-    private var after = Date.distantPast
     private var night = false
     private var phase = RoomPhase.idle
 
     init(bus: RoomBus, scope: String) throws {
+        guard bus.link.owner == scope, (try? LinkWire.binary(scope, length: 32)) != nil else {
+            throw LinkFailure.closed
+        }
         self.scope = scope
         self.bus = bus
-        folder = try LinkVault.folder("LinkOwner/" + scope + "/Identity")
-        index = folder.appendingPathComponent("assets.json")
-        if let data = try? Data(contentsOf: index),
-           let cached = try? JSONDecoder().decode([String: Entry].self, from: data) {
-            entries = cached.filter { _, file in
-                !file.filename.contains("/") && !file.filename.contains("..") && LinkPaths.avatar(file.path)
-            }
+        let directory = try LinkVault.folder("LinkOwner/" + scope + "/Identity")
+        folder = directory
+        let location = directory.appendingPathComponent("assets.json")
+        index = location
+        cadence = LinkAvatarCadence(owner: scope)
+        catalog = LinkAvatarCatalog(owner: scope, data: try? Data(contentsOf: location)) { name in
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path)
         }
-        let keep = Set(entries.values.map(\.filename) + [index.lastPathComponent])
+        let keep = catalog.filenames.union([index.lastPathComponent])
         if let previous = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
             for file in previous where !keep.contains(file.lastPathComponent) {
                 try? FileManager.default.removeItem(at: file)
@@ -75,6 +69,7 @@ enum LinkOwnerStore {
     }
 
     func stop() {
+        cadence.stop()
         running?.cancel()
         running = nil
         timer?.cancel()
@@ -85,13 +80,12 @@ enum LinkOwnerStore {
     func connect(_ connection: LinkMultiplexer) {
         stop()
         mux = connection
-        refresh(force: false)
+        check(.connection)
         timer = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(15)) } catch { return }
-                guard let self else { return }
-                let frequency: TimeInterval = self.bus?.conditions.inCall == true ? 30 : 300
-                if Date().timeIntervalSince(self.lastCheck) >= frequency { self.refresh(force: false) }
+                guard let self, !Task.isCancelled else { return }
+                self.check(.periodic)
             }
         }
     }
@@ -102,17 +96,12 @@ enum LinkOwnerStore {
         night = conditions.night
         phase = conditions.phase
         show()
-        if changed || (finished && Date().timeIntervalSince(lastCheck) > 30) { refresh(force: false) }
+        if changed { check(.theme) }
+        else if finished { check(.activity) }
     }
 
-    private func available(_ name: String) -> URL? {
-        for key in [night ? "d" : "l", night ? "l" : "d"] {
-            if let entry = entries[key + name] {
-                let file = folder.appendingPathComponent(entry.filename)
-                if FileManager.default.fileExists(atPath: file.path) { return file }
-            }
-        }
-        return nil
+    private func exists(_ filename: String) -> Bool {
+        FileManager.default.fileExists(atPath: folder.appendingPathComponent(filename).path)
     }
 
     private func show() {
@@ -124,84 +113,90 @@ enum LinkOwnerStore {
         case .wait: state = "waiting_for_subagents"
         default: state = "idle"
         }
-        let still = available("still")
-        let movie = available(state) ?? available("idle")
-        if bus.link.avatar != still { bus.link.avatar = still }
-        if bus.link.avatarVideo != movie { bus.link.avatarVideo = movie }
+        let visible = catalog.display(night: night, variant: state, exists: exists)
+        var updated = bus.link
+        updated.avatar = visible.still.map { folder.appendingPathComponent($0) }
+        updated.avatarVideo = visible.movie.map { folder.appendingPathComponent($0) }
+        if bus.link != updated { bus.link = updated }
     }
 
-    private func stillCurrent(_ link: LinkMultiplexer) -> Bool {
-        !Task.isCancelled && mux === link && !link.closed && bus?.link.owner == scope && bus?.conditions.foreground == true
-    }
+    func refresh(force: Bool) { check(force ? .manual : .periodic) }
 
-    func refresh(force: Bool) {
-        guard let link = mux, running == nil, stillCurrent(link), force || Date() >= after else { return }
+    private func check(_ reason: LinkAvatarCadence.Reason) {
+        guard let link = mux, !link.closed, running == nil, let bus, bus.conditions.foreground,
+              let request = cadence.begin(reason, owner: bus.link.owner, inCall: bus.conditions.inCall, now: Date())
+        else { return }
         let selected = night
-        lastCheck = Date()
-        running = Task { [weak self] in
+        let current = { [weak self, weak link] in
+            guard let self, let link else { return false }
+            return !Task.isCancelled && self.cadence.active == request && self.mux === link &&
+                !link.closed && self.bus?.link.owner == self.scope && self.night == selected &&
+                self.bus?.conditions.foreground == true
+        }
+        running = Task { @MainActor [weak self] in
             guard let self else { return }
+            var success = false
             defer {
-                if self.mux === link {
+                if self.cadence.active == request {
                     self.running = nil
-                    if self.night != selected { self.refresh(force: false) }
+                    if self.night != selected {
+                        self.cadence.stop()
+                        self.check(.theme)
+                    } else {
+                        self.cadence.finish(request, success: success, now: Date())
+                    }
                 }
             }
             do {
-                let response = try await link.request(LinkRequest("/api/gadget/identity", service: .gadget))
-                let plan = try LinkAvatarPlan(response.checked(), night: selected, target: 1024)
-                var failed = false
-                for asset in plan.assets {
-                    guard self.stillCurrent(link) else { return }
-                    do { try await self.load(asset, revision: plan.revision, dark: selected, link: link) }
-                    catch { failed = true }
-                }
-                if failed { throw LinkFailure.invalid }
-                self.failures = 0
-                self.after = .distantPast
+                let identity = LinkRequest("/api/gadget/identity", service: .gadget)
+                let response = try await link.request(identity, authorized: current)
+                guard current() else { return }
+                let result = try response.checked()
+                let plan = try LinkAvatarPlan(result, night: selected, target: 1024)
+                let other = try LinkAvatarPlan(result, night: !selected, target: 1024)
+                try await self.install(plan, opposite: other, night: selected, link: link, current: current)
+                success = true
             } catch {
-                guard self.stillCurrent(link) else { return }
-                self.failures = min(6, self.failures + 1)
-                self.after = Date().addingTimeInterval(min(900, 15 * pow(2, Double(self.failures))))
+                // Preserve the last complete display and retry on the local
+                // avatar schedule. The registered link remains usable.
             }
         }
     }
 
-    private func load(_ asset: LinkAvatarPlan.Asset, revision: Int?, dark: Bool, link: LinkMultiplexer) async throws {
-        let key = (dark ? "d" : "l") + asset.name
-        let previous = entries[key]
-        let existing = previous.flatMap { item -> Entry? in
-            item.path == asset.path && FileManager.default.fileExists(atPath: folder.appendingPathComponent(item.filename).path)
-                ? item : nil
+    private func install(_ plan: LinkAvatarPlan, opposite: LinkAvatarPlan, night: Bool,
+                         link: LinkMultiplexer, current: @escaping () -> Bool) async throws {
+        var staged = Set<String>()
+        defer {
+            for name in staged { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name)) }
         }
-        if revision != nil, existing?.revision == revision { return }
         let transfer = LinkFileTransfer(mux: link, available: { [folder] in LinkOwnerStore.space($0, at: folder) },
-                                        current: { [weak self] in self?.stillCurrent(link) == true })
-        let result = try await transfer.fetch(asset.path, service: .gadget, cap: asset.cap, cached: existing?.etag)
-        guard stillCurrent(link) else { throw LinkFailure.closed }
-        let filename: String
-        if result.unchanged, let existing {
-            filename = existing.filename
-        } else {
-            filename = UUID().uuidString + (asset.video ? ".mp4" : ".image")
-            let new = folder.appendingPathComponent(filename)
-            do {
-                try result.data.write(to: new, options: [.atomic, .completeFileProtection])
-                if asset.video { try await Self.validateMovie(new, data: result.data) }
+                                        current: current)
+        let next = try await catalog.staged(plan, opposite: opposite, night: night,
+                                            exists: exists, current: current) { asset, existing in
+            let result = try await transfer.fetch(asset.path, service: .gadget, cap: asset.cap, cached: existing?.etag)
+            guard current() else { throw LinkFailure.closed }
+            let filename: String
+            if result.unchanged, let existing {
+                filename = existing.filename
+            } else {
+                filename = UUID().uuidString + (asset.video ? ".mp4" : ".image")
+                let file = self.folder.appendingPathComponent(filename)
+                staged.insert(filename)
+                try result.data.write(to: file, options: [.atomic, .completeFileProtection])
+                if asset.video { try await Self.validateMovie(file, data: result.data) }
                 else { try await Self.validateImage(result.data) }
-                guard stillCurrent(link) else { throw LinkFailure.closed }
-            } catch {
-                try? FileManager.default.removeItem(at: new)
-                throw error
             }
+            return LinkAvatarCatalog.Entry(path: asset.path, filename: filename,
+                                           revision: plan.revision, etag: result.tag)
         }
-        var next = entries
-        next[key] = Entry(path: asset.path, filename: filename, revision: revision, etag: result.tag)
-        try JSONEncoder().encode(next).write(to: index, options: [.atomic, .completeFileProtection])
-        entries = next
+        guard current(), next.owner == scope, next.filenames.allSatisfy(exists) else { throw LinkFailure.closed }
+        guard catalog != next else { return }
+        let obsolete = catalog.filenames.subtracting(next.filenames)
+        try next.encoded().write(to: index, options: [.atomic, .completeFileProtection])
+        catalog = next
+        staged.removeAll()
         show()
-        if let old = previous?.filename, old != filename {
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(old))
-        }
+        for name in obsolete { try? FileManager.default.removeItem(at: folder.appendingPathComponent(name)) }
     }
 
     private nonisolated static func validateImage(_ data: Data) async throws {

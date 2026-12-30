@@ -1,0 +1,656 @@
+#if os(iOS)
+import SwiftUI
+import Combine
+import UIKit
+
+@MainActor final class MuseContent: ObservableObject {
+    struct Shot: Equatable {
+        let id = UUID()
+        let asset: RoomAsset
+    }
+
+    struct Prompt: Equatable, Identifiable {
+        let id = UUID()
+        let epoch: UUID
+        let name: String
+        let revision: UUID
+        let hosts: [String]
+    }
+
+    struct Transfer {
+        let id = UUID()
+        let epoch: UUID
+        let slot: String
+        let archive: RoomArchive
+        let remote: Bool
+    }
+
+    /// The paired VM can be asleep while its verified room remains usable.
+    /// A retained owner identifier alone is never proof of access.
+    private struct Registration: Equatable {
+        let owner: String?
+        let readable: Bool
+        let connected: Bool
+
+        init(_ link: RoomLinkState) {
+            owner = link.owner
+            readable = link.registrationVerified
+            connected = readable && link.status == .ready
+        }
+    }
+
+    private let root: URL
+    private let erasure: RoomArchive.Erasure
+    private var awaitingErasure = false
+    private let defaults: UserDefaults
+    private let resetKey = "content.pendingErase"
+    private let halfKey = "content.half"
+    private var previous = RoomConditions()
+    private var pulse: Task<Void, Never>?
+    let delivery = NoticeDelivery()
+    private var sceneWarnings = Set<UUID>()
+    private var signals: NSObjectProtocol?
+    private var registrationObserver: AnyCancellable?
+    private var dataObserver: AnyCancellable?
+    private var operationCycle = UUID()
+    private var verification: Task<Void, Never>?
+    private var waitingForVerification: UUID?
+    private var postponed = Set<UUID>()
+
+    weak var bus: RoomBus?
+    private(set) var archive: RoomArchive?
+    private(set) var owner: String?
+    private(set) var epoch = UUID()
+    let network = WidgetNetwork()
+    let now: () -> Date
+    @Published private(set) var library = RoomLibrary()
+    @Published private(set) var problem = false
+    @Published private(set) var prompt: Prompt?
+    @Published private(set) var transfer: Transfer?
+    @Published private(set) var half: Bool
+    private(set) var shot: Shot?
+
+    init(root: URL = URL.applicationSupportDirectory.appending(path: "RoomContents", directoryHint: .isDirectory),
+         defaults: UserDefaults = .standard, erasure: RoomArchive.Erasure = .init(),
+         now: @escaping () -> Date = { Date() }) {
+        self.root = root
+        self.erasure = erasure
+        self.defaults = defaults
+        self.now = now
+        half = defaults.bool(forKey: halfKey)
+    }
+
+    func install(in bus: RoomBus) {
+        self.bus = bus
+        bus.retain(self)
+        bus.guides["scene"] = RoomDesign.brief(half: half)
+        bus.guides["widgets"] = RoomDesign.widgets
+        bus.guides["notices"] = RoomDesign.notices
+        bus.offlineContents = { [weak self] in
+            guard let self, self.available, let bus = self.bus,
+                  bus.link.owner == nil, [.unpaired, .enrolling].contains(bus.link.status), self.owner == nil,
+                  self.archive != nil, !self.problem, self.transfer == nil,
+                  !self.defaults.bool(forKey: self.resetKey) else { return .unknown }
+            let room = self.library
+            if room == RoomLibrary() { return .empty }
+            guard room.panels.isEmpty, room.notices.isEmpty, room.deviceChat == nil,
+                  room.attempted.isEmpty else { return .unknown }
+            if !room.assets.isEmpty { return room.memo.isEmpty ? .media : .memoAndMedia }
+            return room.memo.isEmpty ? .unknown : .memo
+        }
+        bindMemo()
+        network.permits = { [weak self] panel in self?.mayServe(panel) == true }
+        bus.resolveWidget = { [weak self] word in self?.resolve(word) }
+        bus.scene = { [weak self] size, panel, phase, dark in
+            self?.render(size: size, panel: panel, phase: phase, dark: dark) ?? AnyView(EmptyView())
+        }
+        bus.widget = { [weak self] name in self?.widget(name) ?? AnyView(EmptyView()) }
+        bus.contentSettings = { [weak self] in
+            guard let self else { return AnyView(EmptyView()) }
+            return AnyView(ContentSettings(model: self, session: self.epoch).id(self.epoch))
+        }
+        bus.contentOverlay = { [weak self] in
+            guard let self else { return AnyView(EmptyView()) }
+            return AnyView(WidgetApproval(model: self))
+        }
+        bus.prepareWidgetAnswer = { [weak self] token in
+            let start = self?.authority(forSpeech: token)
+            return { [weak self] text in self?.spoken(text, token: token, started: start) ?? false }
+        }
+        bus.consumeSpokenAnswer = { [weak self] text, token in
+            // A direct answer has no evidence from the start of speech.
+            // It must never approve a protected room.
+            guard let self else { return false }
+            let access = self.bus?.passcodeSet == false ? self.authority(forSpeech: token) : nil
+            return self.spoken(text, token: token, started: access)
+        }
+        for operation in SpaceOperation.allCases {
+            bus.register(operation.protectedCommand { [weak self] fields in
+                guard let self else { throw RoomFailure("Content unavailable") }
+                let captured = self.operationCycle
+                let result = try await self.run(operation, fields)
+                return RoomReply(result, authorized: { [weak self] in
+                    guard let self, self.operationCycle == captured, self.available,
+                          self.owner != nil, self.bus?.link.status == .ready else { return false }
+                    return true
+                })
+            })
+        }
+        // Conditions may stay identical across a failed re-read. Observe the
+        // new registration directly, including a brief lock between UI frames.
+        registrationObserver = bus.$link.map(Registration.init).removeDuplicates().dropFirst()
+            .sink { [weak self] value in self?.registrationChanging(to: value) }
+        dataObserver = NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)
+            .sink { [weak self] _ in self?.seal() }
+        bus.onReset { [weak self] in self?.suspendForErasure() }
+        bus.onOwnerErase(.content) { [weak self] in
+            guard let self else { throw RoomFailure("Content unavailable") }
+            try self.eraseOwnerData()
+        }
+        bus.onChange { [weak self] state in self?.changed(state) }
+        signals = NotificationCenter.default.addObserver(forName: UIApplication.significantTimeChangeNotification,
+                                                         object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.reschedule() }
+        }
+        if bus.conditions.foreground { changed(bus.conditions) }
+    }
+
+    deinit {
+        if let signals { NotificationCenter.default.removeObserver(signals) }
+        pulse?.cancel()
+        verification?.cancel()
+    }
+
+    private var verified: Bool {
+        guard !awaitingErasure, let bus, bus.conditions.foreground,
+              UIApplication.shared.isProtectedDataAvailable else { return false }
+        return Registration(bus.link).readable
+    }
+
+    var available: Bool {
+        archive != nil && !problem && verified && owner == bus?.link.owner
+    }
+
+    private func bindMemo() {
+        let captured = epoch
+        bus?.saveMemo = { [weak self] input in
+            guard let self, captured == self.epoch else { throw RoomFailure("Memo unavailable") }
+            try self.pin(input)
+        }
+    }
+
+    private func registrationChanging(to incoming: Registration) {
+        // @Published sends in willSet. Invalidate immediately using the new
+        // value. Never open or erase an archive while Link is mid-restore.
+        if !incoming.connected {
+            operationCycle = UUID()
+            if transfer?.remote == true { transfer = nil }
+        }
+        if !incoming.readable || incoming.owner != owner { seal() }
+        guard incoming.readable, archive == nil else { return }
+        let generation = epoch
+        Task { @MainActor [weak self] in
+            guard let self, self.epoch == generation, let bus = self.bus,
+                  Registration(bus.link) == incoming, self.verified, self.archive == nil else { return }
+            self.changed(bus.conditions)
+        }
+    }
+
+    /// Drop the private snapshot, not the protected files. Only confirmed
+    /// removal or a verified different owner can retire a saved library.
+    private func seal() {
+        epoch = UUID()
+        archive = nil
+        owner = nil
+        stopWork()
+        postponed.removeAll()
+        sceneWarnings.removeAll()
+        library = RoomLibrary()
+        problem = false
+        guard let bus else { return }
+        bindMemo()
+        bus.memo = ""
+        bus.widgets = []
+        bus.scheduledWidget = nil
+        bus.selectedWidget = nil
+        bus.customScene = false
+        bus.contentRevision = UUID()
+    }
+
+    func selectHalf(_ value: Bool) {
+        guard available else { return }
+        defaults.set(value, forKey: halfKey)
+        half = value
+        bus?.guides["scene"] = RoomDesign.brief(half: value)
+    }
+
+    private func changed(_ state: RoomConditions) {
+        guard let bus else { return }
+        let last = previous
+        previous = state
+        if !state.foreground {
+            stopWork()
+            return
+        }
+        // Link restores protected credentials at its earlier foreground callback.
+        // Consult its live snapshot so initial launch cannot erase an existing pairing.
+        guard verified else {
+            if archive != nil || owner != nil { seal() }
+            return
+        }
+        if owner != bus.link.owner || archive == nil {
+            mount(scope: bus.link.owner)
+        }
+        guard archive != nil else { return }
+        if !last.foreground {
+            sceneWarnings.removeAll()
+            emit()
+        }
+        if state.modal || state.phoneBusy || state.manualRest || state.autoRest { network.revoke() }
+        if !state.ready, transfer?.remote == true { transfer = nil }
+        if state.night != last.night || state.phase != last.phase { refreshScene() }
+        updatePrompt()
+        if pulse == nil || last.ready != state.ready { reschedule() }
+    }
+
+    private func stopWork() {
+        operationCycle = UUID()
+        pulse?.cancel()
+        pulse = nil
+        delivery.stop()
+        network.revoke()
+        clearPrompt()
+        shot = nil
+        transfer = nil
+    }
+
+    private func mount(scope: String?) {
+        guard verified, scope == bus?.link.owner else { return }
+        stopWork()
+        epoch = UUID()
+        bindMemo()
+        owner = scope
+        postponed.removeAll()
+        sceneWarnings.removeAll()
+        archive = nil
+        library = RoomLibrary()
+        let store = RoomArchive(root: root, scope: scope, erasure: erasure)
+        do {
+            // Honor unfinished removals from earlier releases. Record a verified
+            // owner change before deletion can remove just the old index.
+            if defaults.bool(forKey: resetKey) { try store.erase() }
+            library = try store.load { defaults.set(true, forKey: resetKey) }
+            defaults.removeObject(forKey: resetKey)
+            archive = store
+            problem = false
+        } catch { problem = true }
+        emit()
+    }
+
+    private func suspendForErasure() {
+        awaitingErasure = true
+        seal()
+    }
+
+    /// Link calls this on every confirmed attempt, including recovery before
+    /// the library was ever mounted. No index or old owner is needed to erase
+    /// the room's private directory. Files selected by the owner live outside it.
+    private func eraseOwnerData() throws {
+        if !awaitingErasure { suspendForErasure() }
+        defaults.set(true, forKey: resetKey)
+        do {
+            guard UIApplication.shared.isProtectedDataAvailable else {
+                throw RoomFailure("Private storage unavailable")
+            }
+            try RoomArchive(root: root, scope: nil, erasure: erasure).erase()
+            defaults.removeObject(forKey: resetKey)
+            awaitingErasure = false
+            problem = false
+        } catch {
+            problem = true
+            throw error
+        }
+    }
+
+    func retry() {
+        guard let bus, verified else { return }
+        mount(scope: bus.link.owner)
+        updatePrompt()
+        reschedule()
+    }
+
+    func requireActive(remote: Bool) throws -> RoomBus {
+        guard !Task.isCancelled, let bus, available else { throw RoomFailure("Content or owner unavailable") }
+        if remote && (owner == nil || bus.link.status != .ready) { throw RoomFailure("Connection unavailable") }
+        return bus
+    }
+
+    func commit(_ edit: (inout RoomLibrary) throws -> Void) throws {
+        _ = try requireActive(remote: false)
+        guard let archive else { throw RoomFailure("Private storage unavailable") }
+        var next = library
+        try edit(&next)
+        guard next != library else { return }
+        try archive.publish(next)
+        for old in library.panels {
+            let replacement = next.panel(old.name)
+            if replacement?.access != old.access || replacement?.asset != old.asset {
+                network.revoke(name: old.name)
+            }
+        }
+        if let shot, !next.actions.values.contains(shot.asset) { self.shot = nil }
+        delivery.cancelIfChanged(in: next)
+        library = next
+        emit()
+        updatePrompt()
+    }
+
+    func begin(slot: String, remote: Bool) throws -> Transfer {
+        _ = try requireActive(remote: remote)
+        guard transfer == nil, let archive else { throw RoomFailure("Asset transfer busy") }
+        let token = Transfer(epoch: epoch, slot: slot, archive: archive, remote: remote)
+        transfer = token
+        return token
+    }
+
+    func verify(_ token: Transfer) throws {
+        guard epoch == token.epoch, transfer?.id == token.id, archive === token.archive else {
+            throw RoomFailure("Transfer cancelled")
+        }
+        _ = try requireActive(remote: token.remote)
+    }
+
+    func finish(_ token: Transfer) {
+        if transfer?.id == token.id { transfer = nil }
+    }
+
+    func cancelTransfer(matching slot: String) {
+        if transfer?.slot == slot { transfer = nil }
+    }
+
+    func pin(_ text: String) throws { try commit { $0.memo = SpaceInput.memo(text) } }
+
+    private func emit() {
+        guard let bus else { return }
+        if bus.memo != library.memo { bus.memo = library.memo }
+        let widgets = library.panels.map {
+            RoomWidget(id: $0.name, name: $0.name, full: $0.layout.size == "full", right: $0.layout.side == "right")
+        }
+        if bus.widgets != widgets { bus.widgets = widgets }
+        updateWindow()
+        refreshScene()
+    }
+
+    private func resolve(_ word: String) -> String? {
+        guard available else { return nil }
+        let key = SpokenText.key(word)
+        if word.isEmpty { return library.panels.last?.name }
+        guard !key.isEmpty else { return nil }
+        return library.panels.last(where: { $0.words.contains { SpokenText.key($0) == key } })?.name ??
+            library.panels.last(where: { SpokenText.key($0.name) == key })?.name
+    }
+
+    func play(_ asset: RoomAsset) throws {
+        let bus = try requireActive(remote: true)
+        guard let archive, !bus.media.video, !bus.browserVisible,
+              FileManager.default.fileExists(atPath: archive.file(asset).path) else {
+            throw RoomFailure("Action unavailable")
+        }
+        sceneWarnings.remove(asset.id)
+        shot = Shot(asset: asset)
+        refreshScene()
+    }
+
+    private func visible(phase: RoomPhase, dark: Bool) -> RoomAsset? {
+        if let shot { return shot.asset }
+        let day = library.day, night = library.night
+        let alternate = dark ? day : night
+        let candidates = [library.loop(phase: phase, dark: dark), library.background(dark: dark), alternate]
+        return candidates.compactMap { $0 }.first { !sceneWarnings.contains($0.id) }
+    }
+
+    private func refreshScene() {
+        guard let bus else { return }
+        let show = available && visible(phase: bus.conditions.phase, dark: bus.conditions.night) != nil
+        if bus.customScene != show { bus.customScene = show }
+        bus.contentRevision = UUID()
+    }
+
+    private func render(size: CGSize, panel: RoomPanel, phase: RoomPhase, dark: Bool) -> AnyView {
+        guard let bus, let archive, available,
+              let asset = visible(phase: phase, dark: dark) else { return AnyView(EmptyView()) }
+        let token = shot?.id
+        let captured = epoch
+        let view = RoomPanorama(size: size, panel: panel, asset: asset, url: archive.file(asset),
+                                active: bus.conditions.foreground && !bus.browserVisible,
+                                request: token) { [weak self] success in
+            self?.sceneEnded(asset, request: token, epoch: captured, success: success)
+        }
+        return AnyView(view.id(captured))
+    }
+
+    func sceneEnded(_ asset: RoomAsset, request: UUID?, epoch captured: UUID, success: Bool) {
+        guard available, epoch == captured, request == shot?.id else { return }
+        if let shot, shot.asset != asset { return }
+        if !success { sceneWarnings.insert(asset.id) }
+        shot = nil
+        refreshScene()
+    }
+
+    private func mayServe(_ panel: SavedPanel) -> Bool {
+        guard available, owner != nil, let bus, !bus.conditions.modal, !bus.conditions.phoneBusy,
+              !bus.conditions.autoRest, !bus.conditions.manualRest,
+              let live = library.panel(panel.name) else { return false }
+        return panel.asset == live.asset && panel.access.allowed == live.access.allowed
+    }
+
+    private func widget(_ name: String) -> AnyView {
+        guard let archive, let panel = library.panel(name), mayServe(panel) else { return AnyView(EmptyView()) }
+        let captured = epoch
+        let renderID = [captured.uuidString, panel.asset.id.uuidString, panel.access.allowed.joined(separator: ",")]
+        let view = WidgetCanvas(panel: panel, url: archive.file(panel.asset), network: network) { [weak self] in
+            guard let self, self.epoch == captured else { return false }
+            return self.mayServe(panel)
+        }
+        return AnyView(view.id(renderID))
+    }
+}
+#endif
+
+#if os(iOS)
+// MARK: - Civil clock and dedicated preparation conversation
+
+extension MuseContent {
+    private func reschedule() {
+        pulse?.cancel()
+        guard available else { pulse = nil; return }
+        tick()
+        pulse = Task { [weak self] in
+            while !Task.isCancelled {
+                let remaining = 30 - Date.now.timeIntervalSince1970.truncatingRemainder(dividingBy: 30)
+                do { try await Task.sleep(for: .seconds(max(0.05, remaining))) } catch { return }
+                self?.tick()
+            }
+        }
+    }
+
+    private func updateWindow() {
+        var calendar = Calendar.autoupdatingCurrent
+        calendar.timeZone = delivery.zone()
+        let due = library.scheduled(at: RoomMinute(at: now(), calendar: calendar))
+        if bus?.scheduledWidget != due { bus?.scheduledWidget = due }
+    }
+
+    func tick() {
+        guard available else { return }
+        updateWindow()
+        delivery.tick(self)
+    }
+}
+
+// MARK: - Host approval, bound to an owner epoch and a full widget revision
+
+extension MuseContent {
+    private var canPrompt: Bool {
+        guard let bus, owner != nil, available,
+              !bus.conditions.modal, !bus.phoneBusy, !bus.phoneCardVisible, !bus.phonePromptVisible, !bus.browserVisible,
+              !bus.trainingVisible,
+              !bus.conditions.manualRest, !bus.conditions.autoRest, bus.media.invitation == nil else { return false }
+        return true
+    }
+
+    private func authority(forSpeech token: UUID) -> WidgetAuthority? {
+        guard let bus, canPrompt, let prompt, prompt.id == token, bus.spokenPromptID == token,
+              valid(prompt), !bus.conditions.muted, !bus.conditions.holdInput,
+              bus.link.status == .ready, bus.chatAllowed else { return nil }
+        return WidgetAuthority(bus, on: .prompt)
+    }
+
+    private func clearPrompt() {
+        verification?.cancel()
+        verification = nil
+        if let prompt, bus?.spokenPromptID == prompt.id { bus?.spokenPromptID = nil }
+        waitingForVerification = nil
+        prompt = nil
+    }
+
+    private func valid(_ question: Prompt) -> Bool {
+        guard available, question == prompt, question.epoch == epoch, owner != nil,
+              let access = library.panel(question.name)?.access else { return false }
+        return access.revision == question.revision && access.pending == question.hosts
+    }
+
+    func updatePrompt() {
+        if bus?.phonePromptVisible == true || bus?.trainingVisible == true { clearPrompt(); return }
+        if let prompt {
+            if valid(prompt), waitingForVerification == prompt.id {
+                bus?.spokenPromptID = nil
+                return
+            }
+            if valid(prompt), canPrompt { return }
+            clearPrompt()
+        }
+        guard canPrompt, let next = library.panels.first(where: {
+            !$0.access.pending.isEmpty && !postponed.contains($0.access.revision)
+        }) else { return }
+        prompt = Prompt(epoch: epoch, name: next.name, revision: next.access.revision, hosts: next.access.pending)
+    }
+
+    func promptAppeared(_ question: Prompt) {
+        if valid(question), canPrompt, waitingForVerification == nil {
+            bus?.spokenPromptID = question.id
+            bus?.activity()
+        }
+    }
+
+    func promptDisappeared(_ question: Prompt) {
+        if bus?.spokenPromptID == question.id { bus?.spokenPromptID = nil }
+    }
+
+    func later(_ question: Prompt) {
+        guard valid(question) else { return }
+        postponed.insert(question.revision)
+        clearPrompt()
+        updatePrompt()
+    }
+
+    func choose(_ decision: WidgetAccess.Choice, for question: Prompt) {
+        // A second tap can arrive before the local verification sheet opens.
+        // A refusal on that same visible question cancels the queued request.
+        let cancelling = decision == .decline && waitingForVerification == question.id
+        guard let bus, valid(question), canPrompt, bus.spokenPromptID == question.id || cancelling,
+              let access = WidgetAuthority(bus, on: .prompt) else { return }
+        if decision == .decline || access.canGrant {
+            apply(decision, to: question)
+            return
+        }
+        guard waitingForVerification == nil, let verify = bus.authorizeOwner else { return }
+        waitingForVerification = question.id
+        bus.spokenPromptID = nil
+        verification = Task { [weak self, weak bus] in
+            guard let bus, !Task.isCancelled, self?.valid(question) == true else { return }
+            // Do not turn an intervening reconnection into an implicit
+            // approval. A local owner can explicitly confirm this one choice.
+            let allowed: Bool
+            if WidgetAuthority(bus, on: .prompt) == access { allowed = await verify() }
+            else { allowed = false }
+            guard !Task.isCancelled, let self, self.waitingForVerification == question.id else { return }
+            self.verification = nil
+            self.waitingForVerification = nil
+            if allowed, self.valid(question), WidgetAuthority(bus, on: .prompt) == access {
+                self.apply(decision, to: question)
+            } else {
+                self.clearPrompt()
+                self.updatePrompt()
+            }
+        }
+    }
+
+    private func apply(_ choice: WidgetAccess.Choice, to question: Prompt) {
+        guard valid(question) else { return }
+        do {
+            try commit { library in
+                try library.edit(question.name, revision: question.revision) { panel in
+                    try panel.access.decide(choice, hosts: question.hosts, revision: question.revision)
+                }
+            }
+        } catch {
+            bus?.notify(cabinText("Couldn’t save that decision.", "許可の設定を保存できませんでした。"))
+            clearPrompt()
+            updatePrompt()
+        }
+    }
+
+    var settingsAuthority: WidgetAuthority? {
+        guard let bus, available else { return nil }
+        return WidgetAuthority(bus, on: .settings)
+    }
+
+    func setAccess(_ choice: WidgetAccess.Choice, panel: SavedPanel, host: String) async throws {
+        try setAccess(choice, panel: panel, host: host, displayed: settingsAuthority)
+    }
+
+    /// Commit synchronously with the owner's tap. An old menu cannot transfer
+    /// its grant to a reopened sheet or to a newly trusted phone.
+    func setAccess(_ choice: WidgetAccess.Choice, panel: SavedPanel, host: String,
+                   displayed: WidgetAuthority?) throws {
+        _ = try requireActive(remote: false)
+        guard let displayed, let current = settingsAuthority, current.sameWindow(as: displayed),
+              choice == .decline || (displayed.canGrant && current == displayed) else {
+            throw RoomFailure("Owner verification required")
+        }
+        try commit { library in
+            try library.edit(panel.name, revision: panel.access.revision) { current in
+                guard choice == .decline || current.access.choices[host] == panel.access.choices[host] else {
+                    throw RoomFailure("Permission already changed")
+                }
+                try current.access.decide(choice, hosts: [host], revision: panel.access.revision)
+            }
+        }
+    }
+
+    private func spoken(_ input: String, token: UUID, started: WidgetAuthority?) -> Bool {
+        guard let prompt, token == prompt.id, token == bus?.spokenPromptID, canPrompt,
+              valid(prompt) else { return false }
+        let key = SpokenText.key(input)
+        let negative = ["no", "deny", "decline", "dontallow", "いいえ", "拒否", "許可しない", "だめ"]
+        let words = SpokenText.normalized(input).split(whereSeparator: { !$0.isLetter })
+        if negative.contains(key) || words.contains(where: { ["no", "never", "decline", "deny"].contains(String($0)) }) ||
+            ["いいえ", "拒否", "許可しない", "だめ", "butno", "dontallow"].contains(where: key.contains) {
+            choose(.decline, for: prompt)
+            return true
+        }
+        guard !SpokenText.question(input), !input.contains("？") else { return false }
+        let choice: WidgetAccess.Choice
+        if ["yes", "allowonce", "allow", "はい", "今回だけ", "今回のみ許可", "この版だけ許可", "許可"].contains(key) {
+            choice = .revision
+        } else if ["alwaysallow", "remember", "いつも許可", "常に許可"].contains(key) {
+            choice = .remember
+        } else { return false }
+        if let started, started.canGrant, started == authority(forSpeech: token) {
+            apply(choice, to: prompt)
+        }
+        return true
+    }
+}
+#endif

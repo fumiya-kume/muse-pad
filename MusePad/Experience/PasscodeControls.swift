@@ -33,14 +33,15 @@ struct AccessGate: View {
                         Text(warning).foregroundStyle(.red)
                     }
                 }
-                if room.overlay == .unlock {
+                if room.overlay != .consent && !bus.media.inCall {
                     Section {
                         Button(cabinText("Forgot passcode?", "パスコードを忘れた場合")) {
+                            let session = room.accessSession
                             waiting = true
                             focused = false
                             Task {
                                 defer { waiting = false }
-                                if await room.protection.deviceOwner(), room.overlay == .unlock {
+                                if await room.verifyDeviceOwner(), room.accessSession == session, room.overlay != nil {
                                     room.unlocked = true
                                 } else {
                                     warning = cabinText("iPad owner verification is unavailable or was canceled.",
@@ -58,19 +59,23 @@ struct AccessGate: View {
         }
         .navigationTitle(cabinText("Protected settings", "設定の保護"))
         .onAppear { focused = true }
+        .onChange(of: room.foreground) { _, active in
+            if !active { input = ""; focused = false }
+        }
         .onDisappear { input = "" }
     }
 
     private func verify() {
         guard !waiting, AttemptDelay.validPIN(input), room.protection.remaining() == 0 else { return }
         let code = input
+        let session = room.accessSession
         input = ""
         waiting = true
         Task {
             defer { waiting = false }
             switch await room.protection.verify(code) {
             case .allowed:
-                guard room.foreground, room.overlay == .unlock || room.overlay == .consent else { return }
+                guard room.foreground, room.accessSession == session, room.overlay != nil else { return }
                 focused = false
                 room.unlocked = true
             case .denied, .wait:
@@ -143,10 +148,12 @@ struct PasscodeEditor: View {
     }
 
     private func commit() {
-        guard !working, room.foreground, !bus.passcodeSet || room.unlocked else { return }
+        guard !working, room.foreground, room.settingsAllowed else { return }
         working = true
+        let session = room.accessSession
         pending = Task {
             defer { working = false }
+            guard !Task.isCancelled, room.foreground, room.settingsAllowed, session == room.accessSession else { return }
             do {
                 if removing { try room.protection.remove() }
                 else { try await room.protection.set(code) }

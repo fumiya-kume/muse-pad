@@ -115,9 +115,7 @@ import Speech
                 let trailing = Double(elapsed) - (end * 50).rounded(.up)
                 // With no usable timing, treat only future samples as post-wake.
                 let blocks = end > 0 && trailing >= 0 && trailing <= 64 ? Int(trailing) : 0
-                var bridge = WakeBridge()
-                for frame in context.suffix(min(blocks, 64)) { bridge.add(frame) }
-                report(.matched(bridge))
+                report(.matched(WakeBridge(history: context, afterPhrase: blocks)))
                 return
             }
         }

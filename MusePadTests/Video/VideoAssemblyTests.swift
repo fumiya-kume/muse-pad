@@ -52,6 +52,56 @@ final class VideoAssemblyTests: XCTestCase {
         XCTAssertEqual(refresh.pictureSet, pps)
     }
 
+    func testEmptyFUABodiesStillCarrySequenceAndNALIdentity() throws {
+        for bodies in [
+            [Data([0xb8]), Data(), Data([123, 89])],
+            [Data(), Data([0xb8, 123, 89]), Data()]
+        ] {
+            var assembly = VideoAssembly()
+            let setup = try packet(65_533, 40, aggregate([sps, pps]), marker: false)
+            XCTAssertTrue(assembly.add(setup).accepted)
+            let start = try packet(65_534, 40, Data([0x7c, 0x85]) + bodies[0], marker: false)
+            let part = try packet(65_535, 40, Data([0x7c, 0x05]) + bodies[1], marker: false)
+            let end = try packet(0, 40, Data([0x7c, 0x45]) + bodies[2])
+            for fragment in [start, part] {
+                let result = assembly.add(fragment)
+                XCTAssertTrue(result.accepted)
+                XCTAssertFalse(result.requestPicture)
+                XCTAssertNil(result.unit)
+            }
+            let complete = assembly.add(end)
+            XCTAssertTrue(complete.accepted)
+            XCTAssertFalse(complete.requestPicture)
+            XCTAssertEqual(complete.unit?.sample, Data([0, 0, 0, 4]) + idr)
+            XCTAssertFalse(assembly.needsIDR)
+            XCTAssertNotNil(try assembly.add(packet(1, 3_040, predicted)).unit)
+        }
+    }
+
+    func testEmptyFUADoesNotConcealGapTruncationOrHeaderMismatch() throws {
+        for middle in [
+            try packet(4, 12, Data([0x7c, 0x05]), marker: false), // actual sequence gap
+            try packet(3, 12, Data([0x7c]), marker: false),       // no FU header
+            try packet(3, 12, Data([0x7c, 0x01]), marker: false), // different type
+            try packet(3, 12, Data([0x3c, 0x05]), marker: false), // different NRI
+            try packet(3, 12, Data([0x7c, 0x05])),                // premature marker
+            try packet(3, 13, Data([0x7c, 0x05]), marker: false)  // changed timestamp
+        ] {
+            var assembly = VideoAssembly()
+            XCTAssertNotNil(try assembly.add(packet(1, 11, aggregate([sps, pps, idr]))).unit)
+            let start = try packet(2, 12, Data([0x7c, 0x85, 0xb8]), marker: false)
+            XCTAssertTrue(assembly.add(start).accepted)
+            let invalid = assembly.add(middle)
+            XCTAssertFalse(invalid.accepted)
+            XCTAssertTrue(invalid.requestPicture)
+            XCTAssertTrue(assembly.needsIDR)
+            let n = middle.sequence + 1
+            XCTAssertNil(try assembly.add(packet(n, 12, Data([0x7c, 0x45, 123, 89]))).unit)
+            XCTAssertNil(try assembly.add(packet(n + 1, 14, predicted)).unit)
+            XCTAssertNotNil(try assembly.add(packet(n + 2, 15, idr)).unit)
+        }
+    }
+
     func testLossPoisonsUnitAndPreventsDependentDecodeUntilIDR() throws {
         var assembly = VideoAssembly()
         XCTAssertNil(try assembly.add(packet(1, 1, aggregate([sps, pps, predicted]))).unit)

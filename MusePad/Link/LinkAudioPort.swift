@@ -22,8 +22,14 @@ import SwiftUI
 @MainActor protocol LinkVoiceSession: AnyObject {
     /// A frame is 1...960 samples. Callers control half-duplex and capture pacing.
     func send(_ frame: Data)
+    /// Revoke buffered microphone input without cancelling an incoming reply.
+    func discardInput()
     func interrupt()
     func close()
+}
+
+extension LinkVoiceSession {
+    func discardInput() {}
 }
 
 @MainActor final class LinkAudioPort {
@@ -33,12 +39,29 @@ import SwiftUI
     var openVoice: ((Bool, @escaping Events) throws -> any LinkVoiceSession)?
     var reserveVideo: (@escaping Events) throws -> LinkVideoTicket = { _ in throw LinkFailure.unavailable }
     var speechItemBegan: ((String) -> Void)?
-    var sendNote: ((Data, Bool) async throws -> Void)?
+    var sendNote: ((Data, Bool, @escaping @MainActor () -> Bool) async throws -> Void)?
+    var training: LinkTrainingService?
+
+    func trainingRoute(_ label: WakeLabel, _ preflight: TrainerPreflight,
+                       manualHandoffApproved: Bool = false) throws -> LinkTrainingRoute {
+        guard let training else { throw LinkFailure.unavailable }
+        return try training.route(label, preflight, manualHandoffApproved: manualHandoffApproved)
+    }
+
+    func prepareTraining(_ route: LinkTrainingRoute, _ preflight: TrainerPreflight,
+                         _ recordings: [Data]) async throws -> LinkTrainingTicket {
+        guard let training else { throw LinkFailure.unavailable }
+        return try await training.prepare(route, preflight, recordings)
+    }
+
     var resumeWake: () -> Void = {}
     /// Owned by Media. Each spokenReply suspends until that message has finished.
     var spokenReply: ((Data?, String) async -> Void)?
     var cancelSpeech: () -> Void = {}
     var wakePaused: (Bool) -> Void = { _ in }
+    /// Hold unattended listening while the first acknowledgement is in flight.
+    /// A normal end does not need a failure warning or a settings change.
+    var wakeClosing: (Bool) -> Void = { _ in }
 }
 @MainActor protocol MediaVideoAdapter: AnyObject {
     var available: Bool { get }

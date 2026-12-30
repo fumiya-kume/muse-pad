@@ -181,7 +181,10 @@ struct QuickBook: Codable, Equatable {
         ]
         if let pair = patterns.first(where: { $0.1.contains(body) }) {
             guard !disabled.contains(pair.0) else { return nil }
-            return [QuickStep(action: pair.0, small: small ? true : nil)]
+            // A softener changes the size of a relative adjustment only.
+            // Transport and queue commands never carry a "small" parameter.
+            let adjusts = [SpokenAction.louder, .quieter, .brighter, .dimmer].contains(pair.0)
+            return [QuickStep(action: pair.0, small: adjusts && small ? true : nil)]
         }
 
         func resolve(_ subject: String) -> String? {

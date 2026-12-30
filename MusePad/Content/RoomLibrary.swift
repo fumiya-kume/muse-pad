@@ -175,17 +175,53 @@ final class RoomArchive {
         let library: RoomLibrary
     }
 
+    /// Check the exact directory. fileExists can return false for an access
+    /// error, and a recursive removal can report a missing child midway.
+    struct Erasure {
+        var inspect: (URL) throws -> Void = { url in
+            _ = try FileManager.default.attributesOfItem(atPath: url.path)
+        }
+        var remove: (URL) throws -> Void = { url in try FileManager.default.removeItem(at: url) }
+
+        private func missing(_ error: Error) -> Bool {
+            if let failure = error as? CocoaError {
+                return failure.code == .fileNoSuchFile || failure.code == .fileReadNoSuchFile
+            }
+            return (error as? POSIXError)?.code == .ENOENT
+        }
+
+        private func present(_ url: URL) throws -> Bool {
+            do {
+                try inspect(url)
+                return true
+            } catch let error where missing(error) {
+                return false
+            }
+        }
+
+        fileprivate func confirmRemoval(of url: URL) throws {
+            guard try present(url) else { return }
+            do { try remove(url) }
+            catch let error where missing(error) {
+                // A missing path during removal still requires the final check.
+            }
+            if try present(url) { throw RoomArchive.storage }
+        }
+    }
+
     private let root: URL
     private let index: URL
+    private let erasure: Erasure
     private let manager = FileManager.default
     private let scope: String?
-    private var staging = Set<UUID>()
+    private var staging = [UUID: URL]()
     private static let storage = RoomFailure("Private storage unavailable")
 
-    init(root: URL, scope: String?) {
+    init(root: URL, scope: String?, erasure: Erasure = Erasure()) {
         self.root = root
         self.index = root.appendingPathComponent("Library.plist")
         self.scope = scope
+        self.erasure = erasure
     }
 
     private func prepare() throws {
@@ -203,9 +239,14 @@ final class RoomArchive {
         } catch { throw Self.storage }
     }
 
-    func load() throws -> RoomLibrary {
+    func load(willReplace: () -> Void = {}) throws -> RoomLibrary {
         try prepare()
-        guard manager.fileExists(atPath: index.path) else {
+        // A failed access check can look just like a missing file. Only a
+        // successful directory read is evidence for pruning a missing entry.
+        let contents: Set<String>
+        do { contents = Set(try manager.contentsOfDirectory(atPath: root.path)) }
+        catch { throw Self.storage }
+        guard contents.contains(index.lastPathComponent) else {
             prune(keeping: [])
             return RoomLibrary()
         }
@@ -214,16 +255,18 @@ final class RoomArchive {
             envelope = try PropertyListDecoder().decode(Envelope.self, from: Data(contentsOf: index))
         } catch { throw Self.storage }
         guard envelope.scope == scope else {
+            willReplace()
             try erase()
             try prepare()
             return RoomLibrary()
         }
         var saved = envelope.library
         saved.migrateNames()
-        saved.panels.removeAll { !exists($0.asset) }
-        saved.actions = saved.actions.filter { exists($0.value) }
-        if let day = saved.day, !exists(day) { saved.day = nil }
-        if let night = saved.night, !exists(night) { saved.night = nil }
+        func present(_ asset: RoomAsset) -> Bool { contents.contains(file(asset).lastPathComponent) }
+        saved.panels.removeAll { !present($0.asset) }
+        saved.actions = saved.actions.filter { present($0.value) }
+        if let day = saved.day, !present(day) { saved.day = nil }
+        if let night = saved.night, !present(night) { saved.night = nil }
         if saved != envelope.library { try publish(saved) }
         else { prune(keeping: saved.assets) }
         return saved
@@ -258,9 +301,10 @@ final class RoomArchive {
     func stage(_ data: Data, as id: UUID, movie: Bool = false) throws -> URL {
         try checkRoom(for: data.count)
         let url = file(id, movie: movie)
-        guard !data.isEmpty, !manager.fileExists(atPath: url.path) else { throw Self.storage }
+        guard !data.isEmpty, staging[id] == nil, !manager.fileExists(atPath: url.path),
+              !manager.fileExists(atPath: file(id, movie: !movie).path) else { throw Self.storage }
         try write(data, to: url)
-        staging.insert(id)
+        staging[id] = url
         return url
     }
 
@@ -270,28 +314,30 @@ final class RoomArchive {
             throw Self.storage
         }
         try write(bytes, to: index)
-        staging.subtract(library.assets.map(\.id))
+        for asset in library.assets where staging[asset.id] == file(asset) { staging[asset.id] = nil }
         prune(keeping: library.assets)
     }
 
     func discard(_ id: UUID) {
-        guard staging.remove(id) != nil else { return }
-        try? manager.removeItem(at: file(id))
-        try? manager.removeItem(at: file(id, movie: true))
+        // A failed validation owns just one staged file. Never infer a second
+        // filename or touch the original import, even when cleanup runs twice.
+        guard let url = staging.removeValue(forKey: id), manager.fileExists(atPath: url.path) else { return }
+        try? manager.removeItem(at: url)
     }
 
     private func prune(keeping assets: [RoomAsset]) {
-        let used = Set(assets.map(\.id)).union(staging)
+        let used = Set(assets.map { file($0).lastPathComponent }).union(staging.values.map(\.lastPathComponent))
         let listing = (try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         for url in listing where ["room", "mp4"].contains(url.pathExtension) {
-            if let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent), used.contains(id) { continue }
+            guard UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil,
+                  !used.contains(url.lastPathComponent) else { continue }
             try? manager.removeItem(at: url)
         }
     }
 
     func erase() throws {
+        do { try erasure.confirmRemoval(of: root) }
+        catch { throw Self.storage }
         staging.removeAll()
-        guard manager.fileExists(atPath: root.path) else { return }
-        do { try manager.removeItem(at: root) } catch { throw Self.storage }
     }
 }

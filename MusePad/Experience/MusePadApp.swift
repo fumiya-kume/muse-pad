@@ -8,19 +8,53 @@ struct MusePadApp: App {
 
     var body: some Scene {
         WindowGroup {
-            CabinWindow()
+            CabinScene()
                 .environmentObject(room)
                 .environmentObject(room.bus)
         }
     }
 }
 
+/// The second root never presents a sheet, attaches service observers or
+/// changes the primary window's foreground state.
+private struct CabinScene: View {
+    @EnvironmentObject var room: RoomController
+    @Environment(\.scenePhase) private var phase
+    @State private var id = UUID()
+
+    var body: some View {
+        ZStack {
+            if room.displayWindow == id {
+                CabinWindow()
+            } else if room.displayWindow != nil {
+                ContentUnavailableView(cabinText("MusePad is open in another window", "別のウインドウで使用中です"),
+                                       systemImage: "rectangle.on.rectangle",
+                                       description: Text(cabinText("Return to the first window or close it to use this one.",
+                                                                   "元のウインドウに戻るか、閉じてこちらを使用してください。")))
+            } else {
+                PrivacyShade()
+            }
+        }
+        .onAppear { room.attachWindow(id) }
+        .onChange(of: room.displayWindow) { _, window in
+            if window == nil && phase == .active { room.attachWindow(id) }
+        }
+        .onChange(of: phase) { _, next in
+            if next == .active && room.displayWindow == nil { room.attachWindow(id) }
+        }
+        .onDisappear { room.detachWindow(id) }
+    }
+}
+
 private struct CabinSnapshot: Equatable {
     var phase: RoomPhase
-    var deferring, recording, unlocked: Bool
+    var deferring, recording, unlocked, playing, trusted, phonePrompt, training: Bool
+    var browserDecision: Bool
+    var spokenPrompt: UUID?
     var call, invitation, browser, phone, busy, allowed, protected, muted, linked, night: Bool
     var owner: String?
     var status: LinkStatus
+    var vault: LinkVaultAccess
     var rest: CabinRest
     var overlay: RoomOverlay?
 }
@@ -30,24 +64,44 @@ private struct CabinWindow: View {
     @EnvironmentObject var bus: RoomBus
     @Environment(\.scenePhase) private var phase
     private var state: CabinSnapshot {
-        CabinSnapshot(phase: bus.media.phase, deferring: bus.media.deferringCard, recording: bus.media.noteRecording, unlocked: room.unlocked, call: bus.media.inCall,
+        CabinSnapshot(phase: bus.media.phase, deferring: bus.media.deferringCard, recording: bus.media.noteRecording,
+                      unlocked: room.unlocked, playing: bus.media.playing, trusted: bus.trustedDevicePresent,
+                      phonePrompt: bus.phonePromptVisible, training: bus.trainingVisible,
+                      browserDecision: bus.browserDecisionVisible, spokenPrompt: bus.spokenPromptID,
+                      call: bus.media.inCall,
                       invitation: bus.media.invitation != nil, browser: bus.browserVisible,
                       phone: bus.phoneCardVisible, busy: bus.phoneBusy, allowed: bus.presenceAllowed,
                       protected: bus.passcodeSet, muted: room.muted, linked: !room.local,
-                      night: room.isNight, owner: bus.link.owner, status: bus.link.status,
+                      night: room.isNight, owner: bus.link.owner, status: bus.link.status, vault: bus.link.vaultAccess,
                       rest: room.resting, overlay: room.overlay)
     }
 
-    var body: some View {
+    private var roomContents: some View {
         ZStack {
             RoomSurface()
-                .disabled(room.resting != .awake || bus.browserVisible)
-                .accessibilityHidden(room.resting != .awake || bus.browserVisible)
-            if room.resting != .awake { sleeping }
+                .disabled(room.restingCoverVisible || bus.browserVisible || room.deciding)
+                .accessibilityHidden(room.restingCoverVisible || bus.browserVisible || room.deciding)
+            if room.restingCoverVisible { sleeping }
             if bus.browserVisible, let browser = bus.browser { browser() }
+            if let training = bus.trainingOverlay, !bus.browserVisible, !bus.phoneBusy,
+               !bus.phonePromptVisible, bus.spokenPromptID == nil, !bus.phoneCardVisible {
+                training()
+            }
             if let overlay = bus.contentOverlay { overlay() }
             if let phone = bus.phoneOverlay { phone() }
-            if let notice = room.toast, room.resting == .awake {
+            if bus.media.inCall, room.overlay == nil, bus.phonePromptVisible || bus.spokenPromptID != nil || bus.trainingVisible {
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button(action: bus.endCall) { Image(systemName: "phone.down.fill") }
+                            .buttonStyle(CabinPill(warning: true))
+                            .accessibilityLabel(cabinText("End conversation", "会話を終了"))
+                            .accessibilityIdentifier("decision.end")
+                    }
+                    Spacer()
+                }.padding(12)
+            }
+            if let notice = room.toast, room.resting == .awake, !room.deciding, !bus.browserVisible {
                 VStack {
                     Button { room.toast = nil } label: {
                         Text(notice)
@@ -58,12 +112,48 @@ private struct CabinWindow: View {
                     Spacer()
                 }.padding(24)
             }
-            if phase != .active { PrivacyShade() }
+        }
+    }
+
+    private var shielded: Bool { phase != .active || !room.foreground }
+
+    var body: some View {
+        ZStack {
+            if room.registrationAvailable {
+                roomContents
+            } else if room.resting != .awake {
+                sleeping
+            } else {
+                ContentUnavailableView {
+                    Label(cabinText("Room locked", "部屋をロック中"), systemImage: "lock.shield")
+                } description: {
+                    Text(cabinText("Open Settings to check the saved registration. Your room stays private until it can be verified.",
+                                   "設定で登録情報を確認してください。確認できるまで部屋の内容は表示されません。"))
+                } actions: {
+                    Button(cabinText("Settings", "設定")) { room.present(.settings) }
+                        .accessibilityIdentifier("room.settings")
+                }
+            }
+        }
+        .disabled(shielded)
+        .accessibilityHidden(shielded)
+        .overlay { if shielded { PrivacyShade() } }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if phase == .active, room.showRestore, room.brightnessRecovery == .room {
+                BrightnessRecoveryButton()
+            }
         }
         .tint(CabinPaint.pine)
         .sheet(item: $room.overlay, onDismiss: room.closeOverlay) { route in
             RoomSheet(route: route)
-                .overlay { if phase != .active { PrivacyShade() } }
+                .disabled(shielded)
+                .accessibilityHidden(shielded)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if phase == .active, room.showRestore, room.brightnessRecovery == .approval {
+                        BrightnessRecoveryButton()
+                    }
+                }
+                .overlay { if shielded { PrivacyShade() } }
                 .presentationBackground(.regularMaterial)
                 .presentationCornerRadius(30)
                 .tint(CabinPaint.action)
@@ -71,24 +161,40 @@ private struct CabinWindow: View {
         .onChange(of: phase, initial: true) { _, current in room.phaseChanged(current) }
         .onChange(of: state) { previous, current in
             room.sync()
-            if (previous.call || previous.invitation || previous.phone) && !room.rightOccupied {
-                room.secondary = nil
-                room.move(to: .center)
+            if (previous.call || previous.invitation || previous.phone) &&
+                !current.call && !current.invitation && !current.phone {
+                room.finishedActivity(deferred: previous.deferring)
             }
             if previous.overlay != nil && current.overlay == nil { room.touch() }
             if previous.browser && !current.browser { room.touch() }
             if previous.recording && !current.recording { room.touch() }
-            if previous.call && !current.call, room.expectedOverlay == .nextChat { room.closeOverlay() }
+            if previous.phonePrompt && !current.phonePrompt { room.touch() }
+            if previous.training && !current.training { room.touch() }
+            if previous.spokenPrompt != nil && current.spokenPrompt == nil { room.touch() }
         }
+        .onChange(of: bus.widgets) { _, _ in room.reconcileDeck() }
+        .onChange(of: bus.player != nil) { _, _ in room.reconcileDeck() }
         .onChange(of: bus.scheduledWidget) { _, _ in room.scheduleChanged() }
         .onChange(of: bus.memo) { _, _ in room.scheduleChanged() }
-        .onChange(of: bus.link.sending) { _, sending in if !sending { room.touch() } }
+        .onChange(of: bus.link.sending) { _, sending in
+            if !sending { room.restoreDisplay(); room.touch() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIScreen.brightnessDidChangeNotification)) { _ in
+            room.reconcileBrightness()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
             room.protectionLost()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            if phase == .active { room.phaseChanged(phase) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             room.now = Date()
+            room.restoreDisplay()
             room.handleIdle()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSLocale.currentLocaleDidChangeNotification)) { _ in
+            room.now = Date()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSCalendarDayChanged)) { _ in
             room.now = Date()
