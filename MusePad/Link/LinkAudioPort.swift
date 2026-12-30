@@ -7,6 +7,9 @@ enum LinkVoiceEvent: Equatable {
     case audio(Data)
     case hold(Bool)
     case speechStarted
+    /// The previous input was suppressed or another item was observed.
+    /// A following caption remains valid, but cannot complete that input.
+    case inputRetired
     case transcript(id: String, text: String)
     case response(id: String, text: String, final: Bool)
     case supplemental(id: String, text: String)

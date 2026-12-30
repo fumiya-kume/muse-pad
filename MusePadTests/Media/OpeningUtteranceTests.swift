@@ -54,6 +54,10 @@ import XCTest
                      "submission_message_id": "submission-" + id])
     }
 
+    func suppress(_ id: String) throws {
+        try receive(["type": "hatch.voice.input_suppressed", "item_id": id])
+    }
+
     func caption(_ id: String, _ text: String) throws {
         try receive(["type": "conversation.item.input_audio_transcription.completed",
                      "item_id": id, "transcript": text])
@@ -199,6 +203,97 @@ final class OpeningUtteranceTests: XCTestCase {
                 XCTAssertNil(room.run.intentUntil)
                 XCTAssertNil(room.bus.remoteAction("display.set_brightness", ["percent": 40]))
             }
+            room.media.finishCall(cue: false)
+        }
+    }
+
+    @MainActor func testSuppressedSuccessCannotCloseOrExecuteAnotherCaptionBeforeAcceptance() async throws {
+        for saved in [false, true] {
+            let room = try TurnRoom(.wake)
+            room.bus.media.deferringCard = true
+            let phrase = saved ? "読書の明るさ" : "Set brightness to forty percent now"
+            if saved {
+                // An action different from the early success must not run either.
+                _ = try room.media.choices.shortcuts.register(phrase, rules: [
+                    ["command": "display.set_brightness", "params": ["percent": 65]]
+                ], widgets: [])
+            }
+            try room.accept("opening")
+            try await room.withRemoteBrightnessBeforeCaption {
+                XCTAssertTrue(room.run.remoteSuccess.hasSuccess(now: room.media.now))
+                try room.suppress("opening")
+                XCTAssertFalse(room.run.thinking)
+                XCTAssertFalse(room.run.pending)
+                try room.caption("opening", "bye")
+                XCTAssertTrue(room.run.transcriptIDs.isEmpty)
+                // No speech-start or accepted turn has announced the second item.
+                try room.caption("another", phrase)
+                XCTAssertTrue(room.media.call === room.run)
+                XCTAssertEqual(room.run.transcriptIDs, ["another"])
+                XCTAssertEqual(room.bus.lines.map(\.text), [phrase])
+                XCTAssertNil(room.run.intentUntil)
+                XCTAssertNil(room.media.pendingAction)
+                XCTAssertNil(room.bus.remoteAction("display.set_brightness", ["percent": 40]))
+                try room.accept("another")
+                XCTAssertTrue(room.run.thinking)
+                XCTAssertTrue(room.media.call === room.run)
+            }
+            room.media.finishCall(cue: false)
+        }
+    }
+
+    @MainActor func testCaptionAfterSuppressionCannotInheritFirstOnlyGoodbyeWithoutAnotherSpeechStart() throws {
+        for observedStart in [false, true] {
+            let room = try TurnRoom()
+            if observedStart { try room.begin("opening") }
+            try room.accept("opening")
+            XCTAssertTrue(room.run.thinking)
+            try room.suppress("opening")
+            XCTAssertTrue(room.run.transcriptIDs.isEmpty)
+            try room.caption("another", "大丈夫")
+            XCTAssertTrue(room.media.call === room.run)
+            XCTAssertEqual(room.run.transcriptIDs, ["another"])
+            XCTAssertEqual(room.bus.lines.map(\.text), ["大丈夫"])
+            try room.begin("closing")
+            try room.caption("closing", "またね")
+            XCTAssertNil(room.media.call)
+        }
+    }
+
+    @MainActor func testUnrelatedSuppressionKeepsSuccessForTheAcceptedOpeningItem() async throws {
+        let room = try TurnRoom(.wake)
+        try room.accept("opening")
+        try await room.withRemoteBrightnessBeforeCaption {
+            try room.suppress("unrelated")
+            XCTAssertTrue(room.run.thinking)
+            try room.caption("unrelated", "bye")
+            XCTAssertTrue(room.run.transcriptIDs.isEmpty)
+            try room.caption("opening", "Set brightness to forty percent now")
+            XCTAssertEqual(room.run.transcriptIDs, ["opening"])
+            XCTAssertNil(room.media.call)
+            XCTAssertTrue(room.bus.lines.isEmpty)
+        }
+    }
+
+    @MainActor func testDifferentCaptionIDCannotInheritTheOpeningTurnEvenWithoutSuppression() async throws {
+        for wake in [true, false] {
+            let room = try TurnRoom(wake ? .wake : .tap)
+            try room.accept("opening")
+            XCTAssertTrue(room.run.thinking)
+            // The item ID is the only indication that this is another utterance.
+            let phrase = wake ? "Set brightness to forty percent now" : "大丈夫"
+            if wake {
+                try await room.withRemoteBrightnessBeforeCaption {
+                    XCTAssertTrue(room.run.remoteSuccess.hasSuccess(now: room.media.now))
+                    try room.caption("another", phrase)
+                }
+            } else {
+                try room.caption("another", phrase)
+            }
+            XCTAssertTrue(room.media.call === room.run)
+            XCTAssertEqual(room.run.transcriptIDs, ["another"])
+            XCTAssertEqual(room.bus.lines.map(\.text), [phrase])
+            XCTAssertNil(room.run.intentUntil)
             room.media.finishCall(cue: false)
         }
     }

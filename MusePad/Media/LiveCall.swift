@@ -44,10 +44,20 @@ import UIKit
     // A turn may be accepted without a start event or before its final
     // transcript. A later utterance must not inherit first-turn actions.
     var firstAcceptedAtStart: Int?
+    private var openingRetired = false
     var openingUtterance: Bool {
-        transcriptIDs.isEmpty && speechStarts <= 1 &&
+        !openingRetired && transcriptIDs.isEmpty && speechStarts <= 1 &&
             (firstAcceptedAtStart == nil || firstAcceptedAtStart == speechStarts)
     }
+
+    func retireOpeningInput() {
+        openingRetired = true
+        allowShortcuts = false
+        intentUntil = nil
+        actionScope = nil
+        remoteSuccess = ExecutedShortcuts()
+    }
+
     var spokenPromptAtStart: UUID?
     var widgetReply: WidgetSpeechReply?
     /// Local recognition evidence. A server item ID does not establish
@@ -273,13 +283,15 @@ extension MuseMedia {
             run.speechStarts += 1
             if !run.privacyHeld { beginWidgetUtterance(run) }
             if !run.openingUtterance {
-                run.allowShortcuts = false
-                run.intentUntil = nil
+                run.retireOpeningInput()
                 expand(run)
             }
             run.clock.activity()
             run.log.started()
             if run.gate.queuedSamples > 0 { flush(run) }
+        case .inputRetired:
+            run.retireOpeningInput()
+            if run.deferredUntil != nil { scheduleCard(run, speech: true) }
         case .transcript(let id, let text):
             ownerCaption(text, id: id, in: run)
         case .response(let id, let text, let final):
@@ -310,8 +322,7 @@ extension MuseMedia {
                 } else {
                     // Only a new, accepted turn emits this event a second
                     // time. VAD may not have reported its leading edge.
-                    run.allowShortcuts = false
-                    run.intentUntil = nil
+                    run.retireOpeningInput()
                     expand(run)
                 }
                 scheduleCard(run)
@@ -762,6 +773,11 @@ extension MuseMedia {
             run.gate.flush(now: now)
             finishCall(cue: false)
             return
+        }
+        // Interrupting the owner's current input suppresses it in Link.
+        // Interrupting an initial greeting leaves the first turn available.
+        if run.speechStarts > 0 || run.firstAcceptedAtStart != nil || !run.transcriptIDs.isEmpty {
+            run.retireOpeningInput()
         }
         run.session?.interrupt()
         flush(run)

@@ -335,29 +335,39 @@ struct LinkVoiceConversation {
             let incoming = LinkWire.identifier(object["item_id"])
             if object["item_id"] != nil, incoming == nil { throw LinkFailure.invalid }
             if let incoming {
-                guard !seenSpeech.contains(incoming) else { return [] }
+                // Acceptance or a final caption may have preceded the start.
+                guard incoming != item, !seenSpeech.contains(incoming),
+                      !suppressed.contains(incoming) else { return [] }
                 seenSpeech.insert(incoming)
             }
-            if let item, item != incoming { suppressed.insert(item) }
+            var events = [LinkVoiceEvent]()
+            if let item {
+                suppressed.insert(item)
+                events.append(.inputRetired)
+            }
             retire()
             item = incoming
             outstanding = nil
             silenceLate = true
-            return [.speechStarted, .thinking(false), .pending(false)]
+            return events + [.speechStarted, .thinking(false), .pending(false)]
         case "conversation.item.input_audio_transcription.completed":
             guard let id = LinkWire.identifier(object["item_id"]), !captions.contains(id),
                   !suppressed.contains(id), let text = object["transcript"] as? String else { return [] }
             let clean = LinkCaption.clean(text).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { return [] }
             captions.insert(id)
+            let caption = LinkVoiceEvent.transcript(id: id, text: clean)
+            // A final caption alone can reveal a different utterance. Keep
+            // it visible without changing the accepted reply's association.
+            if let item, item != id { return [.inputRetired, caption] }
             if item == nil { item = id }
-            return [.transcript(id: id, text: clean)]
+            return [caption]
         case "hatch.voice.input_suppressed":
             guard let id = LinkWire.identifier(object["item_id"]) else { throw LinkFailure.invalid }
             suppressed.insert(id)
             guard id == item else { return [] }
             _ = interrupt()
-            return [.pending(false), .thinking(false)]
+            return [.inputRetired, .pending(false), .thinking(false)]
         case "hatch.voice.turn_started":
             guard let id = LinkWire.identifier(object["item_id"]),
                   let submission = LinkWire.identifier(object["submission_message_id"]) else { throw LinkFailure.invalid }
