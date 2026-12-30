@@ -29,9 +29,23 @@ struct LinkInstant: Equatable {
 /// Stored in the same protected registration as the operation. Across a
 /// device reboot the new uptime is a lower bound on elapsed time. If a
 /// restart is indistinguishable, subtracting the former uptime is conservative.
-struct LinkCooldown: Codable {
+struct LinkCooldown: Codable, Equatable {
     let start: TimeInterval
     let duration: TimeInterval
+
+    // A stored notification may predate elapsed-time tracking. Convert its
+    // remaining civil interval just once, then keep the same bound on disk.
+    static func restoredRetry(_ stored: Self?, deadline: Date?, at now: LinkInstant) -> Self? {
+        if let stored { return stored.restored(at: now.elapsed) }
+        guard let deadline else { return nil }
+        let seconds = min(3600, deadline.timeIntervalSince(now.wall))
+        guard seconds > 0 else { return nil }
+        return Self(start: now.elapsed, duration: seconds)
+    }
+
+    var isValidRetry: Bool {
+        start.isFinite && start >= 0 && duration > 0 && duration <= 3600
+    }
 
     func restored(at time: TimeInterval) -> Self {
         start > time ? Self(start: 0, duration: duration) : self

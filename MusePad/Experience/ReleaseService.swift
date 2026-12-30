@@ -37,19 +37,8 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private var chatObservation: AnyCancellable?
     private var chatRecovery: Task<Void, Never>?
     private weak var bus: RoomBus?
-    private var refreshRetryAt: ContinuousClock.Instant?
-    private var consent: Consent? {
-        didSet {
-            guard oldValue?.owner != consent?.owner || oldValue?.thread != consent?.thread ||
-                    oldValue?.retryAfter != consent?.retryAfter else { return }
-            // A persisted deadline can be restored after relaunch. Once we
-            // know the remaining wait, reconnects must use elapsed time.
-            refreshRetryAt = consent?.retryAfter.map { deadline in
-                let remaining = min(3600, max(0, deadline.timeIntervalSince(now())))
-                return instant().advanced(by: .seconds(remaining))
-            }
-        }
-    }
+    private var consent: Consent?
+    private let uptime: () -> TimeInterval
     private typealias Consent = ReleaseConsent
     private var retryOnReconnect = false
     private var connection = UUID()
@@ -84,13 +73,15 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     init(current: String? = nil, record: URL? = nil, preferences: UserDefaults = .standard,
          remove: @escaping Remove = { try FileManager.default.removeItem(at: $0) },
          now: @escaping () -> Date = { Date() },
-         instant: @escaping () -> ContinuousClock.Instant = { .now }, load: Loader? = nil) {
+         instant: @escaping () -> ContinuousClock.Instant = { .now },
+         uptime: @escaping () -> TimeInterval = { LinkInstant.uptime }, load: Loader? = nil) {
         self.current = current ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
         self.record = record ?? URL.applicationSupportDirectory.appending(path: "RoomReleaseSetting.json")
         self.preferences = preferences
         self.remove = remove
         self.now = now
         self.instant = instant
+        self.uptime = uptime
         self.launched = instant()
         self.load = load ?? { try await RoomReleases.fetch() }
     }
@@ -194,8 +185,13 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         if status.foreground, !cleanupPending, consent == nil, let data = try? Data(contentsOf: record) {
             if data == Self.withdrawn {
                 cleanupPending = true
-            } else if let value = try? JSONDecoder().decode(Consent.self, from: data), value.owner == owner {
-                consent = value
+            } else if let value = try? JSONDecoder().decode(Consent.self, from: data), value.owner == owner,
+                      let resumed = value.restored(at: LinkInstant(wall: now(), elapsed: uptime())) {
+                if resumed != value {
+                    guard recordMatches(value) else { return }
+                    do { try persist(resumed) } catch { return }
+                }
+                consent = resumed
                 refreshOptIn = true
             }
         }
@@ -230,11 +226,9 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                       self.bus?.link.chatGeneration == generation else { return false }
                 return self.consent?.owner == choice.owner && self.consent?.thread == choice.thread
             }
-            if let deadline = self.refreshRetryAt {
-                let wait = self.instant().duration(to: deadline)
-                if wait > .zero {
-                    do { try await Task.sleep(for: wait, clock: .continuous) } catch { return }
-                }
+            let wait = choice.retryWait(at: LinkInstant(wall: self.now(), elapsed: self.uptime()))
+            if wait > 0 {
+                do { try await Task.sleep(for: .seconds(wait), clock: .continuous) } catch { return }
             }
             guard !Task.isCancelled, authorized(), self.versionChanged, self.consent == choice else { return }
             guard let sent = choice.submitted(self.current) else { return }
@@ -259,7 +253,8 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                       let bus = self.bus, bus.chatAllowed, bus.chatPermissionRevision == permission,
                       self.owner == choice.owner, bus.link.verifiedMediaOwner == choice.owner,
                       let saved = self.consent, self.recordMatches(saved),
-                      let retry = choice.recovering(self.current, saved: saved, failure: error, now: self.now())
+                      let retry = choice.recovering(self.current, saved: saved, failure: error, now: self.now(),
+                                                    uptime: self.uptime())
                 else { return }
                 do {
                     try self.persist(retry)

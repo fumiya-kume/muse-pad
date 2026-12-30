@@ -18,6 +18,11 @@ import XCTest
         let room = RoomFixture(now: { self.sunday.addingTimeInterval(self.offset) })
         room.model.delivery.zone = { self.zone }
         room.model.delivery.instant = { self.elapsed }
+        let boot = elapsed
+        room.model.delivery.uptime = {
+            let interval = boot.duration(to: self.elapsed).components
+            return 2_000 + Double(interval.seconds) + Double(interval.attoseconds) / 1e18
+        }
         return room
     }
 }
@@ -224,6 +229,7 @@ final class NoticeDeliveryTests: XCTestCase {
         XCTAssertEqual(room.model.library.pendingNotices?["weekly"]?.attempts, 0)
         room.bus.link.suspended = false
         time.offset += 30
+        time.elapsed = time.elapsed.advanced(by: .seconds(30))
         room.model.retry()
         try await settle { !room.model.delivery.busy }
         XCTAssertEqual(posts, 1)
@@ -331,8 +337,10 @@ final class NoticeDeliveryTests: XCTestCase {
             accepted += 1
         }
         _ = try await room.command(.schedule, time.fields)
+        let start = time.elapsed
         for index in 1...3 {
             time.offset = Double(index - 1) * 30
+            time.elapsed = start.advanced(by: .seconds(time.offset))
             room.model.retry()
             try await settle { !room.model.delivery.busy }
             XCTAssertEqual(threads.count, index)
@@ -539,12 +547,15 @@ final class NoticeDeliveryTests: XCTestCase {
             } else {
                 XCTAssertNil(room.model.library.pendingNotices)
             }
+            let start = time.elapsed
             time.offset = 29
+            time.elapsed = start.advanced(by: .seconds(29))
             room.model.retry()
             XCTAssertFalse(room.model.delivery.busy)
             XCTAssertEqual(calls.count, 1)
             for seconds in [30.0, 90, 0, 300] {
                 time.offset = seconds
+                time.elapsed = max(time.elapsed, start.advanced(by: .seconds(seconds)))
                 room.model.tick()
                 try await settle { !room.model.delivery.busy }
             }
@@ -573,8 +584,10 @@ final class NoticeDeliveryTests: XCTestCase {
             throw LinkFailure.closed
         }
         _ = try await room.command(.schedule, time.fields)
+        let start = time.elapsed
         for expected in 1...3 {
             time.offset = Double(expected - 1) * 30
+            time.elapsed = start.advanced(by: .seconds(time.offset))
             room.model.tick()
             try await settle { pending != nil }
             let active = room.bus.conditions
@@ -679,6 +692,45 @@ final class NoticeDeliveryTests: XCTestCase {
 #if os(iOS)
 extension NoticeDeliveryTests {
     @MainActor
+    func testEarlierDeviceUptimeIsSavedBeforeTheNextScheduledAttempt() async throws {
+        let clock = NoticeClock()
+        let room = clock.room()
+        defer { room.close() }
+        let disk = RoomArchive(root: room.root, scope: "one")
+        var elapsed: TimeInterval = 50
+        room.model.delivery.uptime = { elapsed }
+        var destinations = [UUID]()
+        room.bus.postDevice = { _, thread, allowed, submit in
+            XCTAssertTrue(allowed())
+            try submit()
+            destinations.append(thread)
+            if destinations.count == 1 { throw LinkFailure.http(429, 90) }
+        }
+        _ = try await room.command(.schedule, clock.fields)
+        clock.offset = 0
+        room.model.tick()
+        try await settle { !room.model.delivery.busy }
+        let original = try XCTUnwrap(destinations.first)
+        XCTAssertEqual(try disk.load().pendingNotices?["weekly"]?.serviceDelay?.start, 50)
+
+        elapsed = 5
+        clock.offset = 1800
+        room.model.retry()
+        let waiting = try XCTUnwrap(disk.load().pendingNotices?["weekly"])
+        XCTAssertEqual(waiting.serviceDelay?.start, 0)
+        XCTAssertEqual(waiting.attempts, 1)
+        XCTAssertEqual(destinations, [original])
+        for second in [50.0, 89, 90, 120] {
+            elapsed = second
+            clock.offset = 1
+            room.model.retry()
+            try await settle { !room.model.delivery.busy }
+            XCTAssertEqual(destinations, second < 90 ? [original] : [original, original])
+        }
+        XCTAssertNil(try disk.load().pendingNotices)
+    }
+
+    @MainActor
     func testExplicitNoticeDelayDoesNotFollowTheWallClockThroughARemount() async throws {
         let time = NoticeClock()
         let room = time.room()
@@ -696,6 +748,9 @@ extension NoticeDeliveryTests {
         room.model.tick()
         try await settle { !room.model.delivery.busy }
         XCTAssertEqual(sends, 1)
+        let saved = try XCTUnwrap(RoomArchive(root: room.root, scope: "one").load().pendingNotices?["weekly"])
+        XCTAssertFalse(saved.ready(at: .init(wall: time.sunday.addingTimeInterval(3600), elapsed: 5)))
+        XCTAssertTrue(saved.ready(at: .init(wall: time.sunday, elapsed: 90)))
         time.offset = 1800
         time.elapsed = start.advanced(by: .seconds(5))
         room.model.retry()
@@ -832,8 +887,10 @@ extension NoticeDeliveryTests {
         XCTAssertEqual(room.model.library.pendingNotices?["allowed"]?.attempts, 2)
         XCTAssertNil(room.model.library.pendingNotices?["badproof"])
         XCTAssertNil(room.model.library.pendingNotices?["badday"])
+        let start = clock.elapsed
         for offset in [29.0, 30, 60, 0, 3600] {
             clock.offset = offset
+            clock.elapsed = max(clock.elapsed, start.advanced(by: .seconds(offset)))
             room.model.retry()
             try await settle { !room.model.delivery.busy }
             XCTAssertEqual(sent, offset == 29 ? ["fresh"] : ["fresh", "allowed"])

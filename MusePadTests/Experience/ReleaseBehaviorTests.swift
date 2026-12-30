@@ -144,6 +144,58 @@ extension ReleaseBehaviorTests {
 }
 
 extension ReleaseBehaviorTests {
+    func testRefusedVersionKeepsRetryAfterAcrossClockCorrectionsAndDeviceRestart() throws {
+        let wall = Date(timeIntervalSinceReferenceDate: 500)
+        let choice = ReleaseConsent(owner: "local", last: "1", thread: UUID())
+        let sent = try XCTUnwrap(choice.submitted("2"))
+        let held = try XCTUnwrap(choice.recovering("2", saved: sent, failure: LinkFailure.http(429, 90),
+                                                   now: wall, uptime: 50))
+        let cold = try JSONDecoder().decode(ReleaseConsent.self, from: JSONEncoder().encode(held))
+        for shift in [3600.0, -3600.0] {
+            let corrected = wall.addingTimeInterval(shift)
+            let resumed = try XCTUnwrap(cold.restored(at: .init(wall: corrected, elapsed: 55)))
+            XCTAssertEqual(resumed.retryWait(at: .init(wall: corrected, elapsed: 55)), 85)
+            XCTAssertEqual(resumed.retryWait(at: .init(wall: corrected, elapsed: 140)), 0)
+            let reboot = try XCTUnwrap(cold.restored(at: .init(wall: corrected, elapsed: 5)))
+            XCTAssertEqual(reboot.retryWait(at: .init(wall: corrected, elapsed: 5)), 85)
+            XCTAssertEqual(reboot.retryWait(at: .init(wall: corrected, elapsed: 50)), 40)
+            XCTAssertEqual(reboot.retryWait(at: .init(wall: corrected, elapsed: 90)), 0)
+        }
+        let posted = try XCTUnwrap(cold.submitted("2"))
+        XCTAssertNil(posted.serviceDelay)
+        XCTAssertNil(posted.retryAfter)
+        XCTAssertFalse(posted.needsNotice(for: "2"))
+    }
+
+    func testCivilOnlyVersionDelayMigratesOnceWithoutChangingAnnouncedVersionsOrDestination() throws {
+        let wall = Date(timeIntervalSinceReferenceDate: 500)
+        let grant = ReleaseConsent(owner: "local", last: "1", thread: UUID())
+        let choice = try XCTUnwrap(grant.submitted("2"))
+        let sent = try XCTUnwrap(choice.submitted("3"))
+        let held = try XCTUnwrap(choice.recovering("3", saved: sent, failure: LinkFailure.http(429, 90), now: wall))
+        let encoded = try JSONEncoder().encode(held)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "serviceDelay")
+        let old = try JSONDecoder().decode(ReleaseConsent.self, from: JSONSerialization.data(withJSONObject: legacy))
+        for offset in [90.0, 85, -7200] {
+            let clock = LinkInstant(wall: wall.addingTimeInterval(offset), elapsed: 1000)
+            let migrated = try XCTUnwrap(old.restored(at: clock))
+            let seconds = min(3600, 90 - offset)
+            XCTAssertEqual(migrated.retryWait(at: clock), seconds)
+            let saved = try JSONDecoder().decode(ReleaseConsent.self, from: JSONEncoder().encode(migrated))
+            let later = LinkInstant(wall: wall.addingTimeInterval(-86_400), elapsed: 1000 + seconds)
+            let resumed = try XCTUnwrap(saved.restored(at: later))
+            XCTAssertEqual(resumed.retryWait(at: later), 0)
+            XCTAssertEqual(resumed.thread, choice.thread)
+            XCTAssertEqual(resumed.owner, choice.owner)
+            XCTAssertFalse(resumed.needsNotice(for: "2"))
+            XCTAssertTrue(resumed.needsNotice(for: "3"))
+        }
+        legacy["serviceDelay"] = ["start": -1, "duration": 30]
+        let invalid = try JSONDecoder().decode(ReleaseConsent.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(invalid.restored(at: .init(wall: wall, elapsed: 1)))
+    }
+
     func testOnlyACertainRefusalCanUndoTheExactVersionMarkerAndOnlyMissingThreadsRotate() throws {
         let time = Date(timeIntervalSinceReferenceDate: 500)
         let original = ReleaseConsent(owner: "room", last: "1", thread: UUID())

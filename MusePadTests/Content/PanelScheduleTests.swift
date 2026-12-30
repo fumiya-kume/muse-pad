@@ -198,6 +198,44 @@ extension PanelScheduleTests {
         return again
     }
 
+    func testOldNoticeDeadlinesAndDeviceRestartPreserveOnlyTheOriginalRetryBudget() throws {
+        var library = try noticeLedger()
+        let old = try XCTUnwrap(library.pendingNotices?["waiting"])
+        let wall = old.retryAfter.addingTimeInterval(-30)
+        let migrated = old.restored(at: .init(wall: wall, elapsed: 10))
+        XCTAssertFalse(migrated.ready(at: .init(wall: wall.addingTimeInterval(3600), elapsed: 15)))
+        library.setPending(migrated, for: "waiting")
+        let reloaded = try reloadLedger(library) { _ in }
+        let stored = try XCTUnwrap(reloaded.pendingNotices?["waiting"])
+        XCTAssertTrue(stored.ready(at: .init(wall: wall.addingTimeInterval(-3600), elapsed: 40)))
+        let reboot = stored.restored(at: .init(wall: wall, elapsed: 5))
+        XCTAssertFalse(reboot.ready(at: .init(wall: wall, elapsed: 29)))
+        XCTAssertTrue(reboot.ready(at: .init(wall: wall, elapsed: 30)))
+        XCTAssertEqual(reboot.revision, old.revision)
+        XCTAssertEqual(reboot.day, old.day)
+        XCTAssertEqual(reboot.previous, old.previous)
+        XCTAssertEqual(reboot.attempts, old.attempts)
+        XCTAssertNil(reloaded.pendingNotices?["accepted"])
+        let rollback = old.restored(at: .init(wall: wall.addingTimeInterval(-86400), elapsed: 60))
+        XCTAssertFalse(rollback.ready(at: .init(wall: wall, elapsed: 3659)))
+        XCTAssertTrue(rollback.ready(at: .init(wall: wall, elapsed: 3660)))
+        XCTAssertTrue(old.ready(at: .init(wall: old.retryAfter, elapsed: 1)))
+    }
+
+    func testInvalidStoredRetryIntervalClosesOnlyItsOwnReservation() throws {
+        let library = try noticeLedger()
+        for invalid in [LinkCooldown(start: -1, duration: 30), LinkCooldown(start: 10, duration: 3601),
+                        LinkCooldown(start: 10, duration: 0)] {
+            var damaged = library
+            damaged.pendingNotices?["damaged"]?.serviceDelay = invalid
+            let saved = try reloadLedger(damaged) { _ in }
+            XCTAssertNil(saved.pendingNotices?["damaged"])
+            XCTAssertEqual(saved.attempted["damaged"], 20260105)
+            XCTAssertEqual(saved.pendingNotices?["waiting"], library.pendingNotices?["waiting"])
+            XCTAssertNil(saved.pendingNotices?["accepted"])
+        }
+    }
+
     func testInvalidClosedDayCannotReopenAReservationOrDisableItsNeighbors() throws {
         let old = try noticeLedger()
         let invalid: [Any] = ["20260105", -1, 0, 20260229, 20260431, 20261301, Int.max, ["bad": 1]]

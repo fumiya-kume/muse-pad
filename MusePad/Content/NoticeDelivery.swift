@@ -43,7 +43,7 @@ import Foundation
     private var task: Task<Void, Never>?
     private var preparation: Task<Void, Never>?
     private var authority: (owner: String, permission: UInt64)?
-    private var serviceDelays = [UUID: (retry: PendingNotice, deadline: ContinuousClock.Instant)]()
+    var uptime: () -> TimeInterval = { LinkInstant.uptime }
     var busy: Bool { active != nil }
 
     deinit {
@@ -73,7 +73,6 @@ import Foundation
     }
 
     func cancelIfChanged(in library: RoomLibrary) {
-        serviceDelays = serviceDelays.filter { library.pendingNotices?.values.contains($0.value.retry) == true }
         if let attempt = active, !attempt.matches(library) { stop() }
         if let interrupted, !interrupted.matches(library) { self.interrupted = nil }
     }
@@ -93,7 +92,8 @@ import Foundation
             return
         }
         let next = PendingNotice(revision: record.revision, day: record.day, previous: record.previous,
-                                 attempts: count, retryAfter: room.now().addingTimeInterval(30))
+                                 attempts: count, retryAfter: room.now().addingTimeInterval(30),
+                                 serviceDelay: LinkCooldown(start: uptime(), duration: 30))
         try room.commit { $0.setPending(next, for: old.notice.name) }
         interrupted = nil
     }
@@ -102,7 +102,6 @@ import Foundation
         guard let bus = room.bus, room.available, let owner = room.owner,
               owner == bus.link.verifiedMediaOwner, bus.postDevice != nil else { stop(); return }
         let changed = authority?.owner == owner && authority?.permission != bus.chatPermissionRevision
-        if authority?.owner != owner || changed || !bus.chatAllowed { serviceDelays.removeAll() }
         if changed || !bus.chatAllowed {
             stop()
             // An off/on cycle cannot restore an earlier queued send.
@@ -137,10 +136,12 @@ import Foundation
                retry.matches(notice, after: last) {
                 // A civil clock correction may move the display window,
                 // but must not change a live server's Retry-After interval.
-                if let hold = serviceDelays[notice.id], hold.retry == retry {
-                    guard instant() >= hold.deadline else { continue }
-                } else if time < retry.retryAfter { continue }
-                record = retry
+                let clock = LinkInstant(wall: time, elapsed: uptime())
+                record = retry.restored(at: clock)
+                if record != retry {
+                    do { try room.commit { $0.setPending(record, for: notice.name) } } catch { return }
+                }
+                guard record.ready(at: clock) else { continue }
             } else {
                 guard event.day > (last ?? 0) else { continue }
                 record = PendingNotice(revision: notice.id, day: event.day, previous: last,
@@ -284,15 +285,13 @@ import Foundation
         defer { worker?.cancel() }
         let interval = delay ?? (undo ? 0 : 30)
         let pending = PendingNotice(revision: record.revision, day: record.day, previous: record.previous,
-                                    attempts: count, retryAfter: room.now().addingTimeInterval(interval))
+                                    attempts: count, retryAfter: room.now().addingTimeInterval(interval),
+                                    serviceDelay: interval > 0 ? LinkCooldown(start: uptime(), duration: interval) : nil)
         do {
             try room.commit {
                 if undo { $0.attempted[attempt.notice.name] = record.previous }
                 if clearThread { $0.deviceChat = nil }
                 $0.setPending(again ? pending : nil, for: attempt.notice.name)
-            }
-            if again, let delay {
-                serviceDelays[record.revision] = (pending, instant().advanced(by: .seconds(delay)))
             }
         } catch {
             // Without a durable replacement, the existing record remains authoritative.

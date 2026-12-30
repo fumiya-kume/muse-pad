@@ -26,12 +26,12 @@ import XCTest
     }
 
     func launch(_ version: String, connected: Bool = true, now: @escaping () -> Date = { Date() },
-                instant: @escaping () -> ContinuousClock.Instant = { .now },
+                uptime: @escaping () -> TimeInterval = { LinkInstant.uptime },
                 remove: @escaping RoomReleases.Remove = { try FileManager.default.removeItem(at: $0) })
         -> (bus: RoomBus, releases: RoomReleases) {
         let bus = RoomBus()
         let releases = RoomReleases(current: version, record: record, preferences: preferences,
-                                    remove: remove, now: now, instant: instant, load: { [] })
+                                    remove: remove, now: now, uptime: uptime, load: { [] })
         releases.install(in: bus)
         XCTAssertEqual(bus.ownerEraseAreas, [.updates])
         for area in RoomBus.OwnerDataArea.allCases where area != .updates { bus.onOwnerErase(area) {} }
@@ -420,8 +420,8 @@ extension ReleaseConsentTests {
             defer { store.dispose() }
             try store.grantOriginalVersion()
             var clock = Date(timeIntervalSinceReferenceDate: 500)
-            var elapsed = ContinuousClock.now
-            let upgrade = store.launch("1.1", connected: false, now: { clock }, instant: { elapsed })
+            var elapsed: TimeInterval = 2_000
+            let upgrade = store.launch("1.1", connected: false, now: { clock }, uptime: { elapsed })
             let bus = upgrade.bus
             var chatFile: Data?
             let chats = LinkChatStorage(read: { chatFile }, write: { chatFile = $0 })
@@ -471,7 +471,7 @@ extension ReleaseConsentTests {
                 for _ in 0..<6 { await Task.yield() }
                 XCTAssertEqual(threads.count, 1)
                 clock.addTimeInterval(91)
-                elapsed = elapsed.advanced(by: .seconds(91))
+                elapsed += 91
             }
             bus.link.status = .reconnecting
             bus.link.status = .ready
@@ -489,15 +489,67 @@ extension ReleaseConsentTests {
 
 #if os(iOS)
 extension ReleaseConsentTests {
+    @MainActor func testColdUpdateLaunchSavesTheRemainingWaitAndKeepsExactlyOneRecipient() async throws {
+        enum Start: CaseIterable, Equatable { case reopen, reboot, oldFormat }
+        for start in Start.allCases {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            try store.grantOriginalVersion()
+            let wall = Date(timeIntervalSinceReferenceDate: 1_000)
+            let original = try JSONDecoder().decode(ReleaseConsent.self, from: Data(contentsOf: store.record))
+            let sent = try XCTUnwrap(original.submitted("1.1"))
+            let refused = try XCTUnwrap(original.recovering("1.1", saved: sent, failure: LinkFailure.http(429, 90),
+                                                           now: wall, uptime: 50))
+            var encoded = try JSONEncoder().encode(refused)
+            if start == .oldFormat {
+                var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+                fields.removeValue(forKey: "serviceDelay")
+                encoded = try JSONSerialization.data(withJSONObject: fields)
+            }
+            try encoded.write(to: store.record, options: .atomic)
+            let firstUptime: TimeInterval = start == .reboot ? 5 : 55
+            let firstWall = wall.addingTimeInterval(start == .oldFormat ? 5 : 3600)
+            let waiting = store.launch("1.1", now: { firstWall }, uptime: { firstUptime })
+            for _ in 0..<8 { await Task.yield() }
+            XCTAssertTrue(waiting.releases.refreshOptIn)
+            XCTAssertTrue(store.posts.isEmpty)
+            let saved = try JSONDecoder().decode(ReleaseConsent.self, from: Data(contentsOf: store.record))
+            let expectedStart: TimeInterval = start == .reboot ? 0 : (start == .oldFormat ? 55 : 50)
+            XCTAssertEqual(saved.serviceDelay?.start, expectedStart)
+            XCTAssertEqual(saved.retryWait(at: .init(wall: firstWall, elapsed: firstUptime)), 85)
+            XCTAssertEqual(saved.thread, original.thread)
+            waiting.bus.update(RoomConditions())
+
+            let corrected = wall.addingTimeInterval(-7200)
+            let ready = store.launch("1.1", connected: false, now: { corrected }, uptime: { firstUptime + 85 })
+            let received = expectation(description: "One retry after relaunch")
+            ready.bus.postUpdate = { _, id, allowed, submit in
+                XCTAssertTrue(allowed())
+                XCTAssertEqual(id, original.thread)
+                try submit()
+                store.posts.append(id)
+                received.fulfill()
+            }
+            store.connect(ready.bus)
+            await fulfillment(of: [received], timeout: 2)
+            ready.bus.update(RoomConditions())
+            let again = store.launch("1.1")
+            for _ in 0..<8 { await Task.yield() }
+            XCTAssertEqual(store.posts, [original.thread])
+            XCTAssertEqual(try store.lastVersion(), "1.1")
+            again.bus.update(RoomConditions())
+        }
+    }
+
     @MainActor func testUpdateRetryAfterUsesElapsedTimeAcrossReconnectionsAndWithdrawal() async throws {
         for withdrawn in [false, true] {
             let store = try ConsentSandbox()
             defer { store.dispose() }
             try store.grantOriginalVersion()
-            let origin = ContinuousClock.now
+            let origin: TimeInterval = 2_000
             var elapsed = origin
             var wall = Date(timeIntervalSinceReferenceDate: 100_000)
-            let upgrade = store.launch("1.1", connected: false, now: { wall }, instant: { elapsed })
+            let upgrade = store.launch("1.1", connected: false, now: { wall }, uptime: { elapsed })
             let bus = upgrade.bus
             let refused = expectation(description: "Server requested a delay")
             let delivered = withdrawn ? nil : expectation(description: "Allowed after the requested wait")
@@ -511,20 +563,20 @@ extension ReleaseConsentTests {
                     throw LinkFailure.http(429, 90)
                 }
                 XCTAssertFalse(withdrawn)
-                XCTAssertGreaterThanOrEqual(elapsed, origin.advanced(by: .seconds(90)))
+                XCTAssertGreaterThanOrEqual(elapsed, origin + 90)
                 delivered?.fulfill()
             }
             store.connect(bus)
             await fulfillment(of: [refused], timeout: 2)
             for _ in 0..<8 { await Task.yield() }
-            elapsed = origin.advanced(by: .seconds(5))
+            elapsed = origin + 5
             wall.addTimeInterval(3600)
             bus.link.status = .reconnecting
             bus.link.status = .ready
             for _ in 0..<8 { await Task.yield() }
             XCTAssertEqual(attempts, 1)
             if withdrawn { upgrade.releases.optIn(false) }
-            elapsed = origin.advanced(by: .seconds(90))
+            elapsed = origin + 90
             wall.addTimeInterval(-7200)
             bus.link.status = .reconnecting
             bus.link.status = .ready

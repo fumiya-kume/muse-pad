@@ -84,6 +84,18 @@ struct PendingNotice: Codable, Equatable {
     let previous: Int?
     let attempts: Int
     let retryAfter: Date
+    var serviceDelay: LinkCooldown? = nil
+
+    func restored(at now: LinkInstant) -> Self {
+        var copy = self
+        copy.serviceDelay = LinkCooldown.restoredRetry(serviceDelay, deadline: retryAfter, at: now)
+        return copy
+    }
+
+    func ready(at now: LinkInstant) -> Bool {
+        guard let serviceDelay else { return now.wall >= retryAfter }
+        return serviceDelay.isValidRetry && serviceDelay.remaining(at: now.elapsed) == 0
+    }
 
     fileprivate static func validDay(_ day: Int) -> Bool {
         guard (10101...99991231).contains(day) else { return false }
@@ -97,7 +109,7 @@ struct PendingNotice: Codable, Equatable {
         revision == notice.id && (0..<3).contains(attempts) &&
             Self.validDay(day) && (previous.map(Self.validDay) ?? true) &&
             (lastDay == day || lastDay == previous) && day > (previous ?? 0) &&
-            retryAfter.timeIntervalSinceReferenceDate.isFinite
+            retryAfter.timeIntervalSinceReferenceDate.isFinite && serviceDelay?.isValidRetry != false
     }
 }
 
