@@ -1,6 +1,44 @@
+import Foundation
+
+/// An RSSI callback identifies a peripheral but carries no request ID.
+/// One unanswered read therefore reserves its original source until it
+/// completes. A separate source can still serve the next measurement.
+struct PhoneSignalReads {
+    enum Source: Hashable { case primary, isolated(UUID) }
+
+    private(set) var active: UUID?
+    private(set) var samples: [Int] = []
+    private var source: Source = .primary
+    private var pending: [Source: UUID] = [:]
+
+    mutating func begin(_ id: UUID) -> Source? {
+        guard active == nil else { return nil }
+        active = id
+        source = pending[.primary] == nil ? .primary : .isolated(id)
+        return source
+    }
+
+    mutating func request(_ id: UUID) -> Bool {
+        guard active == id, pending[source] == nil, samples.count < 5 else { return false }
+        pending[source] = id
+        return true
+    }
+
+    mutating func receive(_ value: Int?, from source: Source) {
+        guard let id = pending.removeValue(forKey: source), active == id, let value else { return }
+        samples.append(value)
+    }
+
+    mutating func end(_ id: UUID) {
+        guard active == id else { return }
+        pending[.isolated(id)] = nil
+        samples.removeAll()
+        active = nil
+    }
+}
+
 #if os(iOS)
 import CoreBluetooth
-import Foundation
 import SwiftUI
 import UIKit
 
@@ -64,9 +102,8 @@ enum MeasurementLink: Equatable {
     private var requestedScope: UUID?
     private var noteInterval = NotePollInterval()
     private var rangeSession = UUID()
-    private var measurement: UUID?
-    private var outstandingRead: UUID?
-    private var samples: [Int] = []
+    private var signal = PhoneSignalReads()
+    private var recoveryReader: PhoneSignalReader?
     private var rangeUnsupported = false
 
     var verified: Bool {
@@ -88,40 +125,61 @@ enum MeasurementLink: Equatable {
     func readings(_ selected: PhoneTrust, session token: UUID,
                   allowed: @escaping @MainActor () -> Bool) async -> [Int] {
         let limit = ContinuousClock.now.advanced(by: .seconds(6))
-        while measurement != nil {
+        while signal.active != nil {
             guard !Task.isCancelled, allowed(), link(for: selected) == .connected(token),
                   ContinuousClock.now < limit else { return [] }
             do { try await Task.sleep(for: .milliseconds(100)) } catch { return [] }
         }
         let request = UUID()
-        measurement = request
-        samples = []
+        guard !Task.isCancelled, allowed(), link(for: selected) == .connected(token),
+              let peer = candidate, let source = signal.begin(request) else { return [] }
         defer {
-            if measurement == request {
-                samples.removeAll()
-                measurement = nil
+            if signal.active == request {
+                recoveryReader?.close()
+                recoveryReader = nil
+                signal.end(request)
+            }
+        }
+        let current: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return !Task.isCancelled && self.signal.active == request && allowed() &&
+                self.link(for: selected) == .connected(token)
+        }
+
+        if case .isolated = source {
+            let reader = PhoneSignalReader(primary: peer, service: serviceID, allowed: current) { [weak self] value in
+                self?.signal.receive(value, from: source)
+            }
+            recoveryReader = reader
+            reader.start()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while !reader.ready {
+                guard current(), !reader.closed, ContinuousClock.now < deadline else { return [] }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return [] }
             }
         }
         let start = ContinuousClock.now
         for index in 1...5 {
-            guard !Task.isCancelled, allowed(), measurement == request, let peer = candidate,
-                  link(for: selected) == .connected(token) else { return [] }
-            if outstandingRead == nil {
-                outstandingRead = request
-                peer.readRSSI()
+            guard current() else { return [] }
+            if signal.request(request) {
+                switch source {
+                case .primary: peer.readRSSI()
+                case .isolated:
+                    guard let recoveryReader, recoveryReader.ready else { return [] }
+                    recoveryReader.read()
+                }
             }
             do { try await Task.sleep(until: start.advanced(by: .seconds(index)), clock: .continuous) }
             catch { return [] }
         }
-        guard allowed(), measurement == request, link(for: selected) == .connected(token) else { return [] }
-        return samples
+        guard current(), recoveryReader?.ready != false else { return [] }
+        return signal.samples
     }
 
     func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
-        guard peripheral === candidate, let request = outstandingRead else { return }
-        outstandingRead = nil
-        guard error == nil, measurement == request, verified, samples.count < 5 else { return }
-        samples.append(RSSI.intValue)
+        guard peripheral === candidate else { return }
+        let sample = error == nil && verified ? RSSI.intValue : nil
+        signal.receive(sample, from: .primary)
     }
 
     private var valid: Bool {
@@ -160,9 +218,9 @@ enum MeasurementLink: Equatable {
         running = false
         live = false
         rangeSession = UUID()
-        measurement = nil
-        outstandingRead = nil
-        samples.removeAll()
+        recoveryReader?.close()
+        recoveryReader = nil
+        signal = PhoneSignalReads()
         lease.revoke()
         if forget { lastSeen = nil }
         watch?.cancel()
@@ -407,6 +465,89 @@ enum MeasurementLink: Equatable {
         session = link
         receipt = nil
         try write(bytes)
+    }
+}
+
+/// A short-lived CoreBluetooth client for an already connected device.
+/// No scanning, selection or authentication takes place here. The original
+/// verified session must remain valid through every callback.
+@MainActor private final class PhoneSignalReader: NSObject, @preconcurrency CBCentralManagerDelegate,
+                                                   @preconcurrency CBPeripheralDelegate {
+    private let primary: CBPeripheral
+    private let service: CBUUID
+    private let allowed: @MainActor () -> Bool
+    private let receive: @MainActor (Int?) -> Void
+    private var manager: CBCentralManager?
+    private var peer: CBPeripheral?
+    private var connected = false
+
+    init(primary: CBPeripheral, service: CBUUID, allowed: @escaping @MainActor () -> Bool,
+         receive: @escaping @MainActor (Int?) -> Void) {
+        self.primary = primary
+        self.service = service
+        self.allowed = allowed
+        self.receive = receive
+        super.init()
+    }
+
+    var closed: Bool { manager == nil }
+    var ready: Bool { connected && peer?.state == .connected && manager?.state == .poweredOn }
+
+    func start() {
+        guard allowed() else { return }
+        manager = CBCentralManager(delegate: self, queue: .main,
+                                   options: [CBCentralManagerOptionShowPowerAlertKey: false])
+    }
+
+    func close() {
+        connected = false
+        manager?.delegate = nil
+        peer?.delegate = nil
+        if let peer, manager?.state == .poweredOn { manager?.cancelPeripheralConnection(peer) }
+        manager = nil
+        peer = nil
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard central === manager else { return }
+        guard allowed() else { close(); return }
+        if peer == nil, central.state == .unknown || central.state == .resetting { return }
+        guard central.state == .poweredOn else { close(); return }
+        guard peer == nil else { return }
+        // Never replace the primary delegate. Only request local access to
+        // the same phone already connected to the verified session.
+        guard let found = central.retrieveConnectedPeripherals(withServices: [service])
+            .first(where: { $0.identifier == primary.identifier }),
+              found !== primary, found.delegate == nil, primary.state == .connected, allowed()
+        else { close(); return }
+        peer = found
+        found.delegate = self
+        central.connect(found, options: nil)
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard central === manager, peripheral === peer else { return }
+        guard allowed() else { close(); return }
+        connected = true
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        if central === manager, peripheral === peer { close() }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        if central === manager, peripheral === peer { close() }
+    }
+
+    func read() {
+        guard ready, allowed() else { close(); return }
+        peer?.readRSSI()
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard peripheral === peer else { return }
+        guard ready, allowed() else { close(); return }
+        receive(error == nil ? RSSI.intValue : nil)
     }
 }
 #endif

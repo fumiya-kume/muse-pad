@@ -263,6 +263,49 @@ final class EnvironmentDeliveryTests: XCTestCase {
     }
 
     @MainActor
+    func testNextScheduledSampleRecoversOnSameVerifiedSessionAfterAnUnansweredRead() async throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        let monitor = phone.environment
+        let session = UUID()
+        var now = Date.now
+        var instant = ContinuousClock.now
+        var reads = PhoneSignalReads()
+        monitor.source.now = { now }
+        monitor.source.instant = { instant }
+        monitor.source.brightness = { 64 }
+        monitor.source.connection = { _ in .connected(session) }
+        monitor.source.sample = { _, token, allowed in
+            XCTAssertEqual(token, session)
+            XCTAssertTrue(allowed())
+            let id = UUID()
+            guard let source = reads.begin(id) else { XCTFail("Window already active"); return [] }
+            defer { reads.end(id) }
+            XCTAssertTrue(reads.request(id))
+            if source == .primary { return [] }
+            reads.receive(-22, from: .primary)
+            reads.receive(-75, from: source)
+            for value in [-80, -60, -79, -74] {
+                XCTAssertTrue(reads.request(id))
+                reads.receive(value, from: source)
+            }
+            return reads.samples
+        }
+        monitor.start(phone)
+        for seconds in [60, 600] {
+            now.addTimeInterval(Double(seconds))
+            instant = instant.advanced(by: .seconds(seconds))
+            await monitor.record(phone)
+        }
+        let samples = try XCTUnwrap(source.record?.environment).rows
+        XCTAssertEqual(samples.count, 2)
+        XCTAssertEqual(samples.first?.proximity, .unknown)
+        XCTAssertEqual(samples.last?.proximity?.owner, .farther)
+        XCTAssertEqual(samples.last?.proximity?.signal, -75)
+    }
+
+    @MainActor
     func testAutomaticSamplingSurvivesOneFailureAndSkipsClockJumpsRestAndExpiredReads() async throws {
         let source = RegistrationFixture()
         source.record?.preferences.reads[.light] = .ongoing

@@ -27,6 +27,68 @@ final class EnvironmentHistoryTests: XCTestCase {
         }
     }
 
+    func testUnansweredRadioReadCannotBlockNextWindowOrChangeItsMedianWhenLate() throws {
+        for late in [true, false] {
+            var reads = PhoneSignalReads()
+            let first = UUID()
+            XCTAssertEqual(reads.begin(first), .primary)
+            XCTAssertTrue(reads.request(first))
+            for _ in 0..<4 { XCTAssertFalse(reads.request(first)) }
+            XCTAssertEqual(PhoneRange.measure(reads.samples, previous: nil), .unknown)
+            reads.end(first)
+
+            let next = UUID()
+            let source = try XCTUnwrap(reads.begin(next))
+            XCTAssertEqual(source, .isolated(next))
+            XCTAssertNil(reads.begin(UUID()))
+            XCTAssertTrue(reads.request(next))
+            if late { reads.receive(-25, from: .primary) }
+            XCTAssertTrue(reads.samples.isEmpty)
+            XCTAssertFalse(reads.request(next))
+            reads.receive(-80, from: source)
+            for value in [-73, -51] {
+                XCTAssertTrue(reads.request(next))
+                reads.receive(value, from: source)
+            }
+            let measurement = PhoneRange.measure(reads.samples, previous: nil)
+            XCTAssertEqual(measurement.owner, .farther)
+            XCTAssertEqual(measurement.signal, -73)
+            reads.end(next)
+            let following = UUID()
+            XCTAssertEqual(reads.begin(following), late ? .primary : .isolated(following))
+            XCTAssertTrue(reads.request(following))
+        }
+    }
+
+    func testCancelledRecoveryReadAndErrorDoNotSupplyANewSignal() throws {
+        var reads = PhoneSignalReads()
+        let original = UUID()
+        XCTAssertEqual(reads.begin(original), .primary)
+        XCTAssertTrue(reads.request(original))
+        reads.end(original)
+        let cancelled = UUID()
+        let oldSource = try XCTUnwrap(reads.begin(cancelled))
+        XCTAssertTrue(reads.request(cancelled))
+        reads.end(cancelled)
+        let current = UUID()
+        let source = try XCTUnwrap(reads.begin(current))
+        XCTAssertNotEqual(source, oldSource)
+        XCTAssertTrue(reads.request(current))
+        reads.receive(-20, from: oldSource)
+        reads.receive(-30, from: .primary)
+        reads.end(cancelled)
+        XCTAssertTrue(reads.samples.isEmpty)
+        reads.receive(nil, from: source)
+        XCTAssertTrue(reads.request(current))
+        reads.receive(-78, from: source)
+        XCTAssertTrue(reads.request(current))
+        reads.receive(-79, from: source)
+        XCTAssertEqual(PhoneRange.measure(reads.samples, previous: .beside), .unknown)
+        reads.end(current)
+        XCTAssertTrue(reads.samples.isEmpty)
+        XCTAssertEqual(reads.begin(UUID()), .primary)
+    }
+
     func testMedianBandsHysteresisAndMissingSamples() {
         let limits: [(Int, PhoneRange.Band)] = [(-50, .beside), (-51, .near), (-72, .near), (-73, .farther)]
         for (level, expected) in limits {
