@@ -63,6 +63,45 @@ extension LinkReconnectTests {
         XCTAssertEqual(MuseLink.failureStatus(state, account: account, selected: "vm"), .unavailable)
     }
 
+    @MainActor func testLongControlRenewalWaitsForIdleCallsApprovalsAndUnchangedCapabilities() {
+        let bus = RoomBus()
+        bus.link.owner = "owner"
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
+        let idle = RoomConditions(foreground: true, linked: true, ready: true, owner: "owner")
+        bus.update(idle)
+        @MainActor func ready() -> Bool { MuseLink.canRenewControl(bus, callsIdle: true) }
+        XCTAssertTrue(ready())
+        XCTAssertFalse(MuseLink.canRenewControl(bus, callsIdle: false))
+        let flags: [WritableKeyPath<RoomConditions, Bool>] = [
+            \.inCall, \.preserveCall, \.holdInput, \.pendingDecision, \.preparingConversation, \.phoneBusy, \.modal
+        ]
+        for key in flags {
+            var busy = idle
+            busy[keyPath: key] = true
+            bus.update(busy)
+            XCTAssertFalse(ready())
+        }
+        var changed = idle
+        changed.owner = "other"
+        bus.update(changed)
+        XCTAssertFalse(ready())
+        bus.update(idle)
+        bus.link.sending = true
+        XCTAssertFalse(ready())
+        bus.link.sending = false
+        bus.media.announcement = true
+        XCTAssertFalse(ready())
+        bus.media.announcement = false
+        bus.media.invitation = "Offer"
+        XCTAssertFalse(ready())
+        bus.media.invitation = nil
+        bus.availableTraining = { ["wakeword.practice"] }
+        XCTAssertFalse(ready())
+        bus.availableTraining = { [] }
+        XCTAssertTrue(ready())
+    }
+
     @MainActor func testRegistrationConsentMatrixProtectsBothAStaleOwnerAndAnEmptyScope() {
         for access in [LinkVaultAccess.checking, .locked, .corrupt, .ready] {
             for status in [LinkStatus.unpaired, .enrolling, .damaged, .unavailable, .reconnecting,

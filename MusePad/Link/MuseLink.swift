@@ -712,13 +712,29 @@ import CoreBluetooth
         chats.disconnected()
     }
 
-    /// Only a local button may opt into a new registration. Check all known
-    /// activity in one main-actor turn, without cancelling an ongoing action.
+    /// Only a local button may opt into changed training capabilities.
     private func refreshTrainingRegistration() -> Bool {
-        guard let bus, bus.canRefreshTraining, registered != nil, online != false,
-              authority?.entry.account != nil, !downloading, calls.idleForRegistration,
-              chats.idleForRegistration, control?.idleForRegistration == true,
-              socket?.hasPartialEnvelope == false else { return false }
+        guard let bus, bus.canRefreshTraining else { return false }
+        return reconnectWhenIdle(bus)
+    }
+
+    /// A long-lived control session can retire only between actions. In
+    /// particular an automatic reconnect cannot opt into a changed menu.
+    static func canRenewControl(_ bus: RoomBus, callsIdle: Bool) -> Bool {
+        let room = bus.conditions
+        return room.foreground && room.ready && room.linked && room.owner != nil &&
+            room.owner == bus.link.verifiedMediaOwner && bus.link.status == .ready &&
+            !room.pendingDecision && !room.holdInput && !room.preparingConversation &&
+            !room.modal && !room.phoneBusy && !bus.phoneBusy && !bus.phoneCardVisible &&
+            !bus.phonePromptVisible && bus.spokenPromptID == nil && !bus.browserVisible &&
+            !bus.media.announcement && !bus.link.sending && registrationIdle(bus, callsIdle: callsIdle) &&
+            bus.registeredTraining == bus.availableTraining()
+    }
+
+    private func reconnectWhenIdle(_ bus: RoomBus) -> Bool {
+        guard registered != nil, online != false, authority?.entry.account != nil,
+              !downloading, calls.idleForRegistration, chats.idleForRegistration,
+              control?.idleForRegistration == true, socket?.hasPartialEnvelope == false else { return false }
         bus.link.status = .reconnecting
         disconnect()
         launch()
@@ -802,6 +818,12 @@ import CoreBluetooth
                     self.reconnect = LinkReconnect()
                     self.report(.ready)
                     self.ready(connected.mux, authority: authority)
+                }
+                channel.onRenewal = { [weak self, weak channel, weak bus] in
+                    guard let self, let bus, self.epoch == id, self.authority === authority,
+                          let channel, self.control === channel,
+                          Self.canRenewControl(bus, callsIdle: self.calls.idleForRegistration) else { return }
+                    _ = self.reconnectWhenIdle(bus)
                 }
                 channel.onAction = { [weak self, weak bus] name, arguments in
                     guard let self, self.epoch == id, let bus,
