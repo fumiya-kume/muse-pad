@@ -169,6 +169,16 @@ struct WidgetQuickActions: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(cabinText("Try a sample conversation", "サンプル会話を試す", "试用示例对话", "試用範例對話"))
                 .accessibilityIdentifier("widgets.sample")
+            } else if key == bus.selectedWidget, let open = RoomCardPosition(room).conversationAction(in: room) {
+                let label = cabinText("Open conversation", "会話を開く", "打开对话", "開啟對話")
+                Button(action: open) {
+                    shortcutLabel("bubble.left.and.bubble.right.fill", RoomPanel.chat.caption, selected: false)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(label)
+                .accessibilityIdentifier("widgets.chat")
+                .help(label)
+                .keyboardShortcut(.rightArrow, modifiers: .command)
             }
         }
     }
@@ -176,20 +186,24 @@ struct WidgetQuickActions: View {
     private func shortcut(_ id: String, _ symbol: String, _ label: String) -> some View {
         let shown = RoomCardPosition(room)
         return Button { shown.open(id, in: room) } label: {
-            ViewThatFits(in: .horizontal) {
-                Label(label, systemImage: symbol).fixedSize().font(.subheadline.bold())
-                Image(systemName: symbol).font(.system(size: 21, weight: .semibold))
-            }
-            .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
-            .foregroundStyle(key == id ? CabinPaint.cream : Color.white.opacity(0.8))
-            .background(Capsule().fill(.white.opacity(key == id ? 0.18 : 0)))
-            .contentShape(Rectangle())
+            shortcutLabel(symbol, label, selected: key == id)
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(label)
         .accessibilityIdentifier("widgets" + id)
         .accessibilityAddTraits(key == id ? .isSelected : [])
+    }
+
+    private func shortcutLabel(_ symbol: String, _ label: String, selected: Bool) -> some View {
+        ViewThatFits(in: .horizontal) {
+            Label(label, systemImage: symbol).fixedSize().font(.subheadline.bold())
+            Image(systemName: symbol).font(.system(size: 21, weight: .semibold))
+        }
+        .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+        .foregroundStyle(selected ? CabinPaint.cream : Color.white.opacity(0.8))
+        .background(Capsule().fill(.white.opacity(selected ? 0.18 : 0)))
+        .contentShape(Rectangle())
     }
 }
 

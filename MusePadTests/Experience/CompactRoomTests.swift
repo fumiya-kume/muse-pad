@@ -150,6 +150,86 @@ final class CompactRoomTests: XCTestCase {
         }
     }
 
+    /// Measure the production row at its minimum width. At the normal
+    /// proposed width three flexible buttons fill the same space as four.
+    private struct MinimumActionRow: Layout {
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            subviews.first?.sizeThatFits(ProposedViewSize(width: 0, height: proposal.height)) ?? .zero
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+        }
+    }
+
+    @MainActor func testShortScheduledRightWidgetKeepsAConversationButtonAndTextEntry() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        bus.link.owner = "small-room"
+        bus.link.status = .ready
+        PhonePriority.apply(PhoneArchive(owner: bus.link.owner), liveProof: false, busy: false, to: bus)
+        bus.startCall = { XCTFail("Opening the transcript must not place a call") }
+        bus.widgets = [RoomWidget(id: "agenda", name: "agenda", right: true)]
+        bus.scheduledWidget = "agenda"
+        bus.scheduledWidgetsBySide = [.chat: "agenda"]
+        room.sync()
+        room.move(to: .center)
+        room.swipe(.forward)
+        XCTAssertTrue(room.rightWidget)
+        for size in [CGSize(width: 320, height: 520), CGSize(width: 694, height: 320)] {
+            for type in [DynamicTypeSize.large, .accessibility5] {
+                let layout = RoomPaneLayout(size: size, room: room, largeText: type.isAccessibilitySize)
+                XCTAssertEqual(layout.settings, .panel)
+                let row = WidgetQuickActions(key: room.chosen)
+                let width = layout.paneSize.width - 42
+                _ = fitted(row, room: room, width: width, height: 84, type: type)
+                let measure = MinimumActionRow()
+                let controls = fitted(measure { row }, room: room, width: width, height: 84, type: type)
+                XCTAssertGreaterThanOrEqual(controls.width, 4 * 44 + 3 * 4)
+            }
+        }
+        let open = try XCTUnwrap(RoomCardPosition(room).conversationAction(in: room))
+        open()
+        XCTAssertEqual(bus.panel, .chat)
+        XCTAssertFalse(room.rightWidget)
+        XCTAssertNil(bus.selectedWidget)
+        XCTAssertEqual(bus.scheduledWidget, "agenda")
+        XCTAssertFalse(bus.media.inCall)
+        let thread = try XCTUnwrap(room.draftDestination)
+        room.editDraft("ひとこと", for: thread)
+        XCTAssertEqual(room.draft(for: thread)?.text, "ひとこと")
+        XCTAssertNil(RoomCardPosition(room).conversationAction(in: room))
+    }
+
+    @MainActor func testStaleConversationButtonCannotDismissAReplacementRightWidget() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        bus.link.owner = "small-room"
+        bus.link.status = .ready
+        bus.widgets = [RoomWidget(id: "agenda", name: "agenda", right: true)]
+        XCTAssertTrue(bus.showWidget("agenda", 10))
+        let old = try XCTUnwrap(RoomCardPosition(room).conversationAction(in: room))
+        XCTAssertTrue(bus.showWidget("agenda", 30))
+        let end = try XCTUnwrap(room.temporaryDeadline)
+        old()
+        XCTAssertTrue(room.rightWidget)
+        XCTAssertEqual(room.temporaryDeadline, end)
+        let current = try XCTUnwrap(RoomCardPosition(room).conversationAction(in: room))
+        room.present(.settings)
+        current()
+        room.closeOverlay()
+        current()
+        XCTAssertTrue(room.rightWidget)
+        XCTAssertEqual(room.temporaryDeadline, end)
+        let beforeLoss = try XCTUnwrap(RoomCardPosition(room).conversationAction(in: room))
+        bus.link.vaultAccess = .locked
+        beforeLoss()
+        XCTAssertNil(RoomCardPosition(room).conversationAction(in: room))
+        XCTAssertEqual(room.temporaryDeadline, end)
+    }
+
     @MainActor func testSettingsAndCloseUseSeparateTargetsInNarrowAndKeyboardReducedPanes() {
         let room = makeRoom()
         defer { room.phaseChanged(.background, protectedData: true) }

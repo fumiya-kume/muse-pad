@@ -842,6 +842,18 @@ struct RoomCardPosition: Equatable {
         guard current(in: room) else { return }
         room.open(item)
     }
+
+    /// The right position can be occupied by a scheduled card even when
+    /// the window has no room for the three position buttons.
+    @MainActor func conversationAction(in room: RoomController) -> (@MainActor () -> Void)? {
+        guard current(in: room), room.rightWidget, !inCall,
+              let owner = room.bus.link.verifiedMediaOwner else { return nil }
+        return { [weak room] in
+            guard let room, current(in: room), room.rightWidget,
+                  room.bus.link.verifiedMediaOwner == owner else { return }
+            room.move(to: .chat, preferScheduled: false)
+        }
+    }
 }
 
 /// The view never stores a fractional card offset between presentations.
