@@ -317,6 +317,160 @@ final class NoteRecoveryTests: XCTestCase {
         }
     }
 
+    @MainActor func testScheduledSnapshotRestoresOnlyAudioPriorityForAnExcludedCall() async throws {
+        // Exercise the actual one-second watch, including its start and
+        // teardown, without a delegate callback for the returning call.
+        var rooms: [(path: String, source: RegistrationFixture, bus: RoomBus, phone: MusePhone, x: PhoneObservation)] = []
+        var interruptions = [String: Int]()
+        for path in ["lock", "owner", "eraseWhileWaiting", "forgetWhileWaiting"] {
+            let source = RegistrationFixture()
+            let (bus, phone) = source.make()
+            var foreground = bus.conditions
+            var away = foreground
+            away.foreground = false
+            var x = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+            source.current = [x]
+            source.changed?(x)
+            x.connected = true
+            source.current = [x]
+            source.changed?(x)
+            XCTAssertNotNil(phone.calls.card?.connectedSince)
+            phone.dismissCall(x.id)
+            if path == "lock" {
+                phone.enterSettings()
+                phone.eraseHistory(.calls)
+                phone.leaveSettings()
+                bus.link.vaultAccess = .locked
+            }
+            bus.update(away)
+            source.current = []
+            if path == "lock" { bus.link.vaultAccess = .ready }
+            if path == "owner" {
+                foreground.owner = "replacement"
+                bus.link.owner = foreground.owner
+                source.record = PhoneArchive(owner: foreground.owner)
+                source.record?.preferences.savesCalls = true
+            }
+            bus.update(foreground)
+            if path == "eraseWhileWaiting" || path == "forgetWhileWaiting" {
+                phone.enterSettings()
+                if path == "eraseWhileWaiting" { phone.eraseHistory(.calls) }
+                else { phone.forget() }
+                phone.leaveSettings()
+            }
+            XCTAssertTrue(phone.usable, path)
+            XCTAssertFalse(phone.calls.hasPendingReturns || bus.phoneBusy || bus.phoneCardVisible, path)
+            XCTAssertTrue(phone.archive.history.calls.isEmpty, path)
+            bus.enforcePhonePriority = { interruptions[path, default: 0] += 1 }
+            x.held = true
+            source.current = [x]
+            rooms.append((path, source, bus, phone, x))
+        }
+        let limit = ContinuousClock.now.advanced(by: .seconds(4))
+        while rooms.contains(where: { !$0.bus.phoneBusy }) && ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        for room in rooms {
+            let phone = room.phone
+            XCTAssertTrue(room.bus.phoneBusy && phone.callInProgress, room.path)
+            XCTAssertEqual(phone.calls.active.first?.event, room.x, room.path)
+            XCTAssertNil(phone.calls.active.first?.connectedSince, room.path)
+            XCTAssertFalse(room.bus.phoneCardVisible, room.path)
+            XCTAssertNil(phone.calls.card, room.path)
+            XCTAssertTrue(phone.archive.history.calls.isEmpty, room.path)
+            phone.reconcileObservedCalls(at: .now)
+            XCTAssertEqual(interruptions[room.path], 1, room.path)
+            var ended = room.x
+            ended.ended = true
+            room.source.current = [ended]
+            phone.reconcileObservedCalls(at: .now)
+            XCTAssertFalse(room.bus.phoneBusy || room.bus.phoneCardVisible, room.path)
+            XCTAssertTrue(phone.archive.history.calls.isEmpty, room.path)
+            XCTAssertTrue(room.source.record?.history.calls.isEmpty == true, room.path)
+        }
+    }
+
+    @MainActor func testRepeatedEmptyRestoresDoNotRenewTheAudioCheckOrReviveAnEndedCall() {
+        for ended in [false, true] {
+            let source = RegistrationFixture()
+            let (bus, phone) = source.make()
+            let foreground = bus.conditions
+            var away = foreground
+            away.foreground = false
+            let x = PhoneObservation(id: UUID(), outgoing: true, connected: true, held: false, ended: false)
+            source.current = [x]
+            source.changed?(x)
+            phone.dismissCall(x.id)
+            phone.enterSettings()
+            phone.eraseHistory(.calls)
+            phone.leaveSettings()
+            bus.link.vaultAccess = .locked
+            bus.update(away)
+            source.current = []
+            bus.link.vaultAccess = .ready
+            bus.update(foreground)
+            if ended {
+                var terminal = x
+                terminal.ended = true
+                source.current = [terminal]
+                phone.reconcileObservedCalls(at: .now)
+                source.current = []
+            } else {
+                phone.reconcileObservedCalls(at: ContinuousClock.now.advanced(by: .seconds(9)))
+            }
+            XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible)
+            bus.update(away)
+            bus.update(foreground)
+            source.current = [x]
+            phone.reconcileObservedCalls(at: .now)
+            XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible)
+            XCTAssertTrue(phone.archive.history.calls.isEmpty)
+            source.changed?(x)
+            XCTAssertEqual(bus.phoneBusy, !ended)
+            XCTAssertFalse(bus.phoneCardVisible)
+            XCTAssertTrue(phone.archive.history.calls.isEmpty)
+        }
+    }
+
+    @MainActor func testLockDuringAnAlreadyMissingCallKeepsTheOriginalSnapshotDeadline() {
+        for (leaveFirst, onTime) in [(false, false), (true, false), (false, true), (true, true)] {
+            let source = RegistrationFixture()
+            let (bus, phone) = source.make()
+            let foreground = bus.conditions
+            var away = foreground
+            away.foreground = false
+            let x = PhoneObservation(id: UUID(), outgoing: false, connected: true, held: false, ended: false)
+            source.current = [x]
+            source.changed?(x)
+            phone.dismissCall(x.id)
+            phone.enterSettings()
+            phone.eraseHistory(.calls)
+            phone.leaveSettings()
+            source.current = []
+            let missing = ContinuousClock.now
+            phone.reconcileObservedCalls(at: missing)
+            XCTAssertTrue(bus.phoneBusy)
+            let deadline = missing.advanced(by: .seconds(8))
+            for attempt in 1...2 {
+                if leaveFirst { bus.update(away) }
+                bus.link.vaultAccess = .locked
+                if !leaveFirst { bus.update(away) }
+                bus.link.vaultAccess = .ready
+                bus.update(foreground)
+                XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible)
+                if attempt == 1 { phone.reconcileObservedCalls(at: deadline) }
+            }
+            source.current = [x]
+            phone.reconcileObservedCalls(at: onTime ? deadline : deadline.advanced(by: .nanoseconds(1)))
+            XCTAssertEqual(bus.phoneBusy, onTime)
+            XCTAssertFalse(bus.phoneCardVisible)
+            source.changed?(x)
+            XCTAssertTrue(bus.phoneBusy)
+            XCTAssertFalse(bus.phoneCardVisible)
+            XCTAssertTrue(phone.archive.history.calls.isEmpty)
+        }
+    }
+
     @MainActor func testRepeatedDeparturesCannotRenewCallOrNoteRecoveryInAVerifiedLocalRoom() throws {
         let source = RegistrationFixture()
         var archive = try XCTUnwrap(source.record)

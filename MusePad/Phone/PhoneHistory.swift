@@ -175,7 +175,7 @@ struct ObservedCalls: Equatable {
     private var absent = [Active]()
     // Only a return from a suspended observer gets this shorter deadline.
     // Another departure before confirmation must not start a fresh window.
-    private var returnLimits = [UUID: ContinuousClock.Instant]()
+    private(set) var returnLimits = [UUID: ContinuousClock.Instant]()
     private var recheckOnly = [UUID]()
     var trackedIDs: Set<UUID> { Set(active.map(\.id)).union(absent.map(\.id)) }
     var exclusionIDs: Set<UUID> { trackedIDs.union(recheckOnly) }
@@ -296,9 +296,14 @@ struct ObservationWindow {
     private var entries: [UUID: Entry] = [:]
     var monitoring: Bool { !entries.isEmpty }
 
+    func missingDeadline(_ id: UUID) -> ContinuousClock.Instant? {
+        entries[id]?.missing?.advanced(by: .seconds(8))
+    }
+
     func returnLimit(_ id: UUID, departing: ContinuousClock.Instant) -> ContinuousClock.Instant? {
-        guard let entry = entries[id] else { return nil }
-        return min(entry.missing ?? departing, departing).advanced(by: .seconds(8))
+        guard entries[id] != nil else { return nil }
+        let deadline = departing.advanced(by: .seconds(8))
+        return min(missingDeadline(id) ?? deadline, deadline)
     }
 
     func retaining(_ ids: Set<UUID>) -> Self {

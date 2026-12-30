@@ -54,6 +54,8 @@ struct PhoneInterruption {
     private let window: ObservationWindow
     private var notes = NoteRecovery()
     var callIDs: Set<UUID> { calls.exclusionIDs }
+    var activeCallIDs: [UUID] { calls.active.map(\.id) }
+    func missingDeadline(_ id: UUID) -> ContinuousClock.Instant? { window.missingDeadline(id) }
 
     static func sameScope(_ prior: PhoneArchive, _ next: PhoneArchive, registration: UUID) -> Bool {
         guard let scope = Scope(prior, registration: registration) else { return false }
@@ -189,6 +191,10 @@ private final class PhoneRoomLifetime {
     // Exclusions survive a lock and a temporarily empty observer. Keep no
     // call details, ID, owner or time in this process-only suppression set.
     private var ignoredCalls = Set<Data>()
+    // A new observer can initially report no calls. Retiring a card must
+    // not also retire the short check for system audio priority.
+    private var checkOnRestore = Set<Data>()
+    private var audioChecks = [Data: ContinuousClock.Instant]()
     private var lastAttempt: ContinuousClock.Instant?
     private var notes = NoteRecovery()
     private var directoryGeneration = UUID()
@@ -370,7 +376,7 @@ private final class PhoneRoomLifetime {
         resumePermission = nil
         lastAttempt = nil
         deniedDestinations = PhoneDialRefusals()
-        excludePriorCalls()
+        excludePriorCalls(recheckOnRestore: true)
         excludeCurrentCalls = true
         invalidate()
         endSession(saveProof: false)
@@ -489,10 +495,27 @@ private final class PhoneRoomLifetime {
         Data(SHA256.hash(data: Data(id.uuidString.utf8)))
     }
 
-    private func excludePriorCalls() {
+    private func excludePriorCalls(recheckOnRestore: Bool = false) {
         for id in calls.exclusionIDs.union(interruption?.callIDs ?? []) {
             ignoredCalls.insert(callTag(id))
         }
+        if recheckOnRestore {
+            // Only an actual observation can start another bounded check.
+            // Repeated locks during an empty interval add no new time.
+            for id in calls.active.map(\.id) + (interruption?.activeCallIDs ?? []) {
+                let tag = callTag(id)
+                if let deadline = callWindow.missingDeadline(id) ?? interruption?.missingDeadline(id) {
+                    audioChecks[tag] = min(audioChecks[tag] ?? deadline, deadline)
+                } else {
+                    checkOnRestore.insert(tag)
+                }
+            }
+        }
+    }
+
+    private func needsCallSnapshot(at now: ContinuousClock.Instant) -> Bool {
+        if !audioChecks.isEmpty { audioChecks = audioChecks.filter { now <= $0.value } }
+        return callWindow.monitoring || !audioChecks.isEmpty
     }
 
     private func cancelCallReturn() {
@@ -522,9 +545,18 @@ private final class PhoneRoomLifetime {
             callWindow = resumed.window
             notes = resumed.notes
         }
+        let limit = ContinuousClock.now.advanced(by: .seconds(8))
+        for tag in checkOnRestore where audioChecks[tag] == nil { audioChecks[tag] = limit }
+        checkOnRestore.removeAll()
+        // Retain the original cutoff separately, without any presentation
+        // metadata, in case the owner deletes history during this wait.
+        for (id, deadline) in calls.returnLimits {
+            let tag = callTag(id)
+            audioChecks[tag] = min(audioChecks[tag] ?? deadline, deadline)
+        }
         calls.retain(Set(snapshot.map(\.id)))
         for event in snapshot { observe(event, snapshot: snapshot) }
-        if callWindow.monitoring { startCallWatch() }
+        if needsCallSnapshot(at: .now) { startCallWatch() }
         publishCall()
     }
 
@@ -643,7 +675,7 @@ private final class PhoneRoomLifetime {
     }
 
     private func storageFailure() {
-        excludePriorCalls()
+        excludePriorCalls(recheckOnRestore: true)
         interruption = nil
         notes = NoteRecovery()
         environment.stop()
@@ -725,7 +757,7 @@ private final class PhoneRoomLifetime {
         registrationRevision = UUID()
         resetting = true
         invalidate()
-        excludePriorCalls()
+        excludePriorCalls(recheckOnRestore: true)
         excludeCurrentCalls = true
         deniedDestinations = PhoneDialRefusals()
         resumePermission = nil
@@ -925,7 +957,7 @@ extension MusePhone {
         guard usable else { return }
         let tag = callTag(callback.id)
         let excluded = ignoredCalls.contains(tag)
-        let verify = !callback.ended && (calls.needsConfirmation(callback.id) ||
+        let verify = !callback.ended && (calls.needsConfirmation(callback.id) || audioChecks[tag] != nil ||
             (excluded && !calls.active.contains(where: { $0.id == callback.id })))
         let event: PhoneObservation
         if verify {
@@ -942,10 +974,13 @@ extension MusePhone {
             calls.discardReturns(at: instant, checking: event)
             callWindow = callWindow.retaining(calls.trackedIDs)
         }
-        guard calls.receive(event, now: .now, confirmedActive: verify) else { return }
+        var updated = calls
+        guard updated.receive(event, now: .now, confirmedActive: verify) else { return }
+        audioChecks[tag] = nil
         callWindow.observe(event, at: instant)
+        if excluded || callWindow.expired(event.id, at: instant) { updated.dismiss(event.id) }
+        calls = updated
         if calls.busy { startCallWatch() }
-        if excluded || callWindow.expired(event.id, at: instant) { calls.dismiss(event.id) }
         if calls.busy && !wasBusy {
             publishAccess()
             invalidate()
@@ -984,13 +1019,13 @@ extension MusePhone {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self, self.observation == token else { return }
                 if self.usable { self.reconcileObservedCalls(at: .now) }
-                if !self.usable || !self.callWindow.monitoring { self.callWatch = nil; return }
+                if !self.usable || !self.needsCallSnapshot(at: .now) { self.callWatch = nil; return }
             }
         }
     }
 
     func reconcileObservedCalls(at instant: ContinuousClock.Instant) {
-        guard usable, callWindow.monitoring else { return }
+        guard usable, needsCallSnapshot(at: instant) else { return }
         let reported = device.calls.current
         for event in reported where !calls.active.contains(where: { $0.event == event }) {
             observe(event, snapshot: reported, at: instant)
