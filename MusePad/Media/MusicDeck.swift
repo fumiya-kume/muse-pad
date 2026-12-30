@@ -1,3 +1,28 @@
+/// Decide the caller's grants without consulting the player or its selection.
+enum MusicOrigin {
+    case touch, shortcut, remote
+
+    func allowsQueue(control: Bool, share: Bool) -> Bool {
+        switch self {
+        case .touch: return true
+        case .shortcut: return control
+        case .remote: return control && share
+        }
+    }
+
+    func denial(for command: String, control: Bool, share: Bool) -> RoomFailure? {
+        if command == "media.show_queue" {
+            return allowsQueue(control: control, share: share) ? nil : RoomFailure("Allow Music access in Settings.")
+        }
+        let read = command == "media.now_playing" || command == "media.queue"
+        if !read && self != .touch && !control { return RoomFailure("Allow Music control in Settings.") }
+        if (read || command == "media.play_item") && self == .remote && !share {
+            return RoomFailure("Allow Music metadata in Settings.")
+        }
+        return nil
+    }
+}
+
 #if os(iOS)
 import Foundation
 import MediaPlayer
@@ -72,17 +97,7 @@ struct MusicResumeSafety {
 }
 
 @MainActor final class MusicDeck: ObservableObject {
-    enum Origin {
-        case touch, shortcut, remote
-
-        func allowsQueue(control: Bool, share: Bool) -> Bool {
-            switch self {
-            case .touch: return true
-            case .shortcut: return control
-            case .remote: return control && share
-            }
-        }
-    }
+    typealias Origin = MusicOrigin
     private weak var media: MuseMedia?
     private var player: MPMusicPlayerController?
     private var identity: MPMediaEntityPersistentID?
@@ -141,10 +156,11 @@ struct MusicResumeSafety {
     var libraryPermitted: Bool { MPMediaLibrary.authorizationStatus() == .authorized }
     var selection: [MPMediaItem] { selected }
     var hasCurrentOwner: Bool { media?.hasCurrentOwner == true }
-    var authorized: Bool {
+    private var connected: Bool {
         guard let media, hasCurrentOwner, media.conditions.foreground, !media.damaged else { return false }
-        return media.choices.musicConnected && libraryPermitted
+        return media.choices.musicConnected
     }
+    var authorized: Bool { connected && libraryPermitted }
 
     func attach(_ media: MuseMedia) { self.media = media }
     func permissionsChanged() {
@@ -529,15 +545,27 @@ struct MusicResumeSafety {
         else { _ = try? presentQueue(origin: .touch) }
     }
 
-    func presentQueue(origin: Origin) throws -> RoomCommand.Object {
+    private func commandPlayer(_ command: String, origin: Origin) throws -> (MuseMedia, MPMusicPlayerController) {
+        guard let media, connected else {
+            updateAccess()
+            throw RoomFailure("Connect Music in Settings.")
+        }
+        // Even opening the system player refreshes its selection. A denial
+        // must be independent of that selection, including an empty player.
+        if let denial = origin.denial(for: command, control: media.choices.controlMusic, share: media.choices.shareMusic) {
+            if !libraryPermitted { libraryAccessRevoked() }
+            throw denial
+        }
         updateAccess()
-        guard let media, let bus = media.bus, authorized else { throw RoomFailure("Connect Music in Settings.") }
-        guard !bus.phoneBusy, !media.conditions.phoneBusy, !media.interrupted else {
-            throw RoomFailure("Another call has audio priority.")
-        }
-        guard origin.allowsQueue(control: media.choices.controlMusic, share: media.choices.shareMusic) else {
-            throw RoomFailure("Allow Music access in Settings.")
-        }
+        guard authorized, let player else { throw RoomFailure("Connect Music in Settings.") }
+        guard resumeSafety.permits(.explicit, phoneBusy: media.bus?.phoneBusy != false || media.conditions.phoneBusy,
+                                   interrupted: media.interrupted) else { throw RoomFailure("Another call has audio priority.") }
+        return (media, player)
+    }
+
+    func presentQueue(origin: Origin) throws -> RoomCommand.Object {
+        let (media, _) = try commandPlayer("media.show_queue", origin: origin)
+        guard let bus = media.bus else { throw RoomFailure("Connect Music in Settings.") }
         refresh()
         guard canList else {
             var missing = queue()
@@ -613,10 +641,7 @@ struct MusicResumeSafety {
                  active: (@MainActor () -> Bool)? = nil) async throws -> RoomCommand.Object {
         guard active?() != false else { throw CancellationError() }
         if command == "media.show_queue" { return try presentQueue(origin: origin) }
-        updateAccess()
-        guard let media, authorized, let player else { throw RoomFailure("Connect Music in Settings.") }
-        guard resumeSafety.permits(.explicit, phoneBusy: media.bus?.phoneBusy != false || media.conditions.phoneBusy,
-                                   interrupted: media.interrupted) else { throw RoomFailure("Another call has audio priority.") }
+        let (media, player) = try commandPlayer(command, origin: origin)
         let permittedRead = origin != .remote || media.choices.shareMusic
         let permittedChange = origin == .touch || media.choices.controlMusic
         refresh()
