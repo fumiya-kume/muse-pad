@@ -4,17 +4,49 @@ import Foundation
 /// own persistent corrections can still replace live text. The next turn
 /// sees even the last partial batch delivered before cancellation or loss.
 @MainActor final class LinkChatReplay {
-    private var ids = [String: [LinkTurn.Reference]]()
+    private struct Chat {
+        var retired = Set<LinkTurn.Reference>()
+        var requiresProof = false
+    }
+    private var chats = [UUID?: Chat]()
+    private var untracked = false
+    private var remainingCount: Int
+    private var remainingBytes: Int
+
+    init(referenceLimit: Int = 32_768, byteLimit: Int = 4_194_304) {
+        remainingCount = max(0, min(32_768, referenceLimit))
+        remainingBytes = max(0, min(4_194_304, byteLimit))
+    }
 
     func turn(_ room: LinkDestination, receipt: LinkReceipt) -> LinkTurn {
-        LinkTurn(room: room, receipt: receipt, retired: Set(ids[room.thread ?? "Main"] ?? []))
+        let history = chats[room.id]
+        return LinkTurn(room: room, receipt: receipt, retired: history?.retired ?? [],
+                        requiresProof: history?.requiresProof ?? untracked)
     }
 
     fileprivate func remember(_ turn: LinkTurn, from offset: Int) {
-        guard offset < turn.used.count else { return }
-        let key = turn.room.thread ?? "Main"
-        ids[key, default: []].append(contentsOf: turn.used.dropFirst(offset))
-        if let count = ids[key]?.count, count > 512 { ids[key]?.removeFirst(count - 512) }
+        let key = turn.room.id
+        guard !(chats[key]?.requiresProof ?? untracked) else { return }
+        for reference in turn.used.dropFirst(offset) {
+            if chats[key]?.retired.contains(reference) == true { continue }
+            let size = reference.byteCount
+            guard remainingCount > 0, remainingBytes >= size else {
+                requireProof(for: key)
+                return
+            }
+            chats[key, default: Chat()].retired.insert(reference)
+            remainingCount -= 1
+            remainingBytes -= size
+        }
+        if turn.trackingIncomplete { requireProof(for: key) }
+    }
+
+    // Never turn a forgotten ID into a new answer. Once a chat has an
+    // incomplete history, require current ancestry for its implicit replies.
+    // Unknown chats share one fallback flag so even the room list is bounded.
+    private func requireProof(for key: UUID?) {
+        if chats[key] == nil { untracked = true }
+        else { chats[key]?.requiresProof = true }
     }
 }
 

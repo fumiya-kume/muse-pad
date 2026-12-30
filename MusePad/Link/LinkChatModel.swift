@@ -436,8 +436,18 @@ struct LinkChatRow: Equatable {
 struct LinkTurn {
     let room: LinkDestination
     let receipt: LinkReceipt
-    enum Reference: Hashable { case message(String), task(String) }
+    enum Reference: Hashable {
+        case message(String), task(String)
+
+        var byteCount: Int {
+            switch self {
+            case .message(let id), .task(let id): return id.utf8.count
+            }
+        }
+    }
     private var retired: Set<Reference>
+    private let requiresProof: Bool
+    private(set) var trackingIncomplete = false
     private var matchesUser: Bool?
     private var routing = LinkChatRouting()
     private var visibility = LinkChatVisibility()
@@ -456,14 +466,19 @@ struct LinkTurn {
 
     private mutating func track(_ reference: Reference) throws {
         guard tracked.insert(reference).inserted else { return }
-        guard used.count < 512 else { throw LinkFailure.tooLarge }
+        guard used.count < 512 else {
+            trackingIncomplete = true
+            throw LinkFailure.tooLarge
+        }
         used.append(reference)
     }
 
-    init(room: LinkDestination, receipt: LinkReceipt, retired: Set<Reference> = []) {
+    init(room: LinkDestination, receipt: LinkReceipt, retired: Set<Reference> = [],
+         requiresProof: Bool = false) {
         self.room = room
         self.receipt = receipt
         self.retired = retired
+        self.requiresProof = requiresProof
         known = Set(receipt.ids.map(LinkCaption.canonical))
     }
 
@@ -505,6 +520,10 @@ struct LinkTurn {
             guard let author = event.message else { matchesUser = false; return }
             matchesUser = receipt.ids.contains(author)
             if matchesUser == true {
+                if requiresProof, room.id != nil, let task = event.task, !retired.contains(.task(task)) {
+                    known.insert(task)
+                    try track(.task(task))
+                }
                 ownerText = LinkCaption.final(body, id: author).map { LinkCaption.clean($0) }
                 changed = now
             }
@@ -513,9 +532,13 @@ struct LinkTurn {
         // A dedicated subscription may omit the initial owner row. After any
         // author change, neither an implicit side chat nor a shared task ID
         // proves that a new parentless answer belongs to the local sender.
-        let boundary = matchesUser ?? (room.id != nil)
-        let continuation = id.map { known.contains($0) } == true
-        let relatedTask = event.task.map { known.contains($0) } == true
+        // An incomplete side-chat history cannot establish which earlier
+        // turn an unaddressed row came from. Explicit replies, their later
+        // fragments and other messages of the same proved task still work.
+        let strict = requiresProof && room.id != nil
+        let boundary = !strict && (matchesUser ?? (room.id != nil))
+        let continuation = id.map { strict ? tracked.contains(.message($0)) : known.contains($0) } == true
+        let relatedTask = event.task.map { strict ? tracked.contains(.task($0)) : known.contains($0) } == true
         let attributable = event.parent.map { known.contains($0) } ??
             (boundary || continuation || (relatedTask && (!event.assistant || matchesUser != false)))
         if event.assistant, let id {
