@@ -18,7 +18,41 @@ final class BrowserPolicyTests: XCTestCase {
         let parts = try XCTUnwrap(URLComponents(url: result, resolvingAgainstBaseURL: false))
         XCTAssertEqual(parts.queryItems, [URLQueryItem(name: "q", value: query)])
         XCTAssertTrue(result.absoluteString.contains("%2B"))
-        XCTAssertEqual(BrowserAddress.destination("http://reader.example")?.scheme, "http")
+        XCTAssertEqual(BrowserAddress.destination("http://reader.example")?.scheme, "https")
+    }
+
+    func testHTTPUpgradesBeforeOpeningAndNeverBecomesAFallback() throws {
+        let entered = "HTTP://reader.example:80/庭?topic=a%26b#part"
+        let encrypted = try XCTUnwrap(BrowserAddress.destination(entered))
+        XCTAssertEqual(encrypted.scheme, "https")
+        XCTAssertNil(encrypted.port)
+        XCTAssertEqual(encrypted.path, "/庭")
+        XCTAssertEqual(URLComponents(url: encrypted, resolvingAgainstBaseURL: false)?.queryItems,
+                       [URLQueryItem(name: "topic", value: "a&b")])
+        XCTAssertEqual(encrypted.fragment, "part")
+        XCTAssertEqual(BrowserAddress.destination("http://reader.example:8443/book")?.port, 8443)
+        let plain = try XCTUnwrap(URL(string: entered))
+        func route(activated: Bool = true, method: String = "GET", main: Bool = true,
+                   target: Bool? = true, download: Bool = false) -> BrowserNavigationPlan {
+            BrowserNavigationPlan(url: plain, activated: activated, method: method, mainSource: main,
+                                  mainTarget: target, download: download)
+        }
+        XCTAssertEqual(route(), .open(encrypted))
+        XCTAssertEqual(route(target: nil), .open(encrypted))
+        XCTAssertEqual(route(activated: false), .deny)
+        XCTAssertEqual(route(activated: false, target: nil), .deny)
+        XCTAssertEqual(route(method: "POST"), .deny)
+        XCTAssertEqual(route(main: false), .deny)
+        XCTAssertEqual(route(target: false), .deny)
+        XCTAssertEqual(route(download: true), .deny)
+        XCTAssertFalse(BrowserAddress.permits(plain))
+        XCTAssertFalse(BrowserAddress.permits(plain, from: encrypted))
+        XCTAssertTrue(BrowserAddress.permits(encrypted))
+        XCTAssertNil(BrowserAddress.destination("http://owner@reader.example/path"))
+        XCTAssertNil(BrowserAddress.secureDestination(URL(string: "file:///book")))
+        let items = BrowserPrivacy.items([["tag": "a", "label": "庭", "on_screen": true,
+                                           "href": "http://reader.example/book?chapter=one"]])
+        XCTAssertEqual(items.first?["href"] as? String, "https://reader.example/book")
     }
 
     func testNoSchemeHandoffDownloadsOrCredentialedAndMalformedDestinations() throws {
@@ -92,6 +126,12 @@ final class BrowserPolicyTests: XCTestCase {
         XCTAssertFalse(access.sharing)
         access.share(control: true, now: start)
         let first = access.lease
+        XCTAssertTrue(access.sharing && access.allowsChanges)
+        XCTAssertEqual(access.controller, .person)
+        XCTAssertEqual(access.expiration(now: start.advanced(by: .seconds(46)), deciding: false), .none)
+        XCTAssertTrue(access.beginControl(now: start))
+        XCTAssertEqual(access.controller, .muse)
+        XCTAssertEqual(access.lease, first)
         XCTAssertEqual(access.expiration(now: start.advanced(by: .seconds(44)), deciding: false), .none)
         access.activity(muse: true, now: start.advanced(by: .seconds(44)))
         XCTAssertEqual(access.expiration(now: start.advanced(by: .seconds(88)), deciding: false), .none)
@@ -99,6 +139,7 @@ final class BrowserPolicyTests: XCTestCase {
         access.takeBack(stopSharing: false, now: start)
         XCTAssertNotEqual(access.lease, first)
         XCTAssertTrue(access.sharing)
+        XCTAssertTrue(access.allowsChanges)
         XCTAssertEqual(access.controller, .person)
         access.activity(muse: true, now: start)
         XCTAssertEqual(access.controller, .person)
@@ -106,6 +147,10 @@ final class BrowserPolicyTests: XCTestCase {
         XCTAssertEqual(access.expiration(now: start.advanced(by: .seconds(900)), deciding: false), .close)
         access.takeBack(stopSharing: true)
         XCTAssertFalse(access.sharing)
+        XCTAssertFalse(access.beginControl())
+        access.share(control: false)
+        XCTAssertTrue(access.sharing)
+        XCTAssertFalse(access.beginControl())
     }
 
     func testInterruptedErasureCannotReattachAFormerStore() throws {

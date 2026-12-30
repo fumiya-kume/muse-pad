@@ -11,34 +11,31 @@ extension MuseBrowser: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard view === web, bus?.conditions.foreground == true, bus?.browserVisible == true,
-              let url = action.request.url, !action.shouldPerformDownload,
-              BrowserAddress.permits(url, from: requested == url ? nil : view.url) else {
+        guard view === web, bus?.conditions.foreground == true, bus?.browserVisible == true else {
+            decisionHandler(.cancel)
+            return
+        }
+        let plan = BrowserNavigationPlan(url: action.request.url, activated: action.navigationType == .linkActivated,
+                                         method: action.request.httpMethod, mainSource: action.sourceFrame.isMainFrame,
+                                         mainTarget: action.targetFrame?.isMainFrame, download: action.shouldPerformDownload)
+        if plan == .deny {
             decisionHandler(.cancel)
             if action.targetFrame?.isMainFrame != false { refused(view) }
             return
         }
-        // A user-activated link, including a child-window link, remains inside
-        // this view's history. Never send a request to UIApplication.open.
-        if action.targetFrame == nil || (action.navigationType == .linkActivated && action.targetFrame?.isMainFrame == true) {
-            guard action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
-                  action.request.httpMethod == "GET" else {
-                decisionHandler(.cancel)
-                refused(view)
-                return
-            }
-            decisionHandler(.cancel)
-            navigate(url)
-            return
-        }
-        if action.targetFrame?.isMainFrame == true {
-            requested = nil
+        if action.targetFrame?.isMainFrame != false {
             if decision != nil {
                 decisionHandler(.cancel)
                 pageChanged()
                 return
             }
-            if !controlled, access.sharing { takeBack(stop: true) }
+            if !controlled, access.sharing, requested != action.request.url { endSessionSharing() }
+            requested = nil
+        }
+        if case .open(let target) = plan {
+            decisionHandler(.cancel)
+            navigate(target)
+            return
         }
         decisionHandler(.allow)
     }
@@ -95,13 +92,13 @@ extension MuseBrowser: WKNavigationDelegate, WKUIDelegate {
         pageChanged()
         requested = nil
         loading = false
-        message = cabinText("This page couldn’t load. Check your connection or enter another address.",
-                            "ページを開けません。接続を確認するか、別のアドレスを入力してください。")
+        message = cabinText("Couldn’t open this page over HTTPS. Check the address or connection. MusePad won’t retry over HTTP.",
+                            "HTTPSで開けませんでした。アドレスと接続を確認してください。HTTPでは再試行しません。")
     }
 
     func webViewWebContentProcessDidTerminate(_ view: WKWebView) {
         guard view === web else { return }
-        takeBack(stop: true)
+        endSessionSharing()
         pageChanged()
         loading = false
         message = cabinText("The page stopped. Open it again to continue.",

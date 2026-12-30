@@ -88,7 +88,7 @@ struct BrowserRecipient: Equatable {
               browser.delivery == request, browser.web === web, web.window === window,
               browser.visible, browser.canShare, !browser.editing,
               browser.decision == nil, !bus.browserDecisionVisible,
-              browser.access.sharing, browser.access.lease == lease,
+              !browser.requestsPaused, browser.access.sharing, browser.access.lease == lease,
               browser.access.expiration(deciding: false) == .none,
               !requiresControl || browser.controlled, browser.document == document,
               browser.location == address, web.url == address, !web.isLoading,

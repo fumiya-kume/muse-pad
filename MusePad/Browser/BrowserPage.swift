@@ -7,6 +7,37 @@ import WebKit
 /// Arguments are structured data, never executable source.
 @MainActor enum BrowserPage {
     static let world = WKContentWorld.world(name: "MusePad.Reader")
+
+    /// Remember element identity, never its value. A "Show" button can change
+    /// a password field into an otherwise unremarkable text input before the
+    /// first read. Capture old attributes even if the change lasts one turn.
+    static func installPrivacyGuard(in controller: WKUserContentController) {
+        let guardSource = #"""
+        (() => {
+            const protectedInputs = new WeakSet();
+            const marked = text => /password|passcode|passkey|one[\s_-]*time|\bpwd\b|otp|暗証|パスワード|パスコード|確認コード/iu.test(text || "");
+            const track = records => {
+                for (const change of records) {
+                    const element = change.target;
+                    if (element.matches("input,textarea") && (marked(change.oldValue) ||
+                        marked(element.getAttribute(change.attributeName)))) protectedInputs.add(element);
+                }
+            };
+            const observer = new MutationObserver(track);
+            observer.observe(document, {
+                subtree:true, attributes:true, attributeOldValue:true,
+                attributeFilter:["type","autocomplete","name","id","placeholder","aria-label","title"]
+            });
+            globalThis.musePadPrivateInput = element => {
+                track(observer.takeRecords());
+                return protectedInputs.has(element);
+            };
+        })();
+        """#
+        controller.addUserScript(WKUserScript(source: guardSource, injectionTime: .atDocumentStart,
+                                              forMainFrameOnly: true, in: world))
+    }
+
     static func perform(_ job: [String: Any], in web: WKWebView) async throws -> [String: Any] {
         guard !Task.isCancelled else { throw RoomFailure("Browser operation canceled") }
         let value: Any?
@@ -80,21 +111,43 @@ import WebKit
     const plain = s => String(s || "").normalize("NFKC").replace(/\s+/gu, " ").trim();
     const sensitive = s => /pass[\s_-]*(word|code|key)|\bpwd\b|secret|auth|token|bearer|cookie|session|log[\s_-]*in|sign[\s_-]*in|verification|verify|one[\s_-]*time|otp|\b(pin|cvv|cvc|ssn|2fa|mfa|totp)\b|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|birth[\s_-]*date|password|パス(ワード|キー|コード)|暗証|認証|確認コード|ワンタイム|ログイン|サインイン|秘密|トークン|口座|クレジット|カード番号|セキュリティコード|生年月日|電話番号|住所|氏名|メールアドレス|@|\d[\d ().+\-]{2,}\d|[A-Za-z0-9_\-]{24,}|(https?:\/\/|www\.)\S+/iu.test(plain(s));
     const hints = el => ["name","id","placeholder","aria-label","autocomplete","title"].map(k => el.getAttribute(k) || "").join(" ");
+    if (typeof globalThis.musePadPrivateInput !== "function") return denied;
     const privateInput = el => {
+        if (globalThis.musePadPrivateInput(el)) return true;
         const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
         const associated = Array.from(el.labels || [], label => label.innerText || "").join(" ");
-        const semantic = hints(el) + " " + associated;
+        const referenced = ["aria-labelledby","aria-describedby"].flatMap(name =>
+            (el.getAttribute(name) || "").split(/\s+/u).map(id => document.getElementById(id)?.textContent || "")).join(" ");
+        const semantic = [hints(el), associated, referenced].join(" ");
+        const mask = getComputedStyle(el).webkitTextSecurity;
         return !["","off","on"].includes(ac) ||
             !["text","search","textarea","button","submit"].includes(el.type) ||
-            sensitive(semantic) ||
+            (mask && mask !== "none") || sensitive(semantic) ||
+            /(?:^|[^a-z])(?:pw|pwd|pin)(?:[^a-z]|$)|passwd|credential|verification|暗号|秘密鍵/iu.test(semantic) ||
             /mail|tel|phone|address|name|contact|card|code|account|payment|billing|social|iban|bank|postal|zip|tax|wallet|user|personal|recipient|birth|date|名前|番号|連絡先|姓|名義|支払|送付|本人|受取|郵便|振込|鍵|カード/iu.test(plain(semantic));
     };
     const forbidden = "script,style,noscript,template,object,iframe,video,audio,canvas,svg,textarea,input,select,option,[hidden],[inert],[aria-hidden='true'],[contenteditable],[role='textbox'],[data-private],[data-sensitive]";
     const guardedForms = new Set();
     const guardedBlocks = new Set();
+    // Compare potential echoes inside this isolated call only. A page may
+    // copy a revealed field into its title, ordinary prose or a link. No
+    // private value is attached to the ticket or returned across WebKit.
+    const privateText = new Set();
+    const canonical = text => plain(text).toLowerCase();
+    const echoes = text => {
+        if (!privateText.size || !text) return false;
+        const candidate = canonical(text);
+        for (const value of privateText) if (candidate.includes(value)) return true;
+        return false;
+    };
     for (const field of document.querySelectorAll("input,textarea,select")) {
-        if (field.type === "hidden") continue;
+        if (field.type === "hidden" && !globalThis.musePadPrivateInput(field)) continue;
         if (privateInput(field)) {
+            if (field.matches("input,textarea")) {
+                const value = canonical(field.value);
+                if (value.length > 8192 || privateText.size > 64) return denied;
+                if (value) privateText.add(value);
+            }
             if (field.form) guardedForms.add(field.form);
             for (const label of field.labels || []) guardedBlocks.add(label);
             const block = field.closest("fieldset,section,article,[role=dialog]");
@@ -125,11 +178,11 @@ import WebKit
         return true;
     };
     const onScreen = r => r.bottom > 0 && r.top < window.innerHeight && r.left < window.innerWidth && r.right > 0;
-    const publicLink = raw => {
+    const publicLink = (raw, mayUpgrade = false) => {
         try {
             const u = new URL(raw, document.baseURI);
-            if (!/^https?:$/.test(u.protocol) || u.username || u.password ||
-                (location.protocol === "https:" && u.protocol !== "https:")) return "";
+            if (mayUpgrade && u.protocol === "http:") u.protocol = "https:";
+            if (u.protocol !== "https:" || u.username || u.password || echoes(decodeURIComponent(u.href))) return "";
             const path = decodeURIComponent(u.pathname);
             return u.origin + (sensitive(path) || /[%@=\d]/u.test(path) ? "/" : u.pathname);
         } catch { return ""; }
@@ -145,7 +198,7 @@ import WebKit
         const r = range.getBoundingClientRect();
         if (!shown(p, r)) return "";
         const text = String(node.nodeValue || "").replace(/\s+/gu, " ").trim();
-        return sensitive(text) ? "" : text;
+        return sensitive(text) || echoes(text) ? "" : text;
     };
     const describe = el => {
         const tag = el.localName;
@@ -166,11 +219,11 @@ import WebKit
         if (!input) gather(el);
         if (input && el.labels) for (const name of el.labels) gather(name);
         label = label.trim() || el.getAttribute("placeholder") || el.getAttribute("aria-label") || "";
-        if (!plain(label) || sensitive(label) || sensitive(hints(el))) return null;
+        if (!plain(label) || sensitive(label) || echoes(label) || sensitive(hints(el))) return null;
         if (input && /mail|tel|phone|address|name|contact|card|code|account|payment|billing|bank|zip|user|personal|recipient|birth|名前|番号|連絡先|支払|郵便|カード/iu.test(label)) return null;
         const info = {tag, label, on_screen:onScreen(r)};
         if (tag === "a") {
-            info.href = publicLink(el.href);
+            info.href = publicLink(el.href, true);
             if (!info.href || sensitive(decodeURIComponent(el.pathname))) return null;
         }
         if (input || tag === "button") info.type = el.type;
@@ -183,7 +236,8 @@ import WebKit
         const fields = [document.baseURI, el.href, el.target, el.formAction, el.formMethod,
             el.formTarget, el.formEnctype, form?.action, form?.method, form?.target, form?.enctype];
         if (fields.some(x => x != null && typeof x !== "string")) return null;
-        if ([el.href,el.formAction,form?.action].some(url => url && !publicLink(url))) return null;
+        if (el.href && !publicLink(el.href, true)) return null;
+        if ([el.formAction,form?.action].some(url => url && !publicLink(url))) return null;
         return {form, destination:JSON.stringify(fields)};
     };
     // An isolated, noninteractive clock can tick without revising a button.
@@ -236,7 +290,7 @@ import WebKit
         const groups = body.querySelectorAll("p,label,li,tr,dl,pre,blockquote,button,[role=group]");
         if (groups.length > 20000) return denied;
         for (const group of groups) {
-            if (sensitive(group.innerText)) guardedBlocks.add(group);
+            if (sensitive(group.innerText) || echoes(group.innerText)) guardedBlocks.add(group);
         }
         const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
         let total = 0, visited = 0;
@@ -260,7 +314,10 @@ import WebKit
         const next = {document,body,page:location.href,ticket:job.ticket,targets,dirty:false,consumed:false};
         watch(next);
         globalThis.musePadPage = next;
-        return {ok:true, lines, title:sensitive(document.title) ? "" : document.title,
+        const hideAddress = echoes(decodeURIComponent(location.href));
+        const title = sensitive(document.title) || echoes(document.title) ? "" : document.title;
+        privateText.clear();
+        return {ok:true, lines, hideAddress, title,
             items:targets.map(row => row.info), scroll:dimensions()};
     }
     if (!sameDocument() || state.consumed || !Number.isInteger(job.id)) return denied;

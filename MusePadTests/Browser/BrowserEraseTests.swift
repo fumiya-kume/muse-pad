@@ -68,6 +68,22 @@ final class BrowserEraseTests: XCTestCase {
         }
     }
 
+    @MainActor func testOwnerStopSurvivesReopeningAndClearingSitesUntilExplicitResume() throws {
+        let area = try Area()
+        defer { area.finish() }
+        let records = area.stores()
+        XCTAssertFalse(records.requestsPaused)
+        try records.setRequestsPaused(true)
+        XCTAssertTrue(area.stores().requestsPaused)
+        XCTAssertTrue(area.app().1.requestsPaused)
+        _ = try records.select(owner: "first")
+        try records.erase()
+        XCTAssertTrue(area.stores().requestsPaused)
+        try records.setRequestsPaused(false)
+        XCTAssertFalse(area.stores().requestsPaused)
+        XCTAssertFalse(area.app().1.requestsPaused)
+    }
+
     @MainActor func testLinkRetriesTheBrowserEvenWhenTheMemoryResetHasAlreadyRun() throws {
         let area = try Area()
         defer { area.finish() }

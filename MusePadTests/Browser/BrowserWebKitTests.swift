@@ -422,9 +422,11 @@ final class BrowserWebKitTests: XCTestCase {
         do { _ = try await f.command("browser.read"); XCTFail("Private page was readable") }
         catch { XCTAssertTrue(error is RoomFailure) }
         f.service.grant(control: true)
-        XCTAssertFalse(f.web.isUserInteractionEnabled)
-        XCTAssertTrue(f.web.accessibilityElementsHidden)
+        XCTAssertTrue(f.service.access.sharing && f.service.access.allowsChanges)
+        XCTAssertTrue(f.web.isUserInteractionEnabled)
+        XCTAssertFalse(f.web.accessibilityElementsHidden)
         let summary = try await f.read()
+        XCTAssertEqual(summary["control"] as? String, "person")
         let bytes = try JSONSerialization.data(withJSONObject: summary)
         XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("HIDDEN"))
         XCTAssertEqual(summary["title"] as? String, "Garden book")
@@ -436,6 +438,8 @@ final class BrowserWebKitTests: XCTestCase {
         XCTAssertFalse(items.contains { $0["value"] != nil })
         try f.begin("browser.click", ["id": 1])
         let firstPrompt = try await f.prompt("takeover during click approval")
+        XCTAssertFalse(f.web.isUserInteractionEnabled)
+        XCTAssertTrue(f.web.accessibilityElementsHidden)
         XCTAssertTrue(firstPrompt.detail.contains("Delete garden note"))
         let before = try await f.web.evaluateJavaScript("window.presses")
         XCTAssertEqual(before as? Int, 0)
@@ -446,6 +450,12 @@ final class BrowserWebKitTests: XCTestCase {
         XCTAssertTrue(f.web.isUserInteractionEnabled)
         XCTAssertFalse(f.web.accessibilityElementsHidden)
         XCTAssertEqual(f.service.access.controller, .person)
+        XCTAssertFalse(f.service.access.sharing)
+        XCTAssertTrue(f.service.requestsPaused)
+        try f.begin("browser.read")
+        try await f.expectRejection("read after manual back")
+        f.service.grant(control: false)
+        XCTAssertFalse(f.service.requestsPaused)
         let reviewed = try await f.read()
         XCTAssertEqual(reviewed["control"] as? String, "person")
         for change in ["browser.scroll", "browser.back", "browser.click", "browser.type", "display.close_browser"] {
@@ -466,6 +476,136 @@ final class BrowserWebKitTests: XCTestCase {
         XCTAssertFalse(f.service.access.sharing)
         do { _ = try await f.command("browser.read"); XCTFail("Closed page was readable") }
         catch { XCTAssertTrue(error is RoomFailure) }
+    }
+
+    @MainActor func testManualTakeoverDeniesAllRequestsUntilLocalRestartEvenAfterClosing() async throws {
+        let f = try await readyFixture()
+        f.service.offerControl()
+        let allow = try XCTUnwrap(f.service.decision)
+        f.service.respond(true, id: allow.id)
+        XCTAssertTrue(f.service.access.sharing && f.web.isUserInteractionEnabled)
+        _ = try await f.command("browser.scroll", ["direction": "down"])
+        XCTAssertTrue(f.service.controlled && f.web.accessibilityElementsHidden)
+        XCTAssertFalse(f.web.isUserInteractionEnabled)
+        f.service.back()
+        f.service.expire(now: ContinuousClock.now.advanced(by: .seconds(46)))
+        XCTAssertTrue(f.service.requestsPaused && f.web.isUserInteractionEnabled)
+        XCTAssertFalse(f.service.controlled || f.service.access.sharing)
+        let original = f.web.url
+        let commands: [(String, RoomCommand.Object)] = [
+            ("browser.read", [:]), ("browser.click", ["id": 1]),
+            ("browser.type", ["id": 2, "text": "Rose"]),
+            ("browser.scroll", ["direction": "top"]), ("browser.back", [:]),
+            ("display.open_browser", ["url": "https://flowers.example/"]), ("display.close_browser", [:])
+        ]
+        for (name, arguments) in commands {
+            try f.begin(name, arguments)
+            let label = name == "browser.scroll" ? name + ".top" : name
+            try await f.expectRejection(name, reason: "D13 " + label + " execution failed (Person controls browser)")
+            XCTAssertNil(f.service.decision)
+            XCTAssertEqual(f.web.url, original)
+        }
+        f.service.offerControl()
+        let restart = try XCTUnwrap(f.service.decision)
+        f.service.respond(true, id: restart.id)
+        XCTAssertFalse(f.service.requestsPaused || f.service.controlled)
+        XCTAssertTrue(f.service.access.sharing && f.web.isUserInteractionEnabled)
+        let next = try await f.read()
+        XCTAssertEqual(next["control"] as? String, "person")
+        f.service.takeBack()
+        f.service.close()
+        try f.begin("display.open_browser", ["url": "https://flowers.example/"])
+        try await f.expectRejection("closed after manual stop")
+        XCTAssertNil(f.service.web)
+    }
+
+    @MainActor func testControllerTimeoutPreservesReadsAndNextOperationWithoutAnotherGrant() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        _ = try await f.command("browser.scroll", ["direction": "down"])
+        let lease = f.service.access.lease
+        f.service.expire(now: ContinuousClock.now.advanced(by: .seconds(46)))
+        XCTAssertNotEqual(f.service.access.lease, lease)
+        XCTAssertFalse(f.service.controlled || f.service.requestsPaused)
+        XCTAssertTrue(f.service.access.sharing && f.service.access.allowsChanges)
+        XCTAssertTrue(f.web.isUserInteractionEnabled)
+        let reviewed = try await f.read()
+        XCTAssertEqual(reviewed["control"] as? String, "person")
+        let resumed = try await f.command("browser.scroll", ["direction": "top"])
+        XCTAssertEqual(resumed["y"] as? Int, 0)
+        XCTAssertTrue(f.service.controlled)
+        XCTAssertFalse(f.web.isUserInteractionEnabled)
+    }
+
+    @MainActor func testRemoteHTTPAddressIsUpgradedBeforeApprovalAndNeverLoadsWhenDeclined() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        let original = f.web.url
+        try f.begin("display.open_browser", ["url": "http://reading.example/blue"])
+        let offer = try await f.prompt("secure address review")
+        XCTAssertEqual(offer.detail, "https://reading.example/blue")
+        f.service.respond(false, id: offer.id)
+        try await f.expectRejection("declined navigation")
+        XCTAssertEqual(f.web.url, original)
+        XCTAssertFalse(f.web.isLoading)
+    }
+
+    @MainActor func testVisibleAndRevealedPrivateFieldsNeverEnterReadOrCompactPage() async throws {
+        let f = try await readyFixture()
+        _ = try await f.web.evaluateJavaScript("""
+            const sampleValues = ["Sunbird", "Lakeshore", "Moonlit", "Claypot", "Lilypad"];
+            const group = document.createElement("div");
+            group.innerHTML = '<input type="password" placeholder="HIDDEN_A">' +
+                '<input type="password" placeholder="HIDDEN_B">' +
+                '<input name="account_password" type="text" placeholder="HIDDEN_C">' +
+                '<input autocomplete="current-password" type="text" placeholder="HIDDEN_D">' +
+                '<input autocomplete="one-time-code" placeholder="HIDDEN_E">';
+            document.body.append(group);
+            group.querySelectorAll("input").forEach((field, i) => {
+                field.value = sampleValues[i];
+                if (i === 1) field.type = "text";
+                const mirror = document.createElement("p");
+                mirror.textContent = "Copy " + field.value;
+                const link = document.createElement("a");
+                link.href = "/" + field.value;
+                link.textContent = "Details";
+                const button = document.createElement("button");
+                button.setAttribute("aria-label", field.value);
+                group.append(mirror, link, button);
+            });
+            document.querySelector("a").href = "http://reading.example/plants";
+            true;
+        """)
+        f.service.grant(control: true)
+        func verify(_ snapshot: RoomCommand.Object) throws {
+            let bytes = try JSONSerialization.data(withJSONObject: snapshot)
+            let body = String(decoding: bytes, as: UTF8.self)
+            for denied in ["HIDDEN", "Sunbird", "Lakeshore", "Moonlit", "Claypot", "Lilypad"] {
+                XCTAssertFalse(body.contains(denied))
+            }
+            XCTAssertTrue(body.contains("Garden"))
+            let items = try XCTUnwrap(snapshot["items"] as? [RoomCommand.Object])
+            XCTAssertEqual(items.count, 4)
+            XCTAssertEqual(items.first(where: { $0["tag"] as? String == "a" })?["href"] as? String,
+                           "https://reading.example/plants")
+        }
+        let reviewed = try await f.read()
+        try verify(reviewed)
+        try f.begin("browser.type", ["id": 5, "text": "New"])
+        try await f.expectRejection("ineligible field")
+        try f.begin("browser.click", ["id": 1])
+        try await f.approve("safe action on a mixed page")
+        try await f.approve("safe compact page")
+        let receipt = try await f.result()
+        try verify(try XCTUnwrap(receipt["page"] as? RoomCommand.Object))
+        _ = try await f.web.evaluateJavaScript("""
+            const visibleField = document.getElementById("lookup");
+            visibleField.type = "password";
+            visibleField.type = "text";
+            true;
+        """)
+        try f.begin("browser.type", ["id": 2, "text": "New"])
+        try await f.expectRejection("sensitive field changed after approval")
     }
 
     @MainActor func testStaleReplacementSingleApprovedActionTypingAndScrolling() async throws {
@@ -625,7 +765,11 @@ final class BrowserWebKitTests: XCTestCase {
             f.service.takeBack()
         }
         XCTAssertEqual(f.service.access.controller, .person)
-        XCTAssertTrue(f.service.access.sharing)
+        XCTAssertFalse(f.service.access.sharing)
+        XCTAssertTrue(f.service.requestsPaused)
+        try f.begin("browser.read")
+        try await f.expectRejection("read remains off after manual takeover")
+        f.service.grant(control: false)
         let fresh = try await f.prepare("browser.read", approvals: 1)
         XCTAssertEqual(fresh.payload["control"] as? String, "person")
         let sent = try await f.transfer(fresh, allowed: true) {
@@ -637,7 +781,7 @@ final class BrowserWebKitTests: XCTestCase {
         XCTAssertNil(f.service.delivery)
         let revoked = try await f.prepare("browser.read", approvals: 1)
         _ = try await f.transfer(revoked, allowed: false) {
-            f.service.takeBack(stop: true)
+            f.service.takeBack()
             f.service.grant(control: false)
         }
     }
@@ -806,7 +950,9 @@ final class BrowserWebKitTests: XCTestCase {
         let offer = try XCTUnwrap(f.service.decision)
         XCTAssertNotEqual(offer.id, canceled.id)
         f.service.respond(true, id: offer.id)
-        XCTAssertTrue(f.service.controlled)
+        XCTAssertFalse(f.service.controlled)
+        XCTAssertTrue(f.service.access.sharing && f.service.access.allowsChanges)
+        XCTAssertTrue(f.web.isUserInteractionEnabled)
         XCTAssertFalse(f.bus.browserDecisionVisible)
         f.bus.update(browsing)
 
@@ -825,7 +971,7 @@ final class BrowserWebKitTests: XCTestCase {
         XCTAssertTrue(f.bus.conditions.holdInput)
         f.bus.update(browsing)
         XCTAssertFalse(f.bus.conditions.holdInput)
-        XCTAssertTrue(f.service.controlled && f.bus.media.inCall)
+        XCTAssertTrue(f.service.access.sharing && !f.service.controlled && f.bus.media.inCall)
 
         try f.begin("browser.read")
         let interrupted = try await f.prompt("second decision takes priority")
