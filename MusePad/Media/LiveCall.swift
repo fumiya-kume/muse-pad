@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import UIKit
 
 @MainActor final class LiveAudioCall {
     enum Origin { case tap, wake, answer, greeting }
@@ -16,6 +17,7 @@ import Foundation
     var ready = false
     var privacyHeld = false
     let phoneVoice = PhoneVoiceInput { PhoneOnDevice($0) }
+    let widgetVoice = PhoneVoiceInput { PhoneOnDevice(widget: true, $0) }
     var waitingAnswer: Bool
     var pending = false
     var thinking = false
@@ -36,6 +38,8 @@ import Foundation
     }
     var spokenPromptAtStart: UUID?
     var widgetReply: WidgetSpeechReply?
+    /// Local recognition evidence. A server item ID does not establish
+    /// when its microphone input began on this iPad.
     var incomingSpeechID: String?
     var promptItemID: String?
     var deferredUntil: Double?
@@ -204,21 +208,13 @@ extension MuseMedia {
             guard run.ready else { finishCall(cue: false); return }
             play(data, in: run)
         case .hold(let held):
-            if held { run.phoneVoice.playback() }
+            if held { run.phoneVoice.playback(); run.widgetVoice.playback() }
             run.gate.held = held
             if held { run.pacer.discard() }
             else { device.discardCaptured(before: now) }
         case .speechStarted:
             run.speechStarts += 1
-            run.spokenPromptAtStart = bus.spokenPromptID
-            run.widgetReply = nil
-            if let token = run.spokenPromptAtStart, run.ready, !run.waitingAnswer,
-               !run.video, !run.privacyHeld, !bus.trainingVisible, !bus.phonePromptVisible,
-               bus.prepareWidgetAnswer == nil || canCall {
-                run.widgetReply = bus.beginWidgetAnswer(token)
-            }
-            run.promptItemID = run.incomingSpeechID
-            run.incomingSpeechID = nil
+            if !run.privacyHeld { beginWidgetUtterance(run) }
             if !run.openingUtterance {
                 run.allowShortcuts = false
                 run.intentUntil = nil
@@ -266,6 +262,8 @@ extension MuseMedia {
     }
 
     func attachPhoneVoice(to run: LiveAudioCall) {
+        run.phoneVoice.discardBefore = { [weak self] in self?.device.discardCaptured(before: $0) }
+        attachWidgetVoice(to: run)
         run.phoneVoice.onVisibility = { [weak self, weak run] visible in
             guard let self, let run, self.call === run else { return }
             if visible {
@@ -296,8 +294,75 @@ extension MuseMedia {
         bus.phoneVoiceInput = run.phoneVoice
     }
 
+    private func beginWidgetUtterance(_ run: LiveAudioCall) {
+        run.spokenPromptAtStart = bus.spokenPromptID
+        run.promptItemID = run.incomingSpeechID
+        run.incomingSpeechID = nil
+        run.widgetReply = nil
+        guard let token = run.spokenPromptAtStart, run.promptItemID != nil,
+              run.ready, !run.video, !run.waitingAnswer, !bus.trainingVisible, !bus.phonePromptVisible,
+              bus.prepareWidgetAnswer == nil || canCall else { return }
+        run.widgetReply = bus.beginWidgetAnswer(token)
+    }
+
+    private func attachWidgetVoice(to run: LiveAudioCall) {
+        bus.widgetVoiceInput = run.widgetVoice
+        run.widgetVoice.discardBefore = { [weak self] in self?.device.discardCaptured(before: $0) }
+        run.widgetVoice.readiness = { [weak self, weak run] in
+            guard let self, let run, self.call === run, self.bus.widgetVoiceInput === run.widgetVoice,
+                  self.bus.spokenPromptID != nil, run.ready, !run.video, !run.waitingAnswer,
+                  run.session != nil, run.drainUntil == nil, self.canCall, self.device.capturing,
+                  DeviceAudio.microphoneGranted, AppleListener.authorized, !UIAccessibility.isVoiceOverRunning,
+                  WidgetAuthority(self.bus, on: .prompt)?.canGrant == true, self.bus.media.inCall, self.bus.link.activeChat == run.chat, !self.bus.phonePromptVisible,
+                  !self.bus.trainingVisible, !self.bus.browserVisible, !self.bus.phoneCardVisible,
+                  self.bus.media.invitation == nil, !self.conditions.modal, !self.conditions.holdInput
+            else { return .blocked }
+            guard self.conditions.pendingDecision, run.privacyHeld, self.now >= run.cueEnds,
+                  run.gate.permits(self.now), run.gate.queuedSamples == 0,
+                  !self.bus.media.playing, self.bus.media.phase != .speak, !self.device.effectPlaying
+            else { return .waiting }
+            return .ready
+        }
+        run.widgetVoice.onVisibility = { [weak self, weak run] visible in
+            guard let self, let run, self.call === run else { return }
+            self.synchronizePrivacy(run, held: self.conditions.holdInput || self.bus.trainingVisible)
+            self.device.discardCaptured(before: self.now + 0.35)
+            run.allowShortcuts = false
+            run.intentUntil = nil
+            run.widgetReply = nil
+            run.promptItemID = nil
+            run.spokenPromptAtStart = nil
+            guard visible, let token = self.bus.spokenPromptID else { return }
+            let appearance = self.bus.widgetPromptRevision
+            let deadline = self.now + 40
+            let utterance = UUID().uuidString
+            run.widgetVoice.displayed(token, permitted: { [weak self, weak run] in
+                guard let self, let run, self.call === run, self.now < deadline else { return false }
+                return self.bus.spokenPromptID == token && self.bus.widgetPromptRevision == appearance
+            }) { [weak self, weak run] event in
+                guard let self, let run, self.call === run, self.bus.spokenPromptID == token else { return }
+                self.bus.widgetVoiceStatus = event
+                switch event {
+                case .listening:
+                    run.incomingSpeechID = utterance
+                    self.beginWidgetUtterance(run)
+                case .widget(let choice):
+                    guard run.promptItemID == utterance, run.spokenPromptAtStart == token,
+                          let answer = run.widgetReply else { return }
+                    run.widgetReply = nil
+                    run.promptItemID = nil
+                    _ = answer(choice.rawValue)
+                case .touch:
+                    run.widgetReply = nil
+                    run.promptItemID = nil
+                default: break
+                }
+            }
+        }
+    }
+
     func synchronizePrivacy(_ run: LiveAudioCall, held requested: Bool) {
-        let held = requested || bus.phonePromptVisible
+        let held = requested || bus.phonePromptVisible || bus.spokenPromptID != nil
         guard call === run, run.privacyHeld != held else { return }
         run.privacyHeld = held
         run.pacer.discard()
@@ -316,6 +381,11 @@ extension MuseMedia {
     }
 
     func microphone(_ frame: [Int16], in run: LiveAudioCall) {
+        if bus.spokenPromptID != nil {
+            run.pacer.discard()
+            if call === run && run.privacyHeld && !bus.phonePromptVisible { run.widgetVoice.route(frame) }
+            return
+        }
         if bus.phonePromptVisible {
             run.pacer.discard()
             if call === run && run.privacyHeld && conditions.holdInput { run.phoneVoice.route(frame) }
@@ -359,6 +429,7 @@ extension MuseMedia {
         // expose old buffered speech outside the half-duplex gate.
         guard volume > 0, device.gain > 0 else { return }
         run.phoneVoice.playback()
+        run.widgetVoice.playback()
         let pcm = VoicePCM.samples(bytes)
         let audible = VoicePCM.rms(pcm) >= 300
         // The transport cannot tell if a decoded reply will reach the speaker.
@@ -550,6 +621,7 @@ extension MuseMedia {
     }
     func drain(_ run: LiveAudioCall) {
         run.phoneVoice.cancel()
+        run.widgetVoice.cancel()
         guard run.ready, !run.waitingAnswer else { finishCall(cue: false); return }
         run.drainUntil = now + 5.2 + device.outputLatency
         run.pacer.discard()
@@ -566,6 +638,8 @@ extension MuseMedia {
     func finishCall(cue: Bool, preserve: Bool = false) {
         guard let run = call else { return }
         run.phoneVoice.cancel()
+        run.widgetVoice.cancel()
+        if bus.widgetVoiceInput === run.widgetVoice { bus.widgetVoiceInput = nil; bus.widgetVoiceStatus = nil }
         if bus.phoneVoiceInput === run.phoneVoice { bus.phoneVoiceInput = nil }
         call = nil
         blockedUntil = now + 1

@@ -368,9 +368,24 @@ struct WidgetApproval: View {
             .onChange(of: bus.trainingVisible) { _, _ in model.updatePrompt() }
     }
 
+    private var answerHint: String {
+        switch bus.widgetVoiceStatus {
+        case .waiting:
+            return cabinText("Voice opens after two seconds. Wait for the microphone or tap now.",
+                             "音声は2秒後からです。マイクの表示を待つか、今すぐタップで選べます。")
+        case .listening:
+            return cabinText("Listening on this iPad. Say “yes” for this version, “always allow” or “no”.",
+                             "このiPadで確認中です。「はい」でこの版だけ許可、「常に許可」で今後も許可、「いいえ」で拒否します。")
+        case .processing:
+            return cabinText("Checking your answer on this iPad…", "このiPadで返事を確認中です…")
+        default:
+            return cabinText("Choose below to decide.", "下のボタンで選んでください。")
+        }
+    }
+
     @ViewBuilder private var approval: some View {
         if let prompt = model.prompt, model.available, !bus.conditions.modal, bus.conditions.foreground,
-           !bus.phonePromptVisible, !bus.trainingVisible {
+           !bus.phonePromptVisible, !bus.trainingVisible, !bus.phoneCardVisible, !bus.phoneBusy {
             GeometryReader { box in
                 let width = max(0, min(460, box.size.width - 32))
                 ScrollView {
@@ -386,6 +401,10 @@ struct WidgetApproval: View {
                         Text(cabinText("A host can see your IP address and the request. This version keeps access across data refreshes. Always allows future versions too.",
                                        "通信先にはIPアドレスとリクエスト内容が伝わります。この版への許可はデータの更新後も続きます。常に許可すると次の版にも適用されます。"))
                             .font(.callout).foregroundStyle(.white.opacity(0.85))
+                        Label(answerHint, systemImage: bus.widgetVoiceStatus == .listening ? "mic.fill" : "hand.tap")
+                            .font(.callout.weight(.medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("content.answerStatus")
                         Button(cabinText("Allow this version", "この版だけ許可")) { model.choose(.revision, for: prompt) }
                             .buttonStyle(CabinPill()).accessibilityIdentifier("content.allow.once")
                         Button(cabinText("Always allow", "常に許可")) { model.choose(.remember, for: prompt) }

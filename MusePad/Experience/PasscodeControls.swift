@@ -10,6 +10,7 @@ struct AccessGate: View {
     @FocusState private var focused: Bool
 
     var body: some View {
+        let target = room.unlockTarget
         TimelineView(.periodic(from: .now, by: 1)) { clock in
             let delay = room.protection.remaining(at: clock.date)
             Form {
@@ -21,10 +22,10 @@ struct AccessGate: View {
                         .keyboardType(.numberPad)
                         .textContentType(.password)
                         .focused($focused)
-                        .onSubmit(verify)
+                        .onSubmit { verify(target) }
                         .accessibilityIdentifier("access.input")
-                    Button(cabinText("Unlock", "ロック解除"), action: verify)
-                        .disabled(!AttemptDelay.validPIN(input) || waiting || delay > 0)
+                    Button(cabinText("Unlock", "ロック解除")) { verify(target) }
+                        .disabled(target == nil || !AttemptDelay.validPIN(input) || waiting || delay > 0)
                         .accessibilityIdentifier("access.verify")
                 } footer: {
                     if delay > 0 {
@@ -36,13 +37,13 @@ struct AccessGate: View {
                 if room.overlay != .consent && !bus.media.inCall {
                     Section {
                         Button(cabinText("Forgot passcode?", "パスコードを忘れた場合")) {
-                            let session = room.accessSession
+                            guard let target, target == room.unlockTarget, target.request == nil else { return }
                             waiting = true
                             focused = false
                             Task {
                                 defer { waiting = false }
-                                if await room.verifyDeviceOwner(), room.accessSession == session, room.overlay != nil {
-                                    room.unlocked = true
+                                if await room.verifyDeviceOwner(), room.acceptUnlock(target) {
+                                    focused = false
                                 } else {
                                     warning = cabinText("iPad owner verification is unavailable or was canceled.",
                                                         "iPadの所有者確認ができないか、キャンセルされました。")
@@ -65,19 +66,19 @@ struct AccessGate: View {
         .onDisappear { input = "" }
     }
 
-    private func verify() {
-        guard !waiting, AttemptDelay.validPIN(input), room.protection.remaining() == 0 else { return }
+    private func verify(_ target: RoomUnlockTarget?) {
+        guard let target, target == room.unlockTarget, !waiting,
+              AttemptDelay.validPIN(input), room.protection.remaining() == 0 else { return }
         let code = input
-        let session = room.accessSession
         input = ""
         waiting = true
         Task {
             defer { waiting = false }
+            guard target == room.unlockTarget else { return }
             switch await room.protection.verify(code) {
             case .allowed:
-                guard room.foreground, room.accessSession == session, room.overlay != nil else { return }
+                guard room.acceptUnlock(target) else { return }
                 focused = false
-                room.unlocked = true
             case .denied, .wait:
                 warning = cabinText("Incorrect passcode.", "パスコードが違います。")
             case .unavailable:

@@ -117,10 +117,11 @@ import UIKit
         bus.endCall = { [weak self] in self?.endTapped() }
         bus.enforcePhonePriority = { [weak self] in
             guard let self else { return }
-            self.music.phonePriority(self.bus.phoneBusy)
+            if self.bus.phoneBusy { self.interruptForPhone() }
             self.permissionID = UUID()
             self.permissionWaiting = false
             self.halt()
+            self.music.phonePriority(self.bus.phoneBusy)
         }
         bus.interrupt = { [weak self] in self?.interruptReply() }
         bus.answer = { [weak self] yes in self?.answerByTouch(yes) }
@@ -131,7 +132,6 @@ import UIKit
         bus.musicSettings = { [unowned self] in AnyView(MusicSettings(media: self, deck: music)) }
         bus.voiceNote = { [unowned self] in AnyView(NoteButtons(media: self)) }
         bus.remoteAction = { [weak self] name, input in self?.observeRemoteAction(name, input: input) }
-        bus.linkAudio.speechItemBegan = { [weak self] id in self?.call?.incomingSpeechID = id }
         bus.linkAudio.cancelSpeech = { [weak self] in self?.stopReply() }
         bus.linkAudio.spokenReply = { [weak self] data, text in await self?.playReply(data, text: text) }
         bus.linkAudio.wakeClosing = { [weak self] closing in
@@ -161,7 +161,11 @@ import UIKit
             Task { @MainActor in
                 guard let self else { return }
                 self.interrupted = type != AVAudioSession.InterruptionType.ended.rawValue
-                if self.interrupted { self.halt() }
+                if self.interrupted {
+                    // The system audio notification may lead CallKit.
+                    self.interruptForPhone(observed: self.bus.phoneBusy)
+                    self.halt()
+                }
                 else { self.blockedUntil = self.now + 1; self.refreshStandby() }
             }
         })

@@ -4,6 +4,17 @@ import SwiftUI
 
 enum WakeDestination { case shortcut, chat }
 
+/// The requester owns the lifetime of the exact data, scope and recipient.
+@MainActor struct OwnerQuestion {
+    enum Kind { case phone, widget }
+    let id: UUID
+    let kind: Kind
+    let title: String
+    let message: String
+    let action: String
+    let valid: @MainActor () -> Bool
+}
+
 enum LinkStatus: Equatable {
     case unpaired, enrolling, reconnecting, offline, ready, damaged
     /// The paired VM was selected but its service did not connect.
@@ -148,7 +159,10 @@ struct RoomWidget: Identifiable, Equatable {
     @Published var lines: [RoomLine] = []
     @Published var media = RoomMediaState() {
         didSet {
-            if media.phase == .speak || media.playing || !media.inCall { phoneVoiceInput?.playback() }
+            if media.phase == .speak || media.playing || !media.inCall {
+                phoneVoiceInput?.playback()
+                widgetVoiceInput?.playback()
+            }
         }
     }
     @Published var conditions = RoomConditions() {
@@ -182,11 +196,16 @@ struct RoomWidget: Identifiable, Equatable {
             trainingAuthorityChanged()
         }
     }
+    var interruptForPhone: () -> Void = {}
     @Published var phoneBusy = false {
-        didSet { if phoneBusy { holdVoiceInput() } }
+        didSet {
+            if phoneBusy && !oldValue { holdVoiceInput(); interruptForPhone() }
+        }
     }
     @Published var phoneCardVisible = false {
-        didSet { if phoneCardVisible { holdVoiceInput() } }
+        didSet {
+            if phoneCardVisible && !oldValue { holdVoiceInput(); interruptForPhone() }
+        }
     }
     /// Owned by the current call. The visible phone sheet closes the remote
     /// microphone path synchronously, including before SwiftUI reconciliation.
@@ -215,10 +234,14 @@ struct RoomWidget: Identifiable, Equatable {
             }
         }
     }
+    @Published var browserPlaying = false
     @Published var browserVisible = false {
         didSet {
             if browserVisible { holdVoiceInput() }
-            else if browserDecisionVisible { browserDecisionVisible = false }
+            else {
+                if browserPlaying { browserPlaying = false }
+                if browserDecisionVisible { browserDecisionVisible = false }
+            }
         }
     }
     @Published var widgets: [RoomWidget] = []
@@ -379,15 +402,27 @@ struct RoomWidget: Identifiable, Equatable {
     var spotlightMusic: ((Int) -> Void)?
     var requestMusic: (Int) -> Bool = { _ in false }
     var widgetWindow: ((WidgetSurface) -> WidgetWindow?)?
+    weak var widgetVoiceInput: PhoneVoiceInput?
+    @Published var widgetVoiceStatus: PhoneVoiceEvent?
     private(set) var widgetPromptRevision: UInt64 = 0
     private func retireWidgetSpeech() {
         // A brief interruption may begin and end before SwiftUI redraws.
-        if spokenPromptID != nil { widgetPromptRevision &+= 1 }
+        if spokenPromptID != nil {
+            widgetPromptRevision &+= 1
+            widgetVoiceInput?.cancel()
+        }
     }
     @Published var spokenPromptID: UUID? {
         didSet {
-            if oldValue != spokenPromptID { widgetPromptRevision &+= 1 }
-            if spokenPromptID != nil { retireWakeRequest(); phoneVoiceInput?.cancel() }
+            guard oldValue != spokenPromptID else { return }
+            widgetPromptRevision &+= 1
+            widgetVoiceStatus = nil
+            if oldValue != nil { widgetVoiceInput?.visibility(false) }
+            if spokenPromptID != nil {
+                retireWakeRequest()
+                phoneVoiceInput?.cancel()
+                widgetVoiceInput?.visibility(true)
+            }
         }
     }
     var prepareWidgetAnswer: ((UUID) -> WidgetSpeechReply)?
@@ -442,6 +477,8 @@ struct RoomWidget: Identifiable, Equatable {
     var brightnessPercent: () -> Int = { 0 }
     var activity: () -> Void = {}
     var rest: () -> Void = {}
+    var authorizeQuestion: ((OwnerQuestion) async -> Bool)?
+    var retireQuestion: (UUID) -> Void = { _ in }
     var authorizeOwner: (() async -> Bool)?
 }
 #endif

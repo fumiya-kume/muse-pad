@@ -189,6 +189,16 @@ extension MuseMedia {
         finishSound(op, keepSession: keepSession)
     }
 
+    /// A system call conveys no decision from the invited owner.
+    func interruptForPhone(observed: Bool = true) {
+        if let op = sound, op.invitation, op.result == nil {
+            let reason = observed ? "Interrupted by a phone call." : "Interrupted by phone or system audio."
+            op.resolve(.success(["answer": SoundOperation.Decision.missed.rawValue,
+                                 "note": reason + " Do not retry this invitation."]))
+            finishSound(op)
+        }
+    }
+
     func cancelSound(error: RoomFailure = RoomFailure("Playback cancelled.")) {
         guard let op = sound else { return }
         op.resolve(.failure(error))
