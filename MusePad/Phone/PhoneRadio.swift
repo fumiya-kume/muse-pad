@@ -62,6 +62,7 @@ enum MeasurementLink: Equatable {
     private var nextPoll: Task<Void, Never>?
     private var receipt: UUID?
     private var requestedScope: UUID?
+    private var noteInterval = NotePollInterval()
     private var rangeSession = UUID()
     private var measurement: UUID?
     private var outstandingRead: UUID?
@@ -191,6 +192,7 @@ enum MeasurementLink: Equatable {
         sent = nil
         receipt = nil
         requestedScope = nil
+        noteInterval = NotePollInterval()
         permittedUntil = nil
         deadline = nil
         status = reason ?? cabinText("Disconnected", "未接続", "已断开连接", "已中斷連線")
@@ -362,6 +364,7 @@ enum MeasurementLink: Equatable {
             try lease.prove(sent: sent, received: .now)
             session = link
             if live && !frame.accepted { throw NearbyWire.Problem.wrongPeer }
+            var wait = NearbyWire.interval
             if frame.accepted && sentAcceptance {
                 let proof = PhoneTrust(identity: link.identity, routingHint: peripheral.identifier, lastProof: .now)
                 let first = !live
@@ -375,13 +378,17 @@ enum MeasurementLink: Equatable {
                 live = true
                 lastSeen = proof.lastProof
                 guard admit(proof), valid else { throw NearbyWire.Problem.wrongPeer }
-                if let note = frame.note, mayReceive(), let requestedScope,
-                   requestedScope == noteScope(), receive(note) { receipt = note.id }
+                if let note = frame.note, mayReceive(), let requestedScope {
+                    let outcome = NoteReceipt.review(note, requested: requestedScope, current: noteScope(), receive: receive)
+                    guard valid else { return }
+                    if case .confirmed(let id) = outcome { receipt = id }
+                    if outcome != .unauthorized {
+                        wait = noteInterval.next(after: note, requested: requestedScope, received: receipt != nil)
+                    }
+                }
                 if let id = frame.withdrawn { withdraw(id) }
             }
-            // Advance one confirmed note at a time during a short recovery.
-            let wait = frame.note?.recovery != nil && receipt != nil ? Duration.milliseconds(100) : NearbyWire.interval
-            nextPoll = Task { [weak self] in
+            nextPoll = Task { [weak self, wait] in
                 do { try await Task.sleep(for: wait) } catch { return }
                 guard let self, self.valid else { return }
                 do { try self.poll() } catch { self.fail() }

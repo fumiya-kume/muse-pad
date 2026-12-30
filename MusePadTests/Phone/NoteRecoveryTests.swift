@@ -292,3 +292,159 @@ extension NoteRecoveryTests {
     }
     #endif
 }
+
+extension NoteRecoveryTests {
+    func testAnExpiredFirstNoteDoesNotConsumeOrBlockTheNextAuthorizedReceipt() throws {
+        let wall = Date(timeIntervalSinceReferenceDate: 800_000)
+        let start = ContinuousClock.now
+        let resumed = start.advanced(by: .seconds(85))
+        let date = wall.addingTimeInterval(85)
+        var receiver = NoteRecovery()
+        let permission = receiver.connected(date: wall, at: start)
+        receiver.disconnected(date: wall, at: start)
+        var sender = NoteOutbox()
+        sender.interrupted(scope: permission, at: start)
+        let first = note("Before the break"), second = note("During the break")
+        XCTAssertTrue(sender.queue(first, date: wall.addingTimeInterval(-6), at: start))
+        XCTAssertTrue(sender.queue(second, date: wall.addingTimeInterval(5), at: start.advanced(by: .seconds(5))))
+        let scope = receiver.connected(date: date, at: resumed)
+        XCTAssertEqual(scope, permission)
+        // Decode the existing poll shape with no new acknowledgement fields.
+        let original: [String: Any] = ["a": true, "b": true, "s": scope.uuidString]
+        let bytes = try JSONSerialization.data(withJSONObject: original)
+        let poll = try JSONDecoder().decode(NearbyFrame.self, from: bytes)
+        XCTAssertEqual(sender.settle(poll, at: resumed), .waiting)
+        let outside = try XCTUnwrap(sender.next(scope: poll.noteScope, at: resumed))
+        XCTAssertEqual(outside.id, first.id)
+        XCTAssertEqual(receiver.check(outside, date: date, at: resumed), .ignore)
+        var clock = NotePollInterval()
+        let next = clock.next(after: outside, requested: permission, received: false)
+        XCTAssertEqual(next, .milliseconds(100))
+        // A preceding helper may repeat the item. Do not confirm it to
+        // dislodge it and do not accelerate a repeated non-receipt.
+        XCTAssertEqual(clock.next(after: outside, requested: permission, received: false), NearbyWire.interval)
+        let following = resumed.advanced(by: next)
+        XCTAssertEqual(sender.settle(poll, at: following), .noReceipt)
+        XCTAssertEqual(sender.unconfirmed, 1)
+        XCTAssertEqual(sender.confirmed, 0)
+        XCTAssertEqual(sender.notes.map(\.id), [second.id])
+
+        let good = try XCTUnwrap(sender.next(scope: poll.noteScope, at: following))
+        XCTAssertEqual(receiver.check(good, date: date, at: following), .accept)
+        // Merely checking eligibility never marks the note as stored.
+        XCTAssertEqual(receiver.check(good, date: date, at: following), .accept)
+        receiver.published(good)
+        XCTAssertEqual(receiver.check(good, date: date, at: following), .duplicate)
+        var redelivered = good
+        redelivered.id = UUID()
+        XCTAssertEqual(receiver.check(redelivered, date: date, at: following), .duplicate)
+        var altered = good
+        altered.text = "Different text"
+        XCTAssertEqual(receiver.check(altered, date: date, at: following), .ignore)
+        var receipt = poll
+        receipt.receipt = second.id
+        XCTAssertEqual(sender.settle(receipt, at: following), .received(second.id))
+        XCTAssertTrue(sender.notes.isEmpty)
+        XCTAssertEqual(sender.settle(receipt, at: following), .waiting)
+        XCTAssertEqual(sender.confirmed, 1)
+        XCTAssertEqual(sender.unconfirmed, 1)
+    }
+
+    func testAChangedPermissionInterruptedPollOrMissingSaveNeverConfirmsANote() throws {
+        let now = ContinuousClock.now
+        let date = Date(timeIntervalSinceReferenceDate: 800_000)
+        let scope = UUID()
+        var sent = NoteOutbox()
+        sent.interrupted(scope: scope, at: now)
+        let one = note("First"), two = note("Second")
+        XCTAssertTrue(sent.queue(one, date: date, at: now))
+        XCTAssertTrue(sent.queue(two, date: date, at: now))
+        XCTAssertEqual(sent.next(scope: scope, at: now)?.id, one.id)
+        let consent = NearbyFrame(accepted: true, acceptsNotes: true, noteScope: scope)
+
+        for update in [NearbyFrame(accepted: true), NearbyFrame(accepted: false),
+                       NearbyFrame(accepted: true, acceptsNotes: true),
+                       NearbyFrame(accepted: true, acceptsNotes: true, noteScope: UUID())] {
+            var stopped = sent
+            XCTAssertEqual(stopped.settle(update, at: now), .stopped)
+            XCTAssertNil(stopped.next(scope: scope, at: now))
+            XCTAssertTrue(stopped.notes.isEmpty)
+            XCTAssertEqual(stopped.confirmed, 0)
+        }
+
+        var failedSave = sent
+        var unrelated = consent
+        unrelated.receipt = two.id
+        XCTAssertEqual(failedSave.settle(unrelated, at: now), .noReceipt)
+        XCTAssertEqual(failedSave.confirmed, 0)
+        XCTAssertEqual(failedSave.unconfirmed, 1)
+        XCTAssertEqual(failedSave.notes.map(\.id), [two.id])
+        XCTAssertEqual(failedSave.settle(unrelated, at: now), .waiting)
+        XCTAssertEqual(failedSave.notes.map(\.id), [two.id])
+
+        var interrupted = sent
+        interrupted.interrupted(scope: scope, at: now)
+        var late = consent
+        late.receipt = one.id
+        XCTAssertEqual(interrupted.settle(late, at: now), .waiting)
+        XCTAssertTrue(interrupted.notes.isEmpty)
+        XCTAssertEqual(interrupted.confirmed, 0)
+        var expired = sent
+        XCTAssertEqual(expired.settle(consent, at: now.advanced(by: .seconds(15))), .expired)
+        XCTAssertTrue(expired.notes.isEmpty)
+        XCTAssertEqual(expired.confirmed, 0)
+    }
+
+    func testReceiptRequiresUninterruptedPermissionAndASuccessfulPublication() throws {
+        let scope = UUID()
+        var queued = note()
+        queued.recovery = scope
+        queued.created = .now
+        var writes = 0
+        func persist(_ value: NearbyNote) -> Bool { writes += 1; return false }
+        XCTAssertEqual(NoteReceipt.review(queued, requested: nil, current: scope, receive: persist), .unauthorized)
+        XCTAssertEqual(NoteReceipt.review(queued, requested: scope, current: nil, receive: persist), .unauthorized)
+        XCTAssertEqual(NoteReceipt.review(queued, requested: scope, current: UUID(), receive: persist), .unauthorized)
+        let newScope = UUID()
+        XCTAssertEqual(NoteReceipt.review(queued, requested: newScope, current: newScope, receive: persist), .unauthorized)
+        XCTAssertEqual(writes, 0)
+        XCTAssertEqual(NoteReceipt.review(queued, requested: scope, current: scope, receive: persist), .unconfirmed)
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(NoteReceipt.review(queued, requested: scope, current: scope) { $0 == queued }, .confirmed(queued.id))
+        // A normal one-off note has no outage fields and uses the same gate.
+        let live = note()
+        XCTAssertEqual(NoteReceipt.review(live, requested: scope, current: scope) { $0 == live }, .confirmed(live.id))
+        XCTAssertEqual(NoteReceipt.review(live, requested: scope, current: nil, receive: persist), .unauthorized)
+        XCTAssertEqual(writes, 1)
+    }
+
+    func testClockCorrectionsCannotExtendTwoMinutesOrTheRecoveryBurst() throws {
+        let wall = Date(timeIntervalSinceReferenceDate: 800_000)
+        let start = ContinuousClock.now
+        var disconnected = NoteRecovery()
+        let scope = disconnected.connected(date: wall, at: start)
+        disconnected.disconnected(date: wall, at: start)
+        // An unsuccessful reconnection cannot move the initial loss forward.
+        disconnected.disconnected(date: wall.addingTimeInterval(60), at: start.advanced(by: .seconds(60)))
+        let end = start.advanced(by: .seconds(120))
+        for elapsed in [-5.0, 125.0] {
+            var receiver = disconnected
+            let corrected = wall.addingTimeInterval(elapsed)
+            XCTAssertEqual(receiver.connected(date: corrected, at: end), scope)
+            var sample = note()
+            sample.created = corrected.addingTimeInterval(5)
+            sample.recovery = scope
+            let last = end.advanced(by: .milliseconds(14_999))
+            XCTAssertEqual(receiver.check(sample, date: corrected.addingTimeInterval(20), at: last), .accept)
+            XCTAssertEqual(receiver.check(sample, date: corrected.addingTimeInterval(20.1), at: last), .ignore)
+            XCTAssertEqual(receiver.check(sample, date: corrected.addingTimeInterval(-5), at: last), .accept)
+            XCTAssertEqual(receiver.check(sample, date: corrected.addingTimeInterval(-5.1), at: last), .ignore)
+            XCTAssertEqual(receiver.check(sample, date: corrected, at: end.advanced(by: .seconds(15))), .ignore)
+        }
+        for elapsed in [-5.1, 125.1] {
+            var receiver = disconnected
+            XCTAssertNotEqual(receiver.connected(date: wall.addingTimeInterval(elapsed), at: end), scope)
+        }
+        XCTAssertNotEqual(disconnected.connected(date: wall, at: end.advanced(by: .milliseconds(1))), scope)
+    }
+}

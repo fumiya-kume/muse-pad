@@ -861,7 +861,9 @@ extension MusePhone {
         case .duplicate: return true
         case .accept: break
         }
-        if archive.history.notices.contains(where: { $0.id == note.id }) { return true }
+        if let received = archive.history.notices.first(where: { $0.id == note.id }) {
+            return received.bundleID == note.source && received.message == note.text
+        }
         let notice = PhoneNotice(companion: note, time: time)
         let arrivedDuringReview = bus.phonePromptVisible
         guard commit({ state in

@@ -197,6 +197,7 @@ import UIKit
         }
         let item = pending
         let created = queuedAt
+        let unfinished = !outbox.notes.isEmpty || outbox.unconfirmed > 0
         stop()
         // Continue the visible foreground session only. A manual stop, app
         // suspension or permission loss clears the queue immediately.
@@ -205,6 +206,10 @@ import UIKit
         outbox.interrupted(scope: scope, at: .now)
         if let item, item.recovery == nil, let created, let lastSeen, created >= lastSeen {
             _ = outbox.queue(item, date: created, at: .now)
+        }
+        if unfinished || (item != nil && outbox.notes.isEmpty) {
+            noteStatus = recoveryStopped
+            return
         }
         noteStatus = cabinText("Connection interrupted. Reconnect this iPad within two minutes.",
                                "接続が途切れました。2分以内に同じiPadへ再接続してください。",
@@ -232,9 +237,7 @@ import UIKit
         } else if !outbox.notes.isEmpty && !outbox.waiting(at: .now) && !outbox.delivering(at: .now) {
             if pending?.recovery != nil { pending = nil }
             outbox = NoteOutbox()
-            noteStatus = cabinText("Recovery expired. Check the iPad before sending again.",
-                                   "復元期間が終了しました。再送前にiPadで確認してください。",
-                                   "恢复时间已过。请先检查 iPad 再重发。", "恢復時間已過。請先檢查 iPad 再重傳。")
+            noteStatus = recoveryStopped
         }
     }
 
@@ -357,30 +360,20 @@ import UIKit
             permittedUntil = nil
             deadline = nil
             status = cabinText("Verified iPad nearby", "登録したiPadを確認済み", "已确认 iPad 在附近", "已確認 iPad 在附近")
-            if let receipt = frame.receipt, pending?.id == receipt {
-                outbox.remove(receipt)
-                pending = nil
-                queuedAt = nil
-                lastReceipt = receipt
-                noteStatus = cabinText("Received on the iPad.", "iPadが受領しました。", "iPad 已接收。", "iPad 已接收。")
-            }
+            if wasLive { settleNote(frame, at: now) }
             allowsNotes = frame.acceptsNotes
             let changed = noteScope != nil && frame.noteScope != noteScope
             if wasLive && (changed || !allowsNotes) && (pending != nil || !outbox.notes.isEmpty) {
                 pending = nil
                 queuedAt = nil
                 outbox = NoteOutbox()
-                noteStatus = cabinText("Notes paused. Check the iPad before resending.", "メモは停止中です。再送前にiPadで確認してください。",
-                          "备忘录已暂停。重新发送前，请先检查 iPad。", "備忘錄已暫停。重新傳送前，請先查看 iPad。")
+                noteStatus = permissionStopped
             }
             noteScope = allowsNotes ? frame.noteScope : nil
             if allowsNotes, pending == nil, !outbox.notes.isEmpty, withdrawal == nil {
+                let inTime = outbox.waiting(at: now) || outbox.delivering(at: now)
                 pending = outbox.next(scope: frame.noteScope, at: now)
-                if pending == nil {
-                    noteStatus = cabinText("This iPad could not resume the queue. No queued notes were sent.",
-                                           "同じ許可を確認できなかったため、保留中のメモは送信されませんでした。",
-                                           "无法确认接收权限，未发送等候中的备忘。", "無法確認接收權限，未傳送等候中的備忘。")
-                }
+                if pending == nil { noteStatus = inTime ? permissionStopped : recoveryStopped }
             }
         }
         let reply = NearbyFrame(accepted: accepted, note: mayDeliver && withdrawal == nil ? pending : nil,
@@ -389,6 +382,54 @@ import UIKit
         withdrawal = nil
         session = link
         lastSent = .now
+    }
+
+    private var permissionStopped: String {
+        cabinText("Note permission changed. Check the iPad before resending.",
+                  "メモの受信許可が変わりました。再送前にiPadで確認してください。",
+                  "接收备忘录的权限已更改。重发前请先检查 iPad。",
+                  "接收備忘錄的權限已變更。重傳前請先檢查 iPad。")
+    }
+
+    private var recoveryStopped: String {
+        cabinText("Recovery stopped. Check which notes arrived on the iPad before resending.",
+                  "復元を終了しました。再送前にiPadに届いたメモを確認してください。",
+                  "恢复已停止。重发前请先查看 iPad 已收到哪些备忘录。",
+                  "恢復已停止。重傳前請先查看 iPad 已收到哪些備忘錄。")
+    }
+
+    private func settleNote(_ frame: NearbyFrame, at now: ContinuousClock.Instant) {
+        guard let previous = pending else { return }
+        let recovering = previous.recovery != nil
+        let result: NoteOutbox.Progress
+        if recovering {
+            result = outbox.settle(frame, at: now)
+        } else if frame.receipt == previous.id {
+            result = .received(previous.id)
+        } else {
+            // A fresh note may still be waiting for its first poll.
+            return
+        }
+
+        switch result {
+        case .waiting: return
+        case .received(let receipt):
+            lastReceipt = receipt
+            noteStatus = cabinText("Received on the iPad.", "iPadが受領しました。", "iPad 已接收。", "iPad 已接收。")
+        case .noReceipt: lastReceipt = nil
+        case .stopped: noteStatus = permissionStopped
+        case .expired: noteStatus = recoveryStopped
+        }
+        pending = nil
+        queuedAt = nil
+        if recovering && outbox.unconfirmed > 0 {
+            let received = outbox.confirmed, missing = outbox.unconfirmed
+            noteStatus = cabinText(
+                "Received: \(received). Unconfirmed: \(missing). Check the iPad before resending.",
+                "受領済み\(received)件、受領未確認\(missing)件。再送前にiPadで確認してください。",
+                "已接收 \(received) 条，未确认 \(missing) 条。重发前请先检查 iPad。",
+                "已接收 \(received) 則，未確認 \(missing) 則。重傳前請先檢查 iPad。")
+        }
     }
 
     private var mayDeliver: Bool { live && allowsNotes }

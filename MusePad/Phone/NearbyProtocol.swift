@@ -114,6 +114,13 @@ struct NoteOutbox: Equatable {
     private var scope: UUID?
     private var lost: ContinuousClock.Instant?
     private var resumed: ContinuousClock.Instant?
+    private var offered: UUID?
+    private(set) var confirmed = 0
+    private(set) var unconfirmed = 0
+
+    enum Progress: Equatable {
+        case waiting, received(UUID), noReceipt, stopped, expired
+    }
 
     mutating func interrupted(scope: UUID, at now: ContinuousClock.Instant) {
         self = Self()
@@ -141,7 +148,37 @@ struct NoteOutbox: Equatable {
         return true
     }
 
-    mutating func remove(_ id: UUID) { notes.removeAll { $0.id == id } }
+    mutating func remove(_ id: UUID) {
+        if id == offered { offered = nil }
+        notes.removeAll { $0.id == id }
+    }
+
+    /// The devices alternate an authenticated poll and exactly one response.
+    /// A subsequent poll settles only the head offered on the preceding one.
+    /// Missing confirmation is never a receipt or permission to retry.
+    mutating func settle(_ poll: NearbyFrame, at now: ContinuousClock.Instant) -> Progress {
+        guard let offered, notes.first?.id == offered else { return .waiting }
+        guard poll.accepted, poll.valid(fromTablet: true) else {
+            self = Self()
+            return .stopped
+        }
+        if poll.receipt == offered {
+            remove(offered)
+            confirmed += 1
+            return .received(offered)
+        }
+        guard poll.acceptsNotes, poll.noteScope == scope else {
+            self = Self()
+            return .stopped
+        }
+        guard delivering(at: now) else {
+            self = Self()
+            return .expired
+        }
+        remove(offered)
+        unconfirmed += 1
+        return .noReceipt
+    }
 
     mutating func next(scope current: UUID?, at now: ContinuousClock.Instant) -> NearbyNote? {
         guard let current, current == scope, !notes.isEmpty,
@@ -150,12 +187,45 @@ struct NoteOutbox: Equatable {
             return nil
         }
         if resumed == nil { resumed = now }
+        offered = notes.first?.id
         return notes.first
     }
 
     func delivering(at now: ContinuousClock.Instant) -> Bool {
         guard let resumed else { return false }
         return resumed <= now && now < resumed.advanced(by: .seconds(15))
+    }
+}
+
+/// Compare the authorization at the poll with the one at publication. The
+/// receiver returns true only for a saved note or a confirmed duplicate.
+enum NoteReceipt: Equatable {
+    case unauthorized, unconfirmed, confirmed(UUID)
+
+    static func review(_ note: NearbyNote, requested: UUID?, current: UUID?,
+                       receive: (NearbyNote) -> Bool) -> Self {
+        guard let requested, requested == current, note.recovery == nil || note.recovery == requested else {
+            return .unauthorized
+        }
+        guard note.valid, note.silent != true, receive(note) else { return .unconfirmed }
+        return .confirmed(note.id)
+    }
+}
+
+/// Advance past a declined recovery item without a two-second gap. An older
+/// helper may keep offering it. Never poll rapidly for the same refused item.
+struct NotePollInterval {
+    private var refused: UUID?
+
+    mutating func next(after note: NearbyNote, requested scope: UUID, received: Bool) -> Duration {
+        guard note.recovery == scope else { return NearbyWire.interval }
+        if received {
+            refused = nil
+        } else {
+            guard refused != note.id else { return NearbyWire.interval }
+            refused = note.id
+        }
+        return .milliseconds(100)
     }
 }
 
@@ -213,9 +283,12 @@ struct NoteRecovery: Equatable {
               event >= lost.date.addingTimeInterval(-5), event <= resumed.date.addingTimeInterval(5) else {
             return .ignore
         }
+        if let prior = delivered.first(where: { $0.id == note.id }) {
+            return prior.text == note.text && prior.source == note.source ? .duplicate : .ignore
+        }
         if delivered.contains(where: {
-            $0.id == note.id || ($0.text == note.text && $0.source == note.source &&
-                                  abs(event.timeIntervalSince($0.created ?? .distantPast)) <= 5)
+            $0.text == note.text && $0.source == note.source &&
+                abs(event.timeIntervalSince($0.created ?? .distantPast)) <= 5
         }) { return .duplicate }
         return delivered.count < 40 ? .accept : .ignore
     }
