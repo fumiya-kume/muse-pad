@@ -79,13 +79,37 @@ struct ReleaseReport {
 }
 
 enum ReleaseCadence {
+    typealias Instant = ContinuousClock.Instant
+    static let sharedSeconds: TimeInterval = 60
+
+    private static func interval(initial: Bool, failed: Bool) -> TimeInterval {
+        initial ? 180 : (failed ? 600 : 6 * 3600)
+    }
+
     static func next(launch: Date, lastAttempt: Date?, failed: Bool = false) -> Date {
-        lastAttempt?.addingTimeInterval(failed ? 600 : 6 * 3600) ?? launch.addingTimeInterval(180)
+        (lastAttempt ?? launch).addingTimeInterval(interval(initial: lastAttempt == nil, failed: failed))
     }
 
     static func reuse(completion: Date?, now: Date) -> Bool {
         guard let completion else { return false }
-        return (0.0..<60.0).contains(now.timeIntervalSince(completion))
+        return (0..<sharedSeconds).contains(now.timeIntervalSince(completion))
+    }
+
+    /// Use elapsed time, including device sleep, for decisions within a launch.
+    static func next(launch: Instant, lastAttempt: Instant?, failed: Bool = false) -> Instant {
+        let delay = interval(initial: lastAttempt == nil, failed: failed)
+        return (lastAttempt ?? launch).advanced(by: .seconds(delay))
+    }
+
+    static func reuse(completion: Instant?, now: Instant) -> Bool {
+        guard let completion else { return false }
+        return now >= completion && now < completion.advanced(by: .seconds(sharedSeconds))
+    }
+
+    /// Only the UI needs a civil date. Recalculate it after a clock correction.
+    static func displayed(_ deadline: Instant, at instant: Instant, now: Date) -> Date {
+        let remaining = instant.duration(to: deadline).components
+        return now.addingTimeInterval(Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18)
     }
 }
 

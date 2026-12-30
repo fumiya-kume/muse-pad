@@ -22,12 +22,13 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private var pageTicket = UUID()
     private var pageTask: Task<Void, Never>?
     private var result: ReleaseReport?
-    private let launched: Date
+    private let launched: ContinuousClock.Instant
+    private let instant: () -> ContinuousClock.Instant
     private let now: () -> Date
     private let load: Loader
-    private var lastAttempt: Date?
+    private var lastAttempt: ContinuousClock.Instant?
     private var lastFailed = false
-    private var lastCompletion: Date?
+    private var lastCompletion: ContinuousClock.Instant?
     private var check: Task<ReleaseReport?, Never>?
     private var checkID = UUID()
     private var wakeup: Task<Void, Never>?
@@ -70,13 +71,15 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     init(current: String? = nil, record: URL? = nil, preferences: UserDefaults = .standard,
          remove: @escaping Remove = { try FileManager.default.removeItem(at: $0) },
-         now: @escaping () -> Date = { Date() }, load: Loader? = nil) {
+         now: @escaping () -> Date = { Date() },
+         instant: @escaping () -> ContinuousClock.Instant = { .now }, load: Loader? = nil) {
         self.current = current ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
         self.record = record ?? URL.applicationSupportDirectory.appending(path: "RoomReleaseSetting.json")
         self.preferences = preferences
         self.remove = remove
         self.now = now
-        self.launched = now()
+        self.instant = instant
+        self.launched = instant()
         self.load = load ?? { try await RoomReleases.fetch() }
     }
 
@@ -154,7 +157,8 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         let ownerChanged = owner != status.owner
         owner = status.owner
         if ownerChanged || !status.foreground || !status.ready { retryOnReconnect = false }
-        if ownerChanged || !status.foreground { cancelPage() }
+        if ownerChanged { discardPageState() }
+        else if !status.foreground { cancelPage() }
         if ownerChanged || !canCheck {
             interrupt()
             cancelRefresh()
@@ -294,10 +298,9 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private func schedule() {
         wakeup?.cancel()
         guard eligible, check == nil else { return }
-        let deadline = nextAutomaticCheck
-        let delay = max(0, deadline.timeIntervalSince(now()))
+        let delay = max(Duration.zero, instant().duration(to: automaticDeadline))
         wakeup = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            do { try await Task.sleep(for: delay, clock: .continuous) } catch { return }
             guard !Task.isCancelled, let self, self.eligible else { return }
             self.wakeup = nil
             await self.lookup()
@@ -305,12 +308,18 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     }
 
     var nextCheck: Date? {
-        guard let lastCompletion, ReleaseCadence.reuse(completion: lastCompletion, now: now()) else { return nil }
-        return lastCompletion.addingTimeInterval(60)
+        let sample = instant()
+        guard let lastCompletion, ReleaseCadence.reuse(completion: lastCompletion, now: sample) else { return nil }
+        let deadline = lastCompletion.advanced(by: .seconds(ReleaseCadence.sharedSeconds))
+        return ReleaseCadence.displayed(deadline, at: sample, now: now())
+    }
+
+    private var automaticDeadline: ContinuousClock.Instant {
+        ReleaseCadence.next(launch: launched, lastAttempt: lastAttempt, failed: lastFailed)
     }
 
     var nextAutomaticCheck: Date {
-        ReleaseCadence.next(launch: launched, lastAttempt: lastAttempt, failed: lastFailed)
+        ReleaseCadence.displayed(automaticDeadline, at: instant(), now: now())
     }
 
     private var safeToLeave: Bool {
@@ -340,6 +349,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
             self.pageState = .opening
             open(page) { [weak self] accepted in
                 guard let self, self.pageTicket == token, self.pageState == .opening else { return }
+                guard self.bus?.link.owner == owner else { self.discardPageState(); return }
                 self.pageState = accepted ? .opened : .failed
             }
             return true
@@ -356,10 +366,16 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     func cancelPage() {
         guard pageState == .waiting else { return }
+        discardPageState(next: .cancelled)
+    }
+
+    /// An issued system handoff cannot be recalled. Discard its callback and
+    /// visible status when the owner changes, even if it never completes.
+    private func discardPageState(next: ReleasePageState = .idle) {
         pageTicket = UUID()
         pageTask?.cancel()
         pageTask = nil
-        pageState = .cancelled
+        if pageState != next { pageState = next }
     }
 
     var pageMessage: String {
@@ -386,7 +402,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private func checkedReport() async throws -> ReleaseReport {
         try Task.checkCancellation()
         guard canCheck else { throw RoomFailure("Release check interrupted") }
-        if ReleaseCadence.reuse(completion: lastCompletion, now: now()) {
+        if ReleaseCadence.reuse(completion: lastCompletion, now: instant()) {
             guard let result else { throw RoomFailure("Release check unavailable") }
             return result
         }
@@ -414,7 +430,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                 guard let self, self.checkID == id else { return nil }
                 guard self.canCheck else { self.interrupt(); return nil }
                 self.check = nil
-                self.lastAttempt = self.now()
+                self.lastAttempt = self.instant()
                 self.lastCompletion = self.lastAttempt
                 self.lastFailed = outcome == nil
                 self.result = outcome
@@ -449,7 +465,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         interrupt()
         // Never cache cancellation as a result. A manual retry can run now,
         // but a timer already due must not immediately undo the user's choice.
-        lastAttempt = now()
+        lastAttempt = instant()
         lastFailed = false
         schedule()
     }
@@ -522,7 +538,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private func resetOwner() {
         eligible = false
         owner = nil
-        cancelPage()
+        discardPageState()
         wakeup?.cancel()
         interrupt()
         awaitingOwnerErase = true
