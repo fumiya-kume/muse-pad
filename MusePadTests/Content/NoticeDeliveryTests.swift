@@ -490,6 +490,84 @@ final class NoticeDeliveryTests: XCTestCase {
     }
 
     @MainActor
+    func testSchedulePersistsOnlyThePendingWidgetDenialBeforeHandoff() async throws {
+        let time = NoticeClock()
+        let room = time.room()
+        defer { room.close() }
+        let store = try XCTUnwrap(room.model.archive)
+        let index = room.root.appendingPathComponent("Library.plist")
+        _ = try await room.command(.schedule, time.fields)
+        let hosts = ["one.example.org", "two.example.org"]
+        room.source["note.htm"] = Data("<p>Note</p>".utf8)
+        _ = try await room.command(.save, ["name": "note", "path": "note.htm", "hosts": hosts])
+        let question = try XCTUnwrap(room.model.prompt)
+        let initial = try XCTUnwrap(room.model.library.panel("note"))
+        let original = try Data(contentsOf: index)
+        let snapshot = try PropertyListDecoder().decode(RoomArchive.Envelope.self, from: original)
+        let payload = store.file(initial.asset)
+        let hold = room.root.appendingPathComponent("missing.fixture")
+        try FileManager.default.moveItem(at: payload, to: hold)
+        room.model.promptAppeared(question)
+        room.model.choose(.decline, for: question)
+        XCTAssertTrue(room.model.widgetStopsPending)
+        XCTAssertTrue(room.model.stopPending(initial, host: hosts[0]))
+        XCTAssertFalse(room.model.stopPending(initial, host: hosts[1]))
+        XCTAssertFalse(try store.matchesPublished(room.model.library))
+        XCTAssertTrue(try store.matchesPublished(room.model.library, applyingStops: {
+            room.model.stopPending($0, host: $1)
+        }))
+        var posts = 0
+        room.bus.postDevice = { _, _, allowed, submit in
+            XCTAssertTrue(allowed())
+            XCTAssertTrue(try store.matchesPublished(room.model.library))
+            XCTAssertFalse(room.model.widgetStopsPending)
+            let saved = try XCTUnwrap(store.load().panel("note"))
+            XCTAssertEqual(saved.access.denied, [hosts[0]])
+            XCTAssertEqual(saved.access.pending, [hosts[1]])
+            XCTAssertTrue(saved.access.allowed.isEmpty)
+            try submit()
+            posts += 1
+        }
+        time.offset = 0
+        room.model.tick()
+        XCTAssertFalse(room.model.delivery.busy)
+        XCTAssertEqual(try Data(contentsOf: index), original)
+        try FileManager.default.moveItem(at: hold, to: payload)
+        enum Difference: CaseIterable { case owner, schedule, revision, decision, otherHost, memo }
+        for difference in Difference.allCases {
+            var other = snapshot.library
+            switch difference {
+            case .owner: break
+            case .schedule:
+                try other.removeNotice("weekly")
+            case .revision:
+                try other.edit("note") { $0.access = WidgetAccess(requesting: hosts) }
+            case .decision, .otherHost:
+                let host = hosts[difference == .decision ? 0 : 1]
+                try other.edit("note") {
+                    try $0.access.decide(.remember, hosts: [host], revision: initial.access.revision)
+                }
+            case .memo:
+                other.memo = "Changed"
+            }
+            let changed = RoomArchive.Envelope(scope: difference == .owner ? "other" : "one", library: other)
+            let bytes = try PropertyListEncoder().encode(changed)
+            try bytes.write(to: index, options: .atomic)
+            room.model.tick()
+            XCTAssertFalse(room.model.delivery.busy)
+            XCTAssertTrue(room.model.widgetStopsPending)
+            XCTAssertEqual(try Data(contentsOf: index), bytes)
+            XCTAssertEqual(posts, 0)
+        }
+        try original.write(to: index, options: .atomic)
+        room.model.retry()
+        try await settle { !room.model.delivery.busy }
+        XCTAssertEqual(posts, 1)
+        XCTAssertFalse(room.model.widgetStopsPending)
+        XCTAssertEqual(try store.load().panel("note")?.access.denied, [hosts[0]])
+    }
+
+    @MainActor
     func testMondayBudgetSurvivesSundayRollbackSaveFailureAndRemountWithoutBlockingOtherSchedules() async throws {
         for blocked in [false, true] {
             let time = NoticeClock()

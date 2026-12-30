@@ -112,8 +112,11 @@ import Foundation
 
     /// A previous writer can finish after the protected room was replaced.
     /// Never use load() here: an owner mismatch in load() replaces the room.
-    private func verifyArchive(in room: MuseContent) throws {
-        guard let archive = room.archive, try archive.matchesPublished(room.library) else {
+    private func verifyArchive(in room: MuseContent, beforeSave: Bool = false) throws {
+        guard let archive = room.archive,
+              try archive.matchesPublished(room.library, applyingStops: { panel, host in
+                  beforeSave && room.widgetStopsPending && room.stopPending(panel, host: host)
+              }) else {
             interrupted = nil
             unsaved = nil
             throw ReplacedArchive()
@@ -123,7 +126,9 @@ import Foundation
     /// Every reservation, expiry, cancellation and retirement uses this
     /// same comparison, including a no-op retirement before the next item.
     private func save(in room: MuseContent, _ edit: (inout RoomLibrary) -> Void) throws {
-        try verifyArchive(in: room)
+        // A prior widget refusal may join this publication. The transport
+        // still requires strict on-disk equality at the final handoff.
+        try verifyArchive(in: room, beforeSave: true)
         try room.commit(edit)
     }
 

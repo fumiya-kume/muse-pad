@@ -513,13 +513,26 @@ final class RoomArchive {
 
     /// A failed schedule save may be retried only against the same stored
     /// room. Unlike load(), this never creates, repairs, prunes or replaces.
-    func matchesPublished(_ library: RoomLibrary) throws -> Bool {
+    func matchesPublished(_ library: RoomLibrary,
+                          applyingStops stopped: (SavedPanel, String) -> Bool = { _, _ in false }) throws -> Bool {
         guard try manager.attributesOfItem(atPath: root.path)[.type] as? FileAttributeType == .typeDirectory,
               try manager.attributesOfItem(atPath: index.path)[.type] as? FileAttributeType == .typeRegular
         else { throw Self.storage }
         let bytes = try Data(contentsOf: index)
         let saved = try PropertyListDecoder().decode(Envelope.self, from: bytes)
-        return saved.scope == scope && saved.library == library
+        guard saved.scope == scope else { return false }
+        var snapshot = saved.library
+        if snapshot == library { return true }
+        // An independently recorded refusal may already be effective in
+        // memory. Normalize only unanswered hosts of that exact revision.
+        // A changed grant, revision, schedule or any other edit still fails.
+        for index in snapshot.panels.indices {
+            let panel = snapshot.panels[index]
+            for host in panel.access.pending where stopped(panel, host) {
+                try snapshot.panels[index].access.decide(.decline, hosts: [host], revision: panel.access.revision)
+            }
+        }
+        return snapshot == library
     }
 
     func publish(_ library: RoomLibrary) throws {
