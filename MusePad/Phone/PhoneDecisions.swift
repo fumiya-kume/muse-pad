@@ -10,11 +10,12 @@ struct PhoneSelection: Identifiable {
 
 extension MusePhone {
     private var ownerCheckNeeded: Bool {
-        bus.passcodeSet && !(bus.trustedDevicePresent && radio.verified)
+        guard let bus else { return true }
+        return bus.passcodeSet && !(bus.trustedDevicePresent && radio.verified)
     }
 
     private var admitted: Bool {
-        guard usable, bus.link.status == .ready, archive.owner != nil,
+        guard let bus, usable, bus.link.status == .ready, archive.owner != nil,
               bus.conditions.owner == archive.owner, bus.conditions.ready,
               device.foreground(), bus.chatAllowed,
               recipientReady, bus.link.chatStorage == .ready, !bus.link.chatCreating,
@@ -53,8 +54,8 @@ extension MusePhone {
 
     private var readState: PhoneReadPermit.State {
         PhoneReadPermit.State(ticket: operationID, owner: archive.owner, recipient: recipient,
-                              preferences: archive.preferences, history: archive.history, passcode: bus.passcodeSet,
-                              trusted: bus.trustedDevicePresent, nearby: radio.verified)
+                              preferences: archive.preferences, history: archive.history, passcode: bus?.passcodeSet ?? true,
+                              trusted: bus?.trustedDevicePresent ?? false, nearby: radio.verified)
     }
 
     private func retire(_ ticket: UUID) {
@@ -70,14 +71,15 @@ extension MusePhone {
     func perform(_ incoming: PhoneOperation) async throws -> RoomReply {
         try incoming.requireProvider()
         if case .candidates = incoming { throw RoomFailure("Unknown phone operation.") }
-        guard admitted, operationID == nil, !settingsVisible, !bus.conditions.modal,
-              !bus.conditions.pendingDecision, !bus.phonePromptVisible, review == nil, !dialInProgress else {
+        guard admitted, operationID == nil, !settingsVisible, bus?.conditions.modal == false,
+              bus?.conditions.pendingDecision == false, bus?.phonePromptVisible == false,
+              review == nil, !dialInProgress else {
             throw RoomFailure("busy: keep the room open and check the current phone connection.")
         }
         let ticket = UUID()
         operationID = ticket
         operationRecipient = recipient
-        operationGate = bus.chatPermissionRevision
+        operationGate = bus?.chatPermissionRevision
         var queued = false
         defer { if !queued { retire(ticket) } }
         purge()
@@ -115,12 +117,13 @@ extension MusePhone {
         let measurementRevision = environment.revision
         let question = PhoneReview(operation: request, choices: [], locked: ownerCheckNeeded)
         var approvedOnce = false
-        let privacy = bus.trainingPolicyRevision
-        let proof = bus.trainingPhoneRevision
+        guard let privacy = bus?.trainingPolicyRevision, let proof = bus?.trainingPhoneRevision else {
+            throw RoomFailure("Owner authorization changed.")
+        }
         if policy == .ask || ownerCheckNeeded {
             let answer = await decide(question)
             try check(ticket)
-            guard bus.trainingPolicyRevision == privacy, bus.trainingPhoneRevision == proof,
+            guard bus?.trainingPolicyRevision == privacy, bus?.trainingPhoneRevision == proof,
                   archive.preferences.selectedContacts == preferences.selectedContacts,
                   selectedHistory.matches(archive.history, for: scope) else {
                 throw RoomFailure("Owner authorization changed.")
@@ -136,7 +139,7 @@ extension MusePhone {
                 if case .candidates(let query, let choices) = request {
                     let fresh = try await people(query, for: ticket)
                     guard PhoneChoice.options(fresh) == choices, question.current,
-                          bus.trainingPolicyRevision == privacy, bus.trainingPhoneRevision == proof else {
+                          bus?.trainingPolicyRevision == privacy, bus?.trainingPhoneRevision == proof else {
                         throw RoomFailure("Contact details changed. No handoff.")
                     }
                 }
@@ -157,7 +160,7 @@ extension MusePhone {
         let permit = PhoneReadPermit(state: readState, scope: scope, review: question, approvedOnce: approvedOnce)
         let authorized: @MainActor () -> Bool = { [weak self] in
             guard let self, self.admitted, !self.settingsVisible, self.review == nil,
-                  !self.bus.phonePromptVisible else { return false }
+                  self.bus?.phonePromptVisible == false else { return false }
             return permit.permits(self.readState, admitted: self.admitted,
                                   contactsAllowed: scope != .contacts || self.device.contacts().canLookUp)
         }
@@ -234,8 +237,9 @@ extension MusePhone {
         if let choice = choices.first, let refusal = deniedDestinations.decision(for: choice.destination) {
             throw failure(refusal)
         }
-        let privacy = bus.trainingPolicyRevision
-        let proof = bus.trainingPhoneRevision
+        guard let privacy = bus?.trainingPolicyRevision, let proof = bus?.trainingPhoneRevision else {
+            throw RoomFailure("Owner authorization changed.")
+        }
         let question = PhoneReview(operation: .call(to: target), choices: choices, locked: ownerCheckNeeded)
         let answer = await decide(question)
         try check(ticket)
@@ -251,8 +255,8 @@ extension MusePhone {
         }
         try check(ticket)
         guard question.current else { throw failure(.timeout) }
-        guard bus.trainingPolicyRevision == privacy, bus.trainingPhoneRevision == proof,
-              !bus.phonePromptVisible, !settingsVisible else {
+        guard bus?.trainingPolicyRevision == privacy, bus?.trainingPhoneRevision == proof,
+              bus?.phonePromptVisible == false, !settingsVisible else {
             throw RoomFailure("Owner authorization changed.")
         }
         let result = try await open(choice)
@@ -269,8 +273,10 @@ extension MusePhone {
     }
 
     private func decide(_ question: PhoneReview) async -> PhoneAnswer {
-        guard admitted, !bus.conditions.modal, !bus.conditions.pendingDecision, review == nil,
-              !bus.phonePromptVisible, operationID != nil else { return .cancelled }
+        // Do not hold the room across the suspension. Its lifetime observer
+        // retires an unanswered review if the room is torn down.
+        guard admitted, bus?.conditions.modal == false, bus?.conditions.pendingDecision == false,
+              review == nil, bus?.phonePromptVisible == false, operationID != nil else { return .cancelled }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 approval = continuation
@@ -284,6 +290,12 @@ extension MusePhone {
     }
 
     private func present(_ question: PhoneReview) {
+        guard let bus else {
+            let pending = approval
+            approval = nil
+            pending?.resume(returning: .cancelled)
+            return
+        }
         voicePrompt = nil
         voiceConversation = nil
         voiceEvent = nil
@@ -303,7 +315,7 @@ extension MusePhone {
     }
 
     private func permitsVoice(_ id: UUID) -> Bool {
-        guard voicePrompt == id, let conversation = voiceConversation, bus.phoneVoiceInput?.id == conversation,
+        guard let bus, voicePrompt == id, let conversation = voiceConversation, bus.phoneVoiceInput?.id == conversation,
               admitted, bus.phonePromptVisible, !verificationPending, !bus.passcodeSet, !bus.conditions.muted,
               !UIAccessibility.isVoiceOverRunning, bus.media.inCall, !bus.media.video, operationID != nil,
               archive.preferences.spokenDecisions == true, let question = review,
@@ -316,12 +328,13 @@ extension MusePhone {
     func displayed(_ id: UUID) {
         guard review?.id == id, voiceEvent == .waiting, voicePrompt == nil else { return }
         voicePrompt = id
-        guard permitsVoice(id), let input = bus.phoneVoiceInput else { voiceEvent = .touch; return }
+        guard permitsVoice(id), let input = bus?.phoneVoiceInput else { voiceEvent = .touch; return }
+        reviewVoiceInput = input
         input.displayed(id, permitted: { [weak self] in self?.permitsVoice(id) == true }) { [weak self] event in
             guard let self, self.review?.id == id, self.voicePrompt == id else { return }
             guard case .answer(let word) = event else { self.voiceEvent = event; return }
-            guard self.permitsVoice(id), let question = self.review,
-                  let decision = question.spokenAnswer(word, id: id, passcodeSet: self.bus.passcodeSet) else {
+            guard let bus = self.bus, self.permitsVoice(id), let question = self.review,
+                  let decision = question.spokenAnswer(word, id: id, passcodeSet: bus.passcodeSet) else {
                 self.voiceEvent = .touch
                 return
             }
@@ -335,11 +348,13 @@ extension MusePhone {
         voicePrompt = nil
         voiceConversation = nil
         voiceEvent = .touch
-        bus.phoneVoiceInput?.cancel(id)
+        let input = reviewVoiceInput ?? bus?.phoneVoiceInput
+        reviewVoiceInput = nil
+        input?.cancel(id)
     }
 
     func unlock(_ id: UUID) {
-        guard let question = review, question.id == id, question.current, question.locked,
+        guard let bus, let question = review, question.id == id, question.current, question.locked,
               !question.local, admitted, !verificationPending, let verify = bus.authorizeQuestion,
               let ticket = operationID else { return }
         let policy = bus.trainingPolicyRevision
@@ -351,9 +366,9 @@ extension MusePhone {
                                "このiPadで依頼内容を確認します。実行するかは次の画面で選べます。",
                       "请在 iPad 上查看此请求，并在下一个画面决定是否继续。", "請在 iPad 上查看此要求，並在下一個畫面決定是否繼續。"),
             action: cabinText("Review request", "依頼内容を確認", "查看请求", "查看要求")) { [weak self] in
-                guard let self, self.admitted, self.verificationPending, self.operationID == ticket,
-                      self.bus.phonePromptVisible, self.bus.trainingPolicyRevision == policy,
-                      self.bus.trainingPhoneRevision == proof, self.bus.passcodeSet,
+                guard let self, let currentBus = self.bus, self.admitted, self.verificationPending, self.operationID == ticket,
+                      currentBus.phonePromptVisible, currentBus.trainingPolicyRevision == policy,
+                      currentBus.trainingPhoneRevision == proof, currentBus.passcodeSet,
                       self.recipient == access.recipient, self.archive.owner == access.owner,
                       self.archive.preferences == access.preferences, let current = self.review,
                       access.history.matches(self.archive.history, for: current.operation?.readScope),
@@ -405,9 +420,10 @@ extension MusePhone {
         finish(answer)
     }
 
-    func finish(_ result: PhoneAnswer) {
+    func finish(_ answer: PhoneAnswer) {
         guard let question = review else { return }
-        bus.retireQuestion(question.id)
+        let result: PhoneAnswer = bus == nil ? .cancelled : answer
+        bus?.retireQuestion(question.id)
         stopVoice(question.id)
         voiceEvent = nil
         voiceConversation = nil
@@ -419,7 +435,7 @@ extension MusePhone {
         let pending = approval
         approval = nil
         review = nil
-        if !question.local { bus.phonePromptVisible = false }
+        if !question.local { bus?.phonePromptVisible = false }
         if result == .declined || result == .timeout {
             if let scope = question.operation?.readScope {
                 _ = commit { $0.preferences.reads.record(result, for: scope) }
@@ -431,7 +447,7 @@ extension MusePhone {
             }
         }
         pending?.resume(returning: result)
-        if result != .cancelled { bus.activity() }
+        if result != .cancelled { bus?.activity() }
     }
 
     func localNumber(_ text: String) {
@@ -474,8 +490,8 @@ extension MusePhone {
     }
 
     private func open(_ choice: PhoneChoice) async throws -> Bool {
-        guard usable, archive.preferences.systemDialing != false, !bus.phoneBusy, !calls.busy,
-              !bus.phoneCardVisible, !dialInProgress, !Task.isCancelled,
+        guard usable, archive.preferences.systemDialing != false, bus?.phoneBusy == false, !calls.busy,
+              bus?.phoneCardVisible == false, !dialInProgress, !Task.isCancelled,
               let safe = PhoneDestination(choice.destination.number), let url = safe.url,
               device.foreground(), device.canDial(url) else {
             throw RoomFailure("No authorized system dialing handoff is available here.")
@@ -484,9 +500,9 @@ extension MusePhone {
         defer { dialInProgress = false }
         let session = sessionRevision
         let ticket = operationID
-        if bus.media.inCall || bus.media.invitation != nil { bus.endCall() }
+        if bus?.media.inCall == true || bus?.media.invitation != nil { bus?.endCall() }
         guard !Task.isCancelled, usable, session == sessionRevision, operationID == ticket,
-              !bus.phoneBusy, !calls.busy, !bus.phoneCardVisible, device.foreground(), device.canDial(url),
+              bus?.phoneBusy == false, !calls.busy, bus?.phoneCardVisible == false, device.foreground(), device.canDial(url),
               archive.preferences.systemDialing != false else {
             throw RoomFailure("System handoff cancelled.")
         }

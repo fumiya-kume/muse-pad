@@ -281,7 +281,7 @@ struct PhoneSettings: View {
                     .font(.callout.bold())
             }
             if trust != nil {
-                if phone.bus.passcodeSet {
+                if phone.bus?.passcodeSet == true {
                     Toggle(cabinText("Allow iPhone to unlock Settings and owner checks", "iPhoneで設定のロック解除と本人確認を許可",
                               "允许 iPhone 解锁设置并验证所有者身份", "允許 iPhone 解鎖設定並驗證擁有者身分"),
                            isOn: Binding(get: { preferences.allowOwnerAccess }, set: {
@@ -549,9 +549,9 @@ struct PhoneSettings: View {
                     else if let id = phone.prepareSpokenDecisions() { decision = .voice(id) }
                 }))
                 .disabled(!enabled && (permission != .allowed || phone.requestingSpeech ||
-                                       phone.bus.passcodeSet || phone.callInProgress))
+                                       phone.bus?.passcodeSet != false || phone.callInProgress))
                 .accessibilityIdentifier("phone.spokenDecisions")
-            if phone.bus.passcodeSet {
+            if phone.bus?.passcodeSet == true {
                 Text(cabinText("A settings passcode is set. Use touch for every decision.",
                                "設定用パスコードがあるため、すべての確認にタッチが必要です。",
                           "已设置密码。每次确认都必须使用触控操作。", "已設定密碼。每次確認都必須以觸控操作。"))

@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import Security
+import UIKit
 import XCTest
 @testable import MusePad
 
@@ -111,6 +112,7 @@ import XCTest
 }
 
 @MainActor private final class RegistrationSpeech: PhoneVoiceListener {
+    var uptime = 100.0
     var stopped = false
     var answer: PhoneVoiceInput.Callback?
     func append(_ frame: [Int16]) {}
@@ -703,6 +705,97 @@ final class PhoneRegistrationTests: XCTestCase {
         if phone.review != nil { request.cancel() }
         do { _ = try await request.value; XCTFail("A stale prompt disclosed a result") }
         catch { XCTAssertTrue(error is RoomFailure) }
+    }
+
+    /// Keep the service, the simulated microphone and the pending request
+    /// alive beyond the owning room. This covers teardown without a reset
+    /// as well as cancellation scheduled on the next main-actor turn.
+    @MainActor private func leavePendingReview(_ operation: PhoneOperation, from source: RegistrationFixture,
+                                               input: PhoneVoiceInput, speech: RegistrationSpeech,
+                                               cancel: Bool) async throws -> (MusePhone, PhoneReview, Task<RoomReply, Error>) {
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        bus.retain(phone)
+        bus.phoneVoiceInput = input
+        bus.media.phase = .listen
+        bus.link.activeChat = "Main"
+        let request = Task { @MainActor in try await phone.perform(operation) }
+        await waitFor { phone.review != nil }
+        let question = try XCTUnwrap(phone.review)
+        XCTAssertTrue(bus.phonePromptVisible)
+        XCTAssertNotNil(phone.approval)
+        phone.displayed(question.id)
+        speech.uptime += 2.1
+        input.route([Int16](repeating: 0, count: 480))
+        if UIAccessibility.isVoiceOverRunning { XCTAssertNil(speech.answer) }
+        else { XCTAssertNotNil(speech.answer) }
+        if cancel { request.cancel() }
+        return (phone, question, request)
+    }
+
+    @MainActor func testRoomReleaseRetiresPendingReadAndDialWithOrWithoutConcurrentCancellation() async throws {
+        for operation in [PhoneOperation.contacts(query: "Sample"), .call(to: "+12025550100")] {
+            for cancel in [false, true] {
+                let source = RegistrationFixture()
+                source.record?.preferences.reads.contacts = .ask
+                let before = source.record
+                let speech = RegistrationSpeech()
+                let input = PhoneVoiceInput(uptime: { speech.uptime }) { callback in
+                    speech.answer = callback
+                    return speech
+                }
+                input.readiness = { .ready }
+                defer { input.cancel() }
+                weak var released: MusePhone?
+                do {
+                    let (phone, question, request) = try await leavePendingReview(
+                        operation, from: source, input: input, speech: speech, cancel: cancel)
+                    released = phone
+                    await waitFor { phone.bus == nil && !phone.loaded && phone.review == nil && phone.operationID == nil }
+                    XCTAssertFalse(phone.usable)
+                    XCTAssertNil(phone.approval)
+                    XCTAssertNil(phone.verification)
+                    XCTAssertNil(phone.timer)
+                    XCTAssertNil(phone.reviewVoiceInput)
+                    XCTAssertNil(source.changed)
+                    if speech.answer != nil { XCTAssertTrue(speech.stopped) }
+                    speech.answer?(.answer(.yes))
+                    if let choice = question.choices.first { phone.answer(.dial(choice), id: question.id) }
+                    else { phone.answer(.ongoing, id: question.id) }
+                    // A failure above must not leave a live 40-second request.
+                    if phone.review != nil { phone.invalidate(); request.cancel() }
+                    do {
+                        let reply = try await request.value
+                        reply.finish()
+                        XCTFail("A released room authorized an operation")
+                    } catch { XCTAssertTrue(error is RoomFailure) }
+                    XCTAssertEqual(source.fetches, 0)
+                    XCTAssertEqual(source.record, before)
+                    XCTAssertTrue(source.handoffs.isEmpty)
+                }
+                await waitFor { released == nil }
+            }
+        }
+    }
+
+    @MainActor private func leaveQueuedRead(_ source: RegistrationFixture) async throws -> (MusePhone, RoomReply) {
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        bus.retain(phone)
+        let reply = try await phone.perform(.notifications(limit: 1))
+        XCTAssertTrue(reply.authorized)
+        return (phone, reply)
+    }
+
+    @MainActor func testRoomReleaseRevokesAPreviouslyAuthorizedQueuedRead() async throws {
+        let source = RegistrationFixture()
+        let before = source.record
+        let (phone, reply) = try await leaveQueuedRead(source)
+        defer { reply.finish() }
+        await waitFor { phone.bus == nil && !phone.loaded && phone.operationID == nil }
+        XCTAssertFalse(reply.authorized)
+        XCTAssertEqual(source.record, before)
+        XCTAssertTrue(source.handoffs.isEmpty)
     }
 
     @MainActor func testFirstSpeechGrantOnlyUpdatesSystemAccessEvenAcrossInactivity() async throws {

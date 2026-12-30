@@ -113,7 +113,7 @@ import UIKit
             guard let self, let phone, self.revision == expected, phone.sessionRevision == session,
                   phone.usable, phone.device.foreground(), phone.archive.preferences.logging,
                   phone.archive.owner == owner, phone.archive.trust?.identity == selected?.identity,
-                  !phone.bus.conditions.manualRest, !phone.bus.conditions.autoRest else { return false }
+                  phone.bus?.conditions.manualRest == false, phone.bus?.conditions.autoRest == false else { return false }
             return !Task.isCancelled
         }
         guard allowed() else { return }

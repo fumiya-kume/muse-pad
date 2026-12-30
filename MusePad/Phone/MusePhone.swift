@@ -39,8 +39,21 @@ private struct PhoneRecipient: Equatable {
     }
 }
 
+/// A suspended phone request keeps its own service alive. Release its
+/// continuation when the room goes away, even without an explicit reset.
+/// The room retains this observer, whose callback captures the service weakly.
+private final class PhoneRoomLifetime {
+    private let retire: @MainActor @Sendable () -> Void
+    init(_ retire: @escaping @MainActor @Sendable () -> Void) { self.retire = retire }
+
+    deinit {
+        let callback = retire
+        Task { @MainActor in callback() }
+    }
+}
+
 @MainActor final class MusePhone: ObservableObject {
-    unowned let bus: RoomBus
+    private(set) weak var bus: RoomBus?
     let radio = PhoneRadio()
     private(set) lazy var environment = EnvironmentMonitor(radio)
     let device: PhoneDevice
@@ -59,7 +72,7 @@ private struct PhoneRecipient: Equatable {
     @Published private(set) var banners = PhoneBannerStack() {
         didSet {
             let ids = banners.cards.map(\.id)
-            if ids != bus.phoneNoticeIDs { bus.phoneNoticeIDs = ids }
+            if let bus, ids != bus.phoneNoticeIDs { bus.phoneNoticeIDs = ids }
         }
     }
     @Published private(set) var ending: ObservedCalls.Active?
@@ -71,6 +84,7 @@ private struct PhoneRecipient: Equatable {
     @Published var voiceEvent: PhoneVoiceEvent?
     var voiceConversation: UUID?
     var voicePrompt: UUID?
+    weak var reviewVoiceInput: PhoneVoiceInput?
     var approvedByVoice: UUID?
     @Published var verificationPending = false
     @Published var choosing: PhoneSelection?
@@ -140,7 +154,15 @@ private struct PhoneRecipient: Equatable {
             self.ownerErase = .cleared
         }
         bus.onChange { [weak self] state in self?.reconcile(state) }
-        bind()
+        bind(to: bus)
+        bus.retain(PhoneRoomLifetime { [weak self] in
+            guard let self, self.bus == nil else { return }
+            self.registration = .unavailable
+            self.registrationRevision = UUID()
+            self.suspendRegistration()
+            for token in self.subscriptions { NotificationCenter.default.removeObserver(token) }
+            self.subscriptions.removeAll()
+        })
     }
 
     static func install(in bus: RoomBus) {
@@ -157,7 +179,7 @@ private struct PhoneRecipient: Equatable {
         service.bindNotifications()
     }
 
-    private func bind() {
+    private func bind(to bus: RoomBus) {
         bus.prepareAnnouncement = { [weak self] in
             guard let self else { return { false } }
             return await self.prepareLocalAnnouncement()
@@ -221,9 +243,9 @@ private struct PhoneRecipient: Equatable {
         subscriptions.append(center.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification,
                                                  object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, let bus = self.bus else { return }
                 self.awaitingProtectedData = false
-                self.reconcile(self.bus.conditions)
+                self.reconcile(bus.conditions)
             }
         })
         subscriptions.append(center.addObserver(forName: UIApplication.significantTimeChangeNotification,
@@ -237,14 +259,14 @@ private struct PhoneRecipient: Equatable {
     }
 
     var registrationAvailable: Bool {
-        guard ownerErase != .pending, !awaitingProtectedData,
+        guard let bus, ownerErase != .pending, !awaitingProtectedData,
               case .verified(let owner) = registration else { return false }
         return PhoneRegistration(bus.link) == registration && bus.conditions.owner == owner &&
             bus.conditions.foreground && device.protectedData()
     }
 
     var usable: Bool {
-        active && loaded && !damaged && !resetting && registrationAvailable && archive.owner == bus.link.owner
+        active && loaded && !damaged && !resetting && registrationAvailable && archive.owner == bus?.link.owner
     }
 
     private func registrationChanged(_ next: PhoneRegistration) {
@@ -258,16 +280,18 @@ private struct PhoneRecipient: Equatable {
         // Media teardown can itself write link.activeChat. Run it as soon as
         // the publisher has completed, before reopening even for the same owner.
         Task { @MainActor [weak self] in
-            guard let self, self.registrationRevision == revision else { return }
-            self.reconcile(self.bus.conditions)
+            guard let self, let bus = self.bus, self.registrationRevision == revision else { return }
+            self.reconcile(bus.conditions)
         }
     }
 
     private func suspendRegistration() {
         active = false
-        priorityPending = priorityPending || (bus.presenceAllowed && !bus.phoneBusy)
-        bus.presenceAllowed = false
-        bus.trustedDevicePresent = false
+        if let bus {
+            priorityPending = priorityPending || (bus.presenceAllowed && !bus.phoneBusy)
+            bus.presenceAllowed = false
+            bus.trustedDevicePresent = false
+        }
         settingsVisible = false
         resumePermission = nil
         lastAttempt = nil
@@ -282,15 +306,15 @@ private struct PhoneRecipient: Equatable {
     private func enforcePendingStop() {
         guard priorityPending else { return }
         priorityPending = false
-        bus.enforcePhonePriority()
+        bus?.enforcePhonePriority()
     }
 
     /// Hiding a ringing card does not end the underlying call. Owners may
     /// still stop collection and revoke access from the visible settings.
-    var callInProgress: Bool { calls.busy || bus.phoneBusy }
+    var callInProgress: Bool { calls.busy || bus?.phoneBusy == true }
 
     var canReduceAccess: Bool {
-        usable && settingsVisible && bus.conditions.authorized && !bus.phoneCardVisible
+        usable && settingsVisible && bus?.conditions.authorized == true && bus?.phoneCardVisible == false
     }
 
     var canConfigure: Bool { canReduceAccess && !callInProgress }
@@ -305,10 +329,11 @@ private struct PhoneRecipient: Equatable {
         if loaded && !damaged {
             text += archive.trust != nil && radio.verified ? " Nearby helper verified." : " No live helper."
         }
-        bus.guides["phone"] = text
+        bus?.guides["phone"] = text
     }
 
     private func reconcile(_ state: RoomConditions) {
+        guard let bus else { return }
         enforcePendingStop()
         if !state.foreground {
             if !device.protectedData() {
@@ -414,8 +439,8 @@ private struct PhoneRecipient: Equatable {
         ending = nil
         endedAt = nil
         endedExpiry?.cancel()
-        bus.phoneCardVisible = false
-        bus.phoneBusy = false
+        bus?.phoneCardVisible = false
+        bus?.phoneBusy = false
     }
 
     @discardableResult
@@ -510,7 +535,7 @@ private struct PhoneRecipient: Equatable {
         publishAccess()
         sessionRevision = UUID()
         stopObserving()
-        archive = PhoneArchive(owner: bus.link.owner)
+        archive = PhoneArchive(owner: bus?.link.owner)
         invalidate()
         directory.removeAll()
         radio.stop(forget: true)
@@ -519,7 +544,7 @@ private struct PhoneRecipient: Equatable {
         updateGuide()
         if let message = restrictionRecovery {
             feedback = nil
-            if !settingsVisible { bus.notify(message) }
+            if !settingsVisible { bus?.notify(message) }
         } else {
             feedback = cabinText("Phone data is unavailable. Recent changes may not have been saved. Unlock the iPad, retry and check your settings, or reset Phone.",
                                  "電話データにアクセスできません。変更が保存されていない可能性があります。iPadのロックを解除して再試行し、設定を確認するか、電話データをリセットしてください。",
@@ -528,7 +553,7 @@ private struct PhoneRecipient: Equatable {
     }
 
     func recover(erase: Bool) {
-        guard active, settingsVisible, bus.conditions.authorized, !callInProgress, !bus.phoneCardVisible else { return }
+        guard let bus, active, settingsVisible, bus.conditions.authorized, !callInProgress, !bus.phoneCardVisible else { return }
         guard registrationAvailable else {
             feedback = cabinText("Unlock the iPad and restore the account before retrying.",
                                  "iPadのロックを解除し、アカウントを復旧してから再試行してください。",
@@ -564,8 +589,8 @@ private struct PhoneRecipient: Equatable {
         directory.removeAll()
         contactsPermission = .undecided
         banners = PhoneBannerStack()
-        bus.trustedDevicePresent = false
-        bus.presenceAllowed = false
+        bus?.trustedDevicePresent = false
+        bus?.presenceAllowed = false
         loaded = false
         archive = PhoneArchive()
         feedback = nil
@@ -616,6 +641,7 @@ private struct PhoneRecipient: Equatable {
     }
 
     private func publishAccess() {
+        guard let bus else { return }
         PhonePriority.apply(usable ? archive : nil, liveProof: radio.verified, busy: calls.busy, to: bus)
     }
 
@@ -716,7 +742,7 @@ extension MusePhone {
         }
         invalidate()
         if archive.preferences.requiresPhone {
-            bus.notify(cabinText("Conversation paused. Reconnect your trusted iPhone or change Phone settings.",
+            bus?.notify(cabinText("Conversation paused. Reconnect your trusted iPhone or change Phone settings.",
                                  "会話を停止しました。登録したiPhoneに再接続するか、設定で制限を変更してください。",
                       "对话已暂停。请重新连接受信任的 iPhone 或更改“手机”设置。", "對話已暫停。請重新連線至受信任的 iPhone，或更改「手機」設定。"))
         }
@@ -732,7 +758,7 @@ extension MusePhone {
 
     func setOwnerAccess(_ enabled: Bool) {
         guard canChangePermission(enabling: enabled),
-              !enabled || (bus.passcodeSet && radio.verified && archive.trust != nil) else { return }
+              !enabled || (bus?.passcodeSet == true && radio.verified && archive.trust != nil) else { return }
         if commit({ $0.preferences.allowOwnerAccess = enabled }) { publishAccess() }
     }
 
@@ -840,6 +866,7 @@ extension MusePhone {
     }
 
     private func publishCall() {
+        guard let bus else { return }
         let visible = usable && (calls.card != nil || ending != nil)
         publishAccess()
         if bus.phoneCardVisible != visible { bus.phoneCardVisible = visible }
@@ -850,11 +877,11 @@ extension MusePhone {
         calls.dismiss(id)
         if ending?.id == id { ending = nil; endedAt = nil }
         publishCall()
-        bus.activity()
+        bus?.activity()
     }
 
     private func receive(_ note: NearbyNote) -> Bool {
-        guard usable, radio.verified, note.valid, archive.preferences.accepts(note.source) else { return false }
+        guard let bus, usable, radio.verified, note.valid, archive.preferences.accepts(note.source) else { return false }
         let time = Date.now
         switch notes.check(note, date: time, at: .now) {
         case .ignore: return false
@@ -939,7 +966,8 @@ extension MusePhone {
     var speechPermission: PhoneSpeechPermission { device.speechPermission() }
 
     private var canSetUpSpeech: Bool {
-        canConfigure && device.foreground() && !bus.passcodeSet && review == nil && choosing == nil &&
+        guard let bus else { return false }
+        return canConfigure && device.foreground() && !bus.passcodeSet && review == nil && choosing == nil &&
             !bus.phonePromptVisible && !bus.trainingVisible && bus.spokenPromptID == nil &&
             !bus.browserVisible && bus.media.invitation == nil
     }

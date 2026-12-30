@@ -51,15 +51,15 @@ struct PhoneOverlay: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
                     .environment(\.colorScheme, .dark)
                     .padding(.horizontal, 16)
-                    .padding(.top, phone.bus.media.inCall ? 64 : 18)
+                    .padding(.top, phone.bus?.media.inCall == true ? 64 : 18)
                     .padding(.bottom, 18)
             }
             .accessibilityAddTraits(.isModal)
             .privacySensitive()
         } else if phone.usable, !phone.banners.cards.isEmpty,
-                  !phone.bus.phoneCardVisible, phone.bus.media.invitation == nil {
+                  phone.bus?.phoneCardVisible == false, phone.bus?.media.invitation == nil {
             PhoneNoticeCards(cards: phone.banners.cards) { id in
-                guard phone.usable, !phone.bus.phoneCardVisible, phone.bus.media.invitation == nil,
+                guard phone.usable, phone.bus?.phoneCardVisible == false, phone.bus?.media.invitation == nil,
                       phone.banners.cards.contains(where: { $0.id == id }) else { return }
                 phone.dismissNote(id)
             }
