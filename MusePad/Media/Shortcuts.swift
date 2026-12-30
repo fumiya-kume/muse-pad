@@ -124,7 +124,7 @@ struct QuickBook: Codable, Equatable {
     var disabledWidgets: Set<String> = []
     private(set) var saved = [SavedQuick]()
 
-    private typealias Request = (key: String, words: ArraySlice<Substring>)
+    private typealias Request = (key: String, body: String, words: ArraySlice<Substring>)
 
     // Identify whole English words before compacting the request. A
     // connected label such as "newsplease" or "muse-pad" is one name.
@@ -138,6 +138,34 @@ struct QuickBook: Codable, Equatable {
         } else if let first = words.first, ["heymuse", "muse", "ねえみゅーず", "へいみゅーず", "みゅーず"].contains(String(first)) {
             words = words.dropFirst()
         }
+        // Preserve the earlier identity used by stored restrictions. Parse
+        // the spoken words separately so an English verb following a CJK
+        // greeting still has a real token boundary.
+        let stored = compact(words)
+        let greeting = joinedWake.first { stored.key.hasPrefix($0) }
+        var body = stored.key
+        var command = stored.words
+        if let greeting, hasWakeBoundary(greeting, words: command) {
+            if command.first == greeting[...] {
+                command = command.dropFirst()
+            } else if command.count >= 2, command.prefix(2).joined(separator: "") == greeting {
+                command = command.dropFirst(2)
+            }
+            body.removeFirst(greeting.count)
+        }
+        if body.hasPrefix("请") || body.hasPrefix("請") {
+            body.removeFirst()
+            if command.first == "请" || command.first == "請" { command = command.dropFirst() }
+        }
+        if command.startIndex != stored.words.startIndex, command.first == "please", body.hasPrefix("please") {
+            command = command.dropFirst()
+            body.removeFirst("please".count)
+        }
+        return (stored.key, body, command)
+    }
+
+    private static func compact(_ input: ArraySlice<Substring>) -> (key: String, words: ArraySlice<Substring>) {
+        var words = input
         if words.first == "please" { words = words.dropFirst() }
         if words.last == "please" {
             // In "show Please", the only possible subject is the name.
@@ -160,31 +188,35 @@ struct QuickBook: Codable, Equatable {
     static func key(_ phrase: String) -> String { request(phrase).key }
 
     private static let mixedWake = ["你好muse", "嘿muse", "ねえmuse", "へいmuse"]
-    private static let joinedWake = ["你好缪斯", "你好繆斯", "嘿缪斯", "嘿繆斯", "缪斯", "繆斯"] + mixedWake
+    private static let englishWake = ["heymuse", "muse"]
+    private static let joinedWake = ["你好缪斯", "你好繆斯", "嘿缪斯", "嘿繆斯", "缪斯", "繆斯"] + mixedWake + englishWake
+
+    private static func startsWithKanaOrHan(_ text: Substring) -> Bool {
+        guard let first = text.unicodeScalars.first else { return false }
+        switch first.value {
+        case 0x3040...0x30ff, 0x3400...0x4dbf, 0x4e00...0x9fff, 0xf900...0xfaff, 0x20000...0x323af: return true
+        default: return false
+        }
+    }
+
+    private static func hasWakeBoundary(_ prefix: String, words: ArraySlice<Substring>) -> Bool {
+        guard prefix.hasSuffix("muse") else { return true }
+        // “Hey Muse次” crosses scripts. “MusePad”, “muse-pad” and
+        // “heymusenext” each contain a single owner-chosen word.
+        guard let word = words.prefix(2).first(where: { $0.contains("muse") }),
+              let end = word.range(of: "muse")?.upperBound else { return false }
+        return end == word.endIndex || startsWithKanaOrHan(word[end...])
+    }
 
     // Older removal keys contain only letters and numbers. Distinguish
     // boundaries that those keys lost without changing unrelated records.
     static func revocationKey(_ phrase: String) -> String {
         let request = Self.request(phrase)
-        guard mixedWake.contains(where: { request.key.hasPrefix($0) }) else { return request.key }
-        return request.key + (requestBody(request) == request.key ? "/word" : "/wake")
-    }
-
-    private static func requestBody(_ request: Request) -> String {
-        var body = request.key
-        for prefix in joinedWake where body.hasPrefix(prefix) {
-            // “你好 Muse, pad” has a wake word. “你好 MusePad” does not.
-            if prefix.hasSuffix("muse"),
-               let word = request.words.prefix(2).first(where: { $0.contains("muse") }),
-               let end = word.range(of: "muse")?.upperBound, end < word.endIndex {
-                let next = word[end]
-                if next.isASCII && (next.isLetter || next.isNumber || next == "-" || next == "_") { break }
-            }
-            body.removeFirst(prefix.count)
-            break
+        let mixed = mixedWake.contains { request.key.hasPrefix($0) } || englishWake.contains {
+            request.key.hasPrefix($0) && startsWithKanaOrHan(request.key.dropFirst($0.count))
         }
-        if body.hasPrefix("请") || body.hasPrefix("請") { body.removeFirst() }
-        return body
+        guard mixed else { return request.key }
+        return request.key + (request.body == request.key ? "/word" : "/wake")
     }
 
     private static func japaneseSubject(_ request: String, for action: SpokenAction) -> String? {
@@ -197,7 +229,7 @@ struct QuickBook: Codable, Equatable {
 
     private static func spokenKey(_ request: Request) -> String {
         let wake = "みゅーず"
-        return request.key.hasPrefix(wake) ? String(request.key.dropFirst(wake.count)) : requestBody(request)
+        return request.key.hasPrefix(wake) ? String(request.key.dropFirst(wake.count)) : request.body
     }
 
     // A joined prefix can belong to a card or to one of its spoken names.
@@ -292,9 +324,10 @@ struct QuickBook: Codable, Equatable {
     }
 
     private func builtIn(_ request: Request, widget: (String) -> String?) -> [QuickStep]? {
-        let (key, words) = request
+        let key = request.key
+        let words = request.words
         guard key.count <= 24 else { return nil }
-        var body = Self.requestBody(request)
+        var body = request.body
         if let result = chineseAction(body) {
             guard !disabled.contains(result.action) else { return nil }
             return [result]

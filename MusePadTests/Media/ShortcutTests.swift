@@ -471,3 +471,86 @@ extension ShortcutTests {
         XCTAssertEqual(restored.saved.map(\.phrase), ["请下一首", "次", "ミューズ次"])
     }
 }
+
+extension ShortcutTests {
+    func testLatinWakeNextToKanaOrHanReplacesAndRemovesAtCapacity() throws {
+        var book = QuickBook()
+        let examples = ["次の曲にして", "つぎ", "播放音乐", "播放音樂"]
+        let original = [["command": "media.restart"]]
+        for phrase in examples {
+            _ = try book.register(phrase, rules: original, widgets: [])
+            book.setEnabled(false, phrase: phrase)
+        }
+        for index in examples.count..<100 {
+            _ = try book.register("sample \(index)", rules: original, widgets: [])
+        }
+        for (index, name) in examples.enumerated() {
+            let joined = "Hey Muse" + name
+            let residual = "Muse" + name
+            let updated = try book.register(joined, rules: [["command": "media.previous"]], widgets: [])
+            XCTAssertEqual(book.saved.count, 100)
+            XCTAssertEqual(book.saved[index], updated)
+            XCTAssertEqual(updated.disabled, true)
+            XCTAssertNil(book.match(residual, widget: { _ in nil }))
+            XCTAssertNil(book.match(joined, widget: { _ in nil }))
+            book.setEnabled(true, phrase: updated.phrase)
+            for phrase in [name, joined, residual, "Ｈｅｙ　Ｍｕｓｅ" + name] {
+                XCTAssertEqual(book.match(phrase, widget: { _ in nil }), [QuickStep(action: .previous)], phrase)
+            }
+        }
+        let restored = try JSONDecoder().decode(QuickBook.self, from: JSONEncoder().encode(book))
+        XCTAssertEqual(restored, book)
+        for name in examples {
+            XCTAssertEqual(try book.remove("Muse" + name), name)
+            XCTAssertThrowsError(try book.remove("Hey Muse" + name))
+        }
+        XCTAssertEqual(book.saved, Array(restored.saved.dropFirst(examples.count)))
+        XCTAssertEqual(book.match("Hey Muse次の曲にして", widget: { _ in nil }), [QuickStep(action: .next)])
+        XCTAssertEqual(book.match("Muse播放音樂", widget: { _ in nil }), [QuickStep(action: .play)])
+    }
+
+    func testJoinedLatinWakePreservesEnglishWordsAndLongerCardNames() throws {
+        var book = QuickBook()
+        let previous = [["command": "media.previous"]]
+        for (word, short) in [("MusePad", "Pad"), ("heymusenext", "next"), ("muse-étoile", "étoile"),
+                              ("Muse-次", "次"), ("Muse_予定", "予定")] {
+            let exact = try book.register(word, rules: previous, widgets: [])
+            XCTAssertNil(book.match(word + "?", widget: { _ in nil }))
+            XCTAssertThrowsError(try book.remove(short))
+            _ = try book.register(short, rules: [["command": "media.restart"]], widgets: [])
+            XCTAssertEqual(book.match(word, widget: { _ in nil }), exact.steps)
+            XCTAssertEqual(try book.remove(short), short)
+            XCTAssertEqual(try book.remove(word), word)
+        }
+        _ = try book.register("ニュースを出して", rules: previous, widgets: [])
+        let names = ["museにゅーす": "Full", "にゅーす": "Short"]
+        XCTAssertEqual(book.match("Museニュースを出して", widget: { names[$0] })?.first?.name, "Full")
+        XCTAssertEqual(book.match("Muse、ニュースを出して", widget: { names[$0] })?.first?.action, .previous)
+        book.disabledWidgets.insert("Full")
+        XCTAssertNil(book.match("Museニュースを出して", widget: { names[$0] }))
+        XCTAssertNil(book.match("Hey Muse次の曲にして？", widget: { _ in nil }))
+        XCTAssertNil(book.match("「Muse次の曲にして」", widget: { _ in nil }))
+    }
+
+    func testMixedLanguageGreetingLeavesAWholeEnglishWidgetCommand() throws {
+        let aliases = ["news": "Digest", "newsplease": "Headlines", "musepad": "Dashboard"]
+        for wake in ["ねえ Muse, ", "ヘイ Muse、", "你好 Muse, ", "嘿 Muse，", "你好缪斯，", "你好繆斯，"] {
+            var book = QuickBook()
+            for (request, target) in [("Show news", "Digest"), ("Please open my news", "Digest"),
+                                      ("Show newsplease", "Headlines"), ("Show MusePad please", "Dashboard")] {
+                XCTAssertEqual(book.match(wake + request, widget: { aliases[$0] }),
+                               [QuickStep(action: .show, name: target, seconds: 60)], wake + request)
+            }
+            XCTAssertEqual(book.match(wake + "Hide news", widget: { aliases[$0] }), [QuickStep(action: .hide)])
+            for phrase in ["Show news?", "“Show news”", "Showcase news", "Show news please why"] {
+                XCTAssertNil(book.match(wake + phrase, widget: { aliases[$0] }), wake + phrase)
+            }
+            book.disabledWidgets.insert("Headlines")
+            XCTAssertNil(book.match(wake + "Show newsplease", widget: { aliases[$0] }))
+            _ = try book.register("show news", rules: [["command": "media.pause"]], widgets: [])
+            XCTAssertEqual(book.match(wake + "Show news", widget: { aliases[$0] })?.first?.action, .pause)
+            book.setEnabled(false, phrase: "show news")
+            XCTAssertNil(book.match(wake + "Show news", widget: { aliases[$0] }))
+        }
+    }
+}

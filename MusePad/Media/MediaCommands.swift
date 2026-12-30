@@ -114,20 +114,36 @@ extension MuseMedia {
         guard let bus else { return nil }
         let widgets = bus.widgets
         if name.isEmpty { return bus.resolveWidget?("") ?? widgets.last?.name }
+        // Resolve the owner's exact words before names or topic clues.
+        // Return a disabled explicit match as-is so it cannot select a substitute.
+        if let alias = widgets.last(where: { $0.words.contains { SpokenText.key($0) == name } }) {
+            return alias.name
+        }
         if let actual = bus.resolveWidget?(name), widgets.contains(where: { $0.name == actual }) { return actual }
         if let explicit = widgets.last(where: { SpokenText.key($0.name) == name }) { return explicit.name }
         let topics: [[String]] = [
             ["天気", "天気予報", "weather", "forecast", "天气", "天氣", "天气预报", "天氣預報"], ["にゅーす", "news", "新闻", "新聞"],
             ["かれんだー", "予定", "すけじゅーる", "calendar", "schedule", "日历", "日曆", "行程", "行事曆"],
             ["時計", "時刻", "clock", "time", "时钟", "時鐘", "时间", "時間"], ["株価", "株", "stocks", "stock", "股票", "股价", "股價"],
-            ["為替", "為替れーと", "exchange", "currency", "汇率", "匯率"], ["電車", "電車の時間", "train", "transit", "列车", "列車", "火车", "火車", "交通"],
+            ["為替", "為替れーと", "exchange", "exchangerate", "exchangerates", "currency", "汇率", "匯率"], ["電車", "電車の時間", "train", "trains", "transit", "列车", "列車", "火车", "火車", "交通"],
             ["ごみ", "ごみの日", "りさいくる", "trash", "garbage", "recycling", "垃圾", "回收"],
-            ["献立", "れしぴ", "めにゅー", "menu", "recipe", "recipes", "食谱", "食譜", "菜单", "菜單"],
-            ["めも", "やること", "notes", "memo", "todo", "备忘录", "備忘錄", "笔记", "筆記", "待办", "待辦"]
+            ["献立", "れしぴ", "めにゅー", "menu", "menus", "recipe", "recipes", "食谱", "食譜", "菜单", "菜單"],
+            ["めも", "やること", "notes", "memo", "todo", "todolist", "todolists", "备忘录", "備忘錄", "笔记", "筆記", "待办", "待辦"]
         ]
         guard let matches = topics.first(where: { $0.contains(name) }) else { return nil }
         return widgets.last(where: { entry in
-            matches.contains { SpokenText.key(entry.name).contains($0) }
+            guard !choices.shortcuts.disabledWidgets.contains(entry.name) else { return false }
+            let title = SpokenText.normalized(entry.name)
+            let words = title.split { !$0.isLetter && !$0.isNumber }
+            return matches.contains { clue in
+                // Keep English clues whole. "Training" and "Sometimes"
+                // provide no evidence for a train or clock request.
+                if clue.allSatisfy(\.isASCII) || clue.count == 1 {
+                    return words.contains(clue[...])
+                }
+                // Kana and Han compounds commonly have no spaces.
+                return title.contains(clue)
+            }
         })?.name
     }
 

@@ -290,6 +290,163 @@ final class MediaDisclosureTests: XCTestCase {
         XCTAssertEqual(restored.shortcuts.match("Morning", widget: { _ in nil })?.first?.action, .previous)
     }
 
+    /// A synthetic first server caption traverses the production wake,
+    /// shortcut, action and call-completion path without opening a microphone.
+    @MainActor private func assertWakeCaption(_ text: String, in media: MuseMedia, bus: RoomBus,
+                                              shows target: String?, file: StaticString = #filePath, line: UInt = #line) {
+        var shown = [String]()
+        bus.showWidget = { id, seconds in
+            XCTAssertEqual(seconds, 60, text, file: file, line: line)
+            shown.append(id)
+            return true
+        }
+        let run = LiveAudioCall(origin: .wake, video: false, now: media.now, chat: bus.link.selection,
+                                previous: [], wait: .standard)
+        run.ready = true
+        run.allowShortcuts = true
+        media.volume = 0
+        media.call = run
+        defer { media.finishCall(cue: false); bus.showWidget = { _, _ in false } }
+        media.event(.speechStarted, for: run)
+        media.event(.transcript(id: "first", text: text), for: run)
+        if let target {
+            XCTAssertEqual(shown, [target], text, file: file, line: line)
+            XCTAssertNil(media.call, text, file: file, line: line)
+        } else {
+            XCTAssertTrue(shown.isEmpty, text, file: file, line: line)
+            XCTAssertTrue(media.call === run, text, file: file, line: line)
+            XCTAssertEqual(bus.lines.last?.text, text, file: file, line: line)
+        }
+        XCTAssertNil(media.pendingAction, text, file: file, line: line)
+    }
+
+    @MainActor func testWakeTopicRejectsUnrelatedWordsAndChoosesLatestEligibleCard() {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let (bus, media) = room(path)
+        for (phrase, unrelated, first, last) in [
+            ("Show train", "Training", "Transit", "Local Train Board"),
+            ("Show clock", "Sometimes", "Time", "World-Clock"),
+            ("電車を見せて", "Training", "Transit", "朝の電車"),
+            ("显示列车", "Training", "Transit", "列车时刻表"),
+            ("顯示列車", "Training", "Transit", "列車時刻表"),
+            ("Show news", "Newspaper", "Daily_News", "晚間新聞"),
+            ("Show exchange rates", "StockExchange", "Currency", "Daily Exchange Rates"),
+            ("Show menu", "Menuscript", "Recipes", "今日の献立")
+        ] {
+            let decoy = RoomWidget(id: "decoy", name: unrelated)
+            let older = RoomWidget(id: "older", name: first)
+            let newer = RoomWidget(id: "newer", name: last)
+            bus.widgets = [decoy]
+            assertWakeCaption(phrase, in: media, bus: bus, shows: nil)
+            bus.widgets = [older, decoy]
+            assertWakeCaption(phrase, in: media, bus: bus, shows: "older")
+            bus.widgets = [older, newer, decoy]
+            assertWakeCaption(phrase, in: media, bus: bus, shows: "newer")
+            media.choices.shortcuts.disabledWidgets = [last]
+            assertWakeCaption(phrase, in: media, bus: bus, shows: "older")
+            media.choices.shortcuts.disabledWidgets = [first, last]
+            assertWakeCaption(phrase, in: media, bus: bus, shows: nil)
+            media.choices.shortcuts.disabledWidgets = []
+        }
+    }
+
+    @MainActor func testWakeUsesExactAliasesThenNamesAndNeverSubstitutesForDisabledTargets() {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let (bus, media) = room(path)
+        for (phrase, word) in [("Show train", "Train"), ("電車を出して", "電車"),
+                               ("显示列车", "列车"), ("顯示列車", "列車")] {
+            let label = RoomWidget(id: "label", name: "Board", words: [word])
+            let name = RoomWidget(id: "name", name: word)
+            let topic = RoomWidget(id: "topic", name: "Transit")
+            bus.widgets = [label, name, topic]
+            assertWakeCaption(phrase, in: media, bus: bus, shows: "label")
+            media.choices.shortcuts.disabledWidgets = [label.name]
+            assertWakeCaption(phrase, in: media, bus: bus, shows: nil)
+            bus.widgets = [name, topic]
+            assertWakeCaption(phrase, in: media, bus: bus, shows: "name")
+            media.choices.shortcuts.disabledWidgets = [word]
+            assertWakeCaption(phrase, in: media, bus: bus, shows: nil)
+            media.choices.shortcuts.disabledWidgets = []
+        }
+    }
+
+    #if DEBUG
+    @MainActor func testOnDeviceWakeKeepsMissingTopicsInChatInsteadOfOpeningPartialNames() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let (bus, media) = room(path)
+        media.choices.enabled = true
+        bus.media.wakeEnabled = true
+        bus.wakeRoomActive = { true }
+        bus.revealWakeRequest = { [weak bus] destination in
+            if case .chat = destination { bus?.panel = .chat }
+            return true
+        }
+        var shown = [String]()
+        var sent = [String]()
+        bus.showWidget = { id, _ in shown.append(id); return true }
+        bus.sendWakeText = { text, allowed in
+            XCTAssertTrue(allowed())
+            sent.append(text)
+        }
+        bus.widgets = [RoomWidget(id: "training", name: "Training"),
+                       RoomWidget(id: "sometimes", name: "Sometimes")]
+        for phrase in ["Show train", "Show clock"] {
+            bus.media.wakeListening = true
+            var admission = TextWakeAdmission(media)
+            admission.simulatedPermissions = { true }
+            media.receivedWakeText(phrase, admission: admission)
+            let delivery = try XCTUnwrap(media.pendingAction)
+            await delivery.value
+            XCTAssertTrue(shown.isEmpty)
+            XCTAssertEqual(sent, [phrase])
+            sent.removeAll()
+        }
+        bus.widgets.insert(RoomWidget(id: "transit", name: "Transit"), at: 0)
+        bus.media.wakeListening = true
+        var admission = TextWakeAdmission(media)
+        admission.simulatedPermissions = { true }
+        media.receivedWakeText("Show train", admission: admission)
+        XCTAssertEqual(shown, ["transit"])
+        XCTAssertNil(media.pendingAction)
+        XCTAssertTrue(sent.isEmpty)
+    }
+    #endif
+
+    @MainActor func testMixedWakeCaptionsReachTheRightCardAndSavedCommandAfterReload() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let (bus, media) = room(path)
+        let news = RoomWidget(id: "news", name: "News")
+        bus.widgets = [news]
+        for prefix in ["ねえ Muse, ", "你好 Muse, ", "嘿 Muse，", "你好繆斯，"] {
+            assertWakeCaption(prefix + "Show news", in: media, bus: bus, shows: "news")
+            assertWakeCaption(prefix + "Show news?", in: media, bus: bus, shows: nil)
+            assertWakeCaption(prefix + "“Show news”", in: media, bus: bus, shows: nil)
+        }
+        bus.widgets = [news, RoomWidget(id: "alias", name: "Digest", words: ["News"])]
+        assertWakeCaption("你好 Muse, Show news", in: media, bus: bus, shows: "alias")
+        let add = try XCTUnwrap(bus.commands["quick.add"])
+        let remove = try XCTUnwrap(bus.commands["quick.remove"])
+        let show = QuickStep(action: .show, name: "News").object
+        _ = try await add.run(["phrase": "次の曲にして", "steps": [show]])
+        let second = try await add.run(["phrase": "Hey Muse次の曲にして", "steps": [show]])
+        let owner = try XCTUnwrap(media.owner)
+        let restarted = try MediaStorage(container: path).read(owner: owner)
+        media.choices = restarted
+        XCTAssertEqual(restarted.shortcuts.saved.map(\.phrase), ["次の曲にして"])
+        XCTAssertEqual(second["saved"] as? String, "次の曲にして")
+        assertWakeCaption("Muse次の曲にして", in: media, bus: bus, shows: "news")
+        assertWakeCaption("Hey Muse次の曲にして", in: media, bus: bus, shows: "news")
+        media.edit { $0.shortcuts.setEnabled(false, phrase: "次の曲にして") }
+        assertWakeCaption("Muse次の曲にして", in: media, bus: bus, shows: nil)
+        let removed = try await remove.run(["phrase": "Muse次の曲にして"])
+        XCTAssertEqual(removed["removed"] as? String, "次の曲にして")
+        XCTAssertTrue(try MediaStorage(container: path).read(owner: owner).shortcuts.saved.isEmpty)
+    }
+
     @MainActor func testWakeLabelsAndCompletedInvitationsNeverCrossPairings() async throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
