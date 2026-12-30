@@ -40,7 +40,13 @@ enum LinkCommands {
         return args.allSatisfy { key, value in
             guard let field = command.required[key] ?? command.optional[key] else { return false }
             switch field.type {
-            case .array: return value is [Any]
+            case .array:
+                // Keep the advertised array type. Only widget.save accepts
+                // the older comma-separated spelling of its host list.
+                if command.name == "widget.save", key == "hosts" {
+                    return value is [String] || value is String
+                }
+                return value is [Any]
             case .boolean: return LinkWire.bool(value) != nil
             case .string: return value is String
             case .object: return value is LinkObject
@@ -66,6 +72,28 @@ enum LinkCommands {
     }
 }
 
+/// IDs are opaque and can arrive in any order. Keep exact membership for
+/// the whole connection, without storing invocation data on disk. Half the
+/// budget remains available while a busy connection waits for a quiet time.
+struct LinkInvocationHistory {
+    enum Result { case fresh, repeated, full }
+    static let maxCount = 65_536
+    static let maxBytes = 8 * 1_024 * 1_024
+    private var keys = Set<String>()
+    private var bytes = 0
+
+    var needsRenewal: Bool { keys.count >= Self.maxCount / 2 || bytes >= Self.maxBytes / 2 }
+
+    mutating func insert(_ key: String) -> Result {
+        guard !keys.contains(key) else { return .repeated }
+        let size = key.utf8.count
+        guard keys.count < Self.maxCount, size <= Self.maxBytes - bytes else { return .full }
+        keys.insert(key)
+        bytes += size
+        return .fresh
+    }
+}
+
 /// Control consumption never awaits a remote action. A removal can invalidate
 /// in-flight commands, including a local prompt, as soon as the record arrives.
 @MainActor final class LinkControl {
@@ -82,7 +110,8 @@ enum LinkCommands {
     private let registrationID = UUID().uuidString
     private var stream: LinkStream?
     private var running = [String: Running]()
-    private var past = [String]()
+    private var past = LinkInvocationHistory()
+    private var renewal: Task<Void, Never>?
     private var decoder = LinkRecords()
     private(set) var registered = false
     private var valid = true
@@ -92,17 +121,29 @@ enum LinkCommands {
     var onAction: (String, LinkObject) -> ((LinkObject) -> Void)? = { _, _ in nil }
     var onRemoval: () -> Void = {}
     var onCooldown: ((TimeInterval) -> Void)?
+    var onRenewal: (() -> Void)?
 
     init(commands: [String: RoomCommand], availableTraining: @escaping () -> Set<String> = { [] }) {
         self.commands = LinkCommands.advertise(commands)
         self.availableTraining = availableTraining
     }
 
-    /// Refresh is an explicit local reconnect, never a new registration on
-    /// this stream. Preserve pending prompts, split records and unsent results.
+    /// Refresh uses a fresh connection. Preserve pending prompts, split
+    /// records, active streams and unsent results before asking to reconnect.
     var idleForRegistration: Bool {
         valid && registered && running.isEmpty && pendingResults.isEmpty &&
         !decoder.hasPartialRecord && stream?.aloneAndWaiting == true
+    }
+
+    private func planRenewal() {
+        guard past.needsRenewal, renewal == nil, onRenewal != nil else { return }
+        renewal = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                guard let self, self.valid else { return }
+                if self.idleForRegistration { self.onRenewal?() }
+            }
+        }
     }
 
     private func permits(_ name: String) -> Bool {
@@ -147,6 +188,10 @@ enum LinkCommands {
     func stop() {
         valid = false
         registered = false
+        renewal?.cancel()
+        renewal = nil
+        past = LinkInvocationHistory()
+        pendingResults.removeAll()
         for task in running.values { task.cancel() }
         running.removeAll()
         stream?.cancel()
@@ -198,14 +243,29 @@ enum LinkCommands {
         if let name = LinkWire.identifier(id, maximum: 512) { key = "s" + name }
         else if let number = LinkWire.integer(id) { key = "n" + String(number) }
         else { return }
-        guard running[key] == nil, !pendingResults.contains(key), !past.contains(key) else { return }
-        past.append(key)
-        if past.count > 512 { past.removeFirst() }
+        guard running[key] == nil, !pendingResults.contains(key) else { return }
+        switch past.insert(key) {
+        case .repeated: return
+        case .full:
+            // An uninterrupted burst consumed even the renewal reserve.
+            // Refuse without side effects or forgetting an older invocation.
+            send(id, key: key, error: "Device busy. Wait for a fresh connection.")
+            return
+        case .fresh: planRenewal()
+        }
         guard let name = record["command"] as? String, let command = commands[name], permits(name) else {
             send(id, key: key, error: "Command unavailable")
             return
         }
         let params = record["params"] ?? LinkObject()
+        if name == "chat.create", LinkWire.bool((params as? LinkObject)?["confirmed"]) != true {
+            send(id, key: key, error: LinkChatIssue.confirmation.rawValue)
+            return
+        }
+        if ["chat.create", "chat.switch"].contains(name), (params as? LinkObject)?["name"] as? String == nil {
+            send(id, key: key, error: LinkChatIssue.invalidName.rawValue)
+            return
+        }
         guard let args = params as? LinkObject, LinkCommands.accepts(command, args: args),
               let budget = LinkWire.integer(record["timeout_ms"] ?? command.timeoutMS), budget > 0 else {
             send(id, key: key, error: "Invalid parameters")

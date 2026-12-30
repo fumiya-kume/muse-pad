@@ -120,13 +120,13 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-private extension LinkTransferFile {
-    nonisolated static func read(_ url: URL) async throws -> LinkTransferFile {
+extension LinkTransferFile {
+    nonisolated static func read(_ url: URL, maximum: Int = 33_554_432) async throws -> LinkTransferFile {
         guard url.isFileURL, url.startAccessingSecurityScopedResource() else { throw LinkFailure.refused }
         defer { url.stopAccessingSecurityScopedResource() }
         let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey, .contentTypeKey])
         guard info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize,
-              (1...33_554_432).contains(size) else { throw LinkFailure.tooLarge }
+              size > 0, size <= maximum else { throw LinkFailure.tooLarge }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var data = Data()
@@ -149,13 +149,19 @@ extension MuseLink {
             return AnyView(NavigationLink {
                 LinkFileScreen(bus: bus, link: self)
             } label: {
-                Label(cabinText("Send a file", "ファイルを送る"), systemImage: "doc.badge.arrow.up")
+                Label(cabinText("Send a file", "ファイルを送る", "发送文件", "傳送檔案"), systemImage: "doc.badge.arrow.up")
             }.disabled(bus.link.status != .ready))
         }
     }
 
     func review(_ file: LinkTransferFile, target: LinkTransferIntent.Target,
                 in room: RoomController) throws -> LinkTransferIntent {
+        guard let registered, let scope else { throw LinkFailure.closed }
+        let access = try transferAccess(target, in: room)
+        return try LinkTransferIntent(file: file, target: target, scope: scope, channel: registered, access: access)
+    }
+
+    func transferAccess(_ target: LinkTransferIntent.Target, in room: RoomController) throws -> LinkTransferAccess {
         guard let registered, let scope, let bus, room.bus === bus else { throw LinkFailure.closed }
         let recipient: LinkDestination?
         if case .chat(let expected, _) = target { recipient = expected }
@@ -175,7 +181,7 @@ extension MuseLink {
             if let recipient { return (try? self.chats.destination()) == recipient }
             return true
         }
-        return try LinkTransferIntent(file: file, target: target, scope: scope, channel: registered, access: access)
+        return access
     }
 
     func sendSelected(_ request: LinkTransferIntent) async throws {
@@ -219,55 +225,72 @@ extension MuseLink {
     var body: some View {
         Form {
             Section {
+                NavigationLink {
+                    LinkRecordingScreen(bus: bus, link: link)
+                } label: {
+                    Label(cabinText("Share an approved call recording", "許可済みの通話記録を提出", "分享已获许可的通话录音", "分享已獲許可的通話錄音"),
+                          systemImage: "waveform.badge.plus")
+                }
+            } footer: {
+                Text(cabinText("For existing Ogg Opus audio only. Choose the files and review the call details and destination separately.",
+                               "お持ちのOgg Opus音声専用です。ファイルを選び、日時・長さと会話先を確認してから送ります。",
+                          "仅限已有的 Ogg Opus 音频。选择文件后，请单独核对通话详情和接收方。", "僅限已有的 Ogg Opus 音訊。選擇檔案後，請另外核對通話詳情和接收者。"))
+            }
+            Section {
                 Button {
                     invalidateApproval()
                     selectionOwner = bus.link.owner
                     selecting = true
                 } label: {
-                    Label(cabinText("Choose from Files", "ファイルから選択"), systemImage: "folder")
+                    Label(cabinText("Choose from Files", "ファイルから選択", "从“文件”中选取", "從「檔案」中選取"), systemImage: "folder")
                 }
                 if let file {
                     Text(file.name).font(.headline)
-                    Text("\(file.mime) · \(file.bytes.count) bytes").font(.caption.monospacedDigit())
+                    Text(file.mime + " · " + CabinLanguage.current.byteCount(file.bytes.count)).font(.caption.monospacedDigit())
                 }
             } footer: {
                 Text(cabinText("Only the selected file is read. Review its contents and metadata before sharing.",
-                               "選択したファイルだけを読み取ります。共有前に内容とメタデータを確認してください。"))
+                               "選択したファイルだけを読み取ります。共有前に内容とメタデータを確認してください。",
+                          "只会读取所选文件。分享前请核对内容和元数据。", "只會讀取所選檔案。分享前請核對內容和中繼資料。"))
             }
             Section {
-                Picker(cabinText("Destination", "送信先"), selection: editing($chat)) {
-                    Text(cabinText("Chat", "チャット")).tag(true)
-                    Text(cabinText("Workspace", "ワークスペース")).tag(false)
+                Picker(cabinText("Destination", "送信先", "发送到", "傳送至"), selection: editing($chat)) {
+                    Text(cabinText("Chat", "チャット", "对话", "對話")).tag(true)
+                    Text(cabinText("Workspace", "ワークスペース", "工作区", "工作區")).tag(false)
                 }.pickerStyle(.segmented)
                 if chat {
-                    LabeledContent(cabinText("Chat", "チャット"), value: bus.link.selection)
-                    TextField(cabinText("Optional message", "メッセージ（任意）"), text: editing($note), axis: .vertical)
+                    LabeledContent(cabinText("Chat", "チャット", "对话", "對話"),
+                                   value: LinkDestination(name: bus.link.selection, id: bus.link.selectionID).label)
+                    TextField(cabinText("Optional message", "メッセージ（任意）", "附言（可选）", "附言（選填）"), text: editing($note), axis: .vertical)
                 } else {
                     Text("workspace/").font(.caption.monospaced())
-                    TextField(cabinText("Folder and filename", "フォルダ名とファイル名"), text: editing($destination))
+                    TextField(cabinText("Folder and filename", "フォルダ名とファイル名", "文件夹和文件名", "檔案夾和檔名"), text: editing($destination))
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Toggle(cabinText("Replace an existing file", "同名のファイルを置き換える"), isOn: editing($overwrite))
+                    Toggle(cabinText("Replace an existing file", "同名のファイルを置き換える", "覆盖已有文件", "覆寫現有檔案"), isOn: editing($overwrite))
                 }
             } footer: {
                 Text(chat ? cabinText("Up to 2 MiB. The attachment becomes part of this conversation.",
-                                       "上限は2 MiBです。添付ファイルはこの会話に保存されます。") :
+                                       "上限は2 MiBです。添付ファイルはこの会話に保存されます。",
+                          "最多 2 MiB。附件将保存在此对话中。", "最多 2 MiB。附件將儲存於此對話。") :
                     cabinText("Up to 32 MiB. This saves the file on the paired workspace without starting a chat.",
-                              "上限は32 MiBです。チャットを開始せず、接続中のワークスペースに保存します。"))
+                              "上限は32 MiBです。チャットを開始せず、接続中のワークスペースに保存します。",
+                              "最多 32 MiB。文件将保存到配对的工作区，不会开启对话。", "最多 32 MiB。檔案將儲存至配對的工作區，不會開啟對話。"))
             }
             Section {
-                Button(cabinText("Review transfer", "送信内容を確認"), action: prepare)
+                Button(cabinText("Review transfer", "送信内容を確認", "核对传输内容", "核對傳輸內容"), action: prepare)
                     .disabled(file == nil || bus.link.status != .ready || bus.link.sending ||
                               !bus.chatAllowed || !room.settingsAllowed)
                 if !bus.chatAllowed {
                     Text(cabinText("Reconnect the required phone before sharing a file.",
-                                   "ファイルを送るには、指定したスマートフォンを再接続してください。"))
+                                   "ファイルを送るには、指定したスマートフォンを再接続してください。",
+                              "请重新连接所需的手机再分享文件。", "請重新連線至所需的手機再分享檔案。"))
                 }
                 if operation != nil { ProgressView() }
                 if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
             }
         }
         .disabled(operation != nil)
-        .navigationTitle(cabinText("Send a file", "ファイルを送る"))
+        .navigationTitle(cabinText("Send a file", "ファイルを送る", "发送文件", "傳送檔案"))
         .fileImporter(isPresented: $selecting, allowedContentTypes: [.data]) { result in
             guard let url = try? result.get(), let owner = selectionOwner, owner == bus.link.owner,
                   room.foreground, room.settingsAllowed, bus.chatAllowed else { return }
@@ -286,14 +309,15 @@ extension MuseLink {
                 } catch {
                     if id == attempt {
                         status = cabinText("Choose a readable file between 1 byte and 32 MiB.",
-                                           "1バイトから32 MiBまでの読み取り可能なファイルを選択してください。")
+                                           "1バイトから32 MiBまでの読み取り可能なファイルを選択してください。",
+                                  "请选择大小在 1 字节到 32 MiB 之间的可读文件。", "請選擇大小介於 1 位元組至 32 MiB 的可讀取檔案。")
                     }
                 }
             }
         }
-        .alert(cabinText("Send this file?", "このファイルを送りますか？"), isPresented: $confirm, presenting: review) { intent in
-            Button(cabinText("Cancel", "キャンセル"), role: .cancel) { invalidateApproval() }
-            Button(cabinText("Send once", "今回のみ送信")) { submit(intent) }
+        .alert(cabinText("Send this file?", "このファイルを送りますか？", "要发送此文件吗？", "要傳送此檔案嗎？"), isPresented: $confirm, presenting: review) { intent in
+            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) { invalidateApproval() }
+            Button(cabinText("Send once", "今回のみ送信", "仅发送一次", "僅傳送一次")) { submit(intent) }
         } message: { intent in Text(details(intent)) }
         .onChange(of: bus.link.owner) { _, _ in clear() }
         .onChange(of: bus.conditions.foreground) { _, active in if !active { clear() } }
@@ -324,16 +348,18 @@ extension MuseLink {
     }
 
     private func details(_ intent: LinkTransferIntent) -> String {
-        var description = intent.file.name + "\n" + intent.file.mime + " · \(intent.file.bytes.count) bytes\n"
+        var description = intent.file.name + "\n" + intent.file.mime + " · " + CabinLanguage.current.byteCount(intent.file.bytes.count) + "\n"
         switch intent.target {
         case .chat(let room, let note):
-            description += cabinText("Chat", "チャット") + " · " + room.name + "\n" + note
+            description += cabinText("Chat", "チャット", "对话", "對話") + " · " + room.label + "\n" + note
         case .workspace(let path, let replace):
             description += path
-            if replace { description += cabinText("\nThis can overwrite an existing file.", "\n同名のファイルを置き換えます。") }
+            if replace { description += cabinText("\nThis can overwrite an existing file.", "\n同名のファイルを置き換えます。",
+                      "\n这可能会覆盖已有文件。", "\n這可能會覆寫現有檔案。") }
         }
         return description + cabinText("\nRemoving it here cannot erase a remote copy.",
-                                       "\nこのiPadから削除しても送信先には残る場合があります。")
+                                       "\nこのiPadから削除しても送信先には残る場合があります。",
+                  "\n在这里移除文件无法删除远端副本。", "\n在此移除檔案無法刪除遠端副本。")
     }
 
     private func prepare() {
@@ -347,7 +373,8 @@ extension MuseLink {
             confirm = true
         } catch {
             status = cabinText("Check the file size, connection and destination.",
-                               "ファイルのサイズ、接続状態、送信先を確認してください。")
+                               "ファイルのサイズ、接続状態、送信先を確認してください。",
+                      "请检查文件大小、连接和发送目标。", "請檢查檔案大小、連線和傳送對象。")
         }
     }
 
@@ -357,7 +384,7 @@ extension MuseLink {
         let id = UUID()
         attempt = id
         review = nil
-        status = cabinText("Sending…", "送信中です…")
+        status = cabinText("Sending…", "送信中です…", "正在发送…", "正在傳送…")
         operation = Task { @MainActor in
             defer { if attempt == id { operation = nil; sending = nil } }
             do {
@@ -367,11 +394,12 @@ extension MuseLink {
                 note = ""
                 destination = ""
                 overwrite = false
-                status = cabinText("Delivery confirmed.", "送信が確認されました。")
+                status = cabinText("Delivery confirmed.", "送信が確認されました。", "已确认送达。", "已確認送達。")
             } catch {
                 guard id == attempt else { return }
                 status = cabinText("Delivery unconfirmed. Check the destination before choosing to send again.",
-                                   "送信を確認できません。再送する前に送信先を確認してください。")
+                                   "送信を確認できません。再送する前に送信先を確認してください。",
+                          "无法确认是否送达。决定是否重新发送前，请先核对接收方。", "無法確認是否送達。決定是否重新傳送前，請先核對接收者。")
             }
         }
     }

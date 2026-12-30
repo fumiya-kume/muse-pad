@@ -22,6 +22,23 @@ struct PhoneLookupPermit {
     }
 }
 
+extension PhoneHistory {
+    /// Compare the whole selected feed, including edits to an existing entry.
+    /// A new record can move the old selection out of a limited response.
+    func matches(_ other: PhoneHistory, for scope: PhoneScope?, at now: Date = .now) -> Bool {
+        let earliest = now.addingTimeInterval(-Self.maximumAge)
+        switch scope {
+        case .notifications:
+            return notices == other.notices && notices.allSatisfy { $0.time > earliest && $0.time <= now }
+        case .calls:
+            return calls == other.calls && calls.allSatisfy { $0.time > earliest && $0.time <= now }
+        default:
+            // Contact data must not be fetched to prepare a read request.
+            return true
+        }
+    }
+}
+
 /// This snapshot is local to one pending disclosure. The recipient revision
 /// changes even when a chat is switched away and then immediately restored.
 struct PhoneReadPermit {
@@ -49,22 +66,22 @@ struct PhoneReadPermit {
               !state.nearby || now.nearby, !now.trusted || now.nearby,
               state.preferences == now.preferences, !now.preferences.requiresPhone || now.nearby,
               review.operation?.readScope == scope, date >= review.created,
-              date < review.deadline, instant < review.limit else { return false }
+              date < review.deadline.addingTimeInterval(Double(review.measurementSeconds)),
+              instant < review.limit.advanced(by: .seconds(review.measurementSeconds)) else { return false }
         switch now.preferences.reads[scope] {
         case .blocked: return false
         case .ask: guard approvedOnce else { return false }
         case .ongoing: break
         }
-        let earliest = date.addingTimeInterval(-PhoneHistory.maximumAge)
         switch scope {
+        case .light, .proximity:
+            // The owner, data revision, sample age and device session are
+            // additionally checked by the environment provider at the write.
+            return true
         case .contacts:
             return contactsAllowed && (1...32).contains(now.preferences.selectedContacts.count)
-        case .notifications:
-            return state.history.notices == now.history.notices &&
-                now.history.notices.allSatisfy { $0.time > earliest && $0.time <= date }
-        case .calls:
-            return state.history.calls == now.history.calls &&
-                now.history.calls.allSatisfy { $0.time > earliest && $0.time <= date }
+        case .notifications, .calls:
+            return state.history.matches(now.history, for: scope, at: date)
         }
     }
 }
@@ -77,7 +94,19 @@ struct PhoneReview: Identifiable {
     let limit: ContinuousClock.Instant
     var locked: Bool
     var deadline: Date { created.addingTimeInterval(40) }
-    var current: Bool { ContinuousClock.now < limit && Date.now < deadline }
+    var current: Bool {
+        let now = Date.now
+        return ContinuousClock.now < limit && now >= created && now < deadline
+    }
+    /// Applies after a valid answer only. The decision itself always expires
+    /// at forty seconds, including when owner verification is in progress.
+    var measurementSeconds: Int {
+        switch operation {
+        case .nearby: return 20
+        case .nearbyLog, .lightNow, .lightLog: return 10
+        default: return 0
+        }
+    }
     var local: Bool { operation == nil }
 
     init(operation: PhoneOperation?, choices: [PhoneChoice], locked: Bool,
@@ -91,7 +120,7 @@ struct PhoneReview: Identifiable {
 
     func permits(_ answer: PhoneAnswer, id: UUID, date: Date = .now,
                  instant: ContinuousClock.Instant = ContinuousClock.now) -> Bool {
-        guard self.id == id, instant < limit, date < deadline else { return false }
+        guard self.id == id, instant < limit, date >= created, date < deadline else { return false }
         if answer == .declined { return true }
         guard !locked else { return false }
         switch answer {
@@ -99,7 +128,7 @@ struct PhoneReview: Identifiable {
             return choices.isEmpty && operation?.readScope != nil
         case .dial(let selected):
             guard (1...8).contains(choices.count), choices.contains(selected) else { return false }
-            if case .call? = operation { return true }
+            if case .call? = operation { return choices.count == 1 }
             return local
         default: return false
         }
@@ -108,6 +137,36 @@ struct PhoneReview: Identifiable {
 
 enum PhoneAnswer: Equatable {
     case once, ongoing, dial(PhoneChoice), declined, timeout, cancelled
+}
+
+/// Remember only the final destination shown on a remote dial card. Name
+/// lookups, partial number matches, and permissions to disclose candidates
+/// must never determine whether another call can be confirmed.
+struct PhoneDialRefusals {
+    private struct Entry {
+        let numbers: Set<String>
+        let answer: PhoneAnswer
+        let until: ContinuousClock.Instant
+    }
+
+    private var entries = [Entry]()
+
+    mutating func record(_ answer: PhoneAnswer, for review: PhoneReview,
+                         at now: ContinuousClock.Instant = .now) {
+        guard answer == .declined || answer == .timeout, case .call? = review.operation,
+              review.choices.count == 1, let choice = review.choices.first else { return }
+        let numbers = PhoneDestination.keys(choice.destination.number)
+        entries.removeAll { $0.until <= now || !$0.numbers.isDisjoint(with: numbers) }
+        if entries.count >= 32 { entries.removeFirst() }
+        entries.append(Entry(numbers: numbers, answer: answer, until: now.advanced(by: .seconds(120))))
+    }
+
+    mutating func decision(for destination: PhoneDestination,
+                           at now: ContinuousClock.Instant = .now) -> PhoneAnswer? {
+        entries.removeAll { $0.until <= now }
+        let numbers = PhoneDestination.keys(destination.number)
+        return entries.last { !$0.numbers.isDisjoint(with: numbers) }?.answer
+    }
 }
 
 extension PhonePermissions {

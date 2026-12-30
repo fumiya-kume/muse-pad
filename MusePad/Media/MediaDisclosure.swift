@@ -75,7 +75,7 @@ extension MuseMedia {
             try self.authorizedCommand()
             let original = self.generation
             let granted = self.revisions
-            let presence = self.bus.chatPermissionRevision
+            guard let presence = self.bus?.chatPermissionRevision else { throw RoomFailure("Paired session unavailable.") }
             let decision = self.training?.decision
             let progress = self.training?.progress
             var result = try await run(input)
@@ -112,14 +112,14 @@ extension MuseMedia {
                 case "wakeword.record":
                     return enrollment != nil && self.training === enrollment &&
                         current.equipment == granted.equipment && self.trainerReady && DeviceAudio.microphoneGranted &&
-                        self.bus.chatAllowed && self.bus.chatPermissionRevision == presence
+                        bus.chatAllowed && bus.chatPermissionRevision == presence
                 case "wakeword.add":
                     return current.wake == completed.wake && self.choices.trained != nil
                 case "muserooms.call":
                     // Accepting an invitation starts a call. Never require the
                     // invitation card to remain open or the room to be idle.
                     return self.choices.enabled && current.invitation == granted.invitation &&
-                        self.bus.chatAllowed && self.bus.chatPermissionRevision == presence
+                        bus.chatAllowed && bus.chatPermissionRevision == presence
                 case "wakeword.send", "wakeword.delete_recordings", "sound.play", "sound.speak":
                     return true
                 default: return false

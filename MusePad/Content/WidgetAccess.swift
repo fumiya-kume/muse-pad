@@ -37,7 +37,11 @@ enum WidgetHost {
 
     static func parse(_ value: Any?) throws -> [String] {
         guard let value else { return [] }
-        guard let items = value as? [String] else { throw RoomFailure("Expected hosts array") }
+        let items: [String]
+        if let list = value as? [String] { items = list }
+        else if let legacy = value as? String {
+            items = legacy.components(separatedBy: ",")
+        } else { throw RoomFailure("Expected hosts array") }
         var hosts = Set<String>()
         for word in items {
             hosts.insert(try canonical(word))

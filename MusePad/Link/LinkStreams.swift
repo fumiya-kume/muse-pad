@@ -7,6 +7,9 @@ import Foundation
     // Keep throttling independent of the 4xx-only stop rule for call cleanup.
     fileprivate(set) var cooldown: LinkFailure?
     var onCooldown: ((TimeInterval) -> Void)?
+    // A device POST must retain contradictory receipt evidence even when
+    // a later disconnect clears this stream's queue before the reader runs.
+    var inspectReply: (@MainActor (LinkFrame) -> Void)?
 }
 
 /// Protocol consumers read headers and body independently. A finished upload does
@@ -111,11 +114,13 @@ import Foundation
             return
         }
         guard !readEnd else { return }
+        rejection?.inspectReply?(frame)
         switch frame {
         case .reply(let reply, let end) where !receivedHeaders:
             if (400..<500).contains(reply.status) { rejection?.status = reply.status }
             if let rejection, reply.status == 429 || reply.status == 503,
-               let interval = LinkRetryAfter.parse(try? reply.header("Retry-After")) {
+               let interval = LinkRetryAfter.parse(try? reply.header("Retry-After"),
+                                                   responseDate: try? reply.header("Date")) {
                 rejection.cooldown = .http(reply.status, interval)
                 rejection.onCooldown?(interval)
             }
@@ -192,15 +197,53 @@ import Foundation
     @MainActor final class Admission {
         private var action: (@MainActor () throws -> Void)?
         fileprivate(set) var started = false
+        // Only set while running the synchronous reservation on this actor.
+        // Neither queued envelopes nor tasks launched by a callback inherit it.
+        private static var confirming: Admission?
+        typealias Publication = @MainActor (@MainActor () -> Bool) throws -> Void
+        private var publication: Publication?
+        private var undo: [@MainActor () -> Void] = []
 
         init(_ confirm: @escaping @MainActor () throws -> Void) {
             action = confirm
         }
 
+        /// A local reservation may still fail its last owner or storage
+        /// check. Undo it only while no bytes can have reached the sink.
+        static func ifNotStarted(_ rollback: @escaping @MainActor () -> Void) {
+            confirming?.undo.append(rollback)
+        }
+
+        /// Only one irreversible publication per request. A direct writer
+        /// without a queue already calls its commit at the handoff boundary.
+        static func atHandoff(_ publish: @escaping Publication) throws {
+            guard let active = confirming else { try publish({ true }); return }
+            guard active.publication == nil else { throw LinkFailure.refused }
+            active.publication = publish
+        }
+
         fileprivate func confirm() throws {
             guard let action else { throw LinkFailure.refused }
             self.action = nil
+            let outer = Self.confirming
+            Self.confirming = self
+            defer { Self.confirming = outer }
             try action()
+        }
+
+        fileprivate func begin(while permitted: @MainActor () -> Bool) throws {
+            try publication?(permitted)
+            started = true
+            publication = nil
+            undo.removeAll()
+        }
+
+        fileprivate func abandon() {
+            guard !started else { return }
+            publication = nil
+            let actions = undo
+            undo.removeAll()
+            for rollback in actions.reversed() { rollback() }
         }
     }
 
@@ -240,6 +283,7 @@ import Foundation
     private func drain() async {
         defer { sender = nil }
         while !closed, let pending = outgoing.first {
+            defer { pending.admission?.abandon() }
             // A cancelled stream can retire while the source (for example,
             // limited Contacts access) is being refreshed. Only the live queue
             // owns the continuation after that suspension.
@@ -262,16 +306,25 @@ import Foundation
             }
             if denied == nil, current { current = pending.authorized?() != false }
             guard !closed else { return }
+            let skipped = denied == nil && current && pending.valid?() == false
+            guard !closed else { return }
+            if denied == nil, current, !skipped, streams[pending.stream] != nil {
+                do {
+                    try pending.admission?.begin {
+                        pending.authorized?() != false && !self.closed && self.streams[pending.stream] != nil
+                    }
+                } catch { denied = error }
+                guard !closed else { return }
+            }
             if let denied {
                 outgoing[0].done?.resume(throwing: denied)
             } else if !current {
                 outgoing[0].done?.resume(throwing: LinkFailure.refused)
-            } else if pending.valid?() == false {
+            } else if skipped {
                 outgoing[0].done?.resume()
             } else if streams[pending.stream] == nil && !pending.reset {
                 outgoing[0].done?.resume(throwing: LinkFailure.closed)
             } else {
-                pending.admission?.started = true
                 do { try await sink(pending.envelope, pending.authorized) }
                 catch { close(error); return }
                 guard !closed else { return }

@@ -194,3 +194,204 @@ final class VoicePolicyTests: XCTestCase {
         XCTAssertEqual(log.lines.map(\.text), ["こちらの", "予定です。"])
     }
 }
+
+extension VoicePolicyTests {
+    func testInvitationOpeningWordsRetainARequestAndIgnoreSoundsInsideWords() {
+        for phrase in ["はい、明日の朝の集合場所と電車の時間をもう一度教えてください。",
+                       "うんどうしたの？", "いいよ、何があったの", "Yes, what time is our meeting?",
+                       "ＯＫ、予定を確認して。"] {
+            XCTAssertEqual(InvitationAnswer.classify(phrase), .yes, phrase)
+        }
+        for phrase in ["はい、ちょっと待って", "ううん", "今はいいよ", "また後で", "いいけど忙しい",
+                       "Yes, but later", "Not now", "No thanks", "はい、今はちょっと",
+                       "はい、やっぱりいらない", "yes, but actually I don't want to"] {
+            XCTAssertEqual(InvitationAnswer.classify(phrase), .no, phrase)
+        }
+        for phrase in ["はいしゃ", "うんどうかい", "はい？", "わからない", "はいとかいいえ",
+                       "yesterday", "yes or no", "yes maybe", "no problem", "not sure", "はい、行けたら"] {
+            XCTAssertEqual(InvitationAnswer.classify(phrase), .unclear, phrase)
+        }
+    }
+
+    func testInvitationWindowWaitsForReadinessAndBoundsSpeechGraceAndRetries() {
+        var window = InvitationWindow()
+        XCTAssertFalse(window.expired(at: 70))
+        window.ready(at: 70)
+        window.speech(at: 82.4)
+        XCTAssertTrue(window.expired(at: 85))
+        window.speech(at: 85.5)
+        XCTAssertTrue(window.expired(at: 85.5))
+        window.ready(at: 90)
+        window.speech(at: 102.5)
+        XCTAssertFalse(window.expired(at: 110.99))
+        window.work(true, at: 110)
+        XCTAssertTrue(window.expired(at: 111))
+        window.ready(at: 120)
+        window.work(true, at: 134.9)
+        window.work(false, at: 136)
+        XCTAssertTrue(window.retry(at: 137))
+        XCTAssertEqual(window.end, 152)
+        XCTAssertTrue(window.retry(at: 140))
+        XCTAssertFalse(window.retry(at: 141))
+        XCTAssertEqual(window.retries, 2)
+    }
+
+    func testInvitationButtonWaitsForOriginalEndAndOpensExactlyOnce() {
+        var handoff = InvitationHandoff(at: 10)
+        XCTAssertEqual(handoff.next(at: 13.5, closing: true), .wait)
+        XCTAssertEqual(handoff.next(at: 17.95, closing: true), .wait)
+        XCTAssertEqual(handoff.next(at: 18, closing: false), .open)
+        XCTAssertEqual(handoff.next(at: 18.1, closing: false), .inactive)
+        var late = InvitationHandoff(at: 30)
+        XCTAssertEqual(late.next(at: 38.3, closing: true), .expired)
+        XCTAssertEqual(late.next(at: 39, closing: false), .inactive)
+    }
+}
+
+extension VoicePolicyTests {
+    func testWakeReloadScheduleUsesShortInitialAndMinuteSubsequentIntervals() {
+        var timer = WakeReloadSchedule()
+        XCTAssertFalse(timer.due(at: 100))
+        timer.failed(at: 100)
+        XCTAssertFalse(timer.due(at: 104.999))
+        XCTAssertTrue(timer.due(at: 105))
+        timer.failed(at: 105)
+        XCTAssertEqual(timer.next, 165)
+        timer.failed(at: 180)
+        XCTAssertEqual(timer.next, 240)
+        timer.clear()
+        XCTAssertFalse(timer.due(at: 300))
+        timer.failed(at: 350)
+        XCTAssertEqual(timer.next, 355)
+    }
+}
+
+extension VoicePolicyTests {
+    func testReplyLeadIsSixtyMillisecondsPerBurstInsteadOfPerChunk() {
+        var lead = ReplyLead()
+        XCTAssertEqual(lead.append(samples: 480, at: 10), 1_440)
+        XCTAssertEqual(lead.append(samples: 480, at: 10.010), 0)
+        XCTAssertEqual(lead.append(samples: 480, at: 10.080), 0)
+        XCTAssertEqual(lead.append(samples: 480, at: 11), 1_440)
+        lead.reset()
+        XCTAssertEqual(lead.append(samples: 480, at: 11.01), 1_440)
+    }
+}
+
+extension VoicePolicyTests {
+    func testChineseInvitationsAllowAClearLeadWithARequestAndNeverTurnHesitationIntoConsent() {
+        for input in ["是的", "好，告诉我今天的天气", "好的，請問有什麼事？", "可以请说", "好啊，我在聽"] {
+            XCTAssertEqual(InvitationAnswer.classify(input), .yes, input)
+        }
+        for input in ["不了", "晚点再说", "好的，但是我没空", "好，現在不方便", "等一下", "稍後再說"] {
+            XCTAssertEqual(InvitationAnswer.classify(input), .no, input)
+        }
+        for input in ["好像", "好朋友", "是吗", "是嗎", "好的话", "可以，如果有空", "好，還是先想想",
+                      "可以嗎？", "好，可能吧", "好，等一會", "嗯，不一定", "「好」", "是，否"] {
+            XCTAssertEqual(InvitationAnswer.classify(input), .unclear, input)
+        }
+    }
+
+    func testChineseGoodbyeIsAnEntireUtteranceAndNotPermissionOrAQuestion() {
+        for input in ["结束通话", "請掛斷", "再见", "再見", "拜拜"] {
+            XCTAssertTrue(SpokenText.goodbye(input, first: false), input)
+        }
+        for input in ["请解释结束通话", "怎样挂断电话？", "「再見」", "拜拜是什么意思", "是", "允許", "请别挂断"] {
+            XCTAssertFalse(SpokenText.goodbye(input, first: true), input)
+        }
+        XCTAssertTrue(SpokenText.questionEnding("还要继续吗？"))
+        XCTAssertTrue(SpokenText.questionEnding("需要我幫忙嗎"))
+    }
+}
+
+extension VoicePolicyTests {
+    func testInvitationRefusalOrPostponementOverridesAnOpeningYesInEveryLanguage() {
+        let declined = ["Yes, I won't talk now", "Yes, I won’t talk now", "Sure, I will not answer",
+                        "Yes, please call me tomorrow", "Yes, but let's postpone",
+                        "はい、明日にして", "うん、今日はちょっと", "はい、またの機会に",
+                        "好的，明天再联系", "好，晚一点", "好的，晚一点再聊", "好啊，下午再说",
+                        "好的，明天再聯絡", "好，晚一點", "好，明天再聯繫", "好，晚上再談"]
+        for reply in declined { XCTAssertEqual(InvitationAnswer.classify(reply), .no, reply) }
+        for reply in ["Yes, I'm not sure", "はい、やっぱり…", "はい、ちょっと考えます", "好，我再想一下", "好，先保留"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .unclear, reply)
+        }
+    }
+
+    func testClearInvitationFollowUpsCanStillAskAboutTomorrowOrLaterEvents() {
+        for reply in ["Yes, what is on my calendar tomorrow?", "Yes, I can travel tomorrow",
+                      "はい、明日の予定を確認して", "はい、明日何時に出発するの？",
+                      "好的，告诉我明天的安排", "好，晚一点会下雨吗？",
+                      "好的，明天的天氣如何？", "好，晚一點會下雨嗎？"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .yes, reply)
+        }
+    }
+
+    func testInvitationPunctuationIsNotEvidenceOfConsent() {
+        for answer in ["はい、今は話せません", "はい、断ります", "うん、今は時間がありません",
+                       "はい、後ほどかけ直してください", "Yes, please call me back tomorrow",
+                       "Sure, can we talk later?", "Okay, I cannot take the call", "Yes, I don't have time",
+                       "好，现在没时间", "好，現在沒時間", "可以，明天再打给我", "嗯，現在接不了"] {
+            XCTAssertEqual(InvitationAnswer.classify(answer), .no, answer)
+        }
+        for answer in ["はい、どうしよう", "はい、どうかな", "うん、考え中", "はいしゃの場所を教えて",
+                       "うんどうかいは何時", "Yes, I’m undecided", "OK, let me think", "Sure, I haven't decided",
+                       "好，我还没决定", "好，我還沒決定", "好，我不太确定", "好，我現在不確定",
+                       "好朋友告诉我", "好，我想想看"] {
+            XCTAssertEqual(InvitationAnswer.classify(answer), .unclear, answer)
+        }
+        for answer in ["はい明日の予定を調べて", "うん、来週の予定を教えてください",
+                       "Yes, will it rain later today?", "Okay, I need help with my calendar",
+                       "好明天几点出发", "好的，幫我查下週的行程"] {
+            XCTAssertEqual(InvitationAnswer.classify(answer), .yes, answer)
+        }
+    }
+
+    func testARequestToCallLaterIsNotAnInvitationToTalkAboutLaterEvents() {
+        for reply in ["はい、また連絡してください", "はい、10分後に電話してください", "はい、少し時間をください",
+                      "Yes, could you call me in ten minutes?", "Okay, would you mind calling me later?",
+                      "Sure, can we do it later?", "好，请明天再给我打电话", "好，請十分鐘後再打",
+                      "好的，请等我一下", "好，請明天再給我打電話"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .no, reply)
+        }
+        for reply in ["はい、明日の予定を読み上げて", "はい、明日の朝にアラームをかけて",
+                      "はい、明日の予定を知りたい", "Yes, please tell me whether it will rain later",
+                      "好的，今天有什么安排？", "好，晚點會下雨嗎？", "好，明天有什麼安排？"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .yes, reply)
+        }
+        for reply in ["はい ？ 何ですか", "Yes ? What is this?", "好 ？ 告訴我"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .unclear, reply)
+        }
+    }
+}
+
+extension VoicePolicyTests {
+    func testInvitationPostponementOverridesPoliteRequestsInAllLanguages() {
+        for reply in ["はい、来週にしてください", "来週にしてください", "うん、来月にお願いします",
+                      "はい、来週の朝に連絡してください", "はい、らいしゅうにして",
+                      "Yes, please try again later", "Sure, could you please try again next week?",
+                      "Yes, please give me a second", "Okay, give me a second please",
+                      "好，请稍等", "好的，请下周再联系我", "可以，请下个月再试",
+                      "好，請稍等", "好的，請下週再聯繫我", "可以，請下個月再試"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .no, reply)
+        }
+    }
+
+    func testInvitationHesitationAfterAnOpeningYesStillNeedsClarification() {
+        for reply in ["はい、今からはちょっと…", "はい、今から考えます",
+                      "Yes, please give me time to decide", "Sure, let me make up my mind",
+                      "好，请让我想一想", "好的，我想一下", "好，請讓我想一想", "好的，我想一下再決定"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .unclear, reply)
+        }
+    }
+
+    func testInvitationQuestionsKeepDatesAndMentionsOfWaitingInTheFirstTurn() {
+        for reply in ["はい、来週の予定を教えてください", "はい、会議を来週にしてください",
+                      "はい、今から何時まで空いていますか", "はい、来週の朝にアラームをかけて",
+                      "Yes, please give me a second opinion", "Yes, please tell me when to try again tomorrow",
+                      "Sure, can we talk about next week’s plans?",
+                      "好，请告诉我下周的安排", "好，请解释稍等是什么意思", "好，请告诉我下周再联系谁",
+                      "好，請告訴我下週的安排", "好，請解釋稍等是什麼意思", "好，請告訴我下週再聯繫誰"] {
+            XCTAssertEqual(InvitationAnswer.classify(reply), .yes, reply)
+        }
+    }
+}

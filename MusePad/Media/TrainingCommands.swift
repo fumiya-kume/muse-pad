@@ -3,17 +3,18 @@ import Foundation
 
 extension MuseMedia {
     func currentTraining(microphone: Bool, now: Date = Date()) -> Set<String> {
-        guard let owner, hasCurrentOwner, !damaged else {
+        guard let bus, let owner, hasCurrentOwner, !damaged else {
             return []
         }
         let selected = bus.trainingDestination()
-        let supported = selected?.name == bus.link.selection && bus.linkAudio.training != nil
+        let supported = selected == bus.link.verifiedChatSelection && bus.linkAudio.training != nil
         return TrainingAvailability.commands(owner: owner, generation: generation,
             chat: supported ? selected : nil, approval: approvedTrainer, microphone: microphone,
             enrollment: choices.enrollment, download: bus.download != nil, now: now)
     }
 
     func registerTrainingCommands() {
+        guard let bus else { return }
         bus.availableTraining = { [weak self] in
             self?.currentTraining(microphone: DeviceAudio.microphoneGranted) ?? []
         }
@@ -133,20 +134,21 @@ extension MuseMedia {
 
     func newTraining(route: LinkTrainingRoute, stage: TrainingFlow.Stage, timeout: Double) throws -> TrainingFlow {
         try authorizedCommand()
-        guard let owner, training == nil, !permissionWaiting, !conditions.pendingDecision,
+        guard let bus, let owner, training == nil, !permissionWaiting, !conditions.pendingDecision,
               !conditions.holdInput, !conditions.modal, !bus.trainingVisible,
               !bus.media.noteRecording, noteTask == nil, !bus.media.announcement, bus.media.invitation == nil,
               bus.link.activeChat == nil || bus.link.activeChat == route.chatName,
               call == nil || (stage == .recordReview && call?.chat == route.chatName && call?.waitingAnswer == false)
         else { throw TrainingProblem.busy.failure }
-        let flow = TrainingFlow(owner: owner, generation: generation, route: route, stage: stage, deadline: now + timeout)
+        let flow = TrainingFlow(owner: owner, generation: generation, route: route, stage: stage,
+                                deadline: now + timeout, bus: bus)
         // Check before publishing, avoiding a visible prompt on an invalid route.
         guard trainingAllowed(flow, starting: true) else { throw TrainingProblem.changed.failure }
         return flow
     }
 
     func currentPreflight(for route: LinkTrainingRoute) throws -> TrainerPreflight {
-        guard let approvedTrainer, trainerReady else { throw TrainingProblem.expired.failure }
+        guard let bus, let approvedTrainer, trainerReady else { throw TrainingProblem.expired.failure }
         let check = approvedTrainer.receipt
         guard check.destination == route.destination,
               let current = try? bus.linkAudio.trainingRoute(

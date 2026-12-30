@@ -10,7 +10,7 @@ struct BrowserDecision: Identifiable {
     let explanation: String
     let detail: String
     let action: String
-    let expires = Date().addingTimeInterval(35)
+    let validity = BrowserReviewWindow()
     var offersControl = false
 }
 
@@ -23,10 +23,15 @@ struct BrowserSiteClear: Equatable {
 @MainActor final class MuseBrowser: NSObject, ObservableObject {
     weak var bus: RoomBus?
     let stores: BrowserStores
-    init(stores: BrowserStores? = nil) {
+    private let loadAfterRecovery: @MainActor (WKWebView, URLRequest) -> Void
+    init(stores: BrowserStores? = nil,
+         loadAfterRecovery: @escaping @MainActor (WKWebView, URLRequest) -> Void = { page, request in
+             _ = page.load(request)
+         }) {
         let storage = stores ?? BrowserStores()
         self.stores = storage
         self.requestsPaused = storage.requestsPaused
+        self.loadAfterRecovery = loadAfterRecovery
         super.init()
     }
     @Published private(set) var requestsPaused: Bool
@@ -36,16 +41,20 @@ struct BrowserSiteClear: Equatable {
     @Published var videoRecovery = false
     @Published var editing = false
     @Published var draft = ""
+    private var addressEdit: BrowserAddress.Edit?
     @Published var location: URL?
     @Published var message: String?
     @Published var loading = false
     @Published var progress = 0.0
     private(set) var owner: String?
     private var heartbeat: Task<Void, Never>?
+    private var rendererHealth = RendererHealth()
+    private var playbackProbe: (id: UUID, deadline: ContinuousClock.Instant)?
     private var decisionTimer: Task<Void, Never>?
     private var pending: CheckedContinuation<Bool, Never>?
     private var observations: [NSKeyValueObservation] = []
     private var routeObservation: AnyCancellable?
+    private var phoneObservation: AnyCancellable?
     private var ownerDiscarded = false
     private var siteClear: BrowserSiteClear?
     var operation: UUID?
@@ -53,19 +62,21 @@ struct BrowserSiteClear: Equatable {
     var latest: BrowserTargets?
     var document = UUID()
     var requested: URL?
+    private(set) var parents = BrowserParents<WKWebView>()
+    @Published private(set) var recovering = false
+    private var recovery = BrowserRecovery()
+    private var stoppedParents = Set<ObjectIdentifier>()
+    var childRequest: UUID?
+    var childVisible: Bool { parents.previous != nil }
+    var backAddress: URL? {
+        if let parent = parents.previous { return parent.url }
+        return web?.backForwardList.backItem?.url
+    }
 
     var controlled: Bool { access.controller == .muse }
     var visible: Bool {
-        guard let bus, bus.browserVisible, let web, let window = web.window,
-              !window.isHidden, window.windowScene?.activationState == .foregroundActive,
-              web.bounds.width > 0, web.bounds.height > 0,
-              window.bounds.intersects(web.convert(web.bounds, to: window)) else { return false }
-        var ancestor: UIView? = web
-        while let view = ancestor {
-            if view.isHidden || view.alpha <= 0.01 { return false }
-            ancestor = view.superview
-        }
-        return bus.conditions.foreground && UIApplication.shared.isProtectedDataAvailable &&
+        guard !recovering, let bus, bus.browserVisible, let web, RendererHealth.visible(web) else { return false }
+        return bus.conditions.foreground &&
             bus.link.owner == owner && !bus.phoneBusy && !bus.phoneCardVisible
     }
 
@@ -111,7 +122,20 @@ struct BrowserSiteClear: Equatable {
                     self.ownerDiscarded = false
                 }
                 self.siteClear = nil
-                if self.web != nil { self.endSessionSharing() }
+                if self.web != nil {
+                    if !route.verified || route.owner != self.owner || (!route.ready && self.access.sharing) {
+                        self.stopPlayback()
+                    }
+                    self.endSessionSharing()
+                } else {
+                    self.retireOpening()
+                }
+            }
+        // The normal incoming-call handler dismisses an existing sheet or
+        // browser. There can be a gap between the two when neither exists.
+        phoneObservation = bus.$phoneBusy.merge(with: bus.$phoneCardVisible)
+            .sink { [weak self] active in
+                if active { self?.retireOpening() }
             }
         bus.onChange { [weak self] next in self?.changed(next) }
         bus.onReset { [weak self] in
@@ -129,21 +153,32 @@ struct BrowserSiteClear: Equatable {
         installCommands(in: bus)
     }
 
+    private func retireOpening() {
+        guard web == nil, let request = operation else { return }
+        operation = nil
+        bus?.retireQuestion(request)
+    }
+
     private func changed(_ next: RoomConditions) {
         if !next.foreground || !next.authorized || !next.modal || next.pendingDecision ||
             next.phoneBusy || next.owner != bus?.link.owner {
             siteClear = nil
         }
         if next.foreground { stores.resumeCleanup() }
-        guard web != nil else { return }
+        else { rendererHealth.reset() }
+        guard web != nil else {
+            if !next.foreground || !next.ready || next.phoneBusy || next.manualRest || next.autoRest ||
+                next.owner != bus?.link.owner || !next.presenceAllowed {
+                retireOpening()
+            }
+            return
+        }
         if owner != next.owner || next.phoneBusy || bus?.phoneCardVisible == true || next.manualRest || next.autoRest {
             close()
         } else if !next.foreground || !canShare {
+            if !next.foreground || access.sharing { stopPlayback() }
             if access.sharing || decision != nil || operation != nil { endSessionSharing() }
-            if !next.foreground {
-                endEditing()
-                web?.pauseAllMediaPlayback(completionHandler: nil)
-            }
+            if !next.foreground { endEditing() }
         }
     }
 
@@ -155,10 +190,12 @@ struct BrowserSiteClear: Equatable {
         } catch is BrowserStoreFailure {
             bus.notify(cabinText(
                 "Site sessions are unavailable. To sign out and try again, choose Clear website data in Settings › Shared browser.",
-                "サイトのセッションを利用できません。設定の「共有ブラウザ」で「サイトデータを消去」を選び、ログアウトしてから再度お試しください。"))
+                "サイトのセッションを利用できません。設定の「共有ブラウザ」で「サイトデータを消去」を選び、ログアウトしてから再度お試しください。",
+                      "无法使用网站登录信息。要退出登录并重试，请前往“设置” › “共享浏览器”，选择“清除网站数据”。", "無法使用網站登入資訊。若要登出並重試，請前往「設定」 › 「共享瀏覽器」，選擇「清除網站資料」。"))
         } catch {
             bus.notify(cabinText("The browser is unavailable. Unlock your iPad and try again.",
-                                 "ブラウザを使用できません。iPadのロックを解除してからお試しください。"))
+                                 "ブラウザを使用できません。iPadのロックを解除してからお試しください。",
+                      "浏览器不可用。请解锁 iPad 后重试。", "瀏覽器無法使用。請解鎖 iPad 後再試一次。"))
         }
     }
 
@@ -170,11 +207,29 @@ struct BrowserSiteClear: Equatable {
               UIApplication.shared.isProtectedDataAvailable, web == nil else {
             throw RoomFailure("Browser unavailable")
         }
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = try stores.open(for: bus.link.owner)
+        let view = makePage(store: try stores.open(for: bus.link.owner))
         owner = bus.link.owner
         ownerDiscarded = false
         siteClear = nil
+        web = view
+        observe(view)
+        access = BrowserAccess()
+        bus.browserVisible = true
+        bus.activity()
+        heartbeat = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                self?.recoverIfReady()
+                self?.samplePlayback()
+                self?.checkRenderer(probe: RendererHealth.probe)
+                self?.expire()
+            }
+        }
+    }
+
+    private func makePage(store: WKWebsiteDataStore) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = store
         configuration.userContentController = WKUserContentController()
         BrowserPage.installPrivacyGuard(in: configuration.userContentController)
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
@@ -188,21 +243,171 @@ struct BrowserSiteClear: Equatable {
         view.allowsLinkPreview = false
         view.accessibilityIdentifier = "browser.web"
         let activity = BrowserTouch(target: nil, action: nil)
-        activity.onTouch = { [weak self] in self?.activity() }
+        activity.onTouch = { [weak self, weak view] in
+            if let self, self.web === view { self.activity() }
+        }
         activity.cancelsTouchesInView = false
         activity.delaysTouchesBegan = false
         view.addGestureRecognizer(activity)
-        web = view
-        observe(view)
-        access = BrowserAccess()
-        bus.browserVisible = true
-        bus.activity()
-        heartbeat = Task { [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                self?.expire()
-            }
+        return view
+    }
+
+    private func releasePage(_ page: WKWebView) {
+        page.uiDelegate = nil
+        page.navigationDelegate = nil
+        page.stopLoading()
+        page.pauseAllMediaPlayback(completionHandler: nil)
+        page.closeAllMediaPresentations(completionHandler: nil)
+        page.removeFromSuperview()
+    }
+
+    private func switchPage(to next: WKWebView) {
+        endEditing()
+        stopPlayback()
+        observations.removeAll()
+        pageChanged()
+        requested = nil
+        web?.removeFromSuperview()
+        web = next
+        location = next.url
+        loading = next.isLoading
+        progress = next.estimatedProgress
+        message = nil
+        observe(next)
+        updateInput()
+        activity()
+    }
+
+    /// Each child has an independent browsing context, no opener and the
+    /// same website store. Sharing authority belongs to this one surface.
+    func pushChild(over source: WKWebView) -> WKWebView? {
+        guard web === source, visible, decision == nil, !editing,
+              bus?.link.registrationVerified == true else { return nil }
+        let child = makePage(store: source.configuration.websiteDataStore)
+        if let oldest = parents.push(source) {
+            stoppedParents.remove(ObjectIdentifier(oldest))
+            releasePage(oldest)
         }
+        switchPage(to: child)
+        source.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+        return child
+    }
+
+    @discardableResult func popChild() -> Bool {
+        guard let current = web, let parent = parents.pop() else { return false }
+        recovery.cancel()
+        recovering = false
+        switchPage(to: parent)
+        releasePage(current)
+        if stoppedParents.remove(ObjectIdentifier(parent)) != nil {
+            pageStopped(parent)
+        } else {
+            parent.setAllMediaPlaybackSuspended(false, completionHandler: nil)
+        }
+        return true
+    }
+
+    func pageLoaded() {
+        rendererHealth.reset()
+        recovery.loaded()
+    }
+
+    private func focused(_ view: UIView) -> Bool {
+        view.isFirstResponder || view.subviews.contains(where: focused)
+    }
+
+    /// The playback response alone may be cached. Only retire an attached
+    /// document after sustained loss of replies from its own script context.
+    func checkRenderer(now: RendererHealth.Time = .now, probe: RendererHealth.Probe) {
+        guard let web, let bus, visible, web.window?.isKeyWindow == true, bus.link.registrationVerified,
+              !bus.conditions.manualRest, !bus.conditions.autoRest,
+              !bus.conditions.pendingDecision, bus.media.invitation == nil,
+              !editing, decision == nil, !controlled, !access.playing,
+              !web.scrollView.isTracking, !web.scrollView.isDecelerating,
+              !focused(web) else { rendererHealth.reset(); return }
+        switch rendererHealth.tick(eligible: true, now: now) {
+        case .idle: break
+        case .ask(let ticket):
+            probe(web) { [weak self] in self?.rendererHealth.responded(ticket) }
+        case .stalled:
+            pageStopped(web)
+        }
+    }
+
+    func pageStopped(_ page: WKWebView) {
+        guard page === web else {
+            // Hidden parents can share the failed process. Do not reload
+            // them behind the active child or start concurrent requests.
+            if parents.pages.contains(where: { $0 === page }) {
+                stoppedParents.insert(ObjectIdentifier(page))
+                releasePage(page)
+            }
+            return
+        }
+        guard !recovering else { return }
+        endSessionSharing()
+        endEditing()
+        stopPlayback()
+        pageChanged()
+        observations.removeAll()
+        releasePage(page)
+        location = nil
+        requested = nil
+        message = nil
+        loading = false
+        recovery.stopped()
+        recovering = true
+    }
+
+    func recoverIfReady(now: ContinuousClock.Instant = .now) {
+        guard recovering, let current = web, let bus, bus.browserVisible,
+              bus.conditions.foreground, bus.link.registrationVerified, bus.link.owner == owner,
+              !bus.conditions.manualRest, !bus.conditions.autoRest,
+              !bus.conditions.pendingDecision, bus.media.invitation == nil,
+              !bus.phoneBusy, !bus.phoneCardVisible, UIApplication.shared.isProtectedDataAvailable,
+              let home = recovery.destination(now: now) else { return }
+        let page = makePage(store: current.configuration.websiteDataStore)
+        switchPage(to: page)
+        recovering = false
+        requested = home
+        loading = true
+        loadAfterRecovery(page, URLRequest(url: home, cachePolicy: .reloadIgnoringLocalCacheData,
+                                            timeoutInterval: 45))
+    }
+
+    /// Ask WebKit about real media playback, including media in subframes.
+    /// A delayed reply from another page cannot hold the iPad awake.
+    private func samplePlayback() {
+        guard !recovering, let web, let bus, bus.browserVisible, bus.conditions.foreground,
+              bus.link.registrationVerified, !bus.phoneBusy, !bus.phoneCardVisible,
+              UIApplication.shared.isProtectedDataAvailable else { return }
+        if let probe = playbackProbe {
+            if ContinuousClock.now < probe.deadline { return }
+            setPlaying(false)
+        }
+        let id = UUID()
+        let revision = document
+        playbackProbe = (id, ContinuousClock.now.advanced(by: .seconds(4)))
+        web.requestMediaPlaybackState { [weak self, weak web] state in
+            guard let self, self.playbackProbe?.id == id else { return }
+            self.playbackProbe = nil
+            guard let web, self.web === web, self.document == revision, let bus = self.bus,
+                  bus.browserVisible, bus.conditions.foreground, !bus.phoneBusy, !bus.phoneCardVisible,
+                  bus.link.registrationVerified, bus.link.owner == self.owner,
+                  UIApplication.shared.isProtectedDataAvailable else { return }
+            self.setPlaying(state == .playing)
+        }
+    }
+
+    private func setPlaying(_ active: Bool) {
+        if access.playing != active { access.playback(active) }
+        if let bus, bus.browserPlaying != active { bus.browserPlaying = active }
+    }
+
+    func stopPlayback() {
+        playbackProbe = nil
+        setPlaying(false)
+        web?.pauseAllMediaPlayback(completionHandler: nil)
     }
 
     private func observe(_ view: WKWebView) {
@@ -224,6 +429,8 @@ struct BrowserSiteClear: Equatable {
     }
 
     func pageChanged() {
+        rendererHealth.reset()
+        childRequest = nil
         delivery = nil
         latest = nil
         document = UUID()
@@ -232,16 +439,17 @@ struct BrowserSiteClear: Equatable {
 
     func close() {
         siteClear = nil
+        recovery.cancel()
+        recovering = false
+        stoppedParents.removeAll()
         heartbeat?.cancel()
         heartbeat = nil
+        stopPlayback()
         endSessionSharing()
         endEditing()
         observations.removeAll()
-        web?.uiDelegate = nil
-        web?.navigationDelegate = nil
-        web?.stopLoading()
-        web?.closeAllMediaPresentations(completionHandler: nil)
-        web?.removeFromSuperview()
+        if let web { releasePage(web) }
+        while let parent = parents.pop() { releasePage(parent) }
         web = nil
         location = nil
         owner = nil
@@ -283,16 +491,28 @@ struct BrowserSiteClear: Equatable {
         try stores.erase()
     }
 
-    func activity(muse: Bool = false) { access.activity(muse: muse) }
+    func activity(muse: Bool = false) {
+        rendererHealth.reset()
+        access.activity(muse: muse)
+    }
 
     func expire(now: BrowserAccess.Time = .now) {
+        if let prompt = decision, !prompt.validity.current(now: now) {
+            respond(false, id: prompt.id)
+        }
+        if let delivery, let targets = latest, targets.ticket == delivery.uuidString,
+           !targets.validity.current(now: now) {
+            latest = nil
+            self.delivery = nil
+        }
         switch access.expiration(now: now, deciding: decision != nil) {
         case .none: break
         case .close: close()
         case .takeBack:
             endSessionSharing(keepPermission: true, now: now)
             message = cabinText("You have control after 45 seconds. Muse can still request actions and reads.",
-                                "45秒間操作がなかったため、操作をあなたに戻しました。Museの操作と読み取りの許可は残っています。")
+                                "45秒間操作がなかったため、操作をあなたに戻しました。Museの操作と読み取りの許可は残っています。",
+                      "45 秒已过，你可以操作页面了。Muse 仍可请求操作和读取。", "45 秒已過，你可以操作頁面了。Muse 仍可要求操作和讀取。")
         }
     }
 
@@ -304,14 +524,17 @@ struct BrowserSiteClear: Equatable {
         delivery = nil
         latest = nil
         showDecision(BrowserDecision(
-            title: cabinText("Allow Muse to use this browser?", "Museにブラウザの利用を許可しますか？"),
+            title: cabinText("Allow Muse to use this browser?", "Museにブラウザの利用を許可しますか？",
+                      "允许 Muse 使用此浏览器吗？", "允許 Muse 使用此瀏覽器嗎？"),
             explanation: cabinText(
                 "You can touch the page until Muse acts. Muse can scroll. Review every click, text entry and excerpt.",
-                "Museが操作を始めるまでページに触れられます。Museはスクロールできます。クリック、入力、共有内容は毎回確認します。"),
+                "Museが操作を始めるまでページに触れられます。Museはスクロールできます。クリック、入力、共有内容は毎回確認します。",
+                      "Muse 开始操作前，你仍可触控页面。Muse 可以滚动页面。请逐次核对点击、文字输入和摘录。", "Muse 開始操作前，你仍可觸控頁面。Muse 可以捲動頁面。請逐次核對點選、文字輸入和摘錄。"),
             detail: cabinText(
                 "Taking back control also stops reads. You can restart sharing from this bar.",
-                "操作を取り戻すと読み取りも止まります。共有はこのバーから再開できます。"),
-            action: cabinText("Allow sharing", "共有を許可"), offersControl: true))
+                "操作を取り戻すと読み取りも止まります。共有はこのバーから再開できます。",
+                      "收回控制权也会停止读取。你可以从此工具栏重新开启分享。", "收回控制權也會停止讀取。你可以從此工具列重新開啟分享。"),
+            action: cabinText("Allow sharing", "共有を許可", "允许分享", "允許分享"), offersControl: true))
     }
 
     func grant(control: Bool) {
@@ -320,7 +543,8 @@ struct BrowserSiteClear: Equatable {
             do { try stores.setRequestsPaused(false) }
             catch {
                 message = cabinText("Couldn’t resume sharing. Unlock your iPad and try again.",
-                                    "共有を再開できませんでした。iPadのロックを解除して再度お試しください。")
+                                    "共有を再開できませんでした。iPadのロックを解除して再度お試しください。",
+                          "无法恢复分享。请解锁 iPad 后重试。", "無法恢復分享。請解鎖 iPad 後再試一次。")
                 return
             }
             requestsPaused = false
@@ -351,10 +575,12 @@ struct BrowserSiteClear: Equatable {
         do {
             try stores.setRequestsPaused(true)
             message = cabinText("Sharing stopped. Use the sharing switch to allow Muse again.",
-                                "共有を停止しました。共有スイッチでMuseの利用を再び許可できます。")
+                                "共有を停止しました。共有スイッチでMuseの利用を再び許可できます。",
+                      "分享已停止。使用分享开关可再次允许 Muse 操作。", "分享已停止。使用分享開關可再次允許 Muse 操作。")
         } catch {
             message = cabinText("Sharing stopped. The choice couldn’t be saved for the next launch.",
-                                "共有を停止しました。次回起動時の設定を保存できませんでした。")
+                                "共有を停止しました。次回起動時の設定を保存できませんでした。",
+                      "分享已停止。无法保存此次选择，下次启动时请重新确认。", "分享已停止。無法儲存此次選擇，下次啟動時請重新確認。")
         }
     }
 
@@ -364,6 +590,7 @@ struct BrowserSiteClear: Equatable {
         delivery = nil
         latest = nil
         operation = nil
+        childRequest = nil
         access.takeBack(stopSharing: !keepPermission, now: now)
         updateInput()
         if wasControlled, web?.isLoading == true { web?.stopLoading() }
@@ -380,26 +607,30 @@ struct BrowserSiteClear: Equatable {
     }
 
     func edit() {
-        guard !controlled, decision == nil else { return }
+        guard !editing, !recovering, !controlled, decision == nil else { return }
         activity()
         delivery = nil
         latest = nil
-        draft = location?.absoluteString.removingPercentEncoding ?? location?.absoluteString ?? ""
+        let entry = BrowserAddress.Edit(location: location)
+        addressEdit = entry
+        draft = entry.display
         web?.endEditing(true)
         editing = true
     }
 
     func endEditing() {
         editing = false
+        addressEdit = nil
         draft = ""
         web?.endEditing(true)
     }
 
     func submitAddress() {
-        guard editing, !controlled, decision == nil else { return }
-        guard let url = BrowserAddress.destination(draft) else {
+        guard editing, let addressEdit, !controlled, decision == nil else { return }
+        guard let url = addressEdit.destination(draft) else {
             message = cabinText("Check the address. Only web pages can open here.",
-                                "アドレスを確認してください。ここで開けるのはウェブページだけです。")
+                                "アドレスを確認してください。ここで開けるのはウェブページだけです。",
+                      "请检查网址。这里只能打开网页。", "請檢查網址。這裡只能開啟網頁。")
             return
         }
         if access.sharing { endSessionSharing() }
@@ -414,22 +645,26 @@ struct BrowserSiteClear: Equatable {
         pageChanged()
         requested = url
         loading = true
+        // Address entry always starts a fresh GET, even on a form result.
         web.load(URLRequest(url: url, timeoutInterval: 45))
     }
 
     func back() {
         activity()
+        if recovering {
+            if !popChild() { close() }
+            return
+        }
         if controlled || decision != nil {
             takeBack()
             return
         }
         if editing { endEditing(); return }
-        func focused(_ view: UIView) -> Bool {
-            view.isFirstResponder || view.subviews.contains(where: focused)
-        }
         if let web, focused(web) { web.endEditing(true); return }
         if let web, web.fullscreenState.rawValue != 0 {
             web.closeAllMediaPresentations(completionHandler: nil)
+        } else if childVisible {
+            popChild()
         } else if web?.canGoBack == true {
             if access.sharing { endSessionSharing() }
             web?.goBack()
@@ -440,15 +675,15 @@ struct BrowserSiteClear: Equatable {
         web?.endEditing(true)
         decision = prompt
         decisionTimer = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(35)) } catch { return }
+            do { try await Task.sleep(until: prompt.validity.limit, clock: .continuous) } catch { return }
             self?.respond(false, id: prompt.id)
         }
         updateInput()
     }
 
     func ask(_ prompt: BrowserDecision) async -> Bool {
-        guard !Task.isCancelled, decision == nil, canShare, visible else { return false }
-        return await withTaskCancellationHandler {
+        guard !Task.isCancelled, prompt.validity.current(), decision == nil, canShare, visible else { return false }
+        let allowed: Bool = await withTaskCancellationHandler {
             await withCheckedContinuation { response in
                 pending = response
                 showDecision(prompt)
@@ -456,11 +691,12 @@ struct BrowserSiteClear: Equatable {
         } onCancel: {
             Task { @MainActor [weak self] in self?.respond(false, id: prompt.id) }
         }
+        return allowed && !Task.isCancelled && prompt.validity.current()
     }
 
     func respond(_ allowed: Bool, id: UUID) {
         guard let current = decision, id == current.id else { return }
-        let accepted = allowed && current.expires > Date() && visible && canShare &&
+        let accepted = allowed && current.validity.current() && visible && canShare &&
             access.expiration(deciding: true) == .none
         decisionTimer?.cancel()
         decisionTimer = nil

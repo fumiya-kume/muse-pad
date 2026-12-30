@@ -1,6 +1,44 @@
+import Foundation
+
+/// An RSSI callback identifies a peripheral but carries no request ID.
+/// One unanswered read therefore reserves its original source until it
+/// completes. A separate source can still serve the next measurement.
+struct PhoneSignalReads {
+    enum Source: Hashable { case primary, isolated(UUID) }
+
+    private(set) var active: UUID?
+    private(set) var samples: [Int] = []
+    private var source: Source = .primary
+    private var pending: [Source: UUID] = [:]
+
+    mutating func begin(_ id: UUID) -> Source? {
+        guard active == nil else { return nil }
+        active = id
+        source = pending[.primary] == nil ? .primary : .isolated(id)
+        return source
+    }
+
+    mutating func request(_ id: UUID) -> Bool {
+        guard active == id, pending[source] == nil, samples.count < 5 else { return false }
+        pending[source] = id
+        return true
+    }
+
+    mutating func receive(_ value: Int?, from source: Source) {
+        guard let id = pending.removeValue(forKey: source), active == id, let value else { return }
+        samples.append(value)
+    }
+
+    mutating func end(_ id: UUID) {
+        guard active == id else { return }
+        pending[.isolated(id)] = nil
+        samples.removeAll()
+        active = nil
+    }
+}
+
 #if os(iOS)
 import CoreBluetooth
-import Foundation
 import SwiftUI
 import UIKit
 
@@ -8,6 +46,11 @@ struct PhoneTrust: Codable, Equatable {
     let identity: NearbyIdentity
     let routingHint: UUID
     var lastProof: Date
+}
+
+enum MeasurementLink: Equatable {
+    case unavailable, unknown, disconnected
+    case connected(UUID)
 }
 
 /// Foreground central. Discovery names and identifiers help find a candidate,
@@ -32,6 +75,7 @@ struct PhoneTrust: Codable, Equatable {
 
     var admit: (PhoneTrust) -> Bool = { _ in false }
     var mayReceive: () -> Bool = { false }
+    var noteScope: () -> UUID? = { nil }
     var receive: (NearbyNote) -> Bool = { _ in false }
     var withdraw: (UUID) -> Void = { _ in }
     var stopped: () -> Void = {}
@@ -55,9 +99,87 @@ struct PhoneTrust: Codable, Equatable {
     private var watch: Task<Void, Never>?
     private var nextPoll: Task<Void, Never>?
     private var receipt: UUID?
+    private var requestedScope: UUID?
+    private var noteInterval = NotePollInterval()
+    private var rangeSession = UUID()
+    private var signal = PhoneSignalReads()
+    private var recoveryReader: PhoneSignalReader?
+    private var rangeUnsupported = false
 
     var verified: Bool {
         live && running && lease.present(at: .now) && UIApplication.shared.isProtectedDataAvailable
+    }
+
+    func link(for selected: PhoneTrust?) -> MeasurementLink {
+        guard let selected, !rangeUnsupported, CBManager.authorization == .allowedAlways else {
+            return .unavailable
+        }
+        guard running else { return .disconnected }
+        guard verified, valid, let peer = candidate, peer.state == .connected,
+              session?.identity == selected.identity, peer.identifier == selected.routingHint else { return .unknown }
+        return .connected(rangeSession)
+    }
+
+    /// Read only an established, verified connection. Bluetooth discovery
+    /// advertisements are never a measurement source.
+    func readings(_ selected: PhoneTrust, session token: UUID,
+                  allowed: @escaping @MainActor () -> Bool) async -> [Int] {
+        let limit = ContinuousClock.now.advanced(by: .seconds(6))
+        while signal.active != nil {
+            guard !Task.isCancelled, allowed(), link(for: selected) == .connected(token),
+                  ContinuousClock.now < limit else { return [] }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return [] }
+        }
+        let request = UUID()
+        guard !Task.isCancelled, allowed(), link(for: selected) == .connected(token),
+              let peer = candidate, let source = signal.begin(request) else { return [] }
+        defer {
+            if signal.active == request {
+                recoveryReader?.close()
+                recoveryReader = nil
+                signal.end(request)
+            }
+        }
+        let current: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return !Task.isCancelled && self.signal.active == request && allowed() &&
+                self.link(for: selected) == .connected(token)
+        }
+
+        if case .isolated = source {
+            let reader = PhoneSignalReader(primary: peer, service: serviceID, allowed: current) { [weak self] value in
+                self?.signal.receive(value, from: source)
+            }
+            recoveryReader = reader
+            reader.start()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while !reader.ready {
+                guard current(), !reader.closed, ContinuousClock.now < deadline else { return [] }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return [] }
+            }
+        }
+        let start = ContinuousClock.now
+        for index in 1...5 {
+            guard current() else { return [] }
+            if signal.request(request) {
+                switch source {
+                case .primary: peer.readRSSI()
+                case .isolated:
+                    guard let recoveryReader, recoveryReader.ready else { return [] }
+                    recoveryReader.read()
+                }
+            }
+            do { try await Task.sleep(until: start.advanced(by: .seconds(index)), clock: .continuous) }
+            catch { return [] }
+        }
+        guard current(), recoveryReader?.ready != false else { return [] }
+        return signal.samples
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard peripheral === candidate else { return }
+        let sample = error == nil && verified ? RSSI.intValue : nil
+        signal.receive(sample, from: .primary)
     }
 
     private var valid: Bool {
@@ -76,7 +198,8 @@ struct PhoneTrust: Codable, Equatable {
         self.saved = saved
         accepted = saved != nil
         needsSettings = false
-        status = cabinText("Looking for MusePad on iPhone…", "iPhoneのMusePadを探しています…")
+        status = cabinText("Looking for MusePad on iPhone…", "iPhoneのMusePadを探しています…",
+                  "正在查找 iPhone 上的 MusePad…", "正在尋找 iPhone 上的 MusePad…")
         let seconds = automatic ? 15 : 120
         permittedUntil = ContinuousClock.now.advanced(by: .seconds(seconds))
         deadline = Date.now.addingTimeInterval(Double(seconds))
@@ -94,6 +217,10 @@ struct PhoneTrust: Codable, Equatable {
         let wasRunning = running
         running = false
         live = false
+        rangeSession = UUID()
+        recoveryReader?.close()
+        recoveryReader = nil
+        signal = PhoneSignalReads()
         lease.revoke()
         if forget { lastSeen = nil }
         watch?.cancel()
@@ -122,16 +249,18 @@ struct PhoneTrust: Codable, Equatable {
         sentAcceptance = false
         sent = nil
         receipt = nil
+        requestedScope = nil
+        noteInterval = NotePollInterval()
         permittedUntil = nil
         deadline = nil
-        status = reason ?? cabinText("Disconnected", "未接続")
+        status = reason ?? cabinText("Disconnected", "未接続", "已断开连接", "已中斷連線")
         if wasRunning { stopped() }
     }
 
     func select(_ id: UUID) {
         guard valid, let radio = manager, let peer = nearby[id], candidate == nil,
               radio.state == .poweredOn else { return }
-        status = cabinText("Checking the iPhone…", "iPhoneを確認中…")
+        status = cabinText("Checking the iPhone…", "iPhoneを確認中…", "正在检查 iPhone…", "正在檢查 iPhone…")
         radio.stopScan()
         options.removeAll()
         candidate = peer
@@ -142,35 +271,41 @@ struct PhoneTrust: Codable, Equatable {
     func confirm(_ code: String) {
         guard valid, saved == nil, comparison == code, session?.comparison == code else { return }
         accepted = true
-        status = cabinText("Waiting for confirmation on iPhone…", "iPhoneの確認を待っています…")
+        status = cabinText("Waiting for confirmation on iPhone…", "iPhoneの確認を待っています…",
+                  "正在等待 iPhone 确认…", "正在等候 iPhone 確認…")
     }
 
     private func checkExpiry() {
         if running && !valid {
             stop(cabinText("Verification expired. Open MusePad on iPhone and reconnect.",
-                           "確認期限が切れました。iPhoneのMusePadを開いて再接続してください。"))
+                           "確認期限が切れました。iPhoneのMusePadを開いて再接続してください。",
+                      "验证已过期。请在 iPhone 上打开 MusePad 并重新连接。", "驗證已過期。請在 iPhone 上開啟 MusePad 並重新連線。"))
         }
     }
 
     private func fail() {
         stop(cabinText("Couldn’t verify the selected iPhone. Check both devices and try again.",
-                       "登録したiPhoneを確認できません。両方の端末を確認して再試行してください。"))
+                       "登録したiPhoneを確認できません。両方の端末を確認して再試行してください。",
+                  "无法验证所选的 iPhone。请检查两台设备后重试。", "無法驗證所選的 iPhone。請檢查兩部裝置後再試一次。"))
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         guard central === manager, running else { return }
         switch central.state {
         case .poweredOn:
+            rangeUnsupported = false
             if candidate == nil { central.scanForPeripherals(withServices: [serviceID], options: nil) }
         case .poweredOff:
-            stop(cabinText("Turn on Bluetooth and reconnect.", "Bluetoothをオンにして再接続してください。"))
+            stop(cabinText("Turn on Bluetooth and reconnect.", "Bluetoothをオンにして再接続してください。", "请打开蓝牙并重新连接。", "請開啟藍牙並重新連線。"))
         case .unauthorized:
             needsSettings = true
-            stop(cabinText("Allow Bluetooth in iPad Settings.", "iPadの設定でBluetoothを許可してください。"))
+            stop(cabinText("Allow Bluetooth in iPad Settings.", "iPadの設定でBluetoothを許可してください。",
+                      "请在 iPad 设置中允许使用蓝牙。", "請在 iPad 設定中允許使用藍牙。"))
         case .unsupported:
-            stop(cabinText("This device does not provide Bluetooth LE.", "この端末ではBluetooth LEを使えません。"))
+            rangeUnsupported = true
+            stop(cabinText("This device does not provide Bluetooth LE.", "この端末ではBluetooth LEを使えません。", "此设备不支持低功耗蓝牙。", "此裝置不支援低耗電藍牙。"))
         case .unknown, .resetting:
-            if candidate != nil { stop(cabinText("Bluetooth interrupted.", "Bluetoothが中断されました。")) }
+            if candidate != nil { stop(cabinText("Bluetooth interrupted.", "Bluetoothが中断されました。", "蓝牙已中断。", "藍牙已中斷。")) }
         @unknown default: fail()
         }
     }
@@ -191,7 +326,7 @@ struct PhoneTrust: Codable, Equatable {
                hint.dropFirst(3).allSatisfy({ $0.isHexDigit }) {
                 name = hint
             } else {
-                name = cabinText("Nearby session", "近くのセッション") + " " + String(id.uuidString.prefix(4))
+                name = cabinText("Nearby session", "近くのセッション", "附近的配对会话", "附近的配對工作階段") + " " + String(id.uuidString.prefix(4))
             }
             options.append(Option(id: id, name: name))
         }
@@ -208,7 +343,8 @@ struct PhoneTrust: Codable, Equatable {
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         if central === manager && peripheral === candidate {
-            stop(cabinText("iPhone disconnected. Keep both apps open.", "iPhoneとの接続が切れました。両方のアプリを開いてください。"))
+            stop(cabinText("iPhone disconnected. Keep both apps open.", "iPhoneとの接続が切れました。両方のアプリを開いてください。",
+                      "iPhone 已断开连接，请保持两个应用打开。", "iPhone 已中斷連線，請保持兩個 App 開啟。"))
         }
     }
 
@@ -275,7 +411,8 @@ struct PhoneTrust: Codable, Equatable {
                 self.handshake = nil
                 if saved == nil {
                     comparison = channel.comparison
-                    status = cabinText("Compare all five groups with the iPhone.", "iPhoneと5組すべてを照合してください。")
+                    status = cabinText("Compare all five groups with the iPhone.", "iPhoneと5組すべてを照合してください。",
+                              "请对照 iPhone 核对全部五组代码。", "請比對 iPhone 上的全部五組代碼。")
                 }
                 try poll()
                 return
@@ -285,6 +422,7 @@ struct PhoneTrust: Codable, Equatable {
             try lease.prove(sent: sent, received: .now)
             session = link
             if live && !frame.accepted { throw NearbyWire.Problem.wrongPeer }
+            var wait = NearbyWire.interval
             if frame.accepted && sentAcceptance {
                 let proof = PhoneTrust(identity: link.identity, routingHint: peripheral.identifier, lastProof: .now)
                 let first = !live
@@ -292,16 +430,24 @@ struct PhoneTrust: Codable, Equatable {
                     comparison = nil
                     deadline = nil
                     permittedUntil = nil
-                    status = cabinText("Verified iPhone nearby", "登録したiPhoneを確認済み")
+                    status = cabinText("Verified iPhone nearby", "登録したiPhoneを確認済み",
+                              "已确认 iPhone 在附近", "已確認 iPhone 在附近")
                 }
                 live = true
                 lastSeen = proof.lastProof
                 guard admit(proof), valid else { throw NearbyWire.Problem.wrongPeer }
-                if let note = frame.note, mayReceive(), receive(note) { receipt = note.id }
+                if let note = frame.note, mayReceive(), let requestedScope {
+                    let outcome = NoteReceipt.review(note, requested: requestedScope, current: noteScope(), receive: receive)
+                    guard valid else { return }
+                    if case .confirmed(let id) = outcome { receipt = id }
+                    if outcome != .unauthorized {
+                        wait = noteInterval.next(after: note, requested: requestedScope, received: receipt != nil)
+                    }
+                }
                 if let id = frame.withdrawn { withdraw(id) }
             }
-            nextPoll = Task { [weak self] in
-                do { try await Task.sleep(for: NearbyWire.interval) } catch { return }
+            nextPoll = Task { [weak self, wait] in
+                do { try await Task.sleep(for: wait) } catch { return }
                 guard let self, self.valid else { return }
                 do { try self.poll() } catch { self.fail() }
             }
@@ -311,11 +457,97 @@ struct PhoneTrust: Codable, Equatable {
     private func poll() throws {
         guard var link = session, valid else { throw NearbyWire.Problem.expired }
         sentAcceptance = accepted
-        let request = NearbyFrame(accepted: accepted, acceptsNotes: live && mayReceive(), receipt: receipt)
+        let enabled = live && mayReceive()
+        requestedScope = enabled ? noteScope() : nil
+        let request = NearbyFrame(accepted: accepted, acceptsNotes: enabled, receipt: receipt,
+                                  noteScope: requestedScope)
         let bytes = try link.seal(request)
         session = link
         receipt = nil
         try write(bytes)
+    }
+}
+
+/// A short-lived CoreBluetooth client for an already connected device.
+/// No scanning, selection or authentication takes place here. The original
+/// verified session must remain valid through every callback.
+@MainActor private final class PhoneSignalReader: NSObject, @preconcurrency CBCentralManagerDelegate,
+                                                   @preconcurrency CBPeripheralDelegate {
+    private let primary: CBPeripheral
+    private let service: CBUUID
+    private let allowed: @MainActor () -> Bool
+    private let receive: @MainActor (Int?) -> Void
+    private var manager: CBCentralManager?
+    private var peer: CBPeripheral?
+    private var connected = false
+
+    init(primary: CBPeripheral, service: CBUUID, allowed: @escaping @MainActor () -> Bool,
+         receive: @escaping @MainActor (Int?) -> Void) {
+        self.primary = primary
+        self.service = service
+        self.allowed = allowed
+        self.receive = receive
+        super.init()
+    }
+
+    var closed: Bool { manager == nil }
+    var ready: Bool { connected && peer?.state == .connected && manager?.state == .poweredOn }
+
+    func start() {
+        guard allowed() else { return }
+        manager = CBCentralManager(delegate: self, queue: .main,
+                                   options: [CBCentralManagerOptionShowPowerAlertKey: false])
+    }
+
+    func close() {
+        connected = false
+        manager?.delegate = nil
+        peer?.delegate = nil
+        if let peer, manager?.state == .poweredOn { manager?.cancelPeripheralConnection(peer) }
+        manager = nil
+        peer = nil
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard central === manager else { return }
+        guard allowed() else { close(); return }
+        if peer == nil, central.state == .unknown || central.state == .resetting { return }
+        guard central.state == .poweredOn else { close(); return }
+        guard peer == nil else { return }
+        // Never replace the primary delegate. Only request local access to
+        // the same phone already connected to the verified session.
+        guard let found = central.retrieveConnectedPeripherals(withServices: [service])
+            .first(where: { $0.identifier == primary.identifier }),
+              found !== primary, found.delegate == nil, primary.state == .connected, allowed()
+        else { close(); return }
+        peer = found
+        found.delegate = self
+        central.connect(found, options: nil)
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard central === manager, peripheral === peer else { return }
+        guard allowed() else { close(); return }
+        connected = true
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        if central === manager, peripheral === peer { close() }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        if central === manager, peripheral === peer { close() }
+    }
+
+    func read() {
+        guard ready, allowed() else { close(); return }
+        peer?.readRSSI()
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard peripheral === peer else { return }
+        guard ready, allowed() else { close(); return }
+        receive(error == nil ? RSSI.intValue : nil)
     }
 }
 #endif

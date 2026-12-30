@@ -3,6 +3,60 @@ import XCTest
 @testable import MusePad
 
 final class PhoneRestTests: XCTestCase {
+    @MainActor func testSceneUsesVerifiedSuspensionAcrossReconnectWithoutHidingMusicOrCalls() {
+        let room = RoomController(installFeatures: { _, _ in })
+        room.foreground = true
+        let bus = room.bus
+        bus.link.owner = "fixture"
+        bus.link.vaultAccess = .ready
+        var library = RoomLibrary()
+        library.day = RoomAsset(.image, bytes: 1)
+        for name in ["sleep", "sleep-night", "music", "speak", "connect", "incoming"] {
+            library.actions[name] = RoomAsset(.video, bytes: 1)
+        }
+        @MainActor func check(_ expected: RoomPhase, dark: Bool = false, line: UInt = #line) {
+            let actual = room.currentConditions().phase
+            XCTAssertEqual(actual, expected, line: line)
+            let key = dark && expected == .sleep ? "sleep-night" : expected.rawValue
+            let clip = expected == .idle ? library.day : library.actions[key]
+            XCTAssertNotNil(clip, line: line)
+            XCTAssertEqual(library.loop(phase: actual, dark: dark), clip, line: line)
+        }
+
+        for status in [LinkStatus.offline, .reconnecting, .serviceUnavailable] {
+            bus.link.status = status
+            check(.idle)
+        }
+        bus.link.suspended = true
+        for status in [LinkStatus.serviceUnavailable, .reconnecting, .offline, .reconnecting] {
+            bus.link.status = status
+            check(.sleep)
+            check(.sleep, dark: true)
+        }
+        bus.media.playing = true
+        check(.music)
+        bus.media.phase = .connect
+        check(.connect)
+        bus.media.phase = .speak
+        check(.speak)
+        bus.phoneCardVisible = true
+        check(.incoming)
+        bus.phoneCardVisible = false
+        bus.media.phase = .idle
+        bus.media.playing = false
+        check(.sleep)
+        bus.link.vaultAccess = .locked
+        check(.idle)
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
+        bus.link.suspended = false
+        check(.idle)
+        room.resting = .automatic
+        check(.sleep)
+        room.resting = .manual
+        check(.sleep)
+    }
+
     @MainActor func testManualRestRemainsEffectiveAcrossRingingDismissalBackgroundAndCallWaiting() {
         let room = RoomController()
         room.resting = .manual

@@ -100,6 +100,7 @@ final class AudioTimingTests: XCTestCase {
     #if os(iOS)
     @MainActor func testMutedVoiceIsNotQueuedAndMuteFlushesPreviouslyAudibleVoice() throws {
         let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
         let media = MuseMedia(bus: bus)
         let old = UserDefaults.standard.object(forKey: "voice.gain")
         defer { UserDefaults.standard.set(old, forKey: "voice.gain") }
@@ -116,4 +117,41 @@ final class AudioTimingTests: XCTestCase {
         media.finishCall(cue: false)
     }
     #endif
+}
+
+extension AudioTimingTests {
+    func testDelayedSentenceGapInputIsHeldUntilReleaseOrAnExplicitTap() {
+        var limit = CaptureBoundary()
+        limit.heardReply(release: 1.2, gap: 1.55)
+        let late = CaptureBoundary.firstBlock(delivered: 1.60, duration: 0.02, inputLatency: 0, hardware: 1.42)
+        XCTAssertFalse(limit.permits(start: late))
+        XCTAssertFalse(limit.permits(start: 1.549))
+        XCTAssertTrue(limit.permits(start: 1.55))
+        limit.interruptReply(at: 1.45, release: 1.2)
+        XCTAssertFalse(limit.permits(start: late))
+        XCTAssertTrue(limit.permits(start: 1.45))
+        limit.heardReply(release: 2.7, gap: 2.55)
+        limit.interruptReply(at: 2.05, release: 2.7)
+        XCTAssertFalse(limit.permits(start: 2.699))
+        XCTAssertTrue(limit.permits(start: 2.7))
+        limit.discard(before: 5)
+        limit.interruptReply(at: 3, release: 3.2)
+        XCTAssertFalse(limit.permits(start: 4.99))
+    }
+
+    func testOneAudibleBlockKeepsInputClosedEvenWhenMostOfADeltaIsSilent() throws {
+        var gate = PlaybackGate()
+        XCTAssertNil(gate.enqueue(samples: 480, audibleCount: 481))
+        XCTAssertNil(gate.enqueue(samples: 480, audibleCount: -1))
+        let epoch = try XCTUnwrap(gate.enqueue(samples: 96_000, audibleCount: 480))
+        XCTAssertEqual(gate.audibleSamples, 480)
+        gate.played(samples: 480, audible: false, epoch: epoch, now: 1)
+        XCTAssertFalse(gate.permits(2))
+        gate.played(samples: 480, audible: true, epoch: epoch, now: 2)
+        XCTAssertEqual(gate.queuedSamples, 95_040)
+        XCTAssertFalse(gate.permits(2.19))
+        XCTAssertTrue(gate.permits(2.20))
+        gate.played(samples: 95_040, audible: false, epoch: epoch, now: 6)
+        XCTAssertEqual(gate.releaseTime, 2.20, accuracy: 0.00001)
+    }
 }

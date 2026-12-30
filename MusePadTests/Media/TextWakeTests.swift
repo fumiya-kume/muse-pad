@@ -141,6 +141,102 @@ final class TextWakeTests: XCTestCase {
         XCTAssertTrue(f.sent.isEmpty)
     }
 
+    @MainActor func testRecognizedQuestionsAndQuotedCommandsReachChatIntact() async throws {
+        // Exercise only the text returned by the device. No assumption is
+        // made about which locales supply punctuation or quotation marks.
+        for (suffix, expected) in [(", next?", "next?"), ("、次？。", "次？。"),
+                                   ("：『終了して』", "『終了して』"), ("，取消？", "取消？"),
+                                   ("　「結束通話」", "「結束通話」"), (", “show weather”", "“show weather”"),
+                                   (", 'next'", "'next'"), (", stop?", "stop?")] {
+            let f = TextWakeRoom()
+            defer { f.close() }
+            f.bus.widgets = [RoomWidget(id: "sky", name: "Weather")]
+            for word in ["next", "次"] {
+                _ = try f.media.choices.shortcuts.register(word, rules: [
+                    ["command": "widget.show", "params": ["name": "Weather"]]
+                ], widgets: ["Weather"])
+            }
+            let request = try XCTUnwrap(AppleListener.postPhraseRequest(suffix))
+            XCTAssertEqual(request, expected)
+            f.recognize(request)
+            let delivery = try XCTUnwrap(f.media.pendingAction, suffix)
+            await delivery.value
+            XCTAssertEqual(f.sent, [expected], suffix)
+            XCTAssertEqual(f.attempts, 1)
+            XCTAssertNil(f.bus.selectedWidget)
+            XCTAssertNil(f.media.call)
+        }
+    }
+
+    @MainActor func testOrdinaryWakeSeparatorsRetainShortcutsAndUnquotedDismissals() throws {
+        for raw in ["", " 、 ", "…", " ？ ", "。！"] {
+            XCTAssertNil(AppleListener.postPhraseRequest(raw), raw)
+        }
+        let f = TextWakeRoom()
+        defer { f.close() }
+        f.recognize(try XCTUnwrap(AppleListener.postPhraseRequest(", that's all.")))
+        XCTAssertEqual(f.room.resting, .automatic)
+        XCTAssertNil(f.media.pendingAction)
+        f.bus.widgets = [RoomWidget(id: "sky", name: "Weather")]
+        let request = try XCTUnwrap(AppleListener.postPhraseRequest("、　show weather  "))
+        XCTAssertEqual(request, "show weather")
+        f.recognize(request)
+        XCTAssertEqual(f.bus.selectedWidget, "sky")
+        XCTAssertNil(f.media.pendingAction)
+        XCTAssertTrue(f.sent.isEmpty)
+    }
+
+    @MainActor func testOwnerWakeTakesPriorityWhileIncomingInvitationIsStillChecking() async throws {
+        let f = TextWakeRoom()
+        defer { f.close() }
+        let admission = f.arm()
+        let op = SoundOperation("muserooms.call", started: f.media.now, chat: f.bus.link.selection,
+                                pairing: f.media.generation)
+        op.phase = .checking
+        f.media.sound = op
+        XCTAssertTrue(f.media.eligibleForStandby(microphoneGranted: true))
+        XCTAssertTrue(admission.permits(f.media))
+        XCTAssertNil(f.media.invitationAnswer())
+        f.recognize(admission: admission)
+        let delivery = try XCTUnwrap(f.media.pendingAction)
+        await delivery.value
+        XCTAssertEqual(f.sent, [f.question])
+        guard case .failure? = op.result else { return XCTFail("The owner must supersede the incoming offer") }
+        XCTAssertNil(f.media.sound)
+        XCTAssertNil(f.bus.media.invitation)
+        XCTAssertFalse(f.bus.media.capturing)
+    }
+
+    @MainActor func testDisabledNameOrAliasNeverRevealsAnotherCardAfterWake() async throws {
+        for (phrase, word, short) in [("Show newsplease", "newsplease", "news"),
+                                     ("musepadを見せて", "musepad", "pad"),
+                                     ("ミューズパッドを見せて", "ミューズパッド", "パッド"),
+                                     ("ミューズニュースを出して", "ミューズニュース", "ニュース"),
+                                     ("少し天気を見せて", "少し天気", "天気")] {
+            for target in [word, "Owner label"] {
+                for disabled in [true, false] {
+                    let f = TextWakeRoom()
+                    defer { f.close() }
+                    f.bus.widgets = [RoomWidget(id: "intended", name: target),
+                                     RoomWidget(id: "other", name: short)]
+                    if target != word { f.bus.resolveWidget = { $0 == SpokenText.key(word) ? target : nil } }
+                    if disabled { f.media.choices.shortcuts.disabledWidgets.insert(target) }
+                    f.recognize(phrase)
+                    if disabled {
+                        let delivery = try XCTUnwrap(f.media.pendingAction, phrase)
+                        await delivery.value
+                        XCTAssertEqual(f.sent, [phrase])
+                        XCTAssertNil(f.bus.selectedWidget)
+                    } else {
+                        XCTAssertEqual(f.bus.selectedWidget, "intended", phrase)
+                        XCTAssertNil(f.media.pendingAction)
+                        XCTAssertTrue(f.sent.isEmpty)
+                    }
+                }
+            }
+        }
+    }
+
     @MainActor func testStaleOrBlockedRecognitionCannotWakeOrRunAShortcut() {
         enum Block: CaseIterable {
             case manual, muted, background, protectedData, presence, phone, unlockedAgain, changedOwner
@@ -206,6 +302,47 @@ final class TextWakeTests: XCTestCase {
         }
     }
 
+    @MainActor func testChangingOnlyTheActiveThreadRetiresTheOldListenerAndPendingUpload() async throws {
+        let f = TextWakeRoom()
+        defer { f.close() }
+        let side = UUID()
+        f.bus.link.activeChat = "Main"
+        let before = f.bus.wakeRequestRevision
+        var stopped = 0
+        f.bus.stopTextListener = { stopped += 1 }
+        f.bus.link.activeChatID = side
+        XCTAssertNotEqual(f.bus.wakeRequestRevision, before)
+        XCTAssertEqual(stopped, 1)
+        f.bus.link.activeChatID = side
+        XCTAssertEqual(stopped, 1)
+        f.bus.stopTextListener = nil
+        f.bus.link.activeChat = nil
+        f.bus.link.activeChatID = nil
+
+        let late = f.arm()
+        XCTAssertTrue(late.permits(f.media))
+        f.bus.link.activeChatID = side
+        f.bus.link.activeChatID = nil
+        XCTAssertFalse(late.permits(f.media))
+        f.recognize(admission: late)
+        XCTAssertNil(f.media.pendingAction)
+        XCTAssertEqual(f.attempts, 0)
+        f.beforeWrite = { [weak f] in
+            f?.bus.link.activeChatID = side
+            f?.bus.link.activeChatID = nil
+        }
+        f.recognize()
+        let queued = try XCTUnwrap(f.media.pendingAction)
+        await queued.value
+        XCTAssertEqual(f.attempts, 1)
+        XCTAssertTrue(f.sent.isEmpty)
+        f.beforeWrite = nil
+        f.recognize()
+        let next = try XCTUnwrap(f.media.pendingAction)
+        await next.value
+        XCTAssertEqual(f.sent, [f.question])
+    }
+
     @MainActor func testRetiringInputStopsQueuedWritesButLeavesAcceptedReplyReadable() async throws {
         for accepted in [false, true] {
             let f = TextWakeRoom()
@@ -265,6 +402,70 @@ final class TextWakeTests: XCTestCase {
         try await MusicDeck.waitForTrackChange(pending: { ticks < 2 }, active: { true },
                                                 pause: { ticks += 1 })
         XCTAssertEqual(ticks, 2)
+    }
+}
+#endif
+
+#if os(iOS) && DEBUG
+extension TextWakeTests {
+    @MainActor func testLateDetectionCannotConsumeTheNextListener() {
+        let f = TextWakeRoom()
+        defer { f.close() }
+        let stale = f.arm()
+        f.media.stopStandby()
+        let current = f.arm()
+        XCTAssertNotEqual(stale.listener, current.listener)
+        f.media.heard(.matched(WakeBridge()), admission: stale)
+        f.media.heard(.expired, admission: stale)
+        f.recognize(admission: stale)
+        XCTAssertTrue(f.bus.media.wakeListening)
+        XCTAssertNil(f.media.bridge)
+        XCTAssertNil(f.media.call)
+        XCTAssertNil(f.media.pendingAction)
+        XCTAssertEqual(f.attempts, 0)
+    }
+}
+#endif
+
+#if os(iOS) && DEBUG
+extension TextWakeTests {
+    @MainActor func testBothFreshAndDelayedWakeCallbacksAreBlockedWhileSuspendedOrAwaitingEnd() {
+        for suspended in [true, false] {
+            let f = TextWakeRoom()
+            defer { f.close() }
+            f.bus.widgets = [RoomWidget(id: "sky", name: "Weather")]
+            let previous = f.arm()
+            XCTAssertTrue(previous.permits(f.media))
+            if suspended { f.bus.link.suspended = true }
+            else { f.bus.link.awaitingCallEnd = true }
+            let during = f.arm()
+            XCTAssertFalse(previous.permits(f.media))
+            XCTAssertFalse(during.permits(f.media))
+            f.recognize("show weather", admission: during)
+            XCTAssertNil(f.bus.selectedWidget)
+            XCTAssertNil(f.media.pendingAction)
+            XCTAssertEqual(f.attempts, 0)
+            f.bus.link.suspended = false
+            f.bus.link.awaitingCallEnd = false
+            XCTAssertFalse(previous.permits(f.media))
+            XCTAssertFalse(during.permits(f.media))
+            XCTAssertTrue(f.arm().permits(f.media))
+        }
+    }
+
+    @MainActor func testAOneBreathRequestCannotInheritLastTurnsMusicReceipt() {
+        let f = TextWakeRoom()
+        defer { f.close() }
+        f.bus.widgets = [RoomWidget(id: "sky", name: "Weather")]
+        var echoes = MusicEchoes()
+        let before = f.media.music.scope(f.media)
+        echoes.dispatchedLocally(.next, scope: before, now: 1)
+        f.recognize("show weather")
+        let current = f.media.music.scope(f.media)
+        XCTAssertNotEqual(current.conversation, before.conversation)
+        XCTAssertFalse(echoes.consume(.next, scope: current, now: 1.1))
+        XCTAssertNil(f.media.call)
+        XCTAssertEqual(f.bus.selectedWidget, "sky")
     }
 }
 #endif

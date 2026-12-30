@@ -20,7 +20,7 @@
 			compatibilityVersion = "Xcode 16.0";
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
-			knownRegions = (en, ja, Base,);
+			knownRegions = (en, ja, "zh-Hans", "zh-Hant", Base,);
 			mainGroup = D4A900000000000000000005 /* Root */;
 			minimizedProjectReferenceProxies = 1;
 			preferredProjectObjectVersion = 77;

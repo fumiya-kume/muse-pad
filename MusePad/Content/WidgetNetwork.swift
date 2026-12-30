@@ -9,6 +9,10 @@ import Security
 @MainActor final class WidgetNetwork {
     private var active = [UUID: WidgetFetch]()
     var permits: (SavedPanel) -> Bool = { _ in false }
+    #if DEBUG
+    /// Exercise real admission and cancellation without starting DNS or a socket.
+    var holdBeforeLookup = false
+    #endif
 
     func request(_ text: String, panel: SavedPanel, page: UUID,
                  completion: @escaping (WidgetHTTP?) -> Void) {
@@ -22,6 +26,9 @@ import Security
             completion(result)
         }
         active[key] = fetch
+        #if DEBUG
+        if holdBeforeLookup { return }
+        #endif
         fetch.begin()
     }
 

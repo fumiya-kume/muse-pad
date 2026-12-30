@@ -1,8 +1,8 @@
 import Foundation
 
 /// The multiplexer drains on a separate task. Its Task.isCancelled does
-/// not describe the schedule that queued a particular request.
-private final class LinkNoticeCancellation: @unchecked Sendable {
+/// not describe the operation that queued a particular request.
+final class LinkPostCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
@@ -25,6 +25,17 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
 
     struct Creation: Equatable {
         let room: LinkDestination
+    }
+
+    struct Confirmation: Identifiable, Equatable {
+        let id = UUID()
+        let request: Creation
+        let greeting: String
+        let select: Bool
+        let owner: String
+        let connection: UUID
+        let revision: UUID
+        let permission: UInt64
     }
 
     private let read: () throws -> Data?
@@ -52,10 +63,23 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
         snapshot = bytes
         book = nil
         if let bytes {
-            let next = LinkChatBook.restore(bytes)
+            var next = LinkChatBook.restore(bytes)
             if next.damaged {
                 state = LinkChatBook.resettingUnknownSelection(bytes) == nil ? .damaged : .unknownSelection
             } else if allowReady {
+                if next.needsReservationMigration {
+                    // Only an explicit load of a fully valid file can upgrade
+                    // its format. Never repair a selection as a side effect.
+                    do {
+                        let replacement = try next.serialized()
+                        next = LinkChatBook.restore(replacement)
+                        guard !next.damaged, !next.needsReservationMigration, writable(),
+                              try read() == bytes else { throw LinkFailure.storage }
+                        try write(replacement)
+                        guard try read() == replacement else { throw LinkFailure.storage }
+                        snapshot = replacement
+                    } catch { block(); return }
+                }
                 book = next
                 state = .ready
             } else {
@@ -85,7 +109,7 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
             if let data = try read() {
                 assign(data, allowReady: true)
             } else if newPairing {
-                let initial = try JSONEncoder().encode(LinkChatBook())
+                let initial = try LinkChatBook().serialized()
                 guard writable(), try read() == nil else { throw LinkFailure.locked }
                 try write(initial)
                 assign(initial, allowReady: true)
@@ -113,14 +137,22 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
     }
 
     func active() throws -> LinkDestination { try checked().active() }
+    func checkedBook() throws -> LinkChatBook { try checked() }
 
     @discardableResult
-    private func commit(_ next: LinkChatBook) throws -> Data {
+    private func commit(_ next: LinkChatBook, verifyRepair: Bool = false) throws -> Data {
         _ = try next.active()
-        let bytes = try JSONEncoder().encode(next)
+        let bytes = try next.serialized()
         guard writable() else { throw LinkFailure.locked }
         try verifySnapshot()
         try write(bytes)
+        if verifyRepair {
+            // Do not publish a new generation until this exact repair can
+            // be restored. A protected file may have become unreadable.
+            do {
+                guard try read() == bytes else { throw LinkFailure.storage }
+            } catch { block(); throw LinkFailure.storage }
+        }
         snapshot = bytes
         book = next
         state = .ready
@@ -135,6 +167,13 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
         try commit(next)
     }
 
+    func choose(destination: LinkDestination) throws {
+        guard !creating else { throw LinkChatIssue.busy }
+        var next = try checked()
+        try next.choose(destination: destination)
+        try commit(next)
+    }
+
     func claimDeviceChat(_ id: UUID) throws -> Bool {
         var next = try checked()
         guard try next.claimDeviceChat(id) else { return false }
@@ -144,8 +183,7 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
 
     /// Preview the 404 exception without consuming it during subscription.
     private func needsDeviceChat(_ id: UUID) throws -> Bool {
-        var next = try checked()
-        let first = try next.claimDeviceChat(id)
+        let first = try checked().needsDeviceChat(id)
         guard !first || writable() else { throw LinkFailure.storage }
         return first
     }
@@ -156,30 +194,35 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
         let previous = try checked()
         var next = previous
         guard try next.claimDeviceChat(thread) == first else { throw LinkFailure.closed }
+        guard first else { try commitLocal(); return }
         let previousCreation = creation
-        let reserved: Data?
-        if first { reserved = try commit(next) }
-        else { reserved = nil }
-        do { try commitLocal() }
-        catch {
-            // Nothing reached the transport. Never overwrite newer choices
-            // or another owner's file while undoing a local reservation.
-            if let reserved, creation == previousCreation, snapshot == reserved, (try? checked()) != nil {
-                try commit(previous)
-            }
-            throw error
+        let reserved = try commit(next)
+        var undone = false
+        let undo: @MainActor () throws -> Void = { [weak self] in
+            guard !undone else { return }
+            undone = true
+            guard let self, self.creation == previousCreation, self.snapshot == reserved,
+                  (try? self.checked()) != nil else { return }
+            try self.commit(previous)
         }
+        // Publication and the last permission check can still fail after
+        // the synchronous local commit. Never roll back once bytes may leave.
+        LinkMultiplexer.Admission.ifNotStarted { try? undo() }
+        do { try commitLocal() }
+        catch { try undo(); throw error }
     }
 
-    func postNotice(_ message: String, thread: UUID, client: LinkChatClient,
+    func postNotice(_ message: String, thread: UUID, generation: UUID? = nil, client: LinkChatClient,
                     authorized: @escaping @MainActor () -> Bool,
                     beforeWrite: @escaping @MainActor () throws -> Void) async throws {
-        let cancellation = LinkNoticeCancellation()
+        let cancellation = LinkPostCancellation()
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
             let permitted = { [weak self] in
-                guard let self, cancellation.active, !client.mux.closed, authorized() else { return false }
-                return (try? self.active()) != nil && cancellation.active
+                guard let self, cancellation.active, !client.mux.closed, authorized(),
+                      let book = try? self.checked(), book.deviceChatGeneration == generation,
+                      (try? book.active()) != nil else { return false }
+                return cancellation.active
             }
             guard permitted() else { throw LinkFailure.refused }
             let first = try needsDeviceChat(thread)
@@ -193,44 +236,39 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
             }
             let post = LinkPost(destination: LinkDestination(name: "", id: thread), text: message)
             let (_, subscription) = try await client.post(post, creating: first, authorized: permitted,
-                                                          admission: admission)
+                                                          admission: admission, devicePost: true)
             subscription?.stream.cancel()
         } onCancel: {
             cancellation.cancel()
         }
     }
 
-    func postUpdate(_ message: String, thread: UUID, client: LinkChatClient,
+    func postUpdate(_ message: String, thread: UUID, generation: UUID? = nil, client: LinkChatClient,
                     authorized: @escaping @MainActor () -> Bool,
-                    beforePost: @MainActor () throws -> Void) async throws {
+                    beforePost: @escaping @MainActor () throws -> Void) async throws {
         guard authorized() else { throw LinkFailure.refused }
         guard !creating else { throw LinkFailure.busy }
-        let first = try needsDeviceChat(thread)
-        let permitted = { [weak self] in
-            guard let self, authorized(), !self.creating else { return false }
-            return (try? self.active()) != nil
-        }
-        let post = LinkPost(destination: LinkDestination(name: "", id: thread), text: message)
-        let (_, subscription) = try await client.post(post, creating: first, authorized: permitted, beforePost: {
-            guard permitted() else { throw LinkFailure.closed }
-            try self.reserve(thread, first: first) {
-                guard permitted() else { throw LinkFailure.refused }
-                try beforePost()
-            }
-        })
-        subscription?.stream.cancel()
+        // A check at enqueue time would consume the version even when a
+        // waiting POST is withdrawn before the socket writer can run.
+        try await postNotice(message, thread: thread, generation: generation, client: client, authorized: { [weak self] in
+            guard let self else { return false }
+            return !self.creating && authorized()
+        }, beforeWrite: beforePost)
     }
 
     func beginCreation(_ name: String) throws -> Creation {
-        guard !creating, writable() else { throw LinkFailure.busy }
+        guard !creating else { throw LinkChatIssue.busy }
         let next = Creation(room: try checked().proposed(name))
+        guard writable() else { throw LinkChatIssue.storage }
         creation = next
         changed?()
         return next
     }
 
+    func holds(_ request: Creation) -> Bool { creation == request }
+
     func permits(_ request: Creation) -> Bool {
-        guard creation == request, writable() else { return false }
+        guard holds(request), writable() else { return false }
         return (try? checked()) != nil
     }
 
@@ -284,8 +322,8 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
             }
             next = restored
         } else {
-            next = LinkChatBook()
+            next = LinkChatBook.replacingDamagedBook()
         }
-        try commit(next)
+        try commit(next, verifyRepair: true)
     }
 }

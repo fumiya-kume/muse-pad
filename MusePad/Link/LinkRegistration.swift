@@ -5,7 +5,9 @@ enum LinkVaultAccess: Equatable { case checking, ready, locked, corrupt }
 enum LinkVaultIssue: Error { case corrupt }
 
 enum LinkReset: UInt8 {
-    case remove = 0, revoked = 1, recover = 2
+    case remove = 0, revoked = 1, recover = 2, pairAgain = 3
+
+    var preservesDestinations: Bool { self == .pairAgain || self == .revoked }
 
     static func decode(_ data: Data) throws -> Self {
         guard data.count == 1, let byte = data.first, let action = Self(rawValue: byte)
@@ -16,16 +18,17 @@ enum LinkReset: UInt8 {
 
 enum LinkRegistrationRequest: Equatable {
     case token(String)
+    case pairAgain
     case remove
     case recover
 }
 
 struct LinkRegistrationReview: Identifiable, Equatable {
     enum Effect: Equatable {
-        case unchanged, firstToken, correctToken, renew, replaceAccount, removeAccount, recover
+        case unchanged, firstToken, correctToken, renew, pairAgain, replaceAccount, removeAccount, recover
 
         var requiresConfirmation: Bool { self != .firstToken && self != .unchanged }
-        var erasesData: Bool { self == .replaceAccount || self == .removeAccount || self == .recover }
+        var erasesData: Bool { self == .pairAgain || self == .replaceAccount || self == .removeAccount || self == .recover }
     }
     let id = UUID()
     let effect: Effect
@@ -53,7 +56,8 @@ struct LinkRegistrationReview: Identifiable, Equatable {
     static func effect(_ request: LinkRegistrationRequest, binding: Binding) throws -> LinkRegistrationReview.Effect {
         switch (binding, request) {
         case (.corrupt, .recover): return .recover
-        case (.linked, .remove): return .removeAccount
+        case (.linked, .pairAgain): return .pairAgain
+        case (.linked, .remove), (.local(_, _, true), .remove): return .removeAccount
         case let (.linked(_, _, previous), .token(value)):
             guard LinkRules.acceptSDK(value) == value else { throw LinkFailure.invalid }
             return previous == value ? .unchanged : .replaceAccount

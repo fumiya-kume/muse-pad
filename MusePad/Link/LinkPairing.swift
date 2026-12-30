@@ -3,6 +3,21 @@ import Foundation
 import CoreBluetooth
 #endif
 
+/// An owner action opens one ten-minute discovery window. The Bluetooth
+/// permission dialog and peer changes never move its absolute deadline.
+struct LinkPairingWindow {
+    static let duration: TimeInterval = 600
+    let cutoff: Date
+
+    init(start: Date = Date(), previous: Date? = nil) {
+        cutoff = min(start.addingTimeInterval(Self.duration), previous ?? .distantFuture)
+    }
+
+    func limit(_ seconds: TimeInterval, now: Date = Date()) -> Date {
+        min(cutoff, now.addingTimeInterval(seconds))
+    }
+}
+
 /// CoreBluetooth can deliver a write before the phone enables notifications.
 /// Keep its reply in a private queue for that central until delivery is possible.
 struct LinkPeer {
@@ -112,7 +127,7 @@ struct LinkPeer {
     private var central: CBCentral?
     private var status = Data("idle".utf8)
     private var expires = Date.distantPast
-    private var cutoff = Date.distantPast
+    private var window = LinkPairingWindow()
     private var keys: LinkPairingKeys?
     private var confirmed = false
     private var closing: Bool { peer.outcome != nil }
@@ -133,17 +148,18 @@ struct LinkPeer {
         self.ended = ended
     }
 
-    func start() {
+    func start(previousDeadline: Date? = nil) {
         guard manager == nil else { return }
+        window = LinkPairingWindow(previous: previousDeadline)
+        guard window.cutoff > Date() else { ended(LinkPairingAccess.stopped); return }
         requestingAuthorization = CBManager.authorization == .notDetermined
-        cutoff = Date().addingTimeInterval(480)
-        limit(180, cabinText("Checking Bluetooth…", "Bluetoothを確認中です…"))
+        limit(LinkPairingWindow.duration, cabinText("Checking Bluetooth…", "Bluetoothを確認中です…", "正在检查蓝牙…", "正在檢查藍牙…"))
         manager = CBPeripheralManager(delegate: self, queue: .main,
                                       options: [CBPeripheralManagerOptionShowPowerAlertKey: false])
     }
 
     private func limit(_ seconds: Double, _ message: String) {
-        expires = min(cutoff, Date().addingTimeInterval(seconds))
+        expires = window.limit(seconds)
         update(expires, message)
         deadline?.cancel()
         let delay = max(0, expires.timeIntervalSinceNow)
@@ -151,7 +167,8 @@ struct LinkPeer {
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard !Task.isCancelled else { return }
             self?.stop(cabinText("Pairing timed out. Start again when the phone is ready.",
-                                 "ペアリング時間が終了しました。スマホの準備ができたら再度開始してください。"))
+                                 "ペアリング時間が終了しました。スマホの準備ができたら再度開始してください。",
+                      "配对超时，请在手机准备好后重新开始。", "配對逾時，請在手機準備好後重新開始。"))
         }
     }
 
@@ -188,6 +205,8 @@ struct LinkPeer {
         keys = nil
         verify?.cancel()
         verify = nil
+        // Finish the already authorized central’s final notification only.
+        manager?.stopAdvertising()
         peer.finish(outcome)
         scheduleStop()
     }
@@ -208,16 +227,19 @@ struct LinkPeer {
         case .unknown: break
         case .unauthorized:
             if CBManager.authorization == .restricted {
-                stop(cabinText("Bluetooth use is restricted on this iPad.", "このiPadではBluetoothの使用が制限されています。"))
+                stop(cabinText("Bluetooth use is restricted on this iPad.", "このiPadではBluetoothの使用が制限されています。",
+                          "这台 iPad 的蓝牙使用受到限制。", "這部 iPad 的藍牙使用受到限制。"))
             } else {
-                stop(cabinText("Allow Bluetooth for MusePad in Settings.", "設定でMusePadのBluetooth使用を許可してください。"))
+                stop(cabinText("Allow Bluetooth for MusePad in Settings.", "設定でMusePadのBluetooth使用を許可してください。",
+                          "请在“设置”中允许 MusePad 使用蓝牙。", "請在「設定」中允許 MusePad 使用藍牙。"))
             }
         case .poweredOff:
-            stop(cabinText("Turn on Bluetooth before pairing.", "Bluetoothをオンにしてからペアリングしてください。"))
+            stop(cabinText("Turn on Bluetooth before pairing.", "Bluetoothをオンにしてからペアリングしてください。", "请先打开蓝牙再配对。", "請先開啟藍牙再配對。"))
         case .resetting:
-            stop(cabinText("Bluetooth restarted. Start pairing again.", "Bluetoothが再起動しました。再度ペアリングしてください。"))
+            stop(cabinText("Bluetooth restarted. Start pairing again.", "Bluetoothが再起動しました。再度ペアリングしてください。",
+                      "蓝牙已重新启动，请重新开始配对。", "藍牙已重新啟動，請重新開始配對。"))
         case .unsupported:
-            stop(cabinText("Bluetooth pairing is unavailable on this device.", "この端末ではBluetoothでペアリングできません。"))
+            stop(cabinText("Bluetooth pairing is unavailable on this device.", "この端末ではBluetoothでペアリングできません。", "此设备无法通过蓝牙配对。", "此裝置無法透過藍牙配對。"))
         case .poweredOn:
             guard !added else { return }
             added = true
@@ -225,14 +247,14 @@ struct LinkPeer {
             service.characteristics = [incoming, outgoing]
             peripheral.add(service)
         @unknown default:
-            stop(cabinText("Bluetooth is unavailable.", "Bluetoothを利用できません。"))
+            stop(cabinText("Bluetooth is unavailable.", "Bluetoothを利用できません。", "蓝牙不可用。", "藍牙無法使用。"))
         }
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
-        guard manager === peripheral, service.uuid == serviceID else { return }
+        guard manager === peripheral, !closing, Date() < expires, service.uuid == serviceID else { return }
         guard error == nil else {
-            stop(cabinText("Bluetooth setup failed.", "Bluetoothを準備できませんでした。"))
+            stop(cabinText("Bluetooth setup failed.", "Bluetoothを準備できませんでした。", "蓝牙设置失败。", "藍牙設定失敗。"))
             return
         }
         peripheral.startAdvertising([CBAdvertisementDataLocalNameKey: identity.name,
@@ -240,12 +262,13 @@ struct LinkPeer {
     }
 
     func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
-        guard manager === peripheral else { return }
+        guard manager === peripheral, !closing, Date() < expires else { return }
         guard error == nil else {
-            stop(cabinText("The iPad could not advertise. Try pairing again.", "端末を公開できませんでした。再度お試しください。"))
+            stop(cabinText("The iPad could not advertise. Try pairing again.", "端末を公開できませんでした。再度お試しください。",
+                      "手机无法发现这台 iPad，请重新配对。", "手機無法找到這部 iPad，請重新配對。"))
             return
         }
-        update(expires, cabinText("Choose this device on the phone.", "スマホでこの端末を選択してください。"))
+        update(expires, cabinText("Choose this device on the phone.", "スマホでこの端末を選択してください。", "请在手机上选择此设备。", "請在手機上選擇此裝置。"))
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral,
@@ -265,7 +288,8 @@ struct LinkPeer {
             return
         }
         resetPeer()
-        limit(120, cabinText("Phone disconnected. Select this device again.", "スマホが切断されました。端末を選択し直してください。"))
+        limit(LinkPairingWindow.duration, cabinText("Phone disconnected. Select this device again.", "スマホが切断されました。端末を選択し直してください。",
+                  "手机已断开连接，请重新选择此设备。", "手機已中斷連線，請重新選擇此裝置。"))
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
@@ -285,7 +309,7 @@ struct LinkPeer {
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         guard let first = requests.first else { return }
         let phone = first.central
-        guard manager === peripheral, !closing, Date() <= expires, requests.allSatisfy({
+        guard manager === peripheral, !closing, Date() < expires, requests.allSatisfy({
             $0.central.identifier == phone.identifier && $0.characteristic.uuid == incoming.uuid &&
             $0.offset == 0 && $0.value?.isEmpty == false
         }), peer.bind(phone.identifier, subscription: false) else {
@@ -333,7 +357,7 @@ struct LinkPeer {
             try peer.enqueue(data, maximum: central.maximumUpdateValueLength)
             flush()
         } catch {
-            stop(cabinText("The phone could not receive setup messages.", "スマホが設定データを受信できませんでした。"))
+            stop(cabinText("The phone could not receive setup messages.", "スマホが設定データを受信できませんでした。", "手机无法接收设置消息。", "手機無法接收設定訊息。"))
         }
     }
 
@@ -359,24 +383,24 @@ struct LinkPeer {
         case "get_version" where keys == nil:
             clearStatus("version:" + LinkRules.version)
         case "pairing_client_hello":
-            guard verify == nil, !confirmed else { return }
+            guard verify == nil, !confirmed, keys == nil else { return }
             do {
                 keys = nil
                 let newKeys = try LinkPairingKeys(hello: fields, identity: identity)
                 keys = newKeys
-                limit(60, cabinText("Confirm on the phone.", "スマホで確認してください。"))
+                limit(60, cabinText("Confirm on the phone.", "スマホで確認してください。", "请在手机上确认。", "請在手機上確認。"))
                 enqueue(try LinkWire.encode(newKeys.ready))
             } catch { clearStatus("error_pairing_invalid_hello") }
         case "pairing_encrypted":
             guard keys != nil else { clearStatus("error_encryption_required"); return }
             do {
-                guard Date() <= expires, let object = try keys?.open(fields) else { throw LinkFailure.authentication }
+                guard Date() < expires, let object = try keys?.open(fields) else { throw LinkFailure.authentication }
                 try accept(object)
             } catch {
                 keys = nil
                 peer.discardPending()
                 clearStatus("error_pairing_decrypt")
-                finish(.invalidRecord(cabinText("Pairing verification failed.", "ペアリングを検証できませんでした。")))
+                finish(.invalidRecord(cabinText("Pairing verification failed.", "ペアリングを検証できませんでした。", "配对验证失败。", "配對驗證失敗。")))
             }
         default:
             if keys == nil { clearStatus("error_encryption_required") }
@@ -390,7 +414,7 @@ struct LinkPeer {
                 return try protectedStatus("error_pairing_confirm_required")
             }
             confirmed = true
-            limit(120, cabinText("Waiting for the phone to finish.", "スマホでの設定完了を待っています。"))
+            limit(120, cabinText("Waiting for the phone to finish.", "スマホでの設定完了を待っています。", "正在等待手机完成操作。", "正在等候手機完成操作。"))
             try reply(["type": "status", "status": "pairing_confirmed", "sdk_token": sdk])
             return
         }
@@ -404,7 +428,7 @@ struct LinkPeer {
             do { account = try LinkAccount(provision: object, node: identity.node) }
             catch LinkFailure.invalidHost { return try protectedStatus("error_invalid_host") }
             catch { return try protectedStatus("error_missing_credentials") }
-            limit(120, cabinText("Verifying the connection…", "接続を確認中です…"))
+            limit(120, cabinText("Verifying the connection…", "接続を確認中です…", "正在验证连接…", "正在驗證連線…"))
             try protectedStatus("wifi_connecting")
             guard connected() else {
                 return try reply(["type": "status", "status": "wifi_failed", "reason": "no_ip"])
@@ -422,17 +446,19 @@ struct LinkPeer {
         do { result = .success(try await api.machine(account)) }
         catch { result = .failure(error) }
         guard !Task.isCancelled, manager != nil, central != nil, keys?.session == session,
-              !closing, Date() <= expires else { return }
+              !closing, Date() < expires else { return }
         verify = nil
         switch result {
         case .success(let vm):
             var verified = account
             verified.boundVM = vm.id
-            verified.saved = Date()
+            verified.explicitVM = vm.explicitID
+            verified.recordTokenTime(at: LinkInstant(wall: Date(), elapsed: LinkInstant.uptime))
             do { try commit(verified, vm) }
             catch {
                 try? protectedStatus("error_storage")
-                finish(.rejected(cabinText("Unlock this iPad to save the account.", "保存するにはiPadのロックを解除してください。")))
+                finish(.rejected(cabinText("Unlock this iPad to save the account.", "保存するにはiPadのロックを解除してください。",
+                          "请解锁这台 iPad 以保存账户。", "請解鎖這部 iPad 以儲存帳號。")))
                 return
             }
             try? protectedStatus("auth_ok")
@@ -442,10 +468,12 @@ struct LinkPeer {
                 let reason = network.code == .timedOut ? "timeout" : "muse_unreachable"
                 try? reply(["type": "status", "status": "wifi_failed", "reason": reason])
                 update(expires, cabinText("Check the internet connection, then retry on the phone.",
-                                          "ネット接続を確認し、スマホでもう一度お試しください。"))
+                                          "ネット接続を確認し、スマホでもう一度お試しください。",
+                          "请检查网络连接，然后在手机上重试。", "請檢查網路連線，然後在手機上再試一次。"))
             } else {
                 try? protectedStatus("auth_failed")
-                finish(.rejected(cabinText("Muse could not confirm this account.", "アカウントを確認できませんでした。")))
+                finish(.rejected(cabinText("Muse could not confirm this account.", "アカウントを確認できませんでした。",
+                          "Muse 无法确认此账户。", "Muse 無法確認此帳號。")))
             }
         }
     }

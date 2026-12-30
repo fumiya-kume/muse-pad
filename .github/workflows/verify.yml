@@ -37,7 +37,9 @@ jobs:
   ipad:
     # Only the first rerun tries the alternative hosted pool. Keep every check.
     runs-on: ${{ github.run_attempt == '2' && 'macos-26-intel' || 'macos-latest' }}
-    timeout-minutes: ${{ github.run_attempt == '2' && 90 || 40 }}
+    # Budget for the entire serial job, including both unsigned builds.
+    # Allow 40% over ~95 min on Intel and ~29 min on Apple silicon, rounded up to 5 min.
+    timeout-minutes: ${{ github.run_attempt == '2' && 135 || 45 }}
     steps:
       - uses: actions/checkout@v6
         with:

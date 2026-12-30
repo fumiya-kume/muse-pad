@@ -62,3 +62,74 @@ struct AudioRouteWatch {
         return true
     }
 }
+
+/// Input ownership and recognition failures have different lifecycles.
+/// Only the former can be retried after a route or availability change.
+struct AudioInputRecovery {
+    private(set) var retryAt: Double?
+    private var delay = 1.0
+    var waiting: Bool { retryAt != nil }
+    func permits(_ now: Double) -> Bool { retryAt.map { now >= $0 } ?? true }
+
+    mutating func failed(_ now: Double) {
+        retryAt = now + delay
+        delay = min(60, delay * 2)
+    }
+
+    mutating func available(_ now: Double) {
+        guard let retryAt else { return }
+        self.retryAt = min(retryAt, now + 0.5)
+    }
+
+    mutating func reset() { self = AudioInputRecovery() }
+}
+
+/// iPadOS controls gain on the separate Music output. Keep the user's local
+/// speech gain independent of this session's request to duck other audio.
+struct AudioMix {
+    enum Purpose {
+        case standby, recording, conversation, announcement, invitation, reply, cue, effect
+        var duckOthers: Bool {
+            switch self {
+            case .standby, .effect: return false
+            case .recording, .conversation, .announcement, .invitation, .reply, .cue: return true
+            }
+        }
+    }
+
+    private(set) var purpose: Purpose?
+    var gain: Float = 1
+    var ducking: Bool { purpose?.duckOthers == true }
+
+    struct ReleaseRetry: Equatable {
+        let id = UUID()
+        let delay: TimeInterval
+    }
+    private var pending: ReleaseRetry?
+
+    mutating func activate(_ purpose: Purpose) {
+        pending = nil
+        self.purpose = purpose
+    }
+
+    mutating func release() {
+        pending = nil
+        purpose = nil
+    }
+
+    /// Only one retry can own a failed deactivation. A new activation
+    /// retires the previous ticket even when its purpose is identical.
+    mutating func deactivate(retrying prior: ReleaseRetry? = nil,
+                             operation: () throws -> Void) -> ReleaseRetry? {
+        guard purpose != nil, pending == prior else { return nil }
+        do {
+            try operation()
+            release()
+            return nil
+        } catch {
+            let next = ReleaseRetry(delay: min(60, (prior?.delay ?? 0.5) * 2))
+            pending = next
+            return next
+        }
+    }
+}

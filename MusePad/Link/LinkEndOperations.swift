@@ -53,6 +53,11 @@ import Foundation
 
     func restorePause() { queue.restorePause() }
 
+    func expireStorageHold() {
+        queue.expireStorageHold()
+        onChange()
+    }
+
     func explicitResume() {
         guard !closing else { return }
         queue.explicitResume()
@@ -60,7 +65,9 @@ import Foundation
     }
 
     func begin(_ notice: LinkEndNotice) -> Bool {
-        guard notice.scope == scope, notice.retries == 0, initial[notice.token] == nil else { return false }
+        guard notice.scope == scope, notice.retries == 0, initial[notice.token] == nil,
+              !initial.values.contains(where: { $0.id == notice.id }),
+              !queue.pending.contains(where: { $0.id == notice.id }) else { return false }
         initial[notice.token] = notice
         holdUntil = instant().advanced(by: .seconds(8))
         onChange()
@@ -96,12 +103,14 @@ import Foundation
     }
 
     func expire() {
+        let before = queue.pending.count
         queue.expire(at: now())
         let stale = retries.filter { !queue.pending.contains($0.value.notice) }
         for (id, attempt) in stale {
             retries[id] = nil
             attempt.work.cancel()
         }
+        if before != queue.pending.count { onChange() }
     }
 
     private func releaseAll() {

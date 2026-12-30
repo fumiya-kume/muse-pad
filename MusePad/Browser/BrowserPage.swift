@@ -15,7 +15,7 @@ import WebKit
         let guardSource = #"""
         (() => {
             const protectedInputs = new WeakSet();
-            const marked = text => /password|passcode|passkey|one[\s_-]*time|\bpwd\b|otp|暗証|パスワード|パスコード|確認コード/iu.test(text || "");
+            const marked = text => /password|passcode|passkey|one[\s_-]*time|\bpwd\b|otp|暗証|パスワード|パスコード|確認コード|\#(BrowserPrivacy.chineseMarker)/iu.test(String(text || "").normalize("NFKC"));
             const track = records => {
                 for (const change of records) {
                     const element = change.target;
@@ -32,10 +32,33 @@ import WebKit
                 track(observer.takeRecords());
                 return protectedInputs.has(element);
             };
+            // A scripted click can look like a link to the navigation
+            // delegate. Require the same one-use activation in this world.
+            let opening;
+            const remember = (link, remote) => {
+                if (link?.href) opening = {href:link.href, remote, end:performance.now() + 1500};
+            };
+            document.addEventListener("click", event => {
+                if (!event.isTrusted) return;
+                remember(event.composedPath().find(node => node instanceof HTMLAnchorElement), false);
+            }, true);
+            globalThis.musePadApprovedLink = link => remember(link, true);
+            globalThis.musePadConsumeLink = (address, remote) => {
+                const action = opening;
+                opening = undefined;
+                return !!action && action.remote === remote && action.href === address && performance.now() <= action.end;
+            };
         })();
         """#
         controller.addUserScript(WKUserScript(source: guardSource, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: true, in: world))
+    }
+
+    static func consumeChildLink(_ address: URL, remote: Bool, in web: WKWebView) async -> Bool {
+        let result = try? await web.callAsyncJavaScript(
+            "return document.visibilityState === 'visible' && globalThis.musePadConsumeLink(address, remote)",
+            arguments: ["address": address.absoluteString, "remote": remote], in: nil, contentWorld: world)
+        return result as? Bool == true
     }
 
     static func perform(_ job: [String: Any], in web: WKWebView) async throws -> [String: Any] {
@@ -109,7 +132,7 @@ import WebKit
         return {ok:true,settled:true,...current};
     }
     const plain = s => String(s || "").normalize("NFKC").replace(/\s+/gu, " ").trim();
-    const sensitive = s => /pass[\s_-]*(word|code|key)|\bpwd\b|secret|auth|token|bearer|cookie|session|log[\s_-]*in|sign[\s_-]*in|verification|verify|one[\s_-]*time|otp|\b(pin|cvv|cvc|ssn|2fa|mfa|totp)\b|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|birth[\s_-]*date|password|パス(ワード|キー|コード)|暗証|認証|確認コード|ワンタイム|ログイン|サインイン|秘密|トークン|口座|クレジット|カード番号|セキュリティコード|生年月日|電話番号|住所|氏名|メールアドレス|@|\d[\d ().+\-]{2,}\d|[A-Za-z0-9_\-]{24,}|(https?:\/\/|www\.)\S+/iu.test(plain(s));
+    const sensitive = s => /pass[\s_-]*(word|code|key)|\bpwd\b|secret|auth|token|bearer|cookie|session|log[\s_-]*in|sign[\s_-]*in|verification|verify|one[\s_-]*time|otp|\b(pin|cvv|cvc|ssn|2fa|mfa|totp)\b|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|birth[\s_-]*date|password|パス(ワード|キー|コード)|暗証|認証|確認コード|ワンタイム|ログイン|サインイン|秘密|トークン|口座|クレジット|カード番号|セキュリティコード|生年月日|電話番号|住所|氏名|メールアドレス|\#(BrowserPrivacy.chineseMarker)|@|\d[\d ().+\-]{2,}\d|[A-Za-z0-9_\-]{24,}|(https?:\/\/|www\.)\S+/iu.test(plain(s));
     const hints = el => ["name","id","placeholder","aria-label","autocomplete","title"].map(k => el.getAttribute(k) || "").join(" ");
     if (typeof globalThis.musePadPrivateInput !== "function") return denied;
     const privateInput = el => {
@@ -338,6 +361,7 @@ import WebKit
         if (job.kind === "click") {
             if (el.form && /^(submit|image)$/.test(el.type) &&
                 Array.from(el.form.elements).some(x => x.type !== "hidden" && privateInput(x))) return denied;
+            if (el.localName === "a") globalThis.musePadApprovedLink(el);
             el.click();
             return {ok:true};
         }

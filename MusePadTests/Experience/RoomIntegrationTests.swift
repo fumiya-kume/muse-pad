@@ -6,8 +6,8 @@ import SwiftUI
 final class RoomIntegrationTests: XCTestCase {
     /// Inspect the resulting conditions without starting the link, requesting
     /// permissions, or opening a microphone on the native test runner.
-    @MainActor private func callState() -> RoomController {
-        let room = RoomController()
+    @MainActor private func callState(_ fixture: RoomController? = nil) -> RoomController {
+        let room = fixture ?? RoomController()
         room.foreground = true
         room.bus.link.owner = "local-test"
         // This fixture does not run foreground restoration. Publish the same
@@ -120,21 +120,59 @@ final class RoomIntegrationTests: XCTestCase {
         XCTAssertFalse(room.settingsAllowed)
     }
 
-    @MainActor func testHeldMicDropsFramesAndDecisionCannotExtendCallCeiling() {
-        let room = callState()
-        room.overlay = .nextChat
-        let state = room.currentConditions()
-        let bus = RoomBus()
-        bus.update(state)
+    @MainActor func testHeldMicDropsFramesAndDecisionCannotExtendCallCeiling() throws {
+        let suite = "MusePad.HeldMic." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let room = callState(RoomController(defaults: defaults, installFeatures: { _, _ in }))
+        let bus = room.bus
+        bus.update(room.currentConditions())
         let media = MuseMedia(bus: bus)
+        media.owner = bus.link.verifiedMediaOwner
         let call = LiveAudioCall(origin: .tap, video: false, now: 0, chat: "Main", previous: [], wait: .standard)
         call.ready = true
-        call.pacer.add(Array(repeating: 32, count: 480))
+        media.call = call
+
+        // Use the active microphone path before and during the sheet.
+        // A detached call would ignore both callbacks, leaving its queue intact.
+        XCTAssertFalse(bus.conditions.holdInput)
+        media.microphone(Array(repeating: 32, count: 480), in: call)
+        XCTAssertEqual(call.pacer.count, 1)
+        room.overlay = .nextChat
+        let state = room.currentConditions()
+        XCTAssertTrue(state.preserveCall && state.holdInput && state.pendingDecision)
+        bus.update(state)
         media.microphone(Array(repeating: 800, count: 480), in: call)
         XCTAssertEqual(call.pacer.count, 0)
-        XCTAssertEqual(call.clock.check(now: 1_799, available: !state.pendingDecision, busy: false), .waiting(nil))
-        XCTAssertEqual(call.clock.check(now: 1_800, available: !state.pendingDecision, busy: false), .finish)
-        XCTAssertEqual(call.clock.check(now: 1_920, available: false, busy: true), .finish)
+        XCTAssertTrue(media.call === call)
+
+        // Closing the sheet must not release any held samples while the
+        // microphone is still switching back to the conversation.
+        media.synchronizePrivacy(call, held: state.holdInput)
+        room.overlay = nil
+        bus.update(room.currentConditions())
+        XCTAssertFalse(bus.conditions.holdInput)
+        media.microphone(Array(repeating: 900, count: 480), in: call)
+        XCTAssertEqual(call.pacer.count, 0)
+        media.synchronizePrivacy(call, held: bus.conditions.holdInput)
+        let fresh = [Int16](repeating: 64, count: 480)
+        media.microphone(fresh, in: call)
+        XCTAssertEqual(call.pacer.packet(now: 1), VoicePCM.bytes(fresh))
+        XCTAssertEqual(call.pacer.count, 0)
+
+        // Apply the decision again at the ceiling. Compare the idle and
+        // final-reply branches at explicit times, with no real-time waits.
+        room.overlay = .nextChat
+        bus.update(room.currentConditions())
+        let decision = bus.conditions
+        XCTAssertTrue(decision.pendingDecision && decision.holdInput)
+        media.synchronizePrivacy(call, held: decision.holdInput)
+        XCTAssertEqual(call.clock.check(now: 1_799, available: !decision.pendingDecision, busy: false), .waiting(nil))
+        var replying = call.clock
+        XCTAssertEqual(call.clock.check(now: 1_800, available: !decision.pendingDecision, busy: false), .finish)
+        XCTAssertEqual(replying.check(now: 1_800, available: false, busy: true), .waiting(nil))
+        XCTAssertEqual(replying.check(now: 1_919, available: false, busy: true), .waiting(nil))
+        XCTAssertEqual(replying.check(now: 1_920, available: false, busy: true), .finish)
     }
 
     @MainActor func testSecondaryPanelSelectionUpdatesAndClearsWithoutDisplacingConversation() {

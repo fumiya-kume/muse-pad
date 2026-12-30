@@ -102,6 +102,75 @@ final class LinkSupplementTests: XCTestCase {
         XCTAssertNil(try rows.receive(event("message.assistant", "assistant-msg-a", body)))
     }
 
+    func testThirtyMinuteCaptionStreamPreservesDraftsLateCorrectionsAndPrivacy() throws {
+        var rows = LinkSupplementRows(admission())
+        XCTAssertNil(try rows.receive(event("delta.text_append", "draft", ["text": "前半"])))
+        XCTAssertNil(try rows.receive(event("delta.message_start", "private", ["is_private": true])))
+        XCTAssertNil(try rows.receive(event("message.assistant", "old", ["ts_ms": 49_999, "content": "earlier"])))
+        for i in 0..<600 {
+            let id = "answer-\(i)"
+            let fields: LinkObject = ["seq": 1, "ts_ms": 50_000 + i * 3_000, "content": "朝"]
+            XCTAssertEqual(try rows.receive(event("message.assistant", id, fields)), .supplemental(id: id, text: "朝"))
+        }
+        XCTAssertEqual(try rows.receive(event("delta.message_done", "assistant-msg-draft")),
+                       .supplemental(id: "draft", text: "前半"))
+        rows.interrupted()
+        XCTAssertNil(try rows.receive(event("message.assistant", "assistant-msg-old", ["content": "old alias"])))
+        XCTAssertNil(try rows.receive(event("message.assistant", "assistant-msg-private", ["content": "secret"])))
+        for id in ["answer-0", "answer-599"] {
+            let alias = "assistant-msg-" + id
+            XCTAssertNil(try rows.receive(event("message.assistant", alias, ["seq": 1, "content": "朝"])))
+            XCTAssertNil(try rows.receive(event("delta.message_done", id, ["content": "old live"])))
+            XCTAssertEqual(try rows.receive(event("message.assistant", alias, ["seq": 2, "content": "午後"])),
+                           .supplemental(id: id, text: "午後"))
+            XCTAssertNil(try rows.receive(event("message.assistant", id, ["seq": 1, "content": "late"])))
+            XCTAssertEqual(try rows.receive(event("message.assistant", alias, ["seq": 1, "is_private": true])),
+                           .supplemental(id: id, text: ""))
+            XCTAssertNil(try rows.receive(event("message.assistant", id, ["seq": 3, "content": "private"])))
+        }
+        XCTAssertEqual(try rows.receive(event("message.assistant", "new", ["content": "最新"])),
+                       .supplemental(id: "new", text: "最新"))
+    }
+
+    func testLongMixedSubscriptionNeverAcceptsForeignAliasesOrForgetsRetiredIDs() throws {
+        var rows = LinkSupplementRows(admission())
+        let extended = "朝" + String(repeating: "🌞", count: 599)
+        for index in 0..<540 {
+            let other = "side-\(index)"
+            let local = "main-\(index)"
+            XCTAssertNil(try rows.receive(event("delta.message_start", other, ["is_thread": true])))
+            XCTAssertEqual(try rows.receive(event("message.assistant", local, ["content": extended])),
+                           .supplemental(id: local, text: extended))
+        }
+        rows.interrupted()
+        XCTAssertNil(try rows.receive(event("message.assistant", "assistant-msg-main-0", ["content": "replay"])))
+        XCTAssertEqual(try rows.receive(event("message.assistant", "main-0", ["channel": "commentary"])),
+                       .supplemental(id: "main-0", text: ""))
+        XCTAssertNil(try rows.receive(event("message.assistant", "main-0", ["channel": "commentary"])))
+        for id in ["side-0", "side-539"] {
+            XCTAssertNil(try rows.receive(event("message.assistant", "assistant-msg-" + id, ["content": "foreign"])))
+            XCTAssertEqual(try rows.receive(event("message.assistant", id, ["is_thread": false, "content": "local"])),
+                           .supplemental(id: id, text: "local"))
+            XCTAssertNil(try rows.receive(event("message.assistant", id, ["content": "foreign suffix"])))
+        }
+        XCTAssertEqual(try rows.receive(event("message.assistant", "ordinary", ["content": "normal"])),
+                       .supplemental(id: "ordinary", text: "normal"))
+    }
+
+    func testOutstandingDraftCountAndTotalBytesStayBounded() throws {
+        var rows = LinkSupplementRows(admission())
+        for index in 0..<512 {
+            XCTAssertNil(try rows.receive(event("delta.message_start", String(index))))
+        }
+        XCTAssertThrowsError(try rows.receive(event("delta.message_start", "overflow")))
+        var bytes = LinkSupplementRows(admission())
+        let block = String(repeating: "x", count: 65_536)
+        for index in 0..<16 {
+            XCTAssertNil(try bytes.receive(event("delta.text_append", String(index), ["text": block])))
+        }
+        XCTAssertThrowsError(try bytes.receive(event("delta.text_append", "overflow", ["text": "x"])))
+    }
+
     func testDraftAndVisibleBounds() throws {
         var rows = LinkSupplementRows(admission())
         let content = String(repeating: "花", count: 601)

@@ -27,10 +27,12 @@ private struct CabinScene: View {
             if room.displayWindow == id {
                 CabinWindow()
             } else if room.displayWindow != nil {
-                ContentUnavailableView(cabinText("MusePad is open in another window", "別のウインドウで使用中です"),
+                ContentUnavailableView(cabinText("MusePad is open in another window", "別のウインドウで使用中です",
+                        "MusePad 已在另一个窗口打开", "MusePad 已在另一個視窗開啟"),
                                        systemImage: "rectangle.on.rectangle",
                                        description: Text(cabinText("Return to the first window or close it to use this one.",
-                                                                   "元のウインドウに戻るか、閉じてこちらを使用してください。")))
+                                                                   "元のウインドウに戻るか、閉じてこちらを使用してください。",
+                                                                   "请返回第一个窗口，或将其关闭后再使用此窗口。", "請返回第一個視窗，或將其關閉後再使用此視窗。")))
             } else {
                 PrivacyShade()
             }
@@ -51,8 +53,12 @@ private struct CabinSnapshot: Equatable {
     var deferring, recording, unlocked, playing, trusted, phonePrompt, training: Bool
     var browserDecision, browserPlaying: Bool
     var spokenPrompt: UUID?
+    var phoneNotes: [UUID]
     var call, invitation, browser, phone, busy, allowed, protected, muted, linked, night: Bool
     var owner: String?
+    var unavailableSince: Date?
+    var suspended: Bool
+    var awaitingEnd: Bool
     var status: LinkStatus
     var vault: LinkVaultAccess
     var rest: CabinRest
@@ -68,12 +74,14 @@ private struct CabinWindow: View {
                       unlocked: room.unlocked, playing: bus.media.playing, trusted: bus.trustedDevicePresent,
                       phonePrompt: bus.phonePromptVisible, training: bus.trainingVisible,
                       browserDecision: bus.browserDecisionVisible, browserPlaying: bus.browserPlaying,
-                      spokenPrompt: bus.spokenPromptID,
+                      spokenPrompt: bus.spokenPromptID, phoneNotes: bus.phoneNoticeIDs,
                       call: bus.media.inCall,
                       invitation: bus.media.invitation != nil, browser: bus.browserVisible,
                       phone: bus.phoneCardVisible, busy: bus.phoneBusy, allowed: bus.presenceAllowed,
                       protected: bus.passcodeSet, muted: room.muted, linked: !room.local,
-                      night: room.isNight, owner: bus.link.owner, status: bus.link.status, vault: bus.link.vaultAccess,
+                      night: room.isNight, owner: bus.link.owner, unavailableSince: bus.link.unavailableSince,
+                      suspended: bus.link.suspended, awaitingEnd: bus.link.awaitingCallEnd,
+                      status: bus.link.status, vault: bus.link.vaultAccess,
                       rest: room.resting, overlay: room.overlay)
     }
 
@@ -86,32 +94,33 @@ private struct CabinWindow: View {
             if bus.browserVisible, let browser = bus.browser { browser() }
             if let training = bus.trainingOverlay, !bus.browserVisible, !bus.phoneBusy,
                !bus.phonePromptVisible, bus.spokenPromptID == nil, !bus.phoneCardVisible {
+                let touched = room.interruptionInput
                 training()
+                    .simultaneousGesture(TapGesture().onEnded { touched?() })
+                    .simultaneousGesture(DragGesture().onEnded { _ in touched?() })
             }
-            if let overlay = bus.contentOverlay { overlay() }
-            if let phone = bus.phoneOverlay { phone() }
+            if let overlay = bus.contentOverlay {
+                let visible = bus.spokenPromptID
+                overlay()
+                    .simultaneousGesture(TapGesture().onEnded {
+                        if let visible { room.reviewInput(on: .widget(visible)) }
+                    })
+                    .simultaneousGesture(DragGesture().onEnded { _ in
+                        if let visible { room.reviewInput(on: .widget(visible)) }
+                    })
+            }
+            RoomNoticeLayer()
             if bus.media.inCall, room.overlay == nil, bus.phonePromptVisible || bus.spokenPromptID != nil || bus.trainingVisible {
                 VStack {
                     HStack {
                         Spacer()
                         Button(action: bus.endCall) { Image(systemName: "phone.down.fill") }
                             .buttonStyle(CabinPill(warning: true))
-                            .accessibilityLabel(cabinText("End conversation", "会話を終了"))
+                            .accessibilityLabel(cabinText("End conversation", "会話を終了", "结束对话", "結束對話"))
                             .accessibilityIdentifier("decision.end")
                     }
                     Spacer()
                 }.padding(12)
-            }
-            if let notice = room.toast, room.resting == .awake, !room.deciding, !bus.browserVisible {
-                VStack {
-                    Button { room.toast = nil } label: {
-                        Text(notice)
-                            .font(.headline).multilineTextAlignment(.center)
-                            .padding(.horizontal, 22).padding(.vertical, 13)
-                            .cabinGlass(radius: 24)
-                    }.buttonStyle(.plain).foregroundStyle(.white)
-                    Spacer()
-                }.padding(24)
             }
         }
     }
@@ -122,16 +131,18 @@ private struct CabinWindow: View {
         ZStack {
             if room.registrationAvailable {
                 roomContents
-            } else if room.resting != .awake {
-                sleeping
             } else {
                 ContentUnavailableView {
-                    Label(cabinText("Room locked", "部屋をロック中"), systemImage: "lock.shield")
+                    Label(cabinText("Room locked", "部屋をロック中", "房间已锁定", "房間已鎖定"), systemImage: "lock.shield")
                 } description: {
                     Text(cabinText("Open Settings to check the saved registration. Your room stays private until it can be verified.",
-                                   "設定で登録情報を確認してください。確認できるまで部屋の内容は表示されません。"))
+                                   "設定で登録情報を確認してください。確認できるまで部屋の内容は表示されません。",
+                                   "请打开设置检查保存的注册信息。验证完成之前，房间内容将保持私密。", "請開啟設定檢查已儲存的註冊資訊。驗證完成前，房間內容會保持隱私。"))
                 } actions: {
-                    Button(cabinText("Settings", "設定")) { room.present(.settings) }
+                    Button(cabinText("Settings", "設定", "设置", "設定")) {
+                        guard !room.registrationAvailable else { return }
+                        room.present(.settings)
+                    }
                         .accessibilityIdentifier("room.settings")
                 }
             }
@@ -145,7 +156,7 @@ private struct CabinWindow: View {
             }
         }
         .tint(CabinPaint.pine)
-        .sheet(item: $room.overlay, onDismiss: room.closeOverlay) { route in
+        .sheet(item: $room.overlay, onDismiss: room.finishDismissal) { route in
             RoomSheet(route: route)
                 .disabled(shielded)
                 .accessibilityHidden(shielded)
@@ -217,11 +228,13 @@ private struct CabinWindow: View {
         Button(action: room.wake) {
             ZStack(alignment: .bottom) {
                 Color.black.opacity(0.9).ignoresSafeArea()
-                Label(cabinText("Tap to wake", "タップして起こす"), systemImage: "sunrise")
+                Label(cabinText("Tap to wake", "タップして起こす", "轻点唤醒", "點一下喚醒"), systemImage: "sunrise")
                     .foregroundStyle(.white.opacity(0.8)).padding(32)
             }.contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(room.deciding)
+        .accessibilityHidden(room.deciding)
         .accessibilityIdentifier("rest.wake")
     }
 }

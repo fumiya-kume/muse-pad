@@ -45,6 +45,54 @@ final class PhoneDomainTests: XCTestCase {
         XCTAssertEqual(try PhoneOperation.parse("phone.call", ["to": "  架空 青葉  "]), .call(to: "架空 青葉"))
     }
 
+    func testDialRefusalsUseExactNumberAliasesAndExpireWithoutRenewal() throws {
+        let instant = ContinuousClock.now
+        let choices = PhoneChoice.options([sample])
+        let home = try XCTUnwrap(choices.first)
+        let work = try XCTUnwrap(choices.last)
+        let domestic = try XCTUnwrap(PhoneDestination("03-0000-0000"))
+        let international = try XCTUnwrap(PhoneDestination("＋８１ ３ ００００ ００００"))
+        let partial = try XCTUnwrap(PhoneDestination("5550100"))
+        let homeRequest = PhoneReview(operation: .call(to: sample.name), choices: [home], locked: true)
+        let workRequest = PhoneReview(operation: .call(to: work.destination.number), choices: [work], locked: false)
+        var memory = PhoneDialRefusals()
+        memory.record(.declined, for: homeRequest, at: instant)
+        memory.record(.timeout, for: workRequest, at: instant.advanced(by: .seconds(1)))
+        XCTAssertEqual(memory.decision(for: international, at: instant.advanced(by: .seconds(2))), .declined)
+        XCTAssertNil(memory.decision(for: partial, at: instant.advanced(by: .seconds(3))))
+        XCTAssertEqual(memory.decision(for: domestic, at: instant.advanced(by: .milliseconds(119_999))), .declined)
+        let deadline = instant.advanced(by: .seconds(120))
+        XCTAssertNil(memory.decision(for: international, at: deadline))
+        XCTAssertEqual(memory.decision(for: work.destination, at: deadline), .timeout)
+        XCTAssertNil(memory.decision(for: work.destination, at: instant.advanced(by: .seconds(121))))
+    }
+
+    func testOnlyRefusedOrExpiredRemoteDialCardsPreventAnotherQuestion() throws {
+        let now = ContinuousClock.now
+        let choices = PhoneChoice.options([sample])
+        let first = try XCTUnwrap(choices.first)
+        let dial = PhoneReview(operation: .call(to: sample.name), choices: [first], locked: false)
+        let lookup = PhoneReview(operation: .candidates(query: sample.name, matches: choices), choices: [], locked: false)
+        let local = PhoneReview(operation: nil, choices: [first], locked: false)
+        var memory = PhoneDialRefusals()
+        memory.record(.declined, for: lookup, at: now)
+        memory.record(.timeout, for: local, at: now)
+        for other in [PhoneAnswer.cancelled, .once, .ongoing, .dial(first)] {
+            memory.record(other, for: dial, at: now)
+        }
+        XCTAssertNil(memory.decision(for: first.destination, at: now))
+
+        // Filling the bounded memory must not discard all recent decisions.
+        for index in 0...32 {
+            let number = try XCTUnwrap(PhoneDestination("+12025550" + String(100 + index)))
+            let review = PhoneReview(operation: .call(to: number.number), choices: [PhoneChoice(destination: number)],
+                                     locked: false)
+            memory.record(.declined, for: review, at: now)
+        }
+        let previous = try XCTUnwrap(PhoneDestination("+1 (202) 555 0131"))
+        XCTAssertEqual(memory.decision(for: previous, at: now), .declined)
+    }
+
     func testScopedDirectory() {
         let notPicked = PhonePerson(identifier: "notPicked", name: "架空青葉", numbers: sample.numbers)
         let both = [notPicked, sample]
@@ -66,10 +114,11 @@ final class PhoneDomainTests: XCTestCase {
 
     func testOnlySupportedPhoneCommandsAreAdvertised() throws {
         let options = PhoneOperation.commands { _ in RoomReply([:]) }
-        let supported: Set<String> = ["phone.calls", "phone.contacts", "phone.notifications", "phone.call"]
+        let supported: Set<String> = ["phone.calls", "phone.contacts", "phone.notifications", "phone.call",
+                                      "phone.nearby", "phone.nearby_log", "light.now", "light.log"]
         XCTAssertEqual(options.count, supported.count)
         XCTAssertEqual(Set(options.map(\.name)), supported)
-        XCTAssertTrue(options.allSatisfy { $0.timeoutMS == 50_000 })
+        XCTAssertTrue(options.allSatisfy { $0.timeoutMS == ($0.name == "phone.nearby" ? 60_000 : 50_000) })
         let commands = Dictionary(uniqueKeysWithValues: options.map { ($0.name, $0) })
         let envelope = LinkCommands.register(id: UUID().uuidString, node: "test-ipad", commands: commands)
         let params = try XCTUnwrap(envelope["params"] as? RoomCommand.Object)
@@ -77,7 +126,7 @@ final class PhoneDomainTests: XCTestCase {
         XCTAssertEqual(Set(wire.keys), supported)
         for name in supported {
             let descriptor = try XCTUnwrap(wire[name] as? RoomCommand.Object, name)
-            XCTAssertEqual(descriptor["timeout_ms"] as? Int, 50_000, name)
+            XCTAssertEqual(descriptor["timeout_ms"] as? Int, name == "phone.nearby" ? 60_000 : 50_000, name)
         }
     }
 
@@ -185,6 +234,37 @@ final class PhoneDomainTests: XCTestCase {
         XCTAssertTrue(history.calls.isEmpty)
         history.purge(at: start.addingTimeInterval(501 + PhoneHistory.maximumAge))
         XCTAssertTrue(history.notices.isEmpty)
+    }
+
+    func testSwitchingLanguageChangesOnlyGeneratedNoteHeadingsEvenAfterRestart() throws {
+        let body = "書架 / 书架 · Note from iPhone"
+        let source = NearbyNote(id: UUID(), text: body, source: "test.helper")
+        let original = PhoneNotice(companion: source, time: start)
+        let bytes = try JSONEncoder().encode(original)
+        let restored = try JSONDecoder().decode(PhoneNotice.self, from: bytes)
+        var legacyFields = try LinkWire.object(bytes)
+        legacyFields.removeValue(forKey: "generatedTitle")
+        legacyFields["title"] = "iPhoneからのメモ"
+        let oldBytes = try JSONSerialization.data(withJSONObject: legacyFields)
+        let old = try JSONDecoder().decode(PhoneNotice.self, from: oldBytes)
+        let custom = PhoneNotice(id: UUID(), time: start, title: "Note from iPhone",
+                                 message: body, bundleID: "test.custom")
+        for note in [original, restored, old] {
+            XCTAssertEqual(note.heading(in: .english), "Note from iPhone")
+            XCTAssertEqual(note.heading(in: .japanese), "iPhoneからのメモ")
+            XCTAssertEqual(note.heading(in: .simplified), "来自 iPhone 的备忘录")
+            XCTAssertEqual(note.heading(in: .traditional), "來自 iPhone 的備忘錄")
+            XCTAssertEqual(note.id, source.id)
+            XCTAssertEqual(note.bundleID, source.source)
+            XCTAssertEqual(note.message, body)
+            let response = PhoneResults(now: start).notifications([note], limit: 1)
+            let entry = try XCTUnwrap((response["items"] as? [RoomCommand.Object])?.first)
+            XCTAssertEqual(entry["title"] as? String, note.heading())
+            XCTAssertEqual(entry["message"] as? String, body)
+        }
+        for language in CabinLanguage.allCases {
+            XCTAssertEqual(custom.heading(in: language), custom.title)
+        }
     }
 
     func testPermissionAndDisplayAreIndependent() {

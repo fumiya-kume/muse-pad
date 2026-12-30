@@ -52,6 +52,11 @@ enum VoicePCM {
             }
             wave.append(Int16(clamping: Int(value.rounded())))
         }
+        return waveFile(wave, at: 16_000)
+    }
+
+    static func waveFile(_ wave: [Int16], at sampleRate: Int) -> Data {
+        let length = wave.count
         var data = Data("RIFF".utf8)
         func little(_ value: Int, _ count: Int) {
             for shift in 0..<count {
@@ -63,8 +68,8 @@ enum VoicePCM {
         little(16, 4)
         little(1, 2)
         little(1, 2)
-        little(16_000, 4)
-        little(32_000, 4)
+        little(sampleRate, 4)
+        little(sampleRate * 2, 4)
         little(2, 2)
         little(16, 2)
         data += Data("data".utf8)

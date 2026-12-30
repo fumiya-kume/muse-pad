@@ -168,15 +168,52 @@ struct AttemptDelay: Codable, Equatable {
 }
 
 enum EnrollmentInput {
-    static func token(_ value: String) -> String? {
-        let input = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard input.hasPrefix("mgst_"), input.utf8.count == 48 else { return nil }
-        let body = String(input.dropFirst(5))
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        guard !input.contains("/"), !input.contains("+"),
-              let bytes = Data(base64Encoded: body + "="), bytes.count == 32,
-              bytes.base64EncodedString() == body + "=" else { return nil }
-        return input
+    static let prefix = "mgst_"
+
+    // A full paste at the caret may include the prefix already in the
+    // secure editor. Never truncate the original body to make it fit.
+    static func editing(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(prefix) else { return value }
+        let rest = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return rest.hasPrefix(prefix) && rest.count >= 48 ? rest : value
+    }
+
+    static func count(_ value: String) -> Int {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).count
+    }
+
+    static func token(_ value: String) -> String? { LinkRules.acceptSDK(value) }
+}
+
+/// A displayed sheet has its own idle clock. Room events (music, status and
+/// widget refreshes) cannot keep an authenticated screen alive.
+struct RoomReviewTimer {
+    enum Screen: Equatable {
+        case sheet(UUID)
+        case widget(UUID)
+    }
+
+    private(set) var screen: Screen?
+    private(set) var deadline: ContinuousClock.Instant?
+
+    static func minutes(for sleepMinutes: Int) -> Int {
+        sleepMinutes > 0 ? min(sleepMinutes, 15) : 15
+    }
+
+    mutating func show(_ next: Screen?, sleepMinutes: Int, at now: ContinuousClock.Instant) {
+        guard next != screen else { return }
+        screen = next
+        deadline = next == nil ? nil : now.advanced(by: .seconds(Self.minutes(for: sleepMinutes) * 60))
+    }
+
+    mutating func input(on current: Screen, sleepMinutes: Int, at now: ContinuousClock.Instant) {
+        guard current == screen, let deadline, now < deadline else { return }
+        self.deadline = now.advanced(by: .seconds(Self.minutes(for: sleepMinutes) * 60))
+    }
+
+    func expired(at now: ContinuousClock.Instant) -> Screen? {
+        guard let deadline, now >= deadline else { return nil }
+        return screen
     }
 }

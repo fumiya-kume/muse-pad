@@ -59,6 +59,7 @@ final class AudioRouteTests: XCTestCase {
     @MainActor func testRouteLossStopsVoiceAndVideoAndCannotRestartOldInput() {
         for video in [false, true] {
             let bus = RoomBus()
+            defer { withExtendedLifetime(bus) {} }
             bus.link.vaultAccess = .ready
             bus.link.status = .ready
             bus.link.owner = "test"
@@ -109,3 +110,129 @@ final class AudioRouteTests: XCTestCase {
     func close() { closes += 1 }
 }
 #endif
+
+extension AudioRouteTests {
+    func testInputRecoveryBacksOffAndCanBePromptedByAnAvailabilityChange() {
+        var recovery = AudioInputRecovery()
+        XCTAssertTrue(recovery.permits(0))
+        recovery.failed(2)
+        XCTAssertFalse(recovery.permits(2.99))
+        XCTAssertTrue(recovery.permits(3))
+        recovery.failed(3)
+        XCTAssertEqual(recovery.retryAt, 5)
+        recovery.available(3.1)
+        XCTAssertTrue(recovery.permits(3.61))
+        recovery.reset()
+        XCTAssertFalse(recovery.waiting)
+    }
+
+    #if os(iOS)
+    @MainActor func testSystemInputMuteDoesNotAlterUserLockOrRedial() {
+        let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
+        bus.link.owner = "test"
+        bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "test"))
+        let media = MuseMedia(bus: bus)
+        media.owner = "test"
+        let run = LiveAudioCall(origin: .tap, video: false, now: media.now, chat: "Main",
+                                previous: [], wait: .standard)
+        let transport = RouteVoiceSession()
+        run.ready = true
+        run.session = transport
+        media.call = run
+        media.observeInputMute(true, at: media.now)
+        XCTAssertEqual(transport.closes, 1)
+        XCTAssertEqual(transport.discards, 1)
+        XCTAssertFalse(media.canCall)
+        XCTAssertFalse(bus.conditions.muted)
+        bus.conditions.muted = true
+        media.observeInputMute(false, at: media.now + 1)
+        XCTAssertTrue(bus.conditions.muted)
+        XCTAssertFalse(media.canCall)
+        bus.conditions.muted = false
+        XCTAssertTrue(media.canCall)
+        XCTAssertNil(media.call)
+        XCTAssertFalse(media.device.capturing)
+    }
+    #endif
+}
+
+extension AudioRouteTests {
+    func testSystemDuckingIsLimitedToSpeechCuesAndIntentionalCapture() {
+        var mix = AudioMix()
+        XCTAssertFalse(mix.ducking)
+        for purpose: AudioMix.Purpose in [.standby, .effect] {
+            mix.activate(purpose)
+            XCTAssertFalse(mix.ducking)
+        }
+        for purpose: AudioMix.Purpose in [.conversation, .invitation, .announcement, .recording, .reply, .cue] {
+            mix.activate(purpose)
+            XCTAssertTrue(mix.ducking)
+            mix.gain = 0.12
+            mix.release()
+            XCTAssertFalse(mix.ducking)
+            XCTAssertEqual(mix.gain, 0.12)
+        }
+    }
+
+    func testInterruptingAReplyTwiceKeepsTheMostRecentOwnerLevelIncludingMute() {
+        var mix = AudioMix()
+        mix.activate(.conversation)
+        mix.gain = 0.24
+        mix.activate(.reply)
+        mix.gain = 0
+        mix.release()
+        mix.release()
+        XCTAssertFalse(mix.ducking)
+        XCTAssertEqual(mix.gain, 0)
+        mix.gain = 0.33
+        mix.activate(.standby)
+        XCTAssertFalse(mix.ducking)
+        XCTAssertEqual(mix.gain, 0.33)
+    }
+}
+
+extension AudioRouteTests {
+    func testFailedSessionReleaseRetriesOnceAndRestoresWithoutChangingTheNewOwnerLevel() throws {
+        enum Temporary: Error { case busy }
+        var mix = AudioMix()
+        mix.activate(.reply)
+        mix.gain = 0.60
+        let retry = try XCTUnwrap(mix.deactivate { throw Temporary.busy })
+        XCTAssertTrue(mix.ducking)
+        XCTAssertEqual(retry.delay, 1)
+        XCTAssertNil(mix.deactivate { XCTFail("Repeated stop must share a single retry") })
+        mix.gain = 0
+        var releases = 0
+        XCTAssertNil(mix.deactivate(retrying: retry) { releases += 1 })
+        XCTAssertNil(mix.deactivate(retrying: retry) { releases += 1 })
+        XCTAssertEqual(releases, 1)
+        XCTAssertNil(mix.purpose)
+        XCTAssertFalse(mix.ducking)
+        XCTAssertEqual(mix.gain, 0)
+    }
+
+    func testRepeatedReleaseFailuresBackOffAndCannotDeactivateAnyReplacementSession() throws {
+        enum Temporary: Error { case busy }
+        var mix = AudioMix()
+        mix.activate(.conversation)
+        var ticket = try XCTUnwrap(mix.deactivate { throw Temporary.busy })
+        for delay in [2.0, 4, 8, 16, 32, 60, 60] {
+            let retired = ticket
+            ticket = try XCTUnwrap(mix.deactivate(retrying: retired) { throw Temporary.busy })
+            XCTAssertEqual(ticket.delay, delay)
+            XCTAssertNil(mix.deactivate(retrying: retired) { XCTFail("Old retry still active") })
+        }
+        mix.activate(.conversation)
+        XCTAssertNil(mix.deactivate(retrying: ticket) { XCTFail("New conversation was interrupted") })
+        XCTAssertTrue(mix.ducking)
+        let failed = try XCTUnwrap(mix.deactivate { throw Temporary.busy })
+        XCTAssertEqual(failed.delay, 1)
+        mix.activate(.standby)
+        XCTAssertNil(mix.deactivate(retrying: failed) { XCTFail("New listener was interrupted") })
+        XCTAssertEqual(mix.purpose, .standby)
+        XCTAssertFalse(mix.ducking)
+    }
+}

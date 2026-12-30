@@ -97,6 +97,70 @@ final class LinkCallTests: XCTestCase {
         XCTAssertTrue(try state.receive(caption).isEmpty)
     }
 
+    func testSuppressionRetiresOnlyTheMatchingInputBeforeAReplacementCaption() throws {
+        let call = create()
+        var state = LinkVoiceConversation(admission: call)
+        _ = try state.receive(session(call))
+        let accept: LinkObject = ["type": "hatch.voice.turn_started", "item_id": "a",
+                                  "submission_message_id": "first"]
+        XCTAssertEqual(try state.receive(accept), [.pending(true), .thinking(true)])
+        let suppress: LinkObject = ["type": "hatch.voice.input_suppressed", "item_id": "a"]
+        XCTAssertEqual(try state.receive(suppress), [.inputRetired, .pending(false), .thinking(false)])
+        XCTAssertTrue(try state.receive(suppress).isEmpty)
+        XCTAssertTrue(try state.receive(accept).isEmpty)
+        XCTAssertTrue(try state.receive(["type": "conversation.item.input_audio_transcription.completed",
+                                         "item_id": "a", "transcript": "bye"]).isEmpty)
+        let next: LinkObject = ["type": "conversation.item.input_audio_transcription.completed",
+                                "item_id": "b", "transcript": "大丈夫"]
+        XCTAssertEqual(try state.receive(next), [.transcript(id: "b", text: "大丈夫")])
+        XCTAssertTrue(try state.receive(suppress).isEmpty)
+        XCTAssertTrue(try state.receive(["type": "input_audio_buffer.speech_started", "item_id": "a"]).isEmpty)
+        XCTAssertEqual(try state.receive(["type": "hatch.voice.turn_started", "item_id": "b",
+                                          "submission_message_id": "second"]), [.pending(true), .thinking(true)])
+    }
+
+    func testDifferentCaptionRetiresOpeningBeforeDeliveryWithoutDroppingAcceptedReply() throws {
+        let call = create()
+        var state = LinkVoiceConversation(admission: call)
+        _ = try state.receive(session(call))
+        _ = try state.receive(["type": "hatch.voice.turn_started", "item_id": "a",
+                               "submission_message_id": "first"])
+        _ = try state.receive(["type": "response.created",
+                               "response": ["id": "answer", "submission_message_id": "first"]])
+        var caption: LinkObject = ["type": "conversation.item.input_audio_transcription.completed",
+                                   "item_id": "b", "transcript": "  "]
+        XCTAssertTrue(try state.receive(caption).isEmpty)
+        caption["transcript"] = "  another request  "
+        XCTAssertEqual(try state.receive(caption), [.inputRetired, .transcript(id: "b", text: "another request")])
+        XCTAssertTrue(try state.receive(caption).isEmpty)
+        XCTAssertEqual(try state.receive(["type": "response.output_audio_transcript.done",
+                                          "response_id": "answer", "transcript": "Done"]),
+                       [.response(id: "answer", text: "Done", final: true)])
+        XCTAssertEqual(try state.receive(["type": "input_audio_buffer.speech_started", "item_id": "b"]),
+                       [.inputRetired, .speechStarted, .thinking(false), .pending(false)])
+        XCTAssertTrue(try state.receive(["type": "response.audio.delta", "response_id": "answer",
+                                         "delta": "AQA="]).isEmpty)
+    }
+
+    func testDelayedStartAndUnrelatedSuppressionKeepOpeningThroughReplyCompletion() throws {
+        let call = create()
+        var state = LinkVoiceConversation(admission: call)
+        _ = try state.receive(session(call))
+        _ = try state.receive(["type": "hatch.voice.turn_started", "item_id": "a",
+                               "submission_message_id": "first"])
+        _ = try state.receive(["type": "response.created",
+                               "response": ["id": "answer", "submission_message_id": "first"]])
+        XCTAssertTrue(try state.receive(["type": "hatch.voice.input_suppressed", "item_id": "other"]).isEmpty)
+        XCTAssertTrue(try state.receive(["type": "input_audio_buffer.speech_started", "item_id": "a"]).isEmpty)
+        XCTAssertEqual(try state.receive(["type": "response.done", "response": ["id": "answer"]]),
+                       [.thinking(false), .pending(true)])
+        XCTAssertEqual(try state.receive(["type": "hatch.voice.turn_settled", "response_message_id": "first"]),
+                       [.thinking(false), .pending(false)])
+        XCTAssertEqual(try state.receive(["type": "conversation.item.input_audio_transcription.completed",
+                                          "item_id": "a", "transcript": "大丈夫"]),
+                       [.transcript(id: "a", text: "大丈夫")])
+    }
+
     func testUnacceptedOldReplyCannotDisplaceAcceptedInterruptingTurn() throws {
         let call = create()
         var state = LinkVoiceConversation(admission: call)
@@ -188,7 +252,8 @@ final class LinkCallTests: XCTestCase {
         XCTAssertFalse(queue.paused)
         queue.failed(notice, status: 403)
         XCTAssertNil(queue.next(scope: call.scope, now: notice.end))
-        XCTAssertTrue(queue.paused)
+        XCTAssertFalse(queue.paused)
+        XCTAssertEqual(queue.resolution, .clientRefusal)
         var restored = LinkEndQueue()
         restored.restorePause()
         restored.confirmed(notice)
@@ -209,14 +274,17 @@ final class LinkCallTests: XCTestCase {
             queue.failed(next, status: nil)
         }
         XCTAssertNil(queue.next(scope: call.scope, now: single.end))
-        XCTAssertTrue(queue.paused)
+        XCTAssertFalse(queue.paused)
+        XCTAssertEqual(queue.resolution, .exhausted)
         for _ in 1...5 {
             queue.failed(try LinkEndNotice(call: create(), thread: nil, now: call.start), status: 503)
         }
         XCTAssertEqual(queue.pending.count, 4)
+        XCTAssertEqual(queue.resolution, .evicted)
         queue.expire(at: single.end.addingTimeInterval(600))
         XCTAssertTrue(queue.pending.isEmpty)
-        XCTAssertTrue(queue.paused)
+        XCTAssertFalse(queue.paused)
+        XCTAssertEqual(queue.resolution, .expired)
     }
 
     func testVideoAdmissionAndAnswerBounds() throws {

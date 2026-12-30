@@ -5,6 +5,37 @@ import XCTest
 @testable import MusePad
 
 final class BrowserCallStatusTests: XCTestCase {
+    @MainActor func testOnlyVisibleForegroundWebPlaybackCanKeepTheDisplayAwake() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let prior = UIApplication.shared.isIdleTimerDisabled
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            UIApplication.shared.isIdleTimerDisabled = prior
+        }
+        let room = RoomController(defaults: defaults, installFeatures: { _, _ in })
+        room.bus.link.vaultAccess = .ready
+        room.foreground = true
+        room.bus.browserVisible = true
+        room.sync()
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        room.bus.browserPlaying = true
+        room.sync()
+        XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
+        room.foreground = false
+        room.sync()
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        room.foreground = true
+        room.bus.phoneBusy = true
+        room.sync()
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        room.bus.phoneBusy = false
+        room.bus.browserVisible = false
+        room.sync()
+        XCTAssertFalse(room.bus.browserPlaying)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+    }
+
     @MainActor func testReadoutUsesLiveCaptureAndOnlyTheFinalFiveSeconds() throws {
         var media = RoomMediaState()
         for phase in [RoomPhase.idle, .sleep, .incoming, .music] {
@@ -43,7 +74,7 @@ final class BrowserCallStatusTests: XCTestCase {
         media.level = .nan
         let live = try XCTUnwrap(BrowserCallStatus(media, held: false))
         XCTAssertEqual(live.level, 0)
-        XCTAssertTrue(live.spoken.contains(cabinText("Video call", "ビデオ通話")))
+        XCTAssertTrue(live.spoken.contains(cabinText("Video call", "ビデオ通話", "视频通话", "視訊通話")))
         let paused = try XCTUnwrap(BrowserCallStatus(media, held: true))
         XCTAssertFalse(paused.microphone)
         XCTAssertNotEqual(paused.input, live.input)

@@ -2,6 +2,7 @@
 import Combine
 import Contacts
 import CoreBluetooth
+import CryptoKit
 import Foundation
 import SwiftUI
 import UIKit
@@ -11,6 +12,77 @@ struct PhoneArchive: Codable, Equatable {
     var preferences = PhonePreferences()
     var history = PhoneHistory()
     var trust: PhoneTrust?
+    var environment: EnvironmentHistory?
+    var noticePolicyID: UUID?
+}
+
+/// A brief departure can interrupt both CallKit observation and the radio.
+/// Retain only local observation metadata and the interrupted note scope.
+/// A fresh observer and a fresh peer proof remain mandatory on return.
+struct PhoneInterruption {
+    private struct Scope: Equatable {
+        let owner: String?
+        let registration: UUID
+        let peer: Data?
+        let noticePolicy: UUID?
+        let requiresPhone, allowsOwnerAccess, receivesNotes, savesCalls: Bool
+        let calls, notifications: PhoneAccess
+        let muted: Set<String>
+
+        init?(_ archive: PhoneArchive, registration: UUID) {
+            // A verified local room has no remote owner. Its registration
+            // revision still changes on loss of verification or replacement.
+            guard archive.owner?.isEmpty != true else { return nil }
+            owner = archive.owner
+            self.registration = registration
+            peer = archive.trust.map { Data(SHA256.hash(data: $0.identity.key)) }
+            noticePolicy = archive.noticePolicyID
+            let preferences = archive.preferences
+            requiresPhone = preferences.requiresPhone
+            allowsOwnerAccess = preferences.allowOwnerAccess
+            receivesNotes = preferences.receivesNotes
+            savesCalls = preferences.savesCalls
+            calls = preferences.reads.calls
+            notifications = preferences.reads.notifications
+            muted = preferences.mutedSources
+        }
+    }
+
+    private let scope: Scope
+    private let left: ContinuousClock.Instant
+    private let calls: ObservedCalls
+    private let window: ObservationWindow
+    private var notes = NoteRecovery()
+    var callIDs: Set<UUID> { calls.exclusionIDs }
+    var activeCallIDs: [UUID] { calls.active.map(\.id) }
+    func missingDeadline(_ id: UUID) -> ContinuousClock.Instant? { window.missingDeadline(id) }
+
+    static func sameScope(_ prior: PhoneArchive, _ next: PhoneArchive, registration: UUID) -> Bool {
+        guard let scope = Scope(prior, registration: registration) else { return false }
+        return Scope(next, registration: registration) == scope
+    }
+
+    init?(archive: PhoneArchive, registration: UUID, calls: ObservedCalls, window: ObservationWindow,
+          notes: NoteRecovery, date: Date, at now: ContinuousClock.Instant) {
+        guard let scope = Scope(archive, registration: registration) else { return nil }
+        self.scope = scope
+        left = now
+        self.calls = calls
+        self.window = window
+        if scope.peer != nil && scope.receivesNotes {
+            var interrupted = notes
+            interrupted.disconnected(date: date, at: now)
+            self.notes = interrupted
+        }
+    }
+
+    func resume(archive: PhoneArchive, registration: UUID, snapshot: [PhoneObservation],
+                at now: ContinuousClock.Instant) -> (calls: ObservedCalls, window: ObservationWindow, notes: NoteRecovery)? {
+        guard now >= left, now <= left.advanced(by: .seconds(120)),
+              Scope(archive, registration: registration) == scope else { return nil }
+        let prior = calls.awaitingConfirmation(in: snapshot, window: window, departed: left, at: now)
+        return (prior, window.retaining(prior.trackedIDs), notes)
+    }
 }
 
 private struct PhoneRecipient: Equatable {
@@ -19,6 +91,7 @@ private struct PhoneRecipient: Equatable {
     let selection: String
     let selectionID: UUID?
     let active: String?
+    let activeID: UUID?
     let generation: UInt64
     let storage: LinkChatStorage.State
     let ready: Bool
@@ -29,31 +102,31 @@ private struct PhoneRecipient: Equatable {
         selection = link.selection
         selectionID = link.selectionID
         active = link.activeChat
+        activeID = link.activeChatID
         generation = link.chatGeneration
         storage = link.chatStorage
         ready = link.vaultAccess == .ready && !link.sending && !link.chatCreating &&
-            link.chatStorage == .ready && Self.coherent(link)
+            link.verifiedChatSelection != nil
     }
+}
 
-    // Main intentionally has no thread UUID. A future selection can differ
-    // from the active call, but both names must still be in this workspace.
-    private static func coherent(_ link: RoomLinkState) -> Bool {
-        let main = LinkDestination.main.name
-        let names = Set(link.chatNames)
-        guard link.chatNames.first == main, names.count == link.chatNames.count,
-              names.contains(link.selection), (link.selection == main) == (link.selectionID == nil),
-              link.activeChat.map({ names.contains($0) }) ?? true else { return false }
-        return link.chatNames.dropFirst().allSatisfy { name in
-            (1...32).contains(name.count) && !LinkDestination.isMain(name) &&
-                name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
-                name.rangeOfCharacter(from: .controlCharacters) == nil
-        }
+/// A suspended phone request keeps its own service alive. Release its
+/// continuation when the room goes away, even without an explicit reset.
+/// The room retains this observer, whose callback captures the service weakly.
+private final class PhoneRoomLifetime {
+    private let retire: @MainActor @Sendable () -> Void
+    init(_ retire: @escaping @MainActor @Sendable () -> Void) { self.retire = retire }
+
+    deinit {
+        let callback = retire
+        Task { @MainActor in callback() }
     }
 }
 
 @MainActor final class MusePhone: ObservableObject {
-    unowned let bus: RoomBus
+    private(set) weak var bus: RoomBus?
     let radio = PhoneRadio()
+    private(set) lazy var environment = EnvironmentMonitor(radio)
     let device: PhoneDevice
     private let archiveStore: PhoneArchiveStore
     private var registration: PhoneRegistration
@@ -67,7 +140,12 @@ private struct PhoneRecipient: Equatable {
     @Published private(set) var loaded = false
     @Published private(set) var damaged = false
     @Published private(set) var calls = ObservedCalls()
-    @Published private(set) var banners = PhoneBannerStack()
+    @Published private(set) var banners = PhoneBannerStack() {
+        didSet {
+            let ids = banners.cards.map(\.id)
+            if let bus, ids != bus.phoneNoticeIDs { bus.phoneNoticeIDs = ids }
+        }
+    }
     @Published private(set) var ending: ObservedCalls.Active?
     private(set) var endedAt: Date?
     @Published private(set) var directory = [PhonePerson]()
@@ -77,6 +155,7 @@ private struct PhoneRecipient: Equatable {
     @Published var voiceEvent: PhoneVoiceEvent?
     var voiceConversation: UUID?
     var voicePrompt: UUID?
+    weak var reviewVoiceInput: PhoneVoiceInput?
     var approvedByVoice: UUID?
     @Published var verificationPending = false
     @Published var choosing: PhoneSelection?
@@ -86,11 +165,13 @@ private struct PhoneRecipient: Equatable {
     var operationID: UUID?
     var operationRecipient: UUID?
     var operationGate: UInt64?
+    // Held from the question through the last transport authorization.
+    var operationScope: PhoneScope?
     private(set) var recipient = UUID()
     private(set) var recipientReady = false
     private var destinationObserver: AnyCancellable?
     var dialInProgress = false
-    var deniedDestinations: [String: ContinuousClock.Instant] = [:]
+    var deniedDestinations = PhoneDialRefusals()
     @Published private(set) var settingsVisible = false
     @Published private(set) var requestingSpeech = false
     @Published private(set) var speechUnavailable = false
@@ -103,9 +184,19 @@ private struct PhoneRecipient: Equatable {
     private var expiry: Task<Void, Never>?
     private var noteExpiry: Task<Void, Never>?
     private var endedExpiry: Task<Void, Never>?
+    private var callWatch: Task<Void, Never>?
+    private var callWindow = ObservationWindow()
+    private var interruption: PhoneInterruption?
     private var subscriptions = [NSObjectProtocol]()
-    private var ignoredCalls = Set<UUID>()
+    // Exclusions survive a lock and a temporarily empty observer. Keep no
+    // call details, ID, owner or time in this process-only suppression set.
+    private var ignoredCalls = Set<Data>()
+    // A new observer can initially report no calls. Retiring a card must
+    // not also retire the short check for system audio priority.
+    private var checkOnRestore = Set<Data>()
+    private var audioChecks = [Data: ContinuousClock.Instant]()
     private var lastAttempt: ContinuousClock.Instant?
+    private var notes = NoteRecovery()
     private var directoryGeneration = UUID()
     private var active = false
     private var resetting = false
@@ -119,6 +210,7 @@ private struct PhoneRecipient: Equatable {
         archiveStore = PhoneArchiveStore(device)
         registration = PhoneRegistration(bus.link)
         // Hold admission until the encrypted owner preferences have loaded.
+        bus.beginNoticePermissionCheck()
         bus.presenceAllowed = false
         bus.onReset { [weak self] in
             guard let self else { return }
@@ -141,7 +233,15 @@ private struct PhoneRecipient: Equatable {
             self.ownerErase = .cleared
         }
         bus.onChange { [weak self] state in self?.reconcile(state) }
-        bind()
+        bind(to: bus)
+        bus.retain(PhoneRoomLifetime { [weak self] in
+            guard let self, self.bus == nil else { return }
+            self.registration = .unavailable
+            self.registrationRevision = UUID()
+            self.suspendRegistration()
+            for token in self.subscriptions { NotificationCenter.default.removeObserver(token) }
+            self.subscriptions.removeAll()
+        })
     }
 
     static func install(in bus: RoomBus) {
@@ -158,7 +258,11 @@ private struct PhoneRecipient: Equatable {
         service.bindNotifications()
     }
 
-    private func bind() {
+    private func bind(to bus: RoomBus) {
+        bus.prepareAnnouncement = { [weak self] in
+            guard let self else { return { false } }
+            return await self.prepareLocalAnnouncement()
+        }
         passcodeObserver = bus.$passcodeSet.removeDuplicates().dropFirst().sink { [weak self] _ in
             self?.speechApproval = nil
         }
@@ -185,8 +289,16 @@ private struct PhoneRecipient: Equatable {
             return preferences.receivesNotes &&
                 (preferences.knownSources.isEmpty || !preferences.knownSources.isSubset(of: preferences.mutedSources))
         }
+        radio.noteScope = { [weak self] in
+            guard let self, self.usable, self.radio.verified, self.archive.trust != nil,
+                  self.archive.preferences.receivesNotes else { return nil }
+            return self.notes.connected(date: .now, at: .now)
+        }
         radio.receive = { [weak self] in self?.receive($0) == true }
-        radio.withdraw = { [weak self] id in self?.dismissNote(id) }
+        radio.withdraw = { [weak self] id in
+            self?.notes.withdraw(id)
+            self?.dismissNote(id)
+        }
     }
 
     private func bindNotifications() {
@@ -210,9 +322,9 @@ private struct PhoneRecipient: Equatable {
         subscriptions.append(center.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification,
                                                  object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, let bus = self.bus else { return }
                 self.awaitingProtectedData = false
-                self.reconcile(self.bus.conditions)
+                self.reconcile(bus.conditions)
             }
         })
         subscriptions.append(center.addObserver(forName: UIApplication.significantTimeChangeNotification,
@@ -226,14 +338,14 @@ private struct PhoneRecipient: Equatable {
     }
 
     var registrationAvailable: Bool {
-        guard ownerErase != .pending, !awaitingProtectedData,
+        guard let bus, ownerErase != .pending, !awaitingProtectedData,
               case .verified(let owner) = registration else { return false }
         return PhoneRegistration(bus.link) == registration && bus.conditions.owner == owner &&
             bus.conditions.foreground && device.protectedData()
     }
 
     var usable: Bool {
-        active && loaded && !damaged && !resetting && registrationAvailable && archive.owner == bus.link.owner
+        active && loaded && !damaged && !resetting && registrationAvailable && archive.owner == bus?.link.owner
     }
 
     private func registrationChanged(_ next: PhoneRegistration) {
@@ -243,25 +355,28 @@ private struct PhoneRecipient: Equatable {
         registration = next
         let revision = UUID()
         registrationRevision = revision
-        if active || loaded || damaged || settingsVisible { suspendRegistration() }
+        if active || loaded || damaged || settingsVisible || interruption != nil { suspendRegistration() }
         // Media teardown can itself write link.activeChat. Run it as soon as
         // the publisher has completed, before reopening even for the same owner.
         Task { @MainActor [weak self] in
-            guard let self, self.registrationRevision == revision else { return }
-            self.reconcile(self.bus.conditions)
+            guard let self, let bus = self.bus, self.registrationRevision == revision else { return }
+            self.reconcile(bus.conditions)
         }
     }
 
     private func suspendRegistration() {
+        holdUnrestrictedNotices()
         active = false
-        priorityPending = priorityPending || (bus.presenceAllowed && !bus.phoneBusy)
-        bus.presenceAllowed = false
-        bus.trustedDevicePresent = false
+        if let bus {
+            priorityPending = priorityPending || (bus.presenceAllowed && !bus.phoneBusy)
+            bus.presenceAllowed = false
+            bus.trustedDevicePresent = false
+        }
         settingsVisible = false
         resumePermission = nil
         lastAttempt = nil
-        deniedDestinations.removeAll()
-        ignoredCalls.removeAll()
+        deniedDestinations = PhoneDialRefusals()
+        excludePriorCalls(recheckOnRestore: true)
         excludeCurrentCalls = true
         invalidate()
         endSession(saveProof: false)
@@ -271,15 +386,15 @@ private struct PhoneRecipient: Equatable {
     private func enforcePendingStop() {
         guard priorityPending else { return }
         priorityPending = false
-        bus.enforcePhonePriority()
+        bus?.enforcePhonePriority()
     }
 
     /// Hiding a ringing card does not end the underlying call. Owners may
     /// still stop collection and revoke access from the visible settings.
-    var callInProgress: Bool { calls.busy || bus.phoneBusy }
+    var callInProgress: Bool { calls.busy || bus?.phoneBusy == true }
 
     var canReduceAccess: Bool {
-        usable && settingsVisible && bus.conditions.authorized && !bus.phoneCardVisible
+        usable && settingsVisible && bus?.conditions.authorized == true && bus?.phoneCardVisible == false
     }
 
     var canConfigure: Bool { canReduceAccess && !callInProgress }
@@ -290,22 +405,25 @@ private struct PhoneRecipient: Equatable {
 
     private func updateGuide() {
         var text = "On this iPad, phone.contacts searches only selected iPad contacts. phone.calls can read saved, observed call states, no caller identities. phone.notifications covers only manually shared MusePad iPhone notes. Separate permissions apply. phone.call requests a reviewed dialer handoff, never a confirmed call. Never retry it. No answering, hang-up, recording, transfer or system audio access."
+        text += " light.now and light.log are separate from phone.nearby and phone.nearby_log. Ask only as needed. Never infer location, identity or presence, add observations to chat history, or speak raw signal strength unless requested."
         if loaded && !damaged {
             text += archive.trust != nil && radio.verified ? " Nearby helper verified." : " No live helper."
         }
-        bus.guides["phone"] = text
+        bus?.guides["phone"] = text
     }
 
     private func reconcile(_ state: RoomConditions) {
+        guard let bus else { return }
         enforcePendingStop()
         if !state.foreground {
             if !device.protectedData() {
-                if active || loaded || settingsVisible { suspendRegistration() }
+                if active || loaded || settingsVisible || interruption != nil { suspendRegistration() }
                 enforcePendingStop()
                 return
             }
             if active {
                 archiveStore.recordIfNeeded()
+                holdUnrestrictedNotices()
                 active = false
                 invalidate()
                 endSession(saveProof: device.protectedData() && registration == .verified(archive.owner))
@@ -313,7 +431,7 @@ private struct PhoneRecipient: Equatable {
             return
         }
         guard registrationAvailable else {
-            if active || loaded || damaged { suspendRegistration() }
+            if active || loaded || damaged || interruption != nil { suspendRegistration() }
             enforcePendingStop()
             return
         }
@@ -338,7 +456,7 @@ private struct PhoneRecipient: Equatable {
             !bus.presenceAllowed || bus.trainingVisible || bus.spokenPromptID != nil {
             if operationID != nil { invalidate() }
         }
-        if state.phoneBusy || state.manualRest || state.autoRest || state.modal {
+        if state.phoneBusy || state.modal {
             if !banners.cards.isEmpty { banners.clear() }
         }
         if !state.authorized && settingsVisible { leaveSettings() }
@@ -365,11 +483,45 @@ private struct PhoneRecipient: Equatable {
             checkSpeechPermission()
             guard usable else { return }
             startObserving()
+            environment.start(self)
         } catch {
             storageFailure()
         }
         publishAccess()
         updateGuide()
+    }
+
+    private func callTag(_ id: UUID) -> Data {
+        Data(SHA256.hash(data: Data(id.uuidString.utf8)))
+    }
+
+    private func excludePriorCalls(recheckOnRestore: Bool = false) {
+        for id in calls.exclusionIDs.union(interruption?.callIDs ?? []) {
+            ignoredCalls.insert(callTag(id))
+        }
+        if recheckOnRestore {
+            // Only an actual observation can start another bounded check.
+            // Repeated locks during an empty interval add no new time.
+            for id in calls.active.map(\.id) + (interruption?.activeCallIDs ?? []) {
+                let tag = callTag(id)
+                if let deadline = callWindow.missingDeadline(id) ?? interruption?.missingDeadline(id) {
+                    audioChecks[tag] = min(audioChecks[tag] ?? deadline, deadline)
+                } else {
+                    checkOnRestore.insert(tag)
+                }
+            }
+        }
+    }
+
+    private func needsCallSnapshot(at now: ContinuousClock.Instant) -> Bool {
+        if !audioChecks.isEmpty { audioChecks = audioChecks.filter { now <= $0.value } }
+        return callWindow.monitoring || !audioChecks.isEmpty
+    }
+
+    private func cancelCallReturn() {
+        guard calls.hasPendingReturns else { return }
+        calls.discardReturns()
+        callWindow = callWindow.retaining(calls.trackedIDs)
     }
 
     private func startObserving() {
@@ -380,26 +532,46 @@ private struct PhoneRecipient: Equatable {
             self.observe(event)
         }
         let snapshot = device.calls.current
+        let previous = interruption
+        interruption = nil
         if excludeCurrentCalls {
             // A call already underway when an account was locked or replaced
             // still blocks capture, but is not the new owner's card or history.
-            ignoredCalls = Set(snapshot.map(\.id))
+            for event in snapshot { ignoredCalls.insert(callTag(event.id)) }
             excludeCurrentCalls = false
+        } else if let resumed = previous?.resume(archive: archive, registration: registrationRevision,
+                                                snapshot: snapshot, at: .now) {
+            calls = resumed.calls
+            callWindow = resumed.window
+            notes = resumed.notes
+        }
+        let limit = ContinuousClock.now.advanced(by: .seconds(8))
+        for tag in checkOnRestore where audioChecks[tag] == nil { audioChecks[tag] = limit }
+        checkOnRestore.removeAll()
+        // Retain the original cutoff separately, without any presentation
+        // metadata, in case the owner deletes history during this wait.
+        for (id, deadline) in calls.returnLimits {
+            let tag = callTag(id)
+            audioChecks[tag] = min(audioChecks[tag] ?? deadline, deadline)
         }
         calls.retain(Set(snapshot.map(\.id)))
-        for event in snapshot { observe(event) }
+        for event in snapshot { observe(event, snapshot: snapshot) }
+        if needsCallSnapshot(at: .now) { startCallWatch() }
         publishCall()
     }
 
     private func stopObserving() {
+        callWatch?.cancel()
+        callWatch = nil
+        callWindow = ObservationWindow()
         observation = UUID()
         device.calls.stop()
         calls = ObservedCalls()
         ending = nil
         endedAt = nil
         endedExpiry?.cancel()
-        bus.phoneCardVisible = false
-        bus.phoneBusy = false
+        bus?.phoneCardVisible = false
+        bus?.phoneBusy = false
     }
 
     @discardableResult
@@ -407,11 +579,47 @@ private struct PhoneRecipient: Equatable {
         guard usable else { return false }
         var next = archive
         change(&next)
+        let replaced = next.trust?.identity != archive.trust?.identity
+        if replaced || next.preferences.receivesNotes != archive.preferences.receivesNotes ||
+            next.preferences.mutedSources != archive.preferences.mutedSources {
+            notes = NoteRecovery()
+        }
+        if (replaced && archive.trust != nil) || !next.preferences.logging {
+            next.environment = nil
+        }
+        if replaced, next.preferences.reads[.proximity] == .ongoing {
+            next.preferences.reads[.proximity] = .ask
+        }
+        let restart = replaced || next.preferences.logging != archive.preferences.logging
         next.history.purge(at: .now)
         guard next != archive else { return true }
+        let retireRead = !archive.history.matches(next.history, for: operationScope)
+        if retireRead, let scope = operationScope, next.preferences.reads[scope] == .ongoing {
+            // A purge in the same save as an approval must not grant a new
+            // recurring permission for records the owner was never asked about.
+            next.preferences.reads[scope] = archive.preferences.reads[scope]
+        }
+        // Commit the revocation marker with the policy itself. The room
+        // archive may be unreadable until after this process has exited.
+        let policyChanged = archive.preferences.requiresPhone != next.preferences.requiresPhone ||
+            (replaced && archive.preferences.requiresPhone)
+        if policyChanged { next.noticePolicyID = UUID() }
         do {
             try archiveStore.save(next, replacing: archive)
+            if policyChanged {
+                // A live proof can keep conversation access open during a
+                // policy change. It cannot authorize an older queued notice.
+                bus?.noticePolicyID = next.noticePolicyID
+                bus?.invalidateNoticePermission()
+            }
+            if (calls.hasPendingReturns || notes.recovering) &&
+                !PhoneInterruption.sameScope(archive, next, registration: registrationRevision) {
+                cancelCallReturn()
+                if notes.recovering { notes = NoteRecovery() }
+            }
             archive = next
+            if retireRead { invalidate() }
+            if restart { environment.start(self) }
             planPurge()
             return true
         } catch {
@@ -420,23 +628,63 @@ private struct PhoneRecipient: Equatable {
         }
     }
 
+    /// A missed automatic sample can wait for the next interval. Keep the
+    /// last successfully published archive if storage is temporarily full.
+    func storeEnvironment(_ entry: EnvironmentEntry, at now: Date, elapsed: TimeInterval) {
+        guard usable, archive.preferences.logging else { return }
+        var history = archive.environment ?? EnvironmentHistory()
+        history.record(entry, now: now, stableClock: elapsed >= 30, elapsed: elapsed)
+        guard !history.rows.isEmpty, history != archive.environment else { return }
+        var next = archive
+        next.environment = history
+        do {
+            try archiveStore.save(next, replacing: archive)
+            archive = next
+        } catch { return }
+    }
+
+    func setEnvironmentLogging(_ enabled: Bool) {
+        guard canChangePermission(enabling: enabled), enabled != archive.preferences.logging else { return }
+        invalidate()
+        environment.stop()
+        _ = commit { $0.preferences.recordsEnvironment = enabled }
+    }
+
+    func setNearbyAnnouncements(_ enabled: Bool) {
+        guard canConfigure, !enabled || archive.trust != nil else { return }
+        invalidate()
+        _ = commit { $0.preferences.announcementsNearOnly = enabled }
+    }
+
+    func setSystemDialing(_ enabled: Bool) {
+        guard canChangePermission(enabling: enabled) else { return }
+        invalidate()
+        _ = commit { $0.preferences.systemDialing = enabled }
+    }
+
     var restrictionRecovery: String? {
         guard archiveStore.needsRetry else { return nil }
         if archiveStore.recorded {
             return cabinText("A privacy change is pending. Phone sharing and iPhone verification are paused. Unlock this iPad, make space if needed and retry in Phone settings.",
-                             "プライバシー設定の変更が保留中です。電話データの共有とiPhoneの確認を停止しました。iPadのロックを解除し、必要なら空き容量を増やして「スマートフォン」で再試行してください。")
+                             "プライバシー設定の変更が保留中です。電話データの共有とiPhoneの確認を停止しました。iPadのロックを解除し、必要なら空き容量を増やして「スマートフォン」で再試行してください。",
+                      "隐私更改待处理。手机分享和 iPhone 验证已暂停。请解锁此 iPad，必要时腾出空间，然后在“手机”设置中重试。", "隱私權變更待處理。手機分享和 iPhone 驗證已暫停。請解鎖此 iPad，必要時騰出空間，然後在「手機」設定中再試一次。")
         }
         return cabinText("This iPad could not save the change. Phone sharing and iPhone verification are paused. Keep MusePad open, free up space and retry now in Phone settings.",
-                         "変更を保存できません。電話データの共有とiPhoneの確認を停止しました。MusePadを開いたまま空き容量を増やし、すぐに「スマートフォン」で再試行してください。")
+                         "変更を保存できません。電話データの共有とiPhoneの確認を停止しました。MusePadを開いたまま空き容量を増やし、すぐに「スマートフォン」で再試行してください。",
+                  "这台 iPad 无法保存更改。手机分享和 iPhone 验证已暂停。请保持 MusePad 打开，腾出空间并立即在“手机”设置中重试。", "這部 iPad 無法儲存變更。手機分享和 iPhone 驗證已暫停。請保持 MusePad 開啟，騰出空間並立即在「手機」設定中再試一次。")
     }
 
     private func storageFailure() {
+        excludePriorCalls(recheckOnRestore: true)
+        interruption = nil
+        notes = NoteRecovery()
+        environment.stop()
         damaged = true
         loaded = false
         publishAccess()
         sessionRevision = UUID()
         stopObserving()
-        archive = PhoneArchive(owner: bus.link.owner)
+        archive = PhoneArchive(owner: bus?.link.owner)
         invalidate()
         directory.removeAll()
         radio.stop(forget: true)
@@ -445,18 +693,20 @@ private struct PhoneRecipient: Equatable {
         updateGuide()
         if let message = restrictionRecovery {
             feedback = nil
-            if !settingsVisible { bus.notify(message) }
+            if !settingsVisible { bus?.notify(message) }
         } else {
             feedback = cabinText("Phone data is unavailable. Recent changes may not have been saved. Unlock the iPad, retry and check your settings, or reset Phone.",
-                                 "電話データにアクセスできません。変更が保存されていない可能性があります。iPadのロックを解除して再試行し、設定を確認するか、電話データをリセットしてください。")
+                                 "電話データにアクセスできません。変更が保存されていない可能性があります。iPadのロックを解除して再試行し、設定を確認するか、電話データをリセットしてください。",
+                      "手机数据不可用。最近的更改可能尚未保存。请解锁 iPad，重试并检查设置，或重置手机数据。", "手機資料無法使用。最近的變更可能尚未儲存。請解鎖 iPad，再試一次並檢查設定，或重置手機資料。")
         }
     }
 
     func recover(erase: Bool) {
-        guard active, settingsVisible, bus.conditions.authorized, !callInProgress, !bus.phoneCardVisible else { return }
+        guard let bus, active, settingsVisible, bus.conditions.authorized, !callInProgress, !bus.phoneCardVisible else { return }
         guard registrationAvailable else {
             feedback = cabinText("Unlock the iPad and restore the account before retrying.",
-                                 "iPadのロックを解除し、アカウントを復旧してから再試行してください。")
+                                 "iPadのロックを解除し、アカウントを復旧してから再試行してください。",
+                      "请先解锁 iPad 并恢复账户再重试。", "請先解鎖 iPad 並復原帳號，再試一次。")
             return
         }
         if erase && !reset() { return }
@@ -464,12 +714,20 @@ private struct PhoneRecipient: Equatable {
         feedback = nil
         restore(for: bus.link.owner)
         if usable && retrying {
-            feedback = cabinText("Privacy changes saved.", "プライバシー設定の変更を保存しました。")
+            feedback = cabinText("Privacy changes saved.", "プライバシー設定の変更を保存しました。", "隐私更改已保存。", "隱私權變更已儲存。")
             refreshDirectory()
         }
     }
 
     private func endSession(saveProof: Bool) {
+        if saveProof && loaded && !damaged && !awaitingProtectedData {
+            interruption = PhoneInterruption(archive: archive, registration: registrationRevision, calls: calls,
+                                             window: callWindow, notes: notes, date: .now, at: .now)
+        } else {
+            interruption = nil
+        }
+        notes = NoteRecovery()
+        environment.stop()
         sessionRevision = UUID()
         if saveProof, radio.verified, let seen = radio.lastSeen, loaded, !damaged {
             var finalState = archive
@@ -486,8 +744,8 @@ private struct PhoneRecipient: Equatable {
         directory.removeAll()
         contactsPermission = .undecided
         banners = PhoneBannerStack()
-        bus.trustedDevicePresent = false
-        bus.presenceAllowed = false
+        bus?.trustedDevicePresent = false
+        bus?.presenceAllowed = false
         loaded = false
         archive = PhoneArchive()
         feedback = nil
@@ -495,12 +753,13 @@ private struct PhoneRecipient: Equatable {
     }
 
     private func clearSession() {
+        bus?.invalidateNoticePermission()
         registrationRevision = UUID()
         resetting = true
         invalidate()
-        ignoredCalls.removeAll()
+        excludePriorCalls(recheckOnRestore: true)
         excludeCurrentCalls = true
-        deniedDestinations.removeAll()
+        deniedDestinations = PhoneDialRefusals()
         resumePermission = nil
         lastAttempt = nil
         endSession(saveProof: false)
@@ -532,12 +791,22 @@ private struct PhoneRecipient: Equatable {
         operationID = nil
         operationRecipient = nil
         operationGate = nil
+        operationScope = nil
         approvedByVoice = nil
         finish(.cancelled)
     }
 
+    private func holdUnrestrictedNotices() {
+        if loaded, !damaged, !archive.preferences.requiresPhone {
+            bus?.beginNoticePermissionCheck()
+        }
+    }
+
     private func publishAccess() {
+        guard let bus else { return }
+        if usable { bus.noticePolicyID = archive.noticePolicyID }
         PhonePriority.apply(usable ? archive : nil, liveProof: radio.verified, busy: calls.busy, to: bus)
+        if usable { bus.finishNoticePermissionCheck(requiresPhone: archive.preferences.requiresPhone) }
     }
 
     private func planPurge() {
@@ -591,6 +860,8 @@ extension MusePhone {
 
     func disconnect() {
         guard canReduceAccess else { return }
+        cancelCallReturn()
+        notes = NoteRecovery()
         resumePermission = nil
         reconnect?.cancel()
         if archive.preferences.autoConnect { _ = commit { $0.preferences.autoConnect = false } }
@@ -628,6 +899,7 @@ extension MusePhone {
 
     private func lostPhone() {
         guard active, !resetting else { return }
+        notes.disconnected(date: .now, at: .now)
         // Close any required gate before persistence or a UI notification.
         publishAccess()
         if usable, let seen = radio.lastSeen, archive.trust != nil {
@@ -635,8 +907,9 @@ extension MusePhone {
         }
         invalidate()
         if archive.preferences.requiresPhone {
-            bus.notify(cabinText("Conversation paused. Reconnect your trusted iPhone or change Phone settings.",
-                                 "会話を停止しました。登録したiPhoneに再接続するか、設定で制限を変更してください。"))
+            bus?.notify(cabinText("Conversation paused. Reconnect your trusted iPhone or change Phone settings.",
+                                 "会話を停止しました。登録したiPhoneに再接続するか、設定で制限を変更してください。",
+                      "对话已暂停。请重新连接受信任的 iPhone 或更改“手机”设置。", "對話已暫停。請重新連線至受信任的 iPhone，或更改「手機」設定。"))
         }
         publishAccess()
         updateGuide()
@@ -650,7 +923,7 @@ extension MusePhone {
 
     func setOwnerAccess(_ enabled: Bool) {
         guard canChangePermission(enabling: enabled),
-              !enabled || (bus.passcodeSet && radio.verified && archive.trust != nil) else { return }
+              !enabled || (bus?.passcodeSet == true && radio.verified && archive.trust != nil) else { return }
         if commit({ $0.preferences.allowOwnerAccess = enabled }) { publishAccess() }
     }
 
@@ -666,6 +939,7 @@ extension MusePhone {
         invalidate()
         reconnect?.cancel()
         resumePermission = nil
+        excludePriorCalls()
         if commit({ $0.forgetPhone() }) {
             radio.stop(forget: true)
             banners.clear()
@@ -678,12 +952,35 @@ extension MusePhone {
 // MARK: - Observable calls and companion notes
 
 extension MusePhone {
-    private func observe(_ event: PhoneObservation) {
+    private func observe(_ callback: PhoneObservation, snapshot: [PhoneObservation]? = nil,
+                         at instant: ContinuousClock.Instant = .now) {
         guard usable else { return }
+        let tag = callTag(callback.id)
+        let excluded = ignoredCalls.contains(tag)
+        let verify = !callback.ended && (calls.needsConfirmation(callback.id) || audioChecks[tag] != nil ||
+            (excluded && !calls.active.contains(where: { $0.id == callback.id })))
+        let event: PhoneObservation
+        if verify {
+            // A delayed callback is not evidence that the call returned.
+            // Use the live snapshot, including its current hold state.
+            guard let activeCall = (snapshot ?? device.calls.current).first(where: {
+                $0.id == callback.id && !$0.ended
+            }) else { return }
+            event = activeCall
+        } else { event = callback }
         let wasBusy = calls.busy
         let visible = calls.card
-        guard calls.receive(event, now: .now) else { return }
-        if ignoredCalls.contains(event.id) { calls.dismiss(event.id) }
+        if calls.hasPendingReturns {
+            calls.discardReturns(at: instant, checking: event)
+            callWindow = callWindow.retaining(calls.trackedIDs)
+        }
+        var updated = calls
+        guard updated.receive(event, now: .now, confirmedActive: verify) else { return }
+        audioChecks[tag] = nil
+        callWindow.observe(event, at: instant)
+        if excluded || callWindow.expired(event.id, at: instant) { updated.dismiss(event.id) }
+        calls = updated
+        if calls.busy { startCallWatch() }
         if calls.busy && !wasBusy {
             publishAccess()
             invalidate()
@@ -707,14 +1004,44 @@ extension MusePhone {
             }
         }
         publishCall()
-        if !ignoredCalls.contains(event.id) && archive.preferences.savesCalls {
+        if !excluded && archive.preferences.savesCalls {
             _ = commit { $0.history.record(event, now: .now) }
         }
-        if event.ended { ignoredCalls.remove(event.id) }
+        if event.ended { ignoredCalls.remove(tag) }
         if wasBusy && !calls.busy { scheduleReconnect() }
     }
 
+    private func startCallWatch() {
+        guard callWatch == nil else { return }
+        let token = observation
+        callWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, self.observation == token else { return }
+                if self.usable { self.reconcileObservedCalls(at: .now) }
+                if !self.usable || !self.needsCallSnapshot(at: .now) { self.callWatch = nil; return }
+            }
+        }
+    }
+
+    func reconcileObservedCalls(at instant: ContinuousClock.Instant) {
+        guard usable, needsCallSnapshot(at: instant) else { return }
+        let reported = device.calls.current
+        for event in reported where !calls.active.contains(where: { $0.event == event }) {
+            observe(event, snapshot: reported, at: instant)
+        }
+        guard usable, callWindow.monitoring else { return }
+        let present = Set(reported.filter { !$0.ended }.map(\.id))
+        var next = calls
+        callWindow.refresh(present, at: instant, calls: &next)
+        guard calls != next else { return }
+        calls = next
+        publishCall()
+        if !next.busy { scheduleReconnect() }
+    }
+
     private func publishCall() {
+        guard let bus else { return }
         let visible = usable && (calls.card != nil || ending != nil)
         publishAccess()
         if bus.phoneCardVisible != visible { bus.phoneCardVisible = visible }
@@ -725,21 +1052,31 @@ extension MusePhone {
         calls.dismiss(id)
         if ending?.id == id { ending = nil; endedAt = nil }
         publishCall()
-        bus.activity()
+        bus?.activity()
     }
 
     private func receive(_ note: NearbyNote) -> Bool {
-        guard usable, radio.verified, note.valid, archive.preferences.accepts(note.source) else { return false }
-        if archive.history.notices.contains(where: { $0.id == note.id }) { return true }
+        guard let bus, usable, radio.verified, note.valid, archive.preferences.accepts(note.source) else { return false }
         let time = Date.now
-        let notice = PhoneNotice(id: note.id, time: time, title: cabinText("Note from iPhone", "iPhoneからのメモ"),
-                                 message: note.text, bundleID: note.source)
+        switch notes.check(note, date: time, at: .now) {
+        case .ignore: return false
+        case .duplicate:
+            if let original = notes.originalID(for: note) { banners.acknowledge(note.id, for: original) }
+            return true
+        case .accept: break
+        }
+        if let received = archive.history.notices.first(where: { $0.id == note.id }) {
+            return received.bundleID == note.source && received.message == note.text
+        }
+        let notice = PhoneNotice(companion: note, time: time)
+        let arrivedDuringReview = bus.phonePromptVisible
         guard commit({ state in
             state.preferences.knownSources.insert(note.source)
             state.history.record(notice, now: time)
         }) else { return false }
+        notes.published(note)
         let state = bus.conditions
-        if !calls.busy && !state.modal && !state.manualRest && !state.autoRest &&
+        if !arrivedDuringReview && !calls.busy && !state.modal && state.foreground &&
             !bus.phoneCardVisible && !bus.phonePromptVisible && !bus.trainingVisible && bus.spokenPromptID == nil {
             banners.show(notice, now: time)
             scheduleBanners()
@@ -790,20 +1127,25 @@ extension MusePhone {
         switch scope {
         case .notifications:
             banners.clear()
+            notes = NoteRecovery()
             _ = commit { $0.history.eraseNotices() }
         case .calls:
-            ignoredCalls.formUnion(calls.active.map(\.id))
+            excludePriorCalls()
+            cancelCallReturn()
             _ = commit { $0.history.eraseCalls() }
         case .contacts:
             directory.removeAll()
             _ = commit { $0.preferences.clearContacts() }
+        case .light, .proximity:
+            setEnvironmentLogging(false)
         }
     }
 
     var speechPermission: PhoneSpeechPermission { device.speechPermission() }
 
     private var canSetUpSpeech: Bool {
-        canConfigure && device.foreground() && !bus.passcodeSet && review == nil && choosing == nil &&
+        guard let bus else { return false }
+        return canConfigure && device.foreground() && !bus.passcodeSet && review == nil && choosing == nil &&
             !bus.phonePromptVisible && !bus.trainingVisible && bus.spokenPromptID == nil &&
             !bus.browserVisible && bus.media.invitation == nil
     }
@@ -880,15 +1222,18 @@ extension MusePhone {
         }
     }
 
-    private func refreshContactAuthorization(storeChanged: Bool = false) {
+    func refreshContactAuthorization(storeChanged: Bool = false) {
         guard usable else { return }
-        let previous = contactsPermission
-        contactsPermission = device.contacts()
-        if !contactsPermission.canLookUp {
+        let current = device.contacts()
+        if contactsPermission != current { contactsPermission = current }
+        let reads = archive.preferences.reads
+        if !current.canLookUp {
             _ = commit { $0.preferences.clearContacts() }
-        } else if contactsPermission == .limited && (previous == .allowed || storeChanged) {
-            // The permitted subset may change without any change in the
-            // system authorization status. Do not reuse an earlier grant.
+        } else if reads.contacts == .ongoing,
+                  reads.contactGrant?.isLimited != (current == .limited) || (current == .limited && storeChanged) {
+            // A return from suspension or a cold launch may have missed the
+            // store notification. A missing or mismatched grant needs a new
+            // decision. Never fetch the directory just to mount the archive.
             _ = commit { $0.preferences.expireContactGrant() }
         }
     }
@@ -928,7 +1273,8 @@ extension MusePhone {
             } catch {
                 guard let self, self.directoryGeneration == revision, !Task.isCancelled else { return }
                 self.directory.removeAll()
-                self.feedback = cabinText("Check access to your selected contacts.", "選んだ連絡先へのアクセスを確認してください。")
+                self.feedback = cabinText("Check access to your selected contacts.", "選んだ連絡先へのアクセスを確認してください。",
+                          "请检查是否可访问所选联系人。", "請檢查是否可取用所選聯絡人。")
             }
         }
     }
@@ -949,7 +1295,8 @@ extension MusePhone {
                       self.archive.preferences.selectedContacts.count < 32 else { return }
                 guard self.device.contacts().canLookUp, match?.first?.identifier == person.identifier else {
                     self.feedback = cabinText("This person is outside your permitted contacts. Only a one-time call is available.",
-                                              "この人は許可した連絡先に含まれません。今回だけの発信は利用できます。")
+                                              "この人は許可した連絡先に含まれません。今回だけの発信は利用できます。",
+                              "此人不在允许访问的联系人中。仅可进行一次性拨号。", "此人不在允許取用的聯絡人中。僅可進行一次性撥號。")
                     return
                 }
                 _ = self.commit { $0.preferences.selectContact(person.identifier) }

@@ -30,6 +30,17 @@ final class RoomLibraryTests: XCTestCase {
     }
 
     func testPictureLimitsAndMotion() throws {
+        _ = try SpacePixels(1024, 512, panorama: true)
+        _ = try SpacePixels(8_000, 5_000, panorama: false)
+        _ = try SpacePixels(8_800, 4_400, panorama: true)
+        XCTAssertThrowsError(try SpacePixels(8_800, 4_400, panorama: true, movie: true))
+        for (width, height) in [(8_000, 5_001), (1, 40_000_001), (Int.max, Int.max), (Int.max, 1)] {
+            XCTAssertThrowsError(try SpacePixels(width, height, panorama: false)) { error in
+                XCTAssertEqual((error as? RoomFailure)?.reason, SpaceInput.tooLarge.reason)
+            }
+        }
+        XCTAssertThrowsError(try SpacePixels(0, 10, panorama: false))
+        XCTAssertThrowsError(try SpacePixels(1, Int.min, panorama: false))
         _ = try SpacePixels(1440, 480, panorama: true)
         _ = try SpacePixels(2047, 1024, panorama: true)
         XCTAssertThrowsError(try SpacePixels(720, 720, panorama: true))
@@ -82,6 +93,14 @@ final class RoomLibraryTests: XCTestCase {
         XCTAssertEqual(library.panels.count, 12)
         XCTAssertEqual(library.actions.count, 16)
         XCTAssertEqual(library.scheduled(at: try RoomMinute("7:00")), "b0")
+        let right = try SavedPanel(name: "agenda", asset: RoomAsset(.html, bytes: 5),
+                                   layout: CardLayout(["side": "right"]), window: span,
+                                   words: [], access: WidgetAccess(requesting: []))
+        library.panels.removeLast()
+        try library.put(right)
+        XCTAssertEqual(library.scheduledBySide(at: try RoomMinute("7:00")), [.chat: "agenda", .widgets: "b0"])
+        XCTAssertEqual(library.scheduled(at: try RoomMinute("7:00")), "agenda")
+        XCTAssertTrue(library.scheduledBySide(at: try RoomMinute("8:00")).isEmpty)
         XCTAssertNil(library.scheduled(at: try RoomMinute("8:00")))
         XCTAssertTrue(JSONSerialization.isValidJSONObject(try card("gold").entry))
     }
@@ -144,6 +163,92 @@ final class RoomLibraryTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: rejected.path))
         XCTAssertEqual(try Data(contentsOf: saved), prior)
         XCTAssertEqual(try RoomArchive(root: root, scope: "one").load(), library)
+    }
+
+    func testNoticeStopsAreBoundedValidatedAndErasedWithTheProtectedRoom() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = RoomArchive(root: root, scope: "one")
+        defer { try? store.erase() }
+        let library = try store.load()
+        try store.publish(library)
+        let path = root.appendingPathComponent("NoticeStops.plist")
+        let keys = Set((0..<9).map { Data(repeating: UInt8($0), count: 32) })
+        XCTAssertThrowsError(try store.addNoticeStops([]))
+        XCTAssertThrowsError(try store.addNoticeStops([Data(repeating: 0, count: 31)]))
+        XCTAssertTrue(try store.loadNoticeStops().isEmpty)
+        for item in keys { try store.addNoticeStops([item]) }
+        try store.addNoticeStops(keys)
+        XCTAssertEqual(try store.loadNoticeStops(), keys)
+        let bytes = try Data(contentsOf: path)
+        XCTAssertLessThanOrEqual(bytes.count, 2048)
+        XCTAssertThrowsError(try store.addNoticeStops([Data(repeating: 99, count: 32)]))
+        XCTAssertThrowsError(try store.clearNoticeStops(Set(keys.dropFirst())))
+        XCTAssertEqual(try Data(contentsOf: path), bytes)
+        XCTAssertTrue(try store.matchesPublished(library))
+        let malformed = [Data([1, 2]), Data(repeating: 0, count: 2049),
+                         try PropertyListEncoder().encode([Data([1])]),
+                         try PropertyListEncoder().encode(Array(repeating: Data(repeating: 7, count: 32), count: 2))]
+        for invalid in malformed {
+            try invalid.write(to: path, options: .atomic)
+            XCTAssertThrowsError(try store.loadNoticeStops())
+            XCTAssertThrowsError(try store.addNoticeStops(keys))
+            XCTAssertThrowsError(try store.clearNoticeStops(keys))
+            XCTAssertEqual(try Data(contentsOf: path), invalid)
+        }
+        try bytes.write(to: path, options: .atomic)
+        try store.clearNoticeStops(keys)
+        XCTAssertTrue(try store.loadNoticeStops().isEmpty)
+        try store.addNoticeStops(keys)
+        let replacement = RoomArchive(root: root, scope: "two")
+        XCTAssertEqual(try replacement.load(), RoomLibrary())
+        XCTAssertTrue(try replacement.loadNoticeStops().isEmpty)
+        try replacement.addNoticeStops(keys)
+        try replacement.erase()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
+    func testScheduleRecoveryChecksPublishedOwnerAndReservationWithoutChangingTheArchive() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = RoomArchive(root: root, scope: "one")
+        defer { try? store.erase() }
+        var library = try store.load()
+        XCTAssertThrowsError(try store.matchesPublished(library))
+        let sunday = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-01-04T08:52:00Z"))
+        let zone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let daily = try PanelNotice(["name": "daily", "request": "Daily", "time": "09:00"],
+                                    at: sunday.addingTimeInterval(-86400))
+        try library.put(daily)
+        library.deviceChat = UUID()
+        let index = root.appendingPathComponent("Library.plist")
+        try store.publish(library)
+        let legacyBytes = try Data(contentsOf: index)
+        let legacy = try PropertyListDecoder().decode(RoomArchive.Envelope.self, from: legacyBytes).library
+        XCTAssertEqual(legacy.deviceChat, library.deviceChat)
+        XCTAssertNil(legacy.deviceChatGeneration)
+        XCTAssertTrue(try store.matchesPublished(legacy))
+        let retry = PendingNotice(revision: daily.id, day: 20260105, previous: nil, attempts: 2, retryAfter: sunday)
+        library.setPending(retry, for: daily.name)
+        XCTAssertFalse(try store.matchesPublished(library))
+        library.deviceChatGeneration = UUID()
+        try store.publish(library)
+        let bytes = try Data(contentsOf: index)
+        let other = RoomArchive(root: root, scope: "two")
+        XCTAssertFalse(try other.matchesPublished(library))
+        var current = try store.load()
+        XCTAssertEqual(current.deviceChatGeneration, library.deviceChatGeneration)
+        XCTAssertFalse(current.claim(daily, at: sunday, zone: zone))
+        XCTAssertFalse(current.claim(daily, at: sunday.addingTimeInterval(86400), zone: zone))
+        XCTAssertEqual(current.pendingNotices?[daily.name], retry)
+        XCTAssertTrue(try store.matchesPublished(current))
+        current.deviceChatGeneration = UUID()
+        XCTAssertFalse(try store.matchesPublished(current))
+        XCTAssertEqual(try Data(contentsOf: index), bytes)
+        let incomplete = Data([1, 2])
+        try incomplete.write(to: index, options: .atomic)
+        XCTAssertThrowsError(try store.matchesPublished(library))
+        XCTAssertEqual(try Data(contentsOf: index), incomplete)
+        try bytes.write(to: index, options: .atomic)
+        XCTAssertTrue(try store.matchesPublished(library))
     }
 
     func testUnreadableIndexDoesNotPruneOrReplaceAnExistingLibrary() throws {

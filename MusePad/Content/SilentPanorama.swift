@@ -32,7 +32,7 @@ struct RoomPanorama: View {
     var body: some View {
         let pan = PanoramaFrame(width: size.width, height: size.height, panel: panel,
                                 aspect: asset.pixels?.ratio ?? 2)
-        let longest = min(6144, max(pan.width, pan.height) * displayScale)
+        let longest = min(CGFloat(SpacePixels.displayLimit), max(pan.width, pan.height) * displayScale)
         SilentPanorama(url: url, movie: asset.kind == .video, active: active, request: request,
                        maximum: Int(longest.rounded(.up)), finished: finished)
             .frame(width: pan.width, height: pan.height)

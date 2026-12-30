@@ -55,16 +55,97 @@ struct SavedPanel: Codable, Equatable, Identifiable {
     }
 }
 
+/// Preserve the array in existing archives. A malformed entry cannot hide
+/// other schedules, or grant a second lease for the same schedule name.
+@propertyWrapper
+struct StoredNotices: Codable, Equatable {
+    var wrappedValue: [PanelNotice]
+    init(wrappedValue: [PanelNotice]) { self.wrappedValue = wrappedValue }
+
+    init(from decoder: Decoder) throws {
+        var rows = try decoder.unkeyedContainer()
+        wrappedValue = []
+        while !rows.isAtEnd, wrappedValue.count < 8 {
+            let row = try rows.superDecoder()
+            guard let notice = try? PanelNotice(from: row), notice.validStoredNotice,
+                  !wrappedValue.contains(where: { $0.name == notice.name || $0.id == notice.id }) else { continue }
+            wrappedValue.append(notice)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws { try wrappedValue.encode(to: encoder) }
+}
+
+/// A day in 'attempted' is closed unless this matching record explicitly
+/// proves it can be retried. It is removed atomically before a sender starts.
+struct PendingNotice: Codable, Equatable {
+    let revision: UUID
+    let day: Int
+    let previous: Int?
+    let attempts: Int
+    let retryAfter: Date
+    var serviceDelay: LinkCooldown? = nil
+    // Legacy reservations have no policy token. They remain eligible only
+    // if the paired phone's original policy is unchanged.
+    var noticePolicyID: UUID? = nil
+
+    func restored(at now: LinkInstant) -> Self {
+        var copy = self
+        copy.serviceDelay = LinkCooldown.restoredRetry(serviceDelay, deadline: retryAfter, at: now)
+        return copy
+    }
+
+    func ready(at now: LinkInstant) -> Bool {
+        guard let serviceDelay else { return now.wall >= retryAfter }
+        return serviceDelay.isValidRetry && serviceDelay.remaining(at: now.elapsed) == 0
+    }
+
+    fileprivate static func validDay(_ day: Int) -> Bool {
+        guard (10101...99991231).contains(day) else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let date = DateComponents(year: day / 10000, month: day / 100 % 100, day: day % 100)
+        return date.isValidDate(in: calendar)
+    }
+
+    func matches(_ notice: PanelNotice, after lastDay: Int?) -> Bool {
+        revision == notice.id && (0..<3).contains(attempts) &&
+            Self.validDay(day) && (previous.map(Self.validDay) ?? true) &&
+            (lastDay == day || lastDay == previous) && day > (previous ?? 0) &&
+            retryAfter.timeIntervalSinceReferenceDate.isFinite && serviceDelay?.isValidRetry != false
+    }
+}
+
 struct RoomLibrary: Codable, Equatable {
+    private enum CodingKeys: String, CodingKey {
+        case memo, day, night, actions, panels, notices, deviceChat, deviceChatGeneration, attempted, pendingNotices
+    }
+
     var memo = ""
     var day: RoomAsset?
     var night: RoomAsset?
     var actions: [String: RoomAsset] = [:]
     // Oldest to newest full save. A data-only refresh leaves the order intact.
     var panels: [SavedPanel] = []
-    var notices: [PanelNotice] = []
+    @StoredNotices var notices: [PanelNotice] = []
     var deviceChat: UUID?
+    var deviceChatGeneration: UUID?
     var attempted: [String: Int] = [:]
+    var pendingNotices: [String: PendingNotice]?
+
+    /// A rewind before submission may have restored the previous day's
+    /// marker. Revocation or expiry must also close the reserved display day.
+    mutating func closePending(for name: String) {
+        guard let record = pendingNotices?[name] else { return }
+        attempted[name] = max(attempted[name] ?? 0, record.day)
+        setPending(nil, for: name)
+    }
+
+    mutating func setPending(_ pending: PendingNotice?, for name: String) {
+        var next = pendingNotices ?? [:]
+        next[name] = pending
+        pendingNotices = next.isEmpty ? nil : next
+    }
 
     var assets: [RoomAsset] {
         [day, night].compactMap { $0 } + Array(actions.values) + panels.map(\.asset)
@@ -142,13 +223,33 @@ struct RoomLibrary: Codable, Equatable {
     }
 
     func scheduled(at time: RoomMinute) -> String? {
-        panels.filter { $0.window?.contains(time) == true }.map(\.name).min()
+        scheduledBySide(at: time).values.min()
+    }
+
+    func scheduledBySide(at time: RoomMinute) -> [RoomPanel: String] {
+        var result: [RoomPanel: String] = [:]
+        for panel in panels where panel.window?.contains(time) == true {
+            let side: RoomPanel = panel.layout.side == "right" ? .chat : .widgets
+            result[side] = min(panel.name, result[side] ?? panel.name)
+        }
+        return result
     }
 
     mutating func put(_ notice: PanelNotice) throws {
         let existing = notices.firstIndex { $0.name == notice.name }
         guard existing != nil || notices.count < 8 else { throw RoomFailure("Eight notices already scheduled") }
-        if let existing { notices[existing] = notice }
+        if let existing {
+            if notices[existing] != notice {
+                // A replacement may have a later window on the same day.
+                // Release only a reservation that is still provably unsent.
+                if let pending = pendingNotices?[notice.name],
+                   pending.matches(notices[existing], after: attempted[notice.name]) {
+                    attempted[notice.name] = pending.previous
+                }
+                setPending(nil, for: notice.name)
+            }
+            notices[existing] = notice
+        }
         else { notices.append(notice) }
     }
 
@@ -156,13 +257,90 @@ struct RoomLibrary: Codable, Equatable {
         guard let i = notices.firstIndex(where: { $0.name == name }) else { throw RoomFailure("Notice not found") }
         notices.remove(at: i)
         attempted[name] = nil
+        setPending(nil, for: name)
+    }
+
+    /// A rewind may have released the attempted marker while a newer
+    /// display day still owns this schedule's one retry record.
+    func reservedThrough(_ name: String) -> Int {
+        max(attempted[name] ?? 0, pendingNotices?[name]?.day ?? 0)
     }
 
     mutating func claim(_ notice: PanelNotice, at now: Date, zone: TimeZone = .autoupdatingCurrent) -> Bool {
         guard notices.contains(notice),
-              let event = notice.due(at: now, after: attempted[notice.name], zone: zone) else { return false }
+              let event = notice.due(at: now, after: reservedThrough(notice.name), zone: zone) else { return false }
         attempted[notice.name] = event.day
+        setPending(nil, for: notice.name)
         return true
+    }
+}
+
+/// Each dictionary value is decoded separately. Even a broken retry may
+/// still identify a reserved display day, but it can never authorize a send.
+private struct StoredDeliveryEntry<Value: Decodable>: Decodable {
+    private enum Field: String, CodingKey { case day }
+    let value: Value?
+    var reservedDay: Int?
+
+    init(from decoder: Decoder) throws {
+        value = try? Value(from: decoder)
+        if value == nil, let fields = try? decoder.container(keyedBy: Field.self) {
+            reservedDay = try? fields.decode(Int.self, forKey: .day)
+        }
+    }
+}
+
+extension RoomLibrary {
+    init(from decoder: Decoder) throws {
+        self.init()
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        memo = try fields.decode(String.self, forKey: .memo)
+        day = try fields.decodeIfPresent(RoomAsset.self, forKey: .day)
+        night = try fields.decodeIfPresent(RoomAsset.self, forKey: .night)
+        actions = try fields.decode([String: RoomAsset].self, forKey: .actions)
+        panels = try fields.decode([SavedPanel].self, forKey: .panels)
+        _notices = try fields.decodeIfPresent(StoredNotices.self, forKey: .notices) ?? StoredNotices(wrappedValue: [])
+        deviceChat = try fields.decodeIfPresent(UUID.self, forKey: .deviceChat)
+        if fields.contains(.deviceChatGeneration) {
+            deviceChatGeneration = try fields.decode(UUID.self, forKey: .deviceChatGeneration)
+        }
+
+        // The original format already stored closed days, but no retry map.
+        // A missing or unreadable day ledger cannot prove any schedule is new.
+        guard let days = try? fields.decode([String: StoredDeliveryEntry<Int>].self, forKey: .attempted) else {
+            notices = []
+            return
+        }
+        var damaged = Set<String>()
+        for (name, row) in days {
+            guard let day = row.value, PendingNotice.validDay(day) else {
+                damaged.insert(name)
+                continue
+            }
+            attempted[name] = day
+        }
+        notices.removeAll { damaged.contains($0.name) }
+        guard fields.contains(.pendingNotices) else { return }
+        guard let retries = try? fields.decode([String: StoredDeliveryEntry<PendingNotice>].self,
+                                               forKey: .pendingNotices) else {
+            let closed = Set(attempted.keys)
+            notices.removeAll { !closed.contains($0.name) }
+            return
+        }
+        for notice in notices {
+            let name = notice.name
+            guard let row = retries[name] else { continue }
+            if let retry = row.value, retry.matches(notice, after: attempted[name]) {
+                setPending(retry, for: name)
+            } else if let day = row.value?.day ?? row.reservedDay, PendingNotice.validDay(day) {
+                // In a pre-send clock rollback, attempted can still be the
+                // preceding day. Losing proof must never reopen this one.
+                attempted[name] = max(attempted[name] ?? 0, day)
+            } else if attempted[name] == nil {
+                damaged.insert(name)
+            }
+        }
+        notices.removeAll { damaged.contains($0.name) }
     }
 }
 
@@ -298,6 +476,70 @@ final class RoomArchive {
         } catch { throw Self.storage }
     }
 
+    /// A refusal can be much smaller than the full library. Keep only
+    /// opaque stops in this independent, protected recovery record.
+    private var stopRecord: URL { root.appendingPathComponent("WidgetStops.plist") }
+
+    func saveWidgetStops(_ keys: Set<String>) throws {
+        guard !keys.isEmpty, keys.count <= 12 * 8 else { throw Self.storage }
+        try write(try PropertyListEncoder().encode(keys.sorted()), to: stopRecord)
+    }
+
+    func loadWidgetStops() throws -> Set<String> {
+        guard try manager.contentsOfDirectory(atPath: root.path).contains(stopRecord.lastPathComponent)
+        else { return [] }
+        let data = try Data(contentsOf: stopRecord)
+        guard data.count <= 16 * 1024,
+              let list = try? PropertyListDecoder().decode([String].self, from: data), !list.isEmpty,
+              list.count <= 12 * 8,
+              list.allSatisfy({ Data(base64Encoded: $0)?.count == 32 }) else { throw Self.storage }
+        return Set(list)
+    }
+
+    func clearWidgetStops() throws {
+        guard try manager.contentsOfDirectory(atPath: root.path).contains(stopRecord.lastPathComponent)
+        else { return }
+        guard try manager.attributesOfItem(atPath: stopRecord.path)[.type] as? FileAttributeType == .typeRegular
+        else { throw Self.storage }
+        try manager.removeItem(at: stopRecord)
+    }
+
+    /// Emergency stops can only close a display day or retire the one
+    /// dedicated thread. No recipient, message or retry grant is stored.
+    private var noticeStopRecord: URL { root.appendingPathComponent("NoticeStops.plist") }
+
+    func loadNoticeStops() throws -> Set<Data> {
+        guard try manager.attributesOfItem(atPath: root.path)[.type] as? FileAttributeType == .typeDirectory
+        else { throw Self.storage }
+        guard try manager.contentsOfDirectory(atPath: root.path).contains(noticeStopRecord.lastPathComponent)
+        else { return [] }
+        let attributes = try manager.attributesOfItem(atPath: noticeStopRecord.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber, (1...2048).contains(size.intValue)
+        else { throw Self.storage }
+        let data = try Data(contentsOf: noticeStopRecord)
+        guard data.count == size.intValue,
+              let list = try? PropertyListDecoder().decode([Data].self, from: data),
+              (1...9).contains(list.count), list.allSatisfy({ $0.count == 32 }),
+              Set(list).count == list.count else { throw Self.storage }
+        return Set(list)
+    }
+
+    func addNoticeStops(_ keys: Set<Data>) throws {
+        guard !keys.isEmpty, keys.count <= 9, keys.allSatisfy({ $0.count == 32 }) else { throw Self.storage }
+        let previous = try loadNoticeStops()
+        let next = previous.union(keys)
+        guard next.count <= 9 else { throw Self.storage }
+        if next == previous { return }
+        let data = try PropertyListEncoder().encode(next.sorted { $0.lexicographicallyPrecedes($1) })
+        try write(data, to: noticeStopRecord)
+    }
+
+    func clearNoticeStops(_ expected: Set<Data>) throws {
+        guard !expected.isEmpty, try loadNoticeStops() == expected else { throw Self.storage }
+        try manager.removeItem(at: noticeStopRecord)
+    }
+
     func stage(_ data: Data, as id: UUID, movie: Bool = false) throws -> URL {
         try checkRoom(for: data.count)
         let url = file(id, movie: movie)
@@ -306,6 +548,30 @@ final class RoomArchive {
         try write(data, to: url)
         staging[id] = url
         return url
+    }
+
+    /// A failed schedule save may be retried only against the same stored
+    /// room. Unlike load(), this never creates, repairs, prunes or replaces.
+    func matchesPublished(_ library: RoomLibrary,
+                          applyingStops stopped: (SavedPanel, String) -> Bool = { _, _ in false }) throws -> Bool {
+        guard try manager.attributesOfItem(atPath: root.path)[.type] as? FileAttributeType == .typeDirectory,
+              try manager.attributesOfItem(atPath: index.path)[.type] as? FileAttributeType == .typeRegular
+        else { throw Self.storage }
+        let bytes = try Data(contentsOf: index)
+        let saved = try PropertyListDecoder().decode(Envelope.self, from: bytes)
+        guard saved.scope == scope else { return false }
+        var snapshot = saved.library
+        if snapshot == library { return true }
+        // An independently recorded refusal may already be effective in
+        // memory. Normalize only unanswered hosts of that exact revision.
+        // A changed grant, revision, schedule or any other edit still fails.
+        for index in snapshot.panels.indices {
+            let panel = snapshot.panels[index]
+            for host in panel.access.pending where stopped(panel, host) {
+                try snapshot.panels[index].access.decide(.decline, hosts: [host], revision: panel.access.revision)
+            }
+        }
+        return snapshot == library
     }
 
     func publish(_ library: RoomLibrary) throws {

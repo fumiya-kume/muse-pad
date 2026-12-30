@@ -7,6 +7,9 @@ enum LinkVoiceEvent: Equatable {
     case audio(Data)
     case hold(Bool)
     case speechStarted
+    /// The previous input was suppressed or another item was observed.
+    /// A following caption remains valid, but cannot complete that input.
+    case inputRetired
     case transcript(id: String, text: String)
     case response(id: String, text: String, final: Bool)
     case supplemental(id: String, text: String)
@@ -36,6 +39,8 @@ extension LinkVoiceSession {
     var video: (any MediaVideoAdapter)?
     typealias Events = (LinkVoiceEvent) -> Void
     /// Owned by Link. False = user speaks first. Throws before any resources were allocated.
+    /// Set only during the synchronous reservation after an explicit Talk press.
+    var manualCall = false
     var openVoice: ((Bool, @escaping Events) throws -> any LinkVoiceSession)?
     var reserveVideo: (@escaping Events) throws -> LinkVideoTicket = { _ in throw LinkFailure.unavailable }
     var speechItemBegan: ((String) -> Void)?
@@ -57,6 +62,8 @@ extension LinkVoiceSession {
     var resumeWake: () -> Void = {}
     /// Owned by Media. Each spokenReply suspends until that message has finished.
     var spokenReply: ((Data?, String) async -> Void)?
+    /// Invalidate delayed chat playback as well as audio already in progress.
+    var stopSpeech: () -> Void = {}
     var cancelSpeech: () -> Void = {}
     var wakePaused: (Bool) -> Void = { _ in }
     /// Hold unattended listening while the first acknowledgement is in flight.

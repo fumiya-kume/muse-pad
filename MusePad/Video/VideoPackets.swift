@@ -153,6 +153,17 @@ struct VideoReplay {
 struct VideoPath: Hashable {
     let address: VideoAddress
     let tcp: Bool
+
+    /// A failed UDP datagram does not close an otherwise viable path.
+    /// An incomplete TCP frame, by contrast, makes the stream unusable.
+    func canDropDatagram(_ code: POSIXErrorCode) -> Bool {
+        guard !tcp else { return false }
+        switch code {
+        case .EINTR, .EAGAIN, .ENOBUFS, .ENETDOWN, .ENETUNREACH, .EHOSTDOWN,
+             .EHOSTUNREACH, .ETIMEDOUT, .ECONNREFUSED: return true
+        default: return false
+        }
+    }
 }
 
 struct VideoCheck {

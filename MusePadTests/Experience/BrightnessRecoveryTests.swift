@@ -29,6 +29,19 @@ final class BrightnessRecoveryTests: XCTestCase {
         try body(room, display)
     }
 
+    @MainActor func testRepeatingABrightnessChoiceKeepsTheGrantButRevocationRetiresAnOldShortcut() throws {
+        try withRoom { room, display in
+            let media = MuseMedia(bus: room.bus)
+            let original = ShortcutRequestScope(media)
+            room.brightnessAllowed = true
+            XCTAssertEqual(ShortcutRequestScope(media), original)
+            room.brightnessAllowed = false
+            room.brightnessAllowed = true
+            XCTAssertNotEqual(ShortcutRequestScope(media), original)
+            XCTAssertEqual(display.brightness, 0.73)
+        }
+    }
+
     @MainActor func testZeroLeavesARecoveryActionAboveEverySupportedForegroundSurface() throws {
         enum Surface: CaseIterable { case conversation, phone, browser, prompt, unlock, approval }
         for surface in Surface.allCases {

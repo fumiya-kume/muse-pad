@@ -36,12 +36,20 @@ final class BrowserWebKitTests: XCTestCase {
         var errorDescription: String? { description }
     }
 
+    @MainActor private final class RecoveryLog {
+        var requests: [URLRequest] = []
+    }
+
     @MainActor private final class Fixture {
         let bus: RoomBus
         let service: MuseBrowser
         let window: UIWindow
         private weak var previousKey: UIWindow?
         let web: WKWebView
+        let recoveries: RecoveryLog
+        // Each probe must observe the exact title for the current fixture
+        // stage, including pages that echo a private field into their title.
+        var expectedTitle = "Garden book"
         private var observed = "not probed"
         private var invocation: Task<RoomCommand.Object, Error>?
         private var held: RoomReply?
@@ -66,7 +74,12 @@ final class BrowserWebKitTests: XCTestCase {
             let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
             let bus = RoomBus()
             self.bus = bus
-            let service = MuseBrowser(stores: BrowserStores(directory: directory))
+            let log = RecoveryLog()
+            self.recoveries = log
+            let service = MuseBrowser(stores: BrowserStores(directory: directory)) { _, request in
+                // Observe recovery without making a network request.
+                log.requests.append(request)
+            }
             self.service = service
             service.install(in: bus)
             bus.link.owner = "fixture"
@@ -88,6 +101,15 @@ final class BrowserWebKitTests: XCTestCase {
             window.makeKeyAndVisible()
             window.layoutIfNeeded()
             host.view.layoutIfNeeded()
+        }
+
+        func attachCurrentPage() throws {
+            let current = try XCTUnwrap(service.web)
+            let host = try XCTUnwrap(window.rootViewController)
+            current.frame = host.view.bounds
+            host.view.addSubview(current)
+            host.view.layoutIfNeeded()
+            XCTAssertTrue(service.visible)
         }
 
         private func failure(_ stage: String) -> Failure {
@@ -130,7 +152,7 @@ final class BrowserWebKitTests: XCTestCase {
                         state = try await web.callAsyncJavaScript("""
                             if (document.readyState !== "complete") return "loading";
                             if (document.visibilityState !== "visible") return "hidden";
-                            if (!document.body || document.title !== "Garden book") return "different document";
+                            if (!document.body || document.title !== expectedTitle) return "different document";
                             if (!innerWidth || !innerHeight) return "empty viewport";
                             for (const id of ["erase", "lookup", "more"]) {
                                 const element = document.getElementById(id);
@@ -139,7 +161,7 @@ final class BrowserWebKitTests: XCTestCase {
                                 if (!rect.width || !rect.height) return "empty layout";
                             }
                             return "ready";
-                        """, arguments: [:], in: nil, contentWorld: BrowserPage.world)
+                        """, arguments: ["expectedTitle": expectedTitle], in: nil, contentWorld: BrowserPage.world)
                     } catch {
                         throw failure("Reader probe failed during " + stage)
                     }
@@ -416,6 +438,156 @@ final class BrowserWebKitTests: XCTestCase {
         return fixture
     }
 
+    @MainActor func testChildStackEvictionAndStoppingAccessApplyToEveryPage() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        let lease = f.service.access.lease
+        var views = [f.web]
+        for _ in 1...4 {
+            let source = try XCTUnwrap(views.last)
+            let next = try XCTUnwrap(f.service.pushChild(over: source))
+            views.append(next)
+            try f.attachCurrentPage()
+            XCTAssertNil(source.window)
+            XCTAssertNotEqual(ObjectIdentifier(source), ObjectIdentifier(next))
+            XCTAssertFalse(next.configuration.preferences.javaScriptCanOpenWindowsAutomatically)
+            XCTAssertEqual(f.service.access.lease, lease)
+            XCTAssertTrue(f.service.access.sharing)
+            XCTAssertLessThanOrEqual(f.service.parents.pages.count, 3)
+        }
+        XCTAssertNil(views[1].navigationDelegate)
+        XCTAssertFalse(f.service.parents.pages.contains(where: { $0 === views[1] }))
+        f.service.takeBack()
+        for index in [3, 2, 0] {
+            try f.begin("browser.read")
+            try await f.expectRejection("private child read")
+            f.service.back()
+            XCTAssertTrue(f.service.web === views[index])
+            try f.attachCurrentPage()
+            XCTAssertFalse(f.service.access.sharing)
+            XCTAssertTrue(f.service.requestsPaused)
+        }
+        XCTAssertFalse(f.service.childVisible)
+        try f.begin("browser.read")
+        try await f.expectRejection("private root read")
+        f.service.grant(control: false)
+        let result = try await f.read()
+        XCTAssertEqual(result["title"] as? String, "Garden book")
+    }
+
+    @MainActor func testScriptedWindowCannotBorrowARealApprovalAndAnApprovedLinkIsSingleUse() async throws {
+        let f = try await readyFixture()
+        let link = try XCTUnwrap(URL(string: "https://reading.example/child"))
+        _ = try await f.web.evaluateJavaScript("""
+            const childLink = document.querySelector("a");
+            childLink.href = "/child";
+            childLink.target = "_blank";
+            childLink.addEventListener("click", event => event.preventDefault());
+            childLink.click();
+            true;
+        """)
+        let scripted = await BrowserPage.consumeChildLink(link, remote: false, in: f.web)
+        XCTAssertFalse(scripted)
+        let ticket = UUID().uuidString
+        _ = try await BrowserPage.perform(["kind": "read", "ticket": ticket], in: f.web)
+        _ = try await BrowserPage.perform(["kind": "click", "id": 3, "ticket": ticket], in: f.web)
+        let approved = await BrowserPage.consumeChildLink(link, remote: true, in: f.web)
+        let repeated = await BrowserPage.consumeChildLink(link, remote: true, in: f.web)
+        XCTAssertTrue(approved)
+        XCTAssertFalse(repeated)
+    }
+
+    @MainActor func testProcessTerminationDropsPendingActionAndUsesOnlyAFreshHomeRequest() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        _ = try await f.read()
+        try f.begin("browser.type", ["id": 2, "text": "Flowers", "submit": true])
+        let review = try await f.prompt("action before termination")
+        f.service.webViewWebContentProcessDidTerminate(f.web)
+        f.service.webViewWebContentProcessDidTerminate(f.web)
+        f.service.respond(true, id: review.id)
+        try await f.expectRejection("no action after termination")
+        XCTAssertTrue(f.service.recovering && f.bus.browserVisible)
+        XCTAssertFalse(f.service.access.sharing || f.bus.browserDecisionVisible)
+        XCTAssertNil(f.service.latest)
+        XCTAssertNil(f.web.window)
+        XCTAssertTrue(f.recoveries.requests.isEmpty)
+        f.service.recoverIfReady(now: ContinuousClock.now.advanced(by: .seconds(5)))
+        f.service.recoverIfReady(now: ContinuousClock.now.advanced(by: .seconds(600)))
+        XCTAssertEqual(f.recoveries.requests.count, 1)
+        let request = try XCTUnwrap(f.recoveries.requests.first)
+        XCTAssertEqual(request.url, BrowserAddress.home)
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertNil(request.httpBody)
+        XCTAssertNil(request.httpBodyStream)
+        XCTAssertFalse(f.service.recovering)
+        XCTAssertFalse(f.service.web === f.web)
+        XCTAssertNil(f.service.web?.backForwardList.backItem)
+    }
+
+    @MainActor func testSilentRendererOnlyRecoversAnIdleVisiblePageToAFreshHome() async throws {
+        let f = try await readyFixture()
+        var conditions = f.bus.conditions
+        conditions.modal = true // The room behind the browser is covered.
+        f.bus.update(conditions)
+        f.service.grant(control: true)
+        XCTAssertTrue(f.service.access.sharing)
+        f.service.activity()
+        let start = ContinuousClock.now
+        var probes = 0
+        let silent: RendererHealth.Probe = { _, _ in probes += 1 }
+        func tick(_ second: Int) {
+            f.service.checkRenderer(now: start.advanced(by: .seconds(second)), probe: silent)
+        }
+        f.service.editing = true
+        for second in 0..<45 { tick(second) }
+        f.service.editing = false
+        f.web.isHidden = true
+        for second in 45..<90 { tick(second) }
+        XCTAssertEqual(probes, 0)
+        f.web.isHidden = false
+        for second in 90..<150 {
+            if second == 110 || second == 130 { f.service.activity() }
+            tick(second)
+        }
+        XCTAssertGreaterThan(probes, 0)
+        XCTAssertFalse(f.service.recovering)
+        f.service.pageChanged()
+        for second in 150..<180 { tick(second) }
+        XCTAssertFalse(f.service.recovering)
+        tick(180)
+        XCTAssertTrue(f.service.recovering)
+        XCTAssertFalse(f.service.access.sharing)
+        XCTAssertNil(f.web.window)
+        XCTAssertTrue(f.recoveries.requests.isEmpty)
+        for second in 181...230 { tick(second) }
+        f.service.recoverIfReady(now: start.advanced(by: .seconds(240)))
+        f.service.recoverIfReady(now: start.advanced(by: .seconds(300)))
+        let request = try XCTUnwrap(f.recoveries.requests.first)
+        XCTAssertEqual(f.recoveries.requests.count, 1)
+        XCTAssertEqual(request.url, BrowserAddress.home)
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertNil(request.httpBody)
+        XCTAssertNil(request.httpBodyStream)
+    }
+
+    @MainActor func testParentFailureIsDeferredAndCloseCancelsAQueuedRecovery() async throws {
+        let f = try await readyFixture()
+        let child = try XCTUnwrap(f.service.pushChild(over: f.web))
+        try f.attachCurrentPage()
+        f.service.webViewWebContentProcessDidTerminate(f.web)
+        f.service.recoverIfReady(now: ContinuousClock.now.advanced(by: .seconds(600)))
+        XCTAssertTrue(f.recoveries.requests.isEmpty)
+        XCTAssertTrue(f.service.web === child)
+        XCTAssertFalse(f.service.recovering)
+        XCTAssertTrue(f.service.popChild())
+        XCTAssertTrue(f.service.recovering)
+        f.service.close()
+        f.service.recoverIfReady(now: ContinuousClock.now.advanced(by: .seconds(600)))
+        XCTAssertTrue(f.recoveries.requests.isEmpty)
+        XCTAssertFalse(f.bus.browserVisible)
+    }
+
     @MainActor func testVisiblePageRedactionOwnerTakeoverAndClose() async throws {
         let f = try await readyFixture()
         XCTAssertFalse(f.service.access.sharing)
@@ -608,6 +780,60 @@ final class BrowserWebKitTests: XCTestCase {
         try await f.expectRejection("sensitive field changed after approval")
     }
 
+    @MainActor func testChineseTextFieldsStayPrivateAcrossLabelsRevealAndActionReview() async throws {
+        let f = try await readyFixture()
+        let originalDocument = f.service.document
+        let changed = try await f.web.evaluateJavaScript("""
+            const group = document.createElement("div");
+            group.innerHTML = '<label>密码<input type="text" value="Mossy"></label>' +
+                '<input type="text" name="密碼" placeholder="TestA" value="Grove">' +
+                '<input type="text" placeholder="验证码" value="Elmwood">' +
+                '<input type="text" aria-label="驗證碼" value="Lilac">' +
+                '<input type="text" name="動態碼" placeholder="TestB" value="Juniper">';
+            document.body.append(group);
+            group.querySelectorAll("input").forEach(field => {
+                const copy = document.createElement("p");
+                copy.textContent = "Copy " + field.value;
+                const link = document.createElement("a");
+                link.href = "/" + field.value;
+                link.textContent = "Details";
+                group.append(copy, link);
+            });
+            group.querySelector("[name='動態碼']").removeAttribute("name");
+            document.title = "Garden Grove";
+            document.title === "Garden Grove";
+        """)
+        XCTAssertEqual(changed as? Bool, true)
+        XCTAssertEqual(f.service.document, originalDocument)
+        f.expectedTitle = "Garden Grove"
+        f.service.grant(control: true)
+        func verify(_ snapshot: RoomCommand.Object) throws {
+            let bytes = try JSONSerialization.data(withJSONObject: snapshot)
+            let body = String(decoding: bytes, as: UTF8.self)
+            for privatePart in ["密码", "密碼", "验证码", "驗證碼", "TestA", "TestB",
+                                "Mossy", "Grove", "Elmwood", "Lilac", "Juniper"] {
+                XCTAssertFalse(body.contains(privatePart), privatePart)
+            }
+            XCTAssertFalse(body.contains("Garden book"), "A stale page was shared")
+            let items = try XCTUnwrap(snapshot["items"] as? [RoomCommand.Object])
+            XCTAssertEqual(items.count, 4)
+            XCTAssertTrue(body.contains("Find a flower"))
+        }
+        let first = try await f.read()
+        try verify(first)
+        try f.begin("browser.type", ["id": 5, "text": "New"])
+        try await f.expectRejection("no private text input")
+        try f.begin("browser.click", ["id": 1])
+        try await f.approve("public action")
+        try await f.approve("checked page")
+        let receipt = try await f.result()
+        try verify(try XCTUnwrap(receipt["page"] as? RoomCommand.Object))
+        _ = try await f.web.evaluateJavaScript("document.getElementById('lookup').name = '安全碼'")
+        try f.begin("browser.type", ["id": 2, "text": "New"])
+        try await f.expectRejection("formerly public field is now private")
+        XCTAssertNil(f.service.decision)
+    }
+
     @MainActor func testStaleReplacementSingleApprovedActionTypingAndScrolling() async throws {
         let f = try await readyFixture()
         f.service.grant(control: true)
@@ -785,6 +1011,612 @@ final class BrowserWebKitTests: XCTestCase {
             f.service.grant(control: false)
         }
     }
+
+    @MainActor func testExpiredBrowserQuestionCannotApproveItsSuccessorOrExecuteAnOldAction() async throws {
+        let f = try await readyFixture()
+        f.service.offerControl()
+        let first = try XCTUnwrap(f.service.decision)
+        f.service.expire(now: first.validity.limit)
+        XCTAssertNil(f.service.decision)
+        XCTAssertFalse(f.service.access.sharing)
+        f.service.offerControl()
+        let current = try XCTUnwrap(f.service.decision)
+        f.service.respond(true, id: first.id)
+        XCTAssertEqual(f.service.decision?.id, current.id)
+        XCTAssertFalse(f.service.access.sharing)
+        f.service.respond(true, id: current.id)
+        XCTAssertTrue(f.service.access.sharing)
+        _ = try await f.read()
+        try f.begin("browser.click", ["id": 1])
+        let action = try await f.prompt("timed action")
+        f.service.expire(now: action.validity.limit)
+        f.service.respond(true, id: action.id)
+        try await f.expectRejection("expired action")
+        let presses = try await f.web.evaluateJavaScript("window.presses")
+        XCTAssertEqual(presses as? Int, 0)
+        XCTAssertNil(f.service.decision)
+        XCTAssertTrue(f.service.access.sharing)
+        XCTAssertTrue(f.web.isUserInteractionEnabled)
+    }
+
+    @MainActor func testReverifiedRegistrationCannotReuseAnEarlierClickOrItsAnswer() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        _ = try await f.read()
+        try f.begin("browser.click", ["id": 1])
+        let old = try await f.prompt("action before interruption")
+        let original = BrowserRecipient(f.bus.link)
+        f.bus.link.vaultAccess = .locked
+        f.bus.link.vaultAccess = .ready
+        XCTAssertEqual(BrowserRecipient(f.bus.link), original)
+        XCTAssertFalse(f.service.access.sharing)
+        XCTAssertNil(f.service.latest)
+        XCTAssertNil(f.service.decision)
+        f.service.respond(true, id: old.id)
+        try await f.expectRejection("action before re-verification")
+        f.service.grant(control: true)
+        try f.begin("browser.click", ["id": 1])
+        try await f.expectRejection("old target before fresh read")
+        _ = try await f.read()
+        try f.begin("browser.click", ["id": 1])
+        let fresh = try await f.prompt("new action after re-verification")
+        XCTAssertNotEqual(old.id, fresh.id)
+        f.service.respond(true, id: old.id)
+        XCTAssertEqual(f.service.decision?.id, fresh.id)
+        f.service.respond(false, id: fresh.id)
+        try await f.expectRejection("fresh action declined")
+        let presses = try await f.web.evaluateJavaScript("window.presses")
+        XCTAssertEqual(presses as? Int, 0)
+    }
+
+    @MainActor func testQueuedExcerptChecksElapsedTimeEvenBeforeTheNextTimerTick() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        for heartbeat in [false, true] {
+            let old = try await f.prepare("browser.read", approvals: 1)
+            let target = try XCTUnwrap(f.service.latest)
+            let bytes = try await f.transfer(old, allowed: false) {
+                if heartbeat {
+                    f.service.expire(now: target.validity.limit)
+                } else {
+                    // Simulate a wall clock that still has time left on an
+                    // otherwise identical review that is 35 seconds old.
+                    let elapsed = ContinuousClock.now.advanced(by: .seconds(-35))
+                    let expired = BrowserReviewWindow(date: .now, now: elapsed)
+                    XCTAssertGreaterThan(expired.expires, Date.now)
+                    f.service.latest = BrowserTargets(lease: target.lease, document: target.document,
+                        ticket: target.ticket, approval: target.approval, validity: expired, items: target.items)
+                }
+                XCTAssertFalse(old.authorized)
+            }
+            XCTAssertTrue(bytes.isEmpty)
+            XCTAssertNil(f.service.delivery)
+            XCTAssertNil(f.service.latest)
+            XCTAssertTrue(f.service.access.sharing)
+        }
+        let fresh = try await f.prepare("browser.read", approvals: 1)
+        let sent = try await f.transfer(fresh, allowed: true) {}
+        XCTAssertFalse(sent.isEmpty)
+    }
+
+    @MainActor func testSameNameActiveThreadChangeCancelsReviewAndQueuedBytesUntilFreshGrant() async throws {
+        let f = try await readyFixture()
+        // A saved side conversation can have the same name as the primary one.
+        let side = UUID()
+        f.bus.link.activeChat = "Main"
+        f.service.grant(control: false)
+        let main = BrowserRecipient(f.bus.link)
+        try f.begin("browser.read")
+        let pending = try await f.prompt("primary conversation review")
+        f.bus.link.activeChatID = side
+        XCTAssertNotEqual(BrowserRecipient(f.bus.link), main)
+        XCTAssertNil(f.service.decision)
+        XCTAssertFalse(f.service.access.sharing)
+        f.service.respond(true, id: pending.id)
+        try await f.expectRejection("expired primary conversation review")
+
+        f.service.grant(control: false)
+        let queued = try await f.prepare("browser.read", approvals: 1)
+        let bytes = try await f.transfer(queued, allowed: false) {
+            f.bus.link.activeChatID = nil
+            f.bus.link.activeChatID = side
+            XCTAssertNil(f.service.latest)
+            XCTAssertNil(f.service.delivery)
+            XCTAssertFalse(f.service.access.sharing)
+            XCTAssertTrue(f.web.isUserInteractionEnabled)
+        }
+        XCTAssertTrue(bytes.isEmpty)
+        try f.begin("browser.read")
+        try await f.expectRejection("same-name round trip requires a fresh grant")
+        f.service.grant(control: false)
+        let fresh = try await f.prepare("browser.read", approvals: 1)
+        let allowed = try await f.transfer(fresh, allowed: true) {
+            f.bus.link.activeChatID = side
+            f.bus.link.name = "New display name"
+        }
+        XCTAssertFalse(allowed.isEmpty)
+    }
+
+    /// Inspect the proposed request and cancel at WebKit's boundary. Neither
+    /// an address test nor an erroneously accepted approval may leave the app.
+    @MainActor private final class InitialPageStop: NSObject, WKNavigationDelegate {
+        private(set) var attempted = 0
+        private(set) var request: URLRequest?
+
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if let scheme = action.request.url?.scheme, ["http", "https"].contains(scheme) {
+                attempted += 1
+                request = action.request
+            }
+            decisionHandler(.cancel)
+        }
+
+        func firstRequest() async throws -> URLRequest {
+            let limit = ContinuousClock.now.advanced(by: .seconds(5))
+            while request == nil && ContinuousClock.now < limit {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return try XCTUnwrap(request)
+        }
+    }
+
+    @MainActor func testUnchangedAddressUsesTheDisplayedPageInAFreshGETAfterLocationChanges() async throws {
+        let f = try await readyFixture()
+        let blocker = InitialPageStop()
+        f.web.navigationDelegate = blocker
+        let original = try XCTUnwrap(URL(string: "https://reading.example/a%2Fb?q=x%26y"))
+        let other = try XCTUnwrap(URL(string: "https://reading.example/a/b?q=x&y"))
+        f.service.grant(control: true)
+        f.service.location = original
+        f.service.edit()
+        XCTAssertEqual(f.service.draft, other.absoluteString)
+        XCTAssertThrowsError(try f.service.beginControl())
+        // A new page can have the very same text after decoding.
+        f.service.pageChanged()
+        f.service.location = other
+        XCTAssertTrue(f.service.editing && f.service.access.sharing)
+        f.service.submitAddress()
+        f.service.submitAddress()
+        XCTAssertFalse(f.service.editing || f.service.access.sharing)
+        XCTAssertTrue(f.service.draft.isEmpty)
+        XCTAssertEqual(f.service.requested?.absoluteString, original.absoluteString)
+        let request = try await blocker.firstRequest()
+        XCTAssertEqual(blocker.attempted, 1)
+        XCTAssertEqual(request.url?.absoluteString, original.absoluteString)
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertNil(request.httpBody)
+        XCTAssertNil(request.httpBodyStream)
+    }
+
+    @MainActor func testBackClearsTheAddressEditAndCannotResubmitItOnANewPage() async throws {
+        let f = try await readyFixture()
+        let blocker = InitialPageStop()
+        f.web.navigationDelegate = blocker
+        let first = try XCTUnwrap(URL(string: "https://reading.example/page%2Fone"))
+        let next = try XCTUnwrap(URL(string: "https://reading.example/page/one"))
+        f.service.grant(control: false)
+        f.service.location = first
+        f.service.edit()
+        XCTAssertEqual(f.service.draft, next.absoluteString)
+        f.service.back()
+        f.service.submitAddress()
+        XCTAssertTrue(f.service.access.sharing && f.bus.browserVisible)
+        XCTAssertFalse(f.service.editing)
+        XCTAssertTrue(f.service.draft.isEmpty)
+        XCTAssertNil(f.service.requested)
+        f.service.location = next
+        f.service.edit()
+        XCTAssertEqual(f.service.draft, next.absoluteString)
+        f.service.draft = "file:///book"
+        f.service.submitAddress()
+        XCTAssertTrue(f.service.editing && f.service.access.sharing)
+        XCTAssertNotNil(f.service.message)
+        XCTAssertNil(f.service.requested)
+        XCTAssertEqual(blocker.attempted, 0)
+        f.service.draft = next.absoluteString
+        f.service.submitAddress()
+        XCTAssertEqual(f.service.requested?.absoluteString, next.absoluteString)
+        XCTAssertFalse(f.service.editing || f.service.access.sharing)
+        let request = try await blocker.firstRequest()
+        XCTAssertEqual(blocker.attempted, 1)
+        XCTAssertEqual(request.url?.absoluteString, next.absoluteString)
+    }
+
+    @MainActor func testFirstPageRequiresTheSamePhoneProofEvenWhenConversationsStayAllowed() async throws {
+        enum Loss: CaseIterable { case gone, anotherProof, afterTap }
+        let f = try await readyFixture()
+        let bus = f.bus
+        f.service.close()
+        bus.passcodeSet = true
+        bus.trustedDevicePresent = true
+        var snapshot = bus.conditions
+        snapshot.authorized = true
+        bus.update(snapshot)
+        let gate = bus.chatPermissionRevision
+        let blocker = InitialPageStop()
+        let url = "https://reading.example/blue"
+        var questions: [UUID] = []
+        bus.authorizeQuestion = { question in
+            XCTAssertEqual(question.kind, .browser)
+            XCTAssertEqual(question.message, url)
+            XCTAssertTrue(question.valid())
+            questions.append(question.id)
+            return true
+        }
+
+        @MainActor func requestPage() async throws -> BrowserDecision {
+            try f.begin("display.open_browser", ["url": url])
+            let limit = ContinuousClock.now.advanced(by: .seconds(4))
+            while f.service.web == nil && ContinuousClock.now < limit {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let page = try XCTUnwrap(f.service.web)
+            page.navigationDelegate = blocker
+            try f.attachCurrentPage()
+            let review = try await f.prompt("initial page after identity check")
+            XCTAssertEqual(review.detail, url)
+            XCTAssertFalse(f.service.access.sharing)
+            XCTAssertNil(f.service.requested)
+            return review
+        }
+
+        for loss in Loss.allCases {
+            bus.trustedDevicePresent = true
+            let review = try await requestPage()
+            XCTAssertTrue(questions.isEmpty)
+            if loss == .afterTap {
+                // The continuation is still queued on this main actor.
+                f.service.respond(true, id: review.id)
+            }
+            bus.trustedDevicePresent = false
+            if loss != .gone { bus.trustedDevicePresent = true }
+            XCTAssertEqual(bus.chatPermissionRevision, gate)
+            XCTAssertTrue(bus.chatAllowed)
+            XCTAssertNil(f.service.decision)
+            XCTAssertFalse(bus.browserDecisionVisible)
+            f.service.respond(true, id: review.id)
+            try await f.expectRejection("a former phone must not open this page")
+            XCTAssertNil(f.service.web)
+            XCTAssertNil(f.service.requested)
+            XCTAssertNil(f.service.operation)
+            XCTAssertFalse(f.service.access.sharing)
+            XCTAssertFalse(bus.browserVisible)
+        }
+
+        // The display snapshot still says authorized. A fresh scoped owner
+        // check must precede the next page, whose own review can still be denied.
+        bus.trustedDevicePresent = false
+        XCTAssertTrue(bus.conditions.authorized)
+        let fresh = try await requestPage()
+        XCTAssertEqual(questions.count, 1)
+        XCTAssertNotEqual(questions.first, fresh.id)
+        bus.trustedDevicePresent = true
+        bus.trustedDevicePresent = false
+        XCTAssertEqual(f.service.decision?.id, fresh.id)
+        f.service.respond(false, id: fresh.id)
+        try await f.expectRejection("a verified owner can still refuse sharing")
+        XCTAssertFalse(f.service.access.sharing)
+        XCTAssertNil(f.service.web)
+        XCTAssertEqual(blocker.attempted, 0)
+    }
+
+    @MainActor func testIndependentPhoneProofDoesNotRetireAnAlreadySharedPage() async throws {
+        let f = try await readyFixture()
+        f.bus.passcodeSet = true
+        f.bus.trustedDevicePresent = true
+        f.service.grant(control: false)
+        let lease = f.service.access.lease
+        try f.begin("browser.read")
+        let review = try await f.prompt("owner review on an existing page")
+        f.bus.trustedDevicePresent = false
+        XCTAssertTrue(f.bus.chatAllowed)
+        XCTAssertTrue(f.service.access.sharing)
+        XCTAssertEqual(f.service.access.lease, lease)
+        XCTAssertEqual(f.service.decision?.id, review.id)
+        f.service.respond(true, id: review.id)
+        let result = try await f.result()
+        XCTAssertEqual(result["title"] as? String, "Garden book")
+    }
+
+    @MainActor func testInitialBrowserPINIsBoundBeforePageExistsEvenOnSameNameRoundTrip() async throws {
+        let f = try await readyFixture()
+        f.service.close()
+        f.bus.link.activeChat = "Main"
+        f.bus.passcodeSet = true
+        var offered: UUID?
+        var retired: UUID?
+        f.bus.retireQuestion = { retired = $0 }
+        f.bus.authorizeOwner = { XCTFail("An unscoped PIN cannot authorize a new page"); return false }
+        f.bus.authorizeQuestion = { [weak f] request in
+            guard let f else { return false }
+            XCTAssertEqual(request.kind, .browser)
+            XCTAssertEqual(request.message, "https://reading.example/blue")
+            XCTAssertTrue(request.valid())
+            XCTAssertNil(f.service.web)
+            offered = request.id
+            f.bus.link.activeChatID = UUID()
+            f.bus.link.activeChatID = nil
+            XCTAssertFalse(request.valid())
+            // Simulate a late accepted PIN even though the dialog was retired.
+            return true
+        }
+        try f.begin("display.open_browser", ["url": "https://reading.example/blue"])
+        try await f.expectRejection("PIN completed after a destination round trip")
+        XCTAssertNotNil(offered)
+        XCTAssertEqual(retired, offered)
+        XCTAssertNil(f.service.operation)
+        XCTAssertNil(f.service.web)
+        XCTAssertFalse(f.bus.browserVisible)
+        XCTAssertFalse(f.bus.browserDecisionVisible)
+    }
+
+    #if DEBUG
+    @MainActor private func unlockedBrowserScene() async throws -> UIWindowScene {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+        repeat {
+            if UIApplication.shared.isProtectedDataAvailable,
+               let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                    .first(where: { $0.activationState == .foregroundActive }) {
+                return scene
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        } while ContinuousClock.now < deadline
+        throw Failure(description: "Browser review requires a foreground, unlocked scene")
+    }
+
+    @MainActor func testValidUnlockOnlyReachesPageReviewAndRefusalLeavesTheBrowserPrivate() async throws {
+        let scene = try await unlockedBrowserScene()
+        let previousKey = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let browser = MuseBrowser(stores: BrowserStores(directory: directory))
+        let room = RoomController(display: RoomPreviewScreen(), defaults: RoomPreviewDefaults.isolated(),
+                                  installFeatures: { bus, _ in browser.install(in: bus) })
+        let bus = room.bus
+        defer {
+            room.phaseChanged(.background)
+            browser.close()
+            XCTAssertNoThrow(try browser.stores.erase())
+            let restore = window.isKeyWindow
+            window.isHidden = true
+            window.rootViewController = nil
+            if restore, let previousKey, !previousKey.isHidden { previousKey.makeKey() }
+        }
+        room.foreground = true
+        bus.link.owner = "synthetic-browser"
+        bus.link.status = .ready
+        bus.link.vaultAccess = .ready
+        bus.link.activeChat = "Main"
+        bus.link.activeChatID = UUID()
+        bus.passcodeSet = true
+        room.sync()
+        let recipient = BrowserRecipient(bus.link)
+        let url = "https://reading.example/blue"
+        let open = try XCTUnwrap(bus.commands["display.open_browser"])
+        let read = try XCTUnwrap(bus.commands["browser.read"])
+        @MainActor func cannotRead(_ reason: String? = nil) async {
+            XCTAssertFalse(browser.access.sharing)
+            XCTAssertFalse(browser.controlled)
+            do {
+                _ = try await read.run([:])
+                XCTFail("The browser disclosed a page before approval")
+            } catch {
+                XCTAssertTrue(error is RoomFailure)
+                if let reason { XCTAssertEqual((error as? RoomFailure)?.reason, reason) }
+            }
+            XCTAssertNil(browser.latest)
+            XCTAssertNil(browser.delivery)
+        }
+        let opening = Task { @MainActor in
+            do {
+                _ = try await open.run(["url": url])
+                return "opened"
+            } catch let failure as RoomFailure { return failure.reason }
+            catch { return "unexpected failure" }
+        }
+        defer { opening.cancel() }
+        let first = ContinuousClock.now.advanced(by: .seconds(3))
+        while room.approval == nil && ContinuousClock.now < first {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let unlock = try XCTUnwrap(room.unlockTarget)
+        let request = try XCTUnwrap(room.approval)
+        XCTAssertEqual(request.question?.kind, .browser)
+        XCTAssertEqual(request.message, url)
+        XCTAssertEqual(room.destination(for: .consent), .unlock)
+        await cannotRead()
+
+        // Enter the same .allowed branch as AccessGate, without setting,
+        // checking or changing any real passcode or device credentials.
+        XCTAssertTrue(room.acceptUnlock(unlock))
+        room.sync()
+        XCTAssertTrue(room.unlocked)
+        XCTAssertEqual(room.destination(for: .consent), .consent)
+        XCTAssertEqual(room.approval?.id, request.id)
+        XCTAssertNil(browser.web)
+        await cannotRead()
+        room.resolveApproval(true, id: request.id)
+        room.sync()
+        XCTAssertFalse(room.unlocked)
+        XCTAssertNil(room.approval)
+        XCTAssertFalse(room.acceptUnlock(unlock))
+
+        let second = ContinuousClock.now.advanced(by: .seconds(3))
+        while browser.web == nil && ContinuousClock.now < second {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let page = try XCTUnwrap(browser.web)
+        page.frame = host.view.bounds
+        host.view.addSubview(page)
+        window.layoutIfNeeded()
+        host.view.layoutIfNeeded()
+        room.sync()
+        XCTAssertTrue(browser.visible)
+        let third = ContinuousClock.now.advanced(by: .seconds(3))
+        while browser.decision == nil && ContinuousClock.now < third {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        room.sync()
+        let review = try XCTUnwrap(browser.decision)
+        XCTAssertEqual(review.detail, url)
+        XCTAssertNotEqual(review.id, request.id)
+        XCTAssertEqual(BrowserRecipient(bus.link), recipient)
+        XCTAssertTrue(bus.browserDecisionVisible)
+        XCTAssertTrue(bus.conditions.browserDecisionOnly)
+        XCTAssertNil(browser.requested)
+        XCTAssertNotEqual(page.url?.absoluteString, url)
+        await cannotRead("Person controls browser")
+        XCTAssertEqual(browser.decision?.id, review.id)
+
+        browser.respond(false, id: review.id)
+        let result = await opening.value
+        room.sync()
+        XCTAssertEqual(result, "Open declined or canceled")
+        browser.respond(true, id: review.id)
+        XCTAssertFalse(bus.browserVisible)
+        XCTAssertFalse(bus.browserDecisionVisible)
+        XCTAssertNil(browser.web)
+        XCTAssertNil(browser.operation)
+        XCTAssertNil(browser.requested)
+        XCTAssertNotEqual(page.url?.absoluteString, url)
+        await cannotRead()
+    }
+
+    @MainActor func testInterruptionAfterOwnerDecisionAndBeforeWebViewCancelsInitialOpen() async throws {
+        _ = try await unlockedBrowserScene()
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let browser = MuseBrowser(stores: BrowserStores(directory: directory))
+        let room = RoomController(display: RoomPreviewScreen(), defaults: RoomPreviewDefaults.isolated(),
+                                  installFeatures: { bus, _ in browser.install(in: bus) })
+        let bus = room.bus
+        defer {
+            room.phaseChanged(.background)
+            browser.close()
+            XCTAssertNoThrow(try browser.stores.erase())
+        }
+        room.foreground = true
+        bus.link.owner = "synthetic-browser"
+        bus.link.status = .ready
+        bus.link.vaultAccess = .ready
+        bus.link.activeChat = "Main"
+        bus.passcodeSet = true
+        room.sync()
+        let command = try XCTUnwrap(bus.commands["display.open_browser"])
+        enum Interruption: CaseIterable { case phone, card, background, registration }
+        var previous: UUID?
+        for event in Interruption.allCases {
+            let first = Task { @MainActor in
+                do {
+                    _ = try await command.run(["url": "https://reading.example/blue"])
+                    return false
+                } catch { return error is RoomFailure }
+            }
+            defer { first.cancel() }
+            let limit = ContinuousClock.now.advanced(by: .seconds(3))
+            while room.approval == nil && ContinuousClock.now < limit {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let old = try XCTUnwrap(room.unlockTarget)
+            let approval = try XCTUnwrap(room.approval)
+            let question = try XCTUnwrap(approval.question)
+            XCTAssertNotEqual(previous, question.id)
+            previous = question.id
+            XCTAssertTrue(room.acceptUnlock(old))
+            room.sync()
+            room.resolveApproval(true, id: approval.id)
+            room.sync()
+            XCTAssertNil(room.approval)
+            XCTAssertNil(browser.web)
+            XCTAssertTrue(question.valid())
+            XCTAssertEqual(browser.operation, question.id)
+            // Still on the same main-actor turn. The owner decision returned
+            // but the continuation has not yet attached any web view.
+            switch event {
+            case .phone:
+                bus.phoneBusy = true
+                bus.phoneBusy = false
+            case .card:
+                bus.phoneCardVisible = true
+                bus.phoneCardVisible = false
+            case .background:
+                let state = bus.conditions
+                var hidden = state
+                hidden.foreground = false
+                bus.update(hidden)
+                bus.update(state)
+            case .registration:
+                bus.link.vaultAccess = .locked
+                bus.link.vaultAccess = .ready
+            }
+            XCTAssertNil(browser.operation)
+            XCTAssertFalse(question.valid())
+            XCTAssertFalse(room.acceptUnlock(old))
+            room.sync()
+            let rejected = await first.value
+            XCTAssertTrue(rejected)
+            XCTAssertNil(browser.web)
+            XCTAssertNil(browser.requested)
+            XCTAssertFalse(bus.browserVisible || bus.browserDecisionVisible || browser.access.sharing)
+        }
+    }
+
+    @MainActor func testActiveThreadChangeClosesTheActualBrowserUnlockAndRejectsItsLatePIN() async throws {
+        _ = try await unlockedBrowserScene()
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let browser = MuseBrowser(stores: BrowserStores(directory: directory))
+        let room = RoomController(display: RoomPreviewScreen(), defaults: RoomPreviewDefaults.isolated(),
+                                  installFeatures: { bus, _ in browser.install(in: bus) })
+        let bus = room.bus
+        defer {
+            room.phaseChanged(.background)
+            browser.close()
+            XCTAssertNoThrow(try browser.stores.erase())
+        }
+        room.foreground = true
+        bus.link.owner = "synthetic-browser"
+        bus.link.status = .ready
+        bus.link.vaultAccess = .ready
+        bus.link.activeChat = "Main"
+        bus.passcodeSet = true
+        room.sync()
+        let command = try XCTUnwrap(bus.commands["display.open_browser"])
+        let first = Task { @MainActor in
+            do {
+                _ = try await command.run(["url": "https://reading.example/blue"])
+                return false
+            } catch { return error is RoomFailure }
+        }
+        defer { first.cancel() }
+        let limit = ContinuousClock.now.advanced(by: .seconds(3))
+        while room.approval == nil && ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let old = try XCTUnwrap(room.unlockTarget)
+        let question = try XCTUnwrap(room.approval?.question)
+        XCTAssertEqual(question.kind, .browser)
+        XCTAssertTrue(question.valid())
+        do {
+            _ = try await command.run(["url": "https://reading.example/other"])
+            XCTFail("A second page replaced the pending PIN")
+        } catch { XCTAssertTrue(error is RoomFailure) }
+        XCTAssertEqual(room.unlockTarget, old)
+        bus.link.activeChatID = UUID()
+        bus.link.activeChatID = nil
+        XCTAssertNil(room.approval)
+        XCTAssertNil(room.unlockTarget)
+        XCTAssertFalse(question.valid())
+        XCTAssertFalse(room.acceptUnlock(old))
+        let rejected = await first.value
+        XCTAssertTrue(rejected)
+        XCTAssertFalse(room.unlocked)
+        XCTAssertFalse(bus.browserVisible)
+        XCTAssertNil(browser.web)
+    }
+    #endif
 
     @MainActor func testQueuedPageCannotCrossDestinationDocumentOrOwner() async throws {
         let f = try await readyFixture()

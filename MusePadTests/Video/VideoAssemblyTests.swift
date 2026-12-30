@@ -163,3 +163,21 @@ final class VideoAssemblyTests: XCTestCase {
         XCTAssertEqual(try assembly.add(packet(2, 19, cancel)).unit?.orientation, VideoOrientation())
     }
 }
+
+extension VideoAssemblyTests {
+    func testMissingTailDoesNotContaminateTheNextPictureAcrossTimestampWrap() throws {
+        var stream = VideoAssembly()
+        _ = try stream.add(packet(1, .max - 1, aggregate([sps, pps, idr])))
+        let start = try packet(2, .max, Data([0x7c, 0x85, 0xb8, 0x91]), marker: false)
+        XCTAssertTrue(stream.add(start).accepted)
+        let invalid = try stream.add(packet(4, 0, predicted))
+        XCTAssertTrue(invalid.requestPicture)
+        XCTAssertNil(invalid.unit)
+        let late = try stream.add(packet(3, .max, Data([0x7c, 0x45, 0x32])))
+        XCTAssertFalse(late.accepted)
+        XCTAssertNil(try stream.add(packet(5, 1, predicted)).unit)
+        let recovered = try XCTUnwrap(stream.add(packet(6, 2, idr)).unit)
+        XCTAssertEqual(recovered.sample, Data([0, 0, 0, 4]) + idr)
+        XCTAssertFalse(stream.needsIDR)
+    }
+}

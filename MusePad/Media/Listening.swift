@@ -7,15 +7,17 @@ import Foundation
     private let owner: String?
     private let generation: UUID
     private let permission: UUID
+    let listener: UUID
     private let method, enabled, request: UInt64
 
     init(_ media: MuseMedia) {
         owner = media.owner
         generation = media.generation
         permission = media.permissionID
+        listener = media.listenerID
         method = media.revisions.wake
         enabled = media.revisions.invitation
-        request = media.bus.wakeRequestRevision
+        request = media.bus?.wakeRequestRevision ?? 0
     }
 
     #if DEBUG
@@ -31,13 +33,15 @@ import Foundation
     }
 
     func permits(_ media: MuseMedia) -> Bool {
-        let bus = media.bus
+        guard let bus = media.bus else { return false }
         guard owner != nil, media.owner == owner, media.generation == generation,
               media.permissionID == permission, media.revisions.wake == method,
               media.revisions.invitation == enabled, bus.wakeRequestRevision == request,
-              media.canCall, media.call == nil, media.sound == nil, media.practice == nil,
+              media.canCall, media.call == nil, media.sound == nil || media.sound?.phase == .checking,
+              media.practice == nil,
               !media.testing, !media.recordingNote, !media.permissionWaiting,
               !media.damaged, !media.cleanupPending, !media.waitingForClose,
+              !bus.link.suspended, !bus.link.awaitingCallEnd, media.inputRecovery.permits(media.now),
               media.noteTask == nil, media.speechID == nil, media.choices.enabled, bus.media.wakeEnabled,
               media.choices.method == .standard || media.choices.method == .text,
               bus.link.chatStorage == .ready, !bus.link.chatCreating, bus.link.activeChat == nil,
@@ -48,42 +52,72 @@ import Foundation
 }
 
 extension MuseMedia {
+    func cancelPendingAccess() {
+        permissionID = UUID()
+        permissionTask?.cancel()
+        permissionTask = nil
+        permissionWaiting = false
+    }
+
+    func leaveVoiceSettings() {
+        if permissionWaiting && permissionFromSettings { cancelPendingAccess() }
+        if testing { endTest(matched: false) }
+    }
+
     func requestAccess(microphone: Bool, transcription: Bool,
                        then action: @escaping @MainActor () -> Void) {
-        guard !permissionWaiting, hasCurrentOwner, let scope = owner else { return }
+        guard let bus, !permissionWaiting, hasCurrentOwner, let scope = owner, conditions.foreground,
+              !conditions.modal || conditions.authorized,
+              !conditions.pendingDecision, !conditions.phoneBusy, !bus.phoneBusy,
+              !bus.phoneCardVisible, !conditions.manualRest, call == nil, !recordingNote,
+              !testing, !practicing, training == nil else { return }
         let ticket = UUID()
+        let presence = bus.chatPermissionRevision
+        let selection = bus.shortcutDestinationRevision
+        let inSettings = conditions.modal
         permissionID = ticket
+        permissionFromSettings = inSettings
         permissionWaiting = true
         stopStandby()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { if self.permissionID == ticket { self.permissionWaiting = false } }
-            guard self.permissionID == ticket, self.hasCurrentOwner else { return }
+        permissionTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.permissionID == ticket {
+                    self?.permissionTask = nil
+                    self?.permissionWaiting = false
+                }
+            }
+            guard !Task.isCancelled, self?.permissionID == ticket, self?.hasCurrentOwner == true else { return }
             if microphone {
                 let granted = await DeviceAudio.requestMicrophone()
-                guard permissionID == ticket, self.owner == scope, self.hasCurrentOwner else { return }
+                guard let self, !Task.isCancelled, permissionID == ticket, self.owner == scope, self.hasCurrentOwner else { return }
                 guard granted else {
                     self.permissionError(cabinText("Allow Microphone in iPad Settings. You can still type.",
-                                                   "iPadの設定でマイクを許可してください。文字での会話は利用できます。"))
+                                                   "iPadの設定でマイクを許可してください。文字での会話は利用できます。",
+                 "请在 iPad 设置中允许使用麦克风。你仍可打字。", "請在 iPad 設定中允許使用麥克風。你仍可打字。"))
                     return
                 }
             }
             if transcription {
                 let granted = await AppleListener.permission()
-                guard permissionID == ticket, self.owner == scope, self.hasCurrentOwner else { return }
+                guard let self, !Task.isCancelled, permissionID == ticket, self.owner == scope, self.hasCurrentOwner else { return }
                 guard granted else {
                     self.permissionError(cabinText("Allow Speech Recognition in Settings or try local practice.",
-                                                   "設定で音声認識を許可するか、このiPadだけで練習できます。"))
+                                                   "設定で音声認識を許可するか、このiPadだけで練習できます。",
+                 "请在设置中允许语音识别，或在设备上练习。", "請在設定中允許語音辨識，或在裝置上練習。"))
                     return
                 }
             }
             // A system permission sheet briefly deactivates a scene. A real
             // background transition separately invalidates the ticket.
-            for _ in 0..<20 where !conditions.foreground {
-                try? await Task.sleep(nanoseconds: 50_000_000)
+            for _ in 0..<20 where self?.bus != nil && self?.conditions.foreground == false {
+                do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
             }
-            guard permissionID == ticket, self.owner == scope, self.hasCurrentOwner,
-                  conditions.foreground, !interrupted, !conditions.phoneBusy else { return }
+            guard let self, let bus = self.bus, !Task.isCancelled,
+                  permissionID == ticket, self.owner == scope, self.hasCurrentOwner,
+                  conditions.foreground, !interrupted, !conditions.phoneBusy, !bus.phoneBusy,
+                  !bus.phoneCardVisible, !conditions.manualRest, !conditions.pendingDecision,
+                  bus.chatPermissionRevision == presence, conditions.modal == inSettings,
+                  (inSettings ? conditions.authorized : bus.shortcutDestinationRevision == selection) else { return }
             permissionWaiting = false
             warning = nil
             action()
@@ -92,21 +126,20 @@ extension MuseMedia {
 
     func permissionError(_ message: String) {
         warning = message
-        bus.notify(message)
+        bus?.notify(message)
     }
 
     func setWake(_ enabled: Bool) {
         guard enabled else {
-            permissionID = UUID()
-            permissionWaiting = false
+            cancelPendingAccess()
             stopStandby()
             if sound?.invitation == true { cancelSound() }
-            edit { $0.enabled = false }
-            if choices.enabled { choices.enabled = false; bus.media.wakeEnabled = false }
+            revoke([.wake])
             return
         }
         guard !damaged, choices.method != .paused else {
-            warning = cabinText("Choose a working wake method first.", "呼びかけ方法を選択してください。")
+            warning = cabinText("Choose a working wake method first.", "呼びかけ方法を選択してください。",
+                 "请先选择可用的唤醒方式。", "請先選擇可用的喚醒方式。")
             return
         }
         let local = choices.method == .practice || choices.method == .trained
@@ -123,7 +156,8 @@ extension MuseMedia {
                 let custom = self.choices.method == .text ? self.choices.personalText : nil
                 guard AppleListener.supported(personal: custom) else {
                     self.permissionError(cabinText("On-device recognition unavailable. Tap to talk or use local practice.",
-                                                   "端末内の音声認識を利用できません。タップか端末内の練習をご利用ください。"))
+                                                   "端末内の音声認識を利用できません。タップか端末内の練習をご利用ください。",
+                 "设备端识别不可用。请轻点发起对话，或在设备上练习。", "裝置端辨識無法使用。請點一下開始對話，或在裝置上練習。"))
                     return
                 }
             }
@@ -138,7 +172,8 @@ extension MuseMedia {
         if let name {
             guard (1...20).contains(name.count), !SpokenText.key(name).isEmpty,
                   name.rangeOfCharacter(from: .controlCharacters.union(.init(charactersIn: "<>|"))) == nil else {
-                warning = cabinText("Choose a phrase of 1–20 characters.", "1〜20文字の言葉を選んでください。")
+                warning = cabinText("Choose a phrase of 1–20 characters.", "1〜20文字の言葉を選んでください。",
+                 "请选择 1 至 20 个字符的短语。", "請選擇 1 至 20 個字元的詞語。")
                 return
             }
         }
@@ -146,7 +181,8 @@ extension MuseMedia {
             guard let self, self.conditions.authorized else { return }
             guard AppleListener.supported(personal: name) else {
                 self.warning = cabinText("On-device recognition unavailable. Tap to talk or try local practice.",
-                                         "端末内の音声認識が利用できません。タップか端末内の練習をご利用ください。")
+                                         "端末内の音声認識が利用できません。タップか端末内の練習をご利用ください。",
+                 "设备端识别不可用。请轻点发起对话，或在设备上练习。", "裝置端辨識無法使用。請點一下開始對話，或在裝置上練習。")
                 return
             }
             var replacement = self.choices
@@ -171,11 +207,13 @@ extension MuseMedia {
     }
 
     func refreshStandby() {
+        guard let bus else { return }
         if !canListen {
             if bus.media.wakeListening || bridge != nil { stopStandby() }
             return
         }
         guard !bus.media.wakeListening, bridge == nil else { return }
+        var startingCapture = false
         do {
             switch choices.method {
             case .paused: return
@@ -193,14 +231,18 @@ extension MuseMedia {
                 guard AppleListener.supported(personal: custom) else {
                     recognitionFailures = 5
                     warning = cabinText("On-device speech unavailable. Tap to talk or practice a phrase.",
-                                        "音声認識が利用できません。タップか端末内の練習をご利用ください。")
+                                        "音声認識が利用できません。タップか端末内の練習をご利用ください。",
+                 "设备端语音识别不可用。请轻点发起对话，或练习唤醒短语。", "裝置端語音辨識無法使用。請點一下開始對話，或練習喚醒詞。")
                     return
                 }
                 let admission = TextWakeAdmission(self)
                 try speech.begin(personal: custom) { [weak self] in self?.heard($0, admission: admission) }
-                bus.stopTextListener = { [weak self] in self?.stopStandby() }
             }
-            try capture(duck: false)
+            watchWakeInput()
+            startingCapture = true
+            try capture(.standby)
+            inputRecovery.reset()
+            if warning == inputUnavailableMessage { warning = nil }
             listeningStarted = now
             bus.media.wakeListening = true
         } catch {
@@ -209,21 +251,37 @@ extension MuseMedia {
             device.stop()
             scanner = nil
             trainedListener = nil
-            recognitionFailed()
+            if startingCapture {
+                inputRecovery.failed(now)
+                warning = inputUnavailableMessage
+            } else {
+                recognitionFailed()
+            }
+        }
+    }
+
+    /// The same cancellation applies to the speech recognizer, the two
+    /// private detectors, and the brief input window after a match.
+    func watchWakeInput() {
+        let listening = listenerID
+        bus?.stopTextListener = { [weak self] in
+            guard let self, self.listenerID == listening else { return }
+            self.stopStandby()
         }
     }
 
     func stopStandby(keepDevice: Bool = false) {
-        bus.stopTextListener = nil
-        let owned = bus.media.wakeListening || bridge != nil || speech.active
-        if bridge != nil { bus.media.capturing = false }
+        listenerID = UUID()
+        bus?.stopTextListener = nil
+        let owned = bus?.media.wakeListening == true || bridge != nil || speech.active
+        if bridge != nil { bus?.media.capturing = false }
         bridge = nil
         speech.stop()
         if !testing { scanner = nil }
         trainedListener = nil
         trainedInterval = TrainedWakeInterval()
         if owned && !keepDevice { device.stop() }
-        if bus.media.wakeListening { bus.media.wakeListening = false }
+        if bus?.media.wakeListening == true { bus?.media.wakeListening = false }
     }
 
     private func recognitionFailed() {
@@ -231,12 +289,16 @@ extension MuseMedia {
         blockedUntil = now + min(60, pow(2.0, Double(recognitionFailures)))
         if recognitionFailures >= 5 {
             permissionError(cabinText("Listening paused. Check permissions and microphone, then retry.",
-                                      "待ち受けを停止しました。マイクと権限を確認して再試行してください。"))
+                                      "待ち受けを停止しました。マイクと権限を確認して再試行してください。",
+                 "聆听已暂停。请检查权限和麦克风后重试。", "聆聽已暫停。請檢查權限和麥克風後重試。"))
         }
     }
 
     func heard(_ event: AppleListener.Result, admission: TextWakeAdmission) {
-        guard canListen, bus.media.wakeListening else { stopStandby(); return }
+        guard let bus else { return }
+        // A completion from an older recognizer cannot stop or activate its replacement.
+        guard admission.listener == listenerID else { return }
+        guard canListen, bus.media.wakeListening, admission.permits(self) else { stopStandby(); return }
         switch event {
         case .matched(let bridge): detected(bridge)
         case .request(let text):
@@ -256,26 +318,33 @@ extension MuseMedia {
     /// Apple supplied a complete post-phrase request. Consume this listener
     /// just once. A plain dismissal never opens the room or starts a chat.
     func receivedWakeText(_ text: String, admission: TextWakeAdmission) {
-        guard bus.media.wakeListening else { return }
+        guard let bus else { return }
+        guard admission.listener == listenerID, bus.media.wakeListening else { return }
+        if sound?.phase == .checking { cancelSound() }
         stopStandby()
         blockedUntil = now + 1
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !bus.link.sending, pendingAction == nil, admission.permits(self) else { return }
         let allowed: @MainActor () -> Bool = { [weak self] in
             guard let self else { return false }
-            return !Task.isCancelled && admission.permits(self) && self.bus.wakeRoomActive()
+            return !Task.isCancelled && admission.permits(self) && self.bus?.wakeRoomActive() == true
         }
-        // A successful music stop takes precedence over the word “stop”.
+        // A one-breath request never constructs LiveAudioCall. Retire
+        // old music receipts at this admission boundary as well.
+        music.newConversation()
+        // Both caption sources share the quotation rules. A successful
+        // music stop still takes precedence over an unquoted “stop”.
         if tryShortcut(text, live: nil, wakeAllowed: allowed) { return }
-        guard !SpokenText.goodbye(text, first: true), let send = bus.sendWakeText,
-              admission.permits(self), bus.revealWakeRequest(.chat), allowed() else { return }
+        if SpokenText.goodbye(text, first: true) { return }
+        guard let send = bus.sendWakeText, admission.permits(self),
+              bus.revealWakeRequest(.chat), allowed() else { return }
         pendingAction = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, let action = self.pendingAction else { return }
             defer {
                 if self.pendingAction == action {
                     self.pendingAction = nil
-                    if !action.isCancelled, self.bus.panel == .chat, self.bus.wakeRoomActive() {
-                        self.bus.activity()
+                    if !action.isCancelled, self.bus?.panel == .chat, self.bus?.wakeRoomActive() == true {
+                        self.bus?.activity()
                     }
                 }
             }
@@ -284,9 +353,9 @@ extension MuseMedia {
             let writing: @MainActor () -> Bool = { [weak self] in
                 guard let self else { return false }
                 return self.pendingAction == action && !action.isCancelled && allowed() &&
-                    self.bus.panel == .chat && self.bus.selectedWidget == nil
+                    self.bus?.panel == .chat && self.bus?.selectedWidget == nil
             }
-            guard !self.bus.link.sending, writing() else { return }
+            guard self.bus?.link.sending == false, writing() else { return }
             // Stopping audio cancels this request's write permission. It
             // must not cancel a read-only reply after its final byte was
             // submitted. Link still checks pairing, presence and destination.
@@ -294,35 +363,48 @@ extension MuseMedia {
                 guard writing() else { throw CancellationError() }
                 try await send(text, writing)
             }
+            // A temporary interruption may keep reading a confirmed post.
+            // A destroyed room or a change of owner retires that task too.
+            let key = UUID()
+            self.wakeDeliveries[key] = delivery
+            defer { self.wakeDeliveries[key] = nil }
             do { try await delivery.value }
             catch {
                 // A service drop also retires the write permission. The
                 // same owner still needs to know that delivery is uncertain.
-                let disconnected = self.bus.link.waitingForService && self.physicalAccess &&
+                let disconnected = self.bus?.link.waitingForService == true && self.physicalAccess &&
                     !self.conditions.autoRest && !self.conditions.modal && !self.conditions.pendingDecision &&
-                    self.bus.panel == .chat && self.bus.selectedWidget == nil
+                    self.bus?.panel == .chat && self.bus?.selectedWidget == nil
                 guard self.pendingAction == action, !action.isCancelled, writing() || disconnected else { return }
-                self.bus.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
-                                          "送信を確認できません。再試行前にチャットを確認してください。"))
+                self.bus?.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
+                                          "送信を確認できません。再試行前にチャットを確認してください。",
+                 "无法确认是否已送达。再次发送前请检查聊天。", "無法確認是否已送達。再次傳送前請檢查聊天。"))
             }
         }
     }
 
     func detected(_ context: WakeBridge) {
-        guard canListen else { stopStandby(); return }
+        guard let bus else { return }
+        guard bus.media.wakeListening, canListen else { stopStandby(); return }
+        if sound?.phase == .checking { cancelSound() }
+        let listening = listenerID
         bus.activity()
+        guard listenerID == listening else { return }
+        guard canListen else { stopStandby(); return }
         recognitionFailures = 0
         stopStandby(keepDevice: true)
         bridge = context
+        watchWakeInput()
         bus.media.capturing = true
         admitWakeIfDecided()
     }
 
     func admitWakeIfDecided() {
         guard var opening = bridge, opening.decision != .waiting else { return }
+        guard canListen else { stopStandby(); return }
+        bus?.stopTextListener = nil
         bridge = nil
-        bus.media.capturing = false
-        guard canCall && choices.enabled else { device.stop(); return }
+        bus?.media.capturing = false
         let cue = opening.decision == .cue
         startCall(.wake, cue: cue, initial: opening.take())
     }
@@ -330,7 +412,8 @@ extension MuseMedia {
     func startPractice(_ label: WakeLabel) {
         guard canPractice, !practicing, call == nil, !recordingNote, !testing else {
             practiceHint = cabinText("Unlock the microphone and return to Settings.",
-                                     "マイクのロックを解除して設定に戻ってください。")
+                                     "マイクのロックを解除して設定に戻ってください。",
+                 "请解锁麦克风，然后返回设置。", "請解鎖麥克風，然後返回設定。")
             return
         }
         requestAccess(microphone: true, transcription: false) { [weak self] in
@@ -339,7 +422,8 @@ extension MuseMedia {
             self.practice = LocalPractice(label: label)
             self.practiceDeadline = self.now + 90
             self.practiceHint = cabinText("When ready, record one example at a time.",
-                                          "準備ができたら、1回ずつ録音してください。")
+                                          "準備ができたら、1回ずつ録音してください。",
+                 "准备好后，每次录制一个样本。", "準備好後，每次錄製一個樣本。")
         }
     }
 
@@ -348,13 +432,15 @@ extension MuseMedia {
               !practicing, !testing else { return }
         practiceSample = VoiceSample()
         do {
-            try capture(duck: false)
+            try capture(.standby)
             practicing = true
             sampleStarts = now + 0.55
-            practiceHint = cabinText("A moment of quiet…", "少し静かにしてください…")
+            practiceHint = cabinText("A moment of quiet…", "少し静かにしてください…",
+                 "请安静片刻…", "請安靜片刻…")
         } catch {
             device.stop()
-            practiceHint = cabinText("Check your microphone and try again.", "マイクを確認して再試行してください。")
+            practiceHint = cabinText("Check your microphone and try again.", "マイクを確認して再試行してください。",
+                 "请检查麦克风后重试。", "請檢查麥克風後重試。")
         }
     }
     func processPractice(_ block: [Int16]) {
@@ -364,7 +450,8 @@ extension MuseMedia {
             return
         }
         if sampleStarts > 0 {
-            practiceHint = cabinText("Speak now", "話してください")
+            practiceHint = cabinText("Speak now", "話してください",
+                 "现在请说话", "現在請說話")
             sampleStarts = 0
         }
         let outcome = practiceSample.append(block)
@@ -376,18 +463,24 @@ extension MuseMedia {
         case .waiting: break
         case .rejected(let reason):
             switch reason {
-            case .short: practiceHint = cabinText("Too short. Say the full phrase naturally.", "短すぎます。最後まで自然に話してください。")
-            case .long: practiceHint = cabinText("Too long. Pause after the phrase.", "長すぎます。言葉のあとに間を空けてください。")
-            case .clipped: practiceHint = cabinText("Too loud. Move back a little.", "音が大きすぎます。少し離れてください。")
+            case .short: practiceHint = cabinText("Too short. Say the full phrase naturally.", "短すぎます。最後まで自然に話してください。",
+                 "太短了。请自然地说完整个短语。", "太短了。請自然地說完整個詞語。")
+            case .long: practiceHint = cabinText("Too long. Pause after the phrase.", "長すぎます。言葉のあとに間を空けてください。",
+                 "太长了。说完短语后请停顿。", "太長了。說完詞語後請停頓。")
+            case .clipped: practiceHint = cabinText("Too loud. Move back a little.", "音が大きすぎます。少し離れてください。",
+                 "声音太大。请离远一点。", "聲音太大。請離遠一點。")
             }
         case .accepted(let samples):
             practice?.submitRecording(samples, sensitivity: sensitivity)
             practiceDeadline = now + 90
             if let correct = practice?.lastCorrect {
-                practiceHint = correct ? cabinText("Correct result", "正しく判定しました")
-                                       : cabinText("Unexpected match or miss", "誤反応または聞き逃し")
+                practiceHint = correct ? cabinText("Correct result", "正しく判定しました",
+                 "结果正确", "結果正確")
+                                       : cabinText("Unexpected match or miss", "誤反応または聞き逃し",
+                 "误触发或未识别", "誤觸發或未辨識")
             } else {
-                practiceHint = cabinText("Example accepted", "録音できました")
+                practiceHint = cabinText("Example accepted", "録音できました",
+                 "已接受样本", "已接受樣本")
             }
         }
     }
@@ -409,14 +502,16 @@ extension MuseMedia {
             guard let self, self.canPractice else { return }
             do {
                 self.scanner = OfflineListener(profile: profile, sensitivity: self.sensitivity)
-                try self.capture(duck: false)
+                try self.capture(.standby)
                 self.testing = true
                 self.testDeadline = self.now + 15
-                self.practiceHint = cabinText("Testing locally. Say your phrase.", "端末内でテスト中です。呼びかけてください。")
+                self.practiceHint = cabinText("Testing locally. Say your phrase.", "端末内でテスト中です。呼びかけてください。",
+                 "正在设备上测试。请说出唤醒短语。", "正在裝置上測試。請說出喚醒詞。")
             } catch {
                 self.scanner = nil
                 self.device.stop()
-                self.practiceHint = cabinText("Microphone unavailable", "マイクを利用できません")
+                self.practiceHint = cabinText("Microphone unavailable", "マイクを利用できません",
+                 "麦克风不可用", "麥克風無法使用")
             }
         }
     }
@@ -425,8 +520,10 @@ extension MuseMedia {
             device.stop()
             scanner = nil
             testing = false
-            practiceHint = matched ? cabinText("Matched locally", "端末内で一致しました")
-                                   : cabinText("No match", "一致しませんでした")
+            practiceHint = matched ? cabinText("Matched locally", "端末内で一致しました",
+                 "已在设备上匹配", "已在裝置上比對成功")
+                                   : cabinText("No match", "一致しませんでした",
+                 "未匹配", "未符合")
         }
     }
 

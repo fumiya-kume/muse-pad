@@ -58,22 +58,30 @@ private struct CapturedBlock {
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var playbackFormat: AVAudioFormat?
+    private var lead = ReplyLead()
+    private var spoken = SpokenPlayback()
     private var loop: Task<Void, Never>?
     private var shortPlayer: AVAudioPlayer?
-    private var configured = false
     private var route = AudioRouteWatch()
     private var captureID = UUID()
     private var boundary = CaptureBoundary()
     /// Reject delayed buffers whose hardware interval began before the gate
     /// reopened. A partial block held by the converter is excluded as well.
     func discardCaptured(before instant: Double) { boundary.discard(before: instant) }
-    private(set) var ducking = false
+    func heardReply(release: Double, gap: Double) { boundary.heardReply(release: release, gap: gap) }
+    func interruptReply(at now: Double, release: Double) {
+        boundary.interruptReply(at: now, release: release)
+    }
+    private var mix = AudioMix()
+    var ducking: Bool { mix.ducking }
     private(set) var installed = false
     private(set) var lastInput = 0.0
-    var gain: Float = 1 {
-        didSet {
-            player?.volume = gain
-            shortPlayer?.volume = gain
+    var gain: Float {
+        get { mix.gain }
+        set {
+            mix.gain = min(1, max(0, newValue))
+            player?.volume = mix.gain
+            shortPlayer?.volume = mix.gain
         }
     }
     var capturing: Bool { installed && engine?.isRunning == true }
@@ -92,15 +100,21 @@ private struct CapturedBlock {
         }
     }
 
+    private static func port(_ value: AVAudioSessionPortDescription) -> AudioRoute.Port {
+        AudioRoute.Port(kind: value.portType.rawValue, id: value.uid,
+                        source: value.selectedDataSource?.dataSourceID.intValue)
+    }
+
+    // The voice engine is normally stopped during a phone call. Read the
+    // current outputs without activating the session or changing its route.
+    var outputPorts: [AudioRoute.Port] { session.currentRoute.outputs.map { Self.port($0) } }
+
     private func currentRoute() -> AudioRoute {
-        func port(_ value: AVAudioSessionPortDescription) -> AudioRoute.Port {
-            AudioRoute.Port(kind: value.portType.rawValue, id: value.uid,
-                            source: value.selectedDataSource?.dataSourceID.intValue)
-        }
         let device = session.currentRoute
         let input = session.category == .playAndRecord
         return AudioRoute(category: session.category.rawValue, mode: session.mode.rawValue,
-                          inputs: input ? device.inputs.map(port) : [], outputs: device.outputs.map(port),
+                          inputs: input ? device.inputs.map { Self.port($0) } : [],
+                          outputs: device.outputs.map { Self.port($0) },
                           inputChannels: input && session.isInputAvailable ? session.inputNumberOfChannels : 0,
                           outputChannels: session.outputNumberOfChannels, rate: session.sampleRate,
                           bufferDuration: session.ioBufferDuration,
@@ -111,10 +125,16 @@ private struct CapturedBlock {
         route.changed(now: now, notified: notified, read: currentRoute)
     }
 
-    private func configure(input: Bool, duck: Bool) throws {
+    static func external(_ route: AVAudioSessionRouteDescription) -> Bool {
+        route.outputs.contains { $0.portType != .builtInReceiver && $0.portType != .builtInSpeaker }
+    }
+
+    private func configure(input: Bool, purpose: AudioMix.Purpose) throws {
+        let privateOutput = Self.external(session.currentRoute)
         var options: AVAudioSession.CategoryOptions = [.mixWithOthers]
         if input {
-            options.insert(.defaultToSpeaker)
+            if !privateOutput { options.insert(.defaultToSpeaker) }
+            options.formUnion([.allowBluetoothA2DP, .allowAirPlay])
             #if compiler(>=6.2)
             if #available(iOS 26.0, *) {
                 options.insert(.allowBluetoothHFP)
@@ -126,31 +146,33 @@ private struct CapturedBlock {
             options.insert(.allowBluetooth)
             #endif
         }
-        if duck { options.insert(.duckOthers) }
+        if purpose.duckOthers { options.insert(.duckOthers) }
         try session.setCategory(input ? .playAndRecord : .playback, mode: .default, options: options)
         try session.setActive(true)
-        configured = true
+        mix.activate(purpose)
         let active = currentRoute()
         // Reusing the standby tap is safe only with its original input and
         // timing. An engine built for a different route must not be reused.
-        guard active.usable(input: input), !installed || (input && active == route.active) else {
+        guard !privateOutput || Self.external(session.currentRoute), active.usable(input: input),
+              !installed || (input && active == route.active) else {
             throw RoomFailure("Audio route changed.")
         }
         route.set(active)
-        ducking = duck
     }
 
     /// The caller decides if it may keep a running input across a standby-to-call
     /// transition. On any error the caller tears it down synchronously.
-    func capture(duck: Bool, receive: @escaping @MainActor ([Int16]) -> Void) throws {
-        guard Self.microphoneGranted else { throw RoomFailure("Allow microphone access.") }
+    func capture(_ purpose: AudioMix.Purpose, receive: @escaping @MainActor ([Int16]) -> Void) throws {
+        guard Self.microphoneGranted, !AVAudioApplication.shared.isInputMuted else {
+            throw RoomFailure("Allow microphone access.")
+        }
         if capturing {
-            if duck != ducking { try configure(input: true, duck: duck) }
+            if purpose != self.mix.purpose { try configure(input: true, purpose: purpose) }
             guard capturing, currentRoute() == route.active else { throw RoomFailure("Audio route changed.") }
             return
         }
         if installed { stop() }
-        try configure(input: true, duck: duck)
+        try configure(input: true, purpose: purpose)
         guard session.isInputAvailable, !session.currentRoute.inputs.isEmpty else {
             throw RoomFailure("No microphone input is available.")
         }
@@ -161,14 +183,7 @@ private struct CapturedBlock {
         guard let mix = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1) else {
             throw RoomFailure("No audio output.")
         }
-        let speaker = AVAudioPlayerNode()
-        speaker.volume = gain
-        engine.attach(speaker)
-        engine.connect(speaker, to: engine.mainMixerNode, format: mix)
-        engine.mainMixerNode.outputVolume = 1
-        self.engine = engine
-        self.player = speaker
-        playbackFormat = mix
+        installSpeaker(on: engine, format: mix)
         let id = UUID()
         captureID = id
         boundary = CaptureBoundary()
@@ -217,15 +232,28 @@ private struct CapturedBlock {
               (1...96_000).contains(mono.count),
               let output = AVAudioPCMBuffer(pcmFormat: mix, frameCapacity: AVAudioFrameCount(mono.count)),
               let samples = output.floatChannelData?[0] else { throw RoomFailure("Audio output unavailable.") }
+        let prefix = lead.append(samples: mono.count, at: ProcessInfo.processInfo.systemUptime)
+        if prefix > 0 {
+            guard let silence = AVAudioPCMBuffer(pcmFormat: mix, frameCapacity: AVAudioFrameCount(prefix)),
+                  let target = silence.floatChannelData?[0] else { throw RoomFailure("Audio output unavailable.") }
+            silence.frameLength = silence.frameCapacity
+            target.update(repeating: 0, count: prefix)
+            speaker.scheduleBuffer(silence, completionHandler: nil)
+        }
         output.frameLength = output.frameCapacity
-        for i in mono.indices { samples[i] = Float(mono[i]) / 32_768 }
+        let voice = spoken.level(mono)
+        for i in voice.indices { samples[i] = Float(voice[i]) / 32_768 }
         speaker.scheduleBuffer(output, completionCallbackType: .dataPlayedBack) { _ in
             Task { @MainActor in done() }
         }
         if !speaker.isPlaying { speaker.play() }
     }
 
-    func flush() { player?.stop() }
+    func flush() {
+        lead.reset()
+        spoken = SpokenPlayback()
+        player?.stop()
+    }
     func stopInput() {
         captureID = UUID()
         loop?.cancel()
@@ -234,14 +262,59 @@ private struct CapturedBlock {
         installed = false
     }
 
-    func playClip(_ clip: AVAudioPlayer, duck: Bool = true) throws {
-        if !capturing { try configure(input: false, duck: duck) }
+    func playClip(_ clip: AVAudioPlayer, purpose: AudioMix.Purpose) throws {
+        if !capturing { try configure(input: false, purpose: purpose) }
         shortPlayer?.stop()
         shortPlayer = clip
         clip.volume = gain
         guard clip.prepareToPlay(), clip.play() else { throw RoomFailure("Cannot play this sound.") }
     }
-    func prepareSpeech() throws { try configure(input: false, duck: true) }
+    /// Live and synthesized speech share the same adjustable output. PCM
+    /// is always scheduled at its native level, even when queued ahead.
+    @discardableResult
+    func installSpeaker(on engine: AVAudioEngine, format: AVAudioFormat) -> AVAudioPlayerNode {
+        let speaker = AVAudioPlayerNode()
+        engine.attach(speaker)
+        engine.connect(speaker, to: engine.mainMixerNode, format: format)
+        engine.mainMixerNode.outputVolume = 1
+        speaker.volume = gain
+        self.engine = engine
+        player = speaker
+        playbackFormat = format
+        return speaker
+    }
+
+    func prepareSpeech() throws {
+        guard engine == nil, gain > 0 else { throw RoomFailure("Audio unavailable.") }
+        try configure(input: false, purpose: .reply)
+    }
+
+    func playSpeech(_ packet: AVAudioPCMBuffer, done: @escaping @MainActor () -> Void) throws {
+        guard mix.purpose == .reply, gain > 0, !installed,
+              let active = route.active, active.outputs == outputPorts else {
+            throw RoomFailure("Audio route changed.")
+        }
+        if engine == nil {
+            let engine = AVAudioEngine()
+            installSpeaker(on: engine, format: packet.format)
+            engine.prepare()
+            try engine.start()
+            let activated = currentRoute()
+            guard activated.usable(input: false), activated.outputs == active.outputs else {
+                throw RoomFailure("Audio route changed.")
+            }
+            route.set(activated)
+        }
+        guard engine?.isRunning == true, let speaker = player,
+              playbackFormat?.isEqual(packet.format) == true else {
+            throw RoomFailure("Audio output unavailable.")
+        }
+        speaker.scheduleBuffer(packet, completionCallbackType: .dataPlayedBack) { _ in
+            Task { @MainActor in done() }
+        }
+        if !speaker.isPlaying { speaker.play() }
+    }
+
     func stopEffect() { shortPlayer?.stop(); shortPlayer = nil }
 
     /// Two original short filtered noise puffs form a nonmusical UI cue.
@@ -261,10 +334,12 @@ private struct CapturedBlock {
         }
         guard let data = VoicePCM.note(line),
               let clip = try? AVAudioPlayer(data: data) else { return 0 }
-        do { try playClip(clip); return clip.duration }
+        do { try playClip(clip, purpose: .cue); return clip.duration }
         catch { stopEffect(); return 0 }
     }
     func stop() {
+        lead.reset()
+        spoken = SpokenPlayback()
         route.set(nil)
         stopInput()
         stopEffect()
@@ -273,9 +348,21 @@ private struct CapturedBlock {
         engine = nil
         player = nil
         playbackFormat = nil
-        if configured { try? session.setActive(false, options: .notifyOthersOnDeactivation) }
-        configured = false
-        ducking = false
+        releaseSession()
+    }
+
+    private func releaseSession(retrying prior: AudioMix.ReleaseRetry? = nil) {
+        let audio = session
+        let pending = mix.deactivate(retrying: prior) {
+            try audio.setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        guard let pending else { return }
+        // Other app audio must recover even if this owner has signed out
+        // and the room's periodic media task is no longer running.
+        Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(pending.delay)) } catch { return }
+            self?.releaseSession(retrying: pending)
+        }
     }
 }
 #endif

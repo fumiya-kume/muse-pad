@@ -86,29 +86,31 @@ struct LinkEndNotice: Equatable {
     }
 }
 
-/// Expiration drops data from memory but never grants permission to wake.
+/// An automatic listening hold exists exactly while an end is retryable.
+/// Releasing that hold is independent from confirming a service receipt.
 struct LinkEndQueue {
+    enum Resolution: Equatable { case acknowledged, clientRefusal, exhausted, expired, evicted }
     private(set) var pending = [LinkEndNotice]()
-    private var blocked = [String: UUID]()
-    private var manual = false
-    var paused: Bool { manual || !blocked.isEmpty }
+    private(set) var resolution: Resolution?
+    private var storageHold = false
+    var paused: Bool { storageHold || !pending.isEmpty }
 
     mutating func failed(_ notice: LinkEndNotice, status: Int?) {
-        let retryable = notice.retries < 3 && !(400..<500).contains(status ?? 0)
+        let rejected = (400..<500).contains(status ?? 0)
         if notice.retries > 0 {
-            // Keep retries in their original slots. An old response cannot
-            // restore an evicted call, replace a newer attempt or revoke a
-            // subsequent explicit choice to resume wake listening.
-            if !retryable { pending.removeAll { $0 == notice } }
+            guard let index = pending.firstIndex(of: notice) else { return }
+            if rejected || notice.retries >= 3 {
+                pending.remove(at: index)
+                resolution = rejected ? .clientRefusal : .exhausted
+            }
             return
         }
-        blocked[notice.id] = notice.token
-        pending.removeAll { $0.id == notice.id }
-        if retryable { pending.append(notice) }
-        if pending.count > 4 { pending.removeFirst() }
-        if blocked.count > 4 {
-            manual = true
-            blocked = Dictionary(uniqueKeysWithValues: pending.map { ($0.id, $0.token) })
+        guard !pending.contains(where: { $0.id == notice.id }) else { return }
+        if rejected { resolution = .clientRefusal; return }
+        pending.append(notice)
+        if pending.count > 4 {
+            pending.removeFirst()
+            resolution = .evicted
         }
     }
 
@@ -122,18 +124,27 @@ struct LinkEndQueue {
     }
 
     mutating func confirmed(_ notice: LinkEndNotice) {
-        if let pendingAttempt = pending.first(where: { $0.token == notice.token }),
-           pendingAttempt != notice { return }
-        pending.removeAll { $0 == notice }
-        if blocked[notice.id] == notice.token { blocked[notice.id] = nil }
+        if let index = pending.firstIndex(where: { $0.id == notice.id }) {
+            guard pending[index] == notice else { return }
+            pending.remove(at: index)
+        } else if notice.retries > 0 { return }
+        resolution = .acknowledged
     }
 
     mutating func expire(at now: Date) {
+        let before = pending.count
         pending.removeAll { now.timeIntervalSince($0.end) >= 600 }
+        if before != pending.count { resolution = .expired }
     }
 
-    mutating func restorePause() { manual = true }
-    mutating func explicitResume() { manual = false; blocked.removeAll() }
+    mutating func expireStorageHold() {
+        guard storageHold else { return }
+        storageHold = false
+        resolution = .expired
+    }
+
+    mutating func restorePause() { storageHold = true }
+    mutating func explicitResume() { storageHold = false }
 }
 
 enum LinkPCM {
@@ -324,29 +335,39 @@ struct LinkVoiceConversation {
             let incoming = LinkWire.identifier(object["item_id"])
             if object["item_id"] != nil, incoming == nil { throw LinkFailure.invalid }
             if let incoming {
-                guard !seenSpeech.contains(incoming) else { return [] }
+                // Acceptance or a final caption may have preceded the start.
+                guard incoming != item, !seenSpeech.contains(incoming),
+                      !suppressed.contains(incoming) else { return [] }
                 seenSpeech.insert(incoming)
             }
-            if let item, item != incoming { suppressed.insert(item) }
+            var events = [LinkVoiceEvent]()
+            if let item {
+                suppressed.insert(item)
+                events.append(.inputRetired)
+            }
             retire()
             item = incoming
             outstanding = nil
             silenceLate = true
-            return [.speechStarted, .thinking(false), .pending(false)]
+            return events + [.speechStarted, .thinking(false), .pending(false)]
         case "conversation.item.input_audio_transcription.completed":
             guard let id = LinkWire.identifier(object["item_id"]), !captions.contains(id),
                   !suppressed.contains(id), let text = object["transcript"] as? String else { return [] }
             let clean = LinkCaption.clean(text).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { return [] }
             captions.insert(id)
+            let caption = LinkVoiceEvent.transcript(id: id, text: clean)
+            // A final caption alone can reveal a different utterance. Keep
+            // it visible without changing the accepted reply's association.
+            if let item, item != id { return [.inputRetired, caption] }
             if item == nil { item = id }
-            return [.transcript(id: id, text: clean)]
+            return [caption]
         case "hatch.voice.input_suppressed":
             guard let id = LinkWire.identifier(object["item_id"]) else { throw LinkFailure.invalid }
             suppressed.insert(id)
             guard id == item else { return [] }
             _ = interrupt()
-            return [.pending(false), .thinking(false)]
+            return [.inputRetired, .pending(false), .thinking(false)]
         case "hatch.voice.turn_started":
             guard let id = LinkWire.identifier(object["item_id"]),
                   let submission = LinkWire.identifier(object["submission_message_id"]) else { throw LinkFailure.invalid }

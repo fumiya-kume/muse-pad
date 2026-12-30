@@ -40,12 +40,17 @@ import Speech
         }
     }
 
-    private static func recognizer(personal: String?) -> SFSpeechRecognizer? {
-        let english = personal.map { $0.allSatisfy(\.isASCII) } ?? (cabinText("en", "ja") == "en")
-        let language = Locale(identifier: english ? "en-US" : "ja-JP")
-        guard let service = SFSpeechRecognizer(locale: language),
-              service.supportsOnDeviceRecognition, service.isAvailable else { return nil }
+    static func onDevice(for language: CabinLanguage) -> SFSpeechRecognizer? {
+        let locale = Locale(identifier: language.speechIdentifier)
+        guard let service = SFSpeechRecognizer(locale: locale), service.isAvailable,
+              service.supportsOnDeviceRecognition,
+              service.locale.language.languageCode == locale.language.languageCode,
+              CabinLanguage.resolve(service.locale.identifier) == language else { return nil }
         return service
+    }
+
+    private static func recognizer(personal: String?) -> SFSpeechRecognizer? {
+        onDevice(for: CabinLanguage.current.recognitionLanguage(for: personal))
     }
     static func supported(personal: String? = nil) -> Bool {
         authorized && recognizer(personal: personal) != nil
@@ -56,7 +61,7 @@ import Speech
         guard Self.authorized, let recognizer = Self.recognizer(personal: personal), format != nil else {
             throw RoomFailure("On-device speech is unavailable for this language.")
         }
-        let phrases = personal.map { [$0] } ?? ["Hey Muse", "ねえミューズ", "ヘイミューズ", "ヘイ Muse", "ねえ Muse"]
+        let phrases = personal.map { [$0] } ?? CabinLanguage.current.defaultWakePhrases
         let stream = SFSpeechAudioBufferRecognitionRequest()
         stream.requiresOnDeviceRecognition = true
         stream.shouldReportPartialResults = true
@@ -77,6 +82,16 @@ import Speech
                 }
             }
         }
+    }
+
+    /// A recognition segment can include the delimiter after the name.
+    /// Leave questions and quoted words intact for the decision and the chat.
+    static func postPhraseRequest(_ suffix: String) -> String? {
+        let separators = ",，、.。．:：;；!！…-—"
+        let text = suffix.drop(while: { $0.isWhitespace || separators.contains($0) })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.contains(where: { !$0.isWhitespace && !$0.isPunctuation }) else { return nil }
+        return String(text.prefix(2_000))
     }
 
     private func analyze(_ result: SFSpeechRecognitionResult) {
@@ -105,10 +120,9 @@ import Speech
                     suffix = String(chunk[cursor...])
                     if let first = suffix.first, first.isASCII && first.isLetter { continue }
                 }
-                suffix = suffix.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-                if !suffix.isEmpty {
+                if let request = Self.postPhraseRequest(suffix) {
                     possibleRequest = true
-                    if result.isFinal { report(.request(String(suffix.prefix(2_000)))) }
+                    if result.isFinal { report(.request(request)) }
                     return
                 }
                 if possibleRequest && !result.isFinal { return }

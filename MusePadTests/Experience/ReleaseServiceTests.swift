@@ -16,10 +16,11 @@ final class ReleaseServiceTests: XCTestCase {
 
     @MainActor func testCurrentOfflineUnpublishedAndAvailableShareOnlyCompletedResults() async throws {
         var time = Date(timeIntervalSinceReferenceDate: 800)
+        var instant = ContinuousClock.now
         let installed = PublishedBuild(version: try XCTUnwrap(CabinVersion("1.2")), date: "2025-01-03", changes: [])
         let upgrade = PublishedBuild(version: try XCTUnwrap(CabinVersion("1.3")), date: "2025-02-05", changes: ["New"])
         var reads = 0
-        let service = RoomReleases(current: "1.2.0", now: { time }, load: {
+        let service = RoomReleases(current: "1.2.0", now: { time }, instant: { instant }, load: {
             reads += 1
             switch reads {
             case 1: return [installed]
@@ -41,39 +42,156 @@ final class ReleaseServiceTests: XCTestCase {
         XCTAssertEqual(current["current_date"] as? String, installed.date)
         XCTAssertTrue(current["available"] is NSNull)
         time.addTimeInterval(59)
+        instant = instant.advanced(by: .seconds(59))
         _ = try await history.run([:])
         XCTAssertEqual(reads, 1)
         time.addTimeInterval(1)
+        instant = instant.advanced(by: .seconds(1))
         await expectFailure(update)
         XCTAssertEqual(service.state, .unavailable)
+        XCTAssertEqual(service.nextAutomaticCheck, time.addingTimeInterval(600))
+        XCTAssertEqual(service.nextCheck, time.addingTimeInterval(60))
         XCTAssertNil(service.installedDate)
         XCTAssertTrue(service.catalog.isEmpty)
         await expectFailure(history)
         XCTAssertEqual(reads, 2)
         time.addTimeInterval(60)
+        instant = instant.advanced(by: .seconds(60))
         let missing = try await update.run([:])
         XCTAssertEqual(service.state, .unpublished)
         XCTAssertTrue(missing["current_date"] is NSNull)
         time.addTimeInterval(60)
+        instant = instant.advanced(by: .seconds(60))
         let offered = try await update.run(["install": true])
         XCTAssertEqual(reads, 4)
         XCTAssertEqual(service.state, .newer)
+        XCTAssertEqual(service.nextAutomaticCheck, time.addingTimeInterval(21_600))
         XCTAssertEqual(offered["available"] as? String, "1.3.0")
         XCTAssertEqual(offered["installing"] as? Bool, false)
         XCTAssertEqual(offered["automatic"] as? String, "off")
         XCTAssertTrue((offered["note"] as? String)?.contains("Xcode") == true)
         var external: [URL] = []
-        service.openReleasePage { external.append($0) }
+        service.requestPage(authorized: { true }) { url, complete in external.append(url); complete(true) }
         bus.update(RoomConditions(foreground: true, inCall: true))
-        service.openReleasePage { external.append($0) }
+        service.requestPage(authorized: { true }) { url, complete in external.append(url); complete(true) }
         bus.update(RoomConditions())
-        service.openReleasePage { external.append($0) }
+        service.requestPage(authorized: { true }) { url, complete in external.append(url); complete(true) }
         XCTAssertEqual(external.map(\.absoluteString), [ReleaseCatalog.page])
         bus.update(RoomConditions(foreground: true))
         let past = try await history.run(["since": "v1.2"])
         let entries = try XCTUnwrap(past["versions"] as? [[String: Any]])
         XCTAssertEqual(entries.compactMap { $0["version"] as? String }, ["1.3.0"])
         XCTAssertEqual(reads, 4)
+    }
+
+    @MainActor func testElapsedTimeKeepsAutomaticChecksAndSharedOutcomesOnScheduleAfterClockCorrections() async throws {
+        var wall = Date(timeIntervalSinceReferenceDate: 10_000)
+        let launch = ContinuousClock.now
+        var instant = launch
+        let failed = expectation(description: "First automatic check after launch")
+        let retried = expectation(description: "Automatic retry after ten elapsed minutes")
+        let repeated = expectation(description: "Automatic check after six elapsed hours")
+        var reads = 0
+        let bus = RoomBus()
+        let record = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let service = RoomReleases(current: "1", record: record, now: { wall }, instant: { instant }, load: {
+            reads += 1
+            switch reads {
+            case 1: failed.fulfill(); throw URLError(.notConnectedToInternet)
+            case 2: retried.fulfill()
+            case 3: repeated.fulfill()
+            default: XCTFail("Repeated release check")
+            }
+            return []
+        })
+        service.install(in: bus)
+        defer { bus.update(RoomConditions()) }
+        let update = try XCTUnwrap(bus.commands["muserooms.update"])
+        let history = try XCTUnwrap(bus.commands["muserooms.history"])
+        bus.link.owner = "clock"
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
+        let active = RoomConditions(foreground: true, linked: true, ready: true, owner: "clock")
+        var away = active
+        away.foreground = false
+        bus.update(active)
+        XCTAssertEqual(service.nextAutomaticCheck, wall.addingTimeInterval(180))
+        bus.update(away)
+        wall.addTimeInterval(3600)
+        instant = launch.advanced(by: .seconds(5))
+        bus.update(active)
+        XCTAssertEqual(service.nextAutomaticCheck, wall.addingTimeInterval(175))
+        XCTAssertEqual(reads, 0)
+        bus.update(away)
+        instant = launch.advanced(by: .seconds(180))
+        wall.addTimeInterval(-7200)
+        bus.update(active)
+        await fulfillment(of: [failed], timeout: 2)
+        await expectFailure(history)
+        XCTAssertEqual(service.state, .unavailable)
+        wall.addTimeInterval(3600)
+        instant = launch.advanced(by: .seconds(185))
+        await expectFailure(update)
+        XCTAssertEqual(service.nextCheck, wall.addingTimeInterval(55))
+        XCTAssertEqual(service.nextAutomaticCheck, wall.addingTimeInterval(595))
+        wall.addTimeInterval(-7200)
+        instant = launch.advanced(by: .seconds(239))
+        await expectFailure(history)
+        XCTAssertEqual(service.nextCheck, wall.addingTimeInterval(1))
+        XCTAssertEqual(reads, 1)
+        bus.update(away)
+        instant = launch.advanced(by: .seconds(780))
+        bus.update(active)
+        await fulfillment(of: [retried], timeout: 2)
+        _ = try await update.run([:])
+        XCTAssertEqual(service.state, .unpublished)
+        instant = launch.advanced(by: .seconds(785))
+        for adjustment in [3600.0, -7200.0] {
+            wall.addTimeInterval(adjustment)
+            _ = try await history.run([:])
+            XCTAssertEqual(reads, 2)
+            XCTAssertEqual(service.nextCheck, wall.addingTimeInterval(55))
+            XCTAssertEqual(service.nextAutomaticCheck, wall.addingTimeInterval(21_595))
+        }
+        bus.update(away)
+        instant = launch.advanced(by: .seconds(780 + 21_600))
+        bus.update(active)
+        await fulfillment(of: [repeated], timeout: 2)
+        _ = try await update.run([:])
+        XCTAssertEqual(reads, 3)
+    }
+
+    @MainActor func testExternalPageCallbackCannotRemainOrCrossOwnersAfterReset() throws {
+        let service = RoomReleases(current: "1", load: { [] })
+        let bus = RoomBus()
+        service.install(in: bus)
+        bus.link.owner = "first"
+        bus.update(RoomConditions(foreground: true, owner: "first"))
+        var first: (@MainActor (Bool) -> Void)?
+        service.requestPage(authorized: { true }) { _, complete in first = complete }
+        let old = try XCTUnwrap(first)
+        XCTAssertEqual(service.pageState, .opening)
+        bus.link.owner = "second"
+        bus.update(RoomConditions(foreground: true, owner: "second"))
+        XCTAssertEqual(service.pageState, .idle)
+        var next: (@MainActor (Bool) -> Void)?
+        service.requestPage(authorized: { true }) { _, complete in next = complete }
+        let current = try XCTUnwrap(next)
+        old(false)
+        XCTAssertEqual(service.pageState, .opening)
+        // Going to the browser normally deactivates the app for the same owner.
+        bus.update(RoomConditions(owner: "second"))
+        current(true)
+        bus.update(RoomConditions(foreground: true, owner: "second"))
+        XCTAssertEqual(service.pageState, .opened)
+        var last: (@MainActor (Bool) -> Void)?
+        service.requestPage(authorized: { true }) { _, complete in last = complete }
+        let afterReset = try XCTUnwrap(last)
+        bus.discardOwner()
+        XCTAssertEqual(service.pageState, .idle)
+        afterReset(true)
+        XCTAssertEqual(service.pageState, .idle)
+        bus.update(RoomConditions())
     }
 
     @MainActor func testBackgroundAndExplicitCancellationRejectLateResultsAndAllowImmediateRetry() async throws {
@@ -198,7 +316,9 @@ final class ReleaseServiceTests: XCTestCase {
             room.bus.presenceAllowed = true
             room.sync()
             await fulfillment(of: [firstPost], timeout: 2)
-            XCTAssertEqual(posts.map { $0.0 }, ["MusePad 1.1"])
+            XCTAssertEqual(posts.map { $0.0 }, [
+                "MusePad 1.1 (previously 1.0). Please check device.guide again for supported capabilities."
+            ])
             room.phaseChanged(.background, protectedData: true)
             room.phaseChanged(.active, protectedData: true)
             for _ in 0..<5 { await Task.yield() }
@@ -216,7 +336,10 @@ final class ReleaseServiceTests: XCTestCase {
             let upgraded = launch("1.2")
             defer { upgraded.room.phaseChanged(.background, protectedData: true) }
             await fulfillment(of: [secondPost], timeout: 2)
-            XCTAssertEqual(posts.map { $0.0 }, ["MusePad 1.1", "MusePad 1.2"])
+            XCTAssertEqual(posts.map { $0.0 }, [
+                "MusePad 1.1 (previously 1.0). Please check device.guide again for supported capabilities.",
+                "MusePad 1.2 (previously 1.1). Please check device.guide again for supported capabilities."
+            ])
             XCTAssertEqual(Set(posts.map { $0.1 }).count, 1)
             upgraded.service.optIn(false)
             XCTAssertFalse(upgraded.service.refreshOptIn)
@@ -226,6 +349,54 @@ final class ReleaseServiceTests: XCTestCase {
         XCTAssertFalse(afterRevocation.service.refreshOptIn)
         for _ in 0..<5 { await Task.yield() }
         XCTAssertEqual(posts.count, 2)
+    }
+}
+#endif
+
+#if os(iOS)
+extension ReleaseServiceTests {
+    @MainActor func testPageWaitsForAllCurrentHoldsAndKeepsCancellationFinal() async throws {
+        let bus = RoomBus()
+        let service = RoomReleases(current: "1", load: { [] })
+        service.install(in: bus)
+        bus.update(RoomConditions(foreground: true))
+        var requests = 0
+        let blockers: [@MainActor (Bool) -> Void] = [
+            { bus.link.closingCall = $0 }, { bus.link.awaitingCallEnd = $0 },
+            { bus.phoneBusy = $0 }, { bus.phonePromptVisible = $0 }, { bus.phoneCardVisible = $0 },
+            { bus.media.announcement = $0 }, { bus.trainingVisible = $0 }, { bus.media.noteRecording = $0 },
+            { bus.media.capturing = $0 }, { bus.media.phase = $0 ? .incoming : .idle },
+            { bus.media.invitation = $0 ? "invitation" : nil },
+            { bus.media.phase = $0 ? .connect : .idle },
+            { bus.update(RoomConditions(foreground: true, pendingDecision: $0)) },
+            { bus.update(RoomConditions(foreground: true, preparingConversation: $0)) }
+        ]
+        for block in blockers {
+            block(true)
+            service.requestPage(authorized: { true }) { _, accepted in requests += 1; accepted(true) }
+            XCTAssertEqual(service.pageState, .waiting)
+            service.cancelPage()
+            block(false)
+            XCTAssertEqual(service.pageState, .cancelled)
+        }
+        XCTAssertEqual(requests, 0)
+        bus.link.closingCall = true
+        let opened = expectation(description: "Deferred external handoff only after the next call")
+        service.requestPage(authorized: { true }) { url, accepted in
+            XCTAssertEqual(url.absoluteString, ReleaseCatalog.page)
+            requests += 1
+            accepted(false)
+            opened.fulfill()
+        }
+        bus.media.phase = .listen
+        bus.link.closingCall = false
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(requests, 0)
+        bus.media.phase = .idle
+        await fulfillment(of: [opened], timeout: 2)
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(service.pageState, .failed)
+        bus.update(RoomConditions())
     }
 }
 #endif

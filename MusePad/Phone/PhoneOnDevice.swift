@@ -15,8 +15,7 @@ import UIKit
 
     init?(widget: Bool = false, _ callback: @escaping PhoneVoiceInput.Callback) {
         guard DeviceAudio.microphoneGranted, AppleListener.authorized,
-              let recognizer = SFSpeechRecognizer(locale: Locale(identifier: cabinText("en-US", "ja-JP"))),
-              recognizer.supportsOnDeviceRecognition, recognizer.isAvailable,
+              let recognizer = AppleListener.onDevice(for: CabinLanguage.current),
               let pcm = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000,
                                       channels: 1, interleaved: false) else { return nil }
         service = recognizer
@@ -41,8 +40,9 @@ import UIKit
                     decision = value.map(PhoneVoiceEvent.widget)
                 } else {
                     let value = PhoneVoiceWord.recognize(transcript.formattedString, alternatives: options,
-                        final: result.isFinal, segments: transcript.segments.count, duration: first.duration,
-                        confidence: first.confidence)
+                        final: result.isFinal, segments: transcript.segments.count,
+                        duration: last.timestamp + last.duration - first.timestamp,
+                        confidence: transcript.segments.map(\.confidence).min() ?? 0)
                     decision = value.map(PhoneVoiceEvent.answer)
                 }
             } else { decision = nil }

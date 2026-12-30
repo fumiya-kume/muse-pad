@@ -12,7 +12,10 @@ import XCTest
     var chat = LinkDestination.main
     var sends = 0
     var archive = Data()
-    var loseReceipt = false
+    enum Receipt {
+        case identified, empty(Int), noResponse, interrupted
+    }
+    var receipt = Receipt.identified
     lazy var media = MuseMedia(bus: bus, storage: MediaStorage(container: directory))
 
     init(bus supplied: RoomBus? = nil) {
@@ -42,10 +45,18 @@ import XCTest
             }
             self.archive.append(event.body)
             guard event.closed else { return }
-            let response: Data
-            if self.loseReceipt { response = Data() }
-            else { response = try LinkWire.encode(["result": ["message_id": "approved"]]) }
-            try self.peer.send(event.stream, status: 200, body: response, end: true)
+            switch self.receipt {
+            case .identified:
+                let response = try LinkWire.encode(["result": ["message_id": "approved"]])
+                try self.peer.send(event.stream, status: 200, body: response, end: true)
+            case .empty(let status):
+                try self.peer.send(event.stream, status: status, end: true)
+            case .noResponse:
+                try self.peer.reset(event.stream)
+            case .interrupted:
+                try self.peer.send(event.stream, status: 200, end: false)
+                try self.peer.reset(event.stream)
+            }
         }
     }
 
@@ -195,6 +206,71 @@ extension TrainerTests {
         XCTAssertThrowsError(try media.requestTrainingSend())
         XCTAssertEqual(room.sends, 0)
         XCTAssertTrue(room.peer.seen.isEmpty)
+    }
+
+    @MainActor func testRoomReleaseDuringReviewOrBeforeTransferLeavesNoSubmitAuthority() async throws {
+        let sample = try enrollmentFixture()
+        for approved in [false, true] {
+            var room: TrainingRoom? = TrainingRoom()
+            let observedBus = { [weak bus = room?.bus] in bus }
+            let media = try XCTUnwrap(room?.media)
+            let peer = try XCTUnwrap(room?.peer)
+            let directory = try XCTUnwrap(room?.directory)
+            defer {
+                media.halt()
+                peer.mux.close()
+                try? FileManager.default.removeItem(at: directory)
+            }
+            let owner = try XCTUnwrap(room?.owner)
+            media.bind()
+            room?.bus.passcodeSet = !approved
+            let saved = try XCTUnwrap(room?.prepare(sample.label, samples: sample.recordings))
+            let offer = try media.requestTrainingSend()
+            await offer.work?.value
+            let ticket = try XCTUnwrap(offer.ticket)
+            let decision = offer.decision
+            let pending: Task<Void, Never>
+            if approved {
+                media.approveTransfer(offer, decision: decision, manual: false, checkedChat: false)
+                pending = try XCTUnwrap(offer.work)
+                XCTAssertEqual(offer.stage, .sending)
+            } else {
+                let proof = try XCTUnwrap(TrainingReviewAccess(try XCTUnwrap(observedBus()), locallyUnlocked: true))
+                var opened = false
+                room?.bus.reviewTraining = {
+                    opened = true
+                    try? await Task.sleep(for: .seconds(5))
+                    return proof // Even a late successful proof must be ignored.
+                }
+                media.unlockTraining(offer, decision: decision)
+                pending = try XCTUnwrap(offer.verification)
+                for _ in 0..<100 where !opened { try await Task.sleep(for: .milliseconds(5)) }
+                XCTAssertTrue(opened)
+            }
+            XCTAssertEqual(observedBus()?.link.verifiedMediaOwner, owner)
+            XCTAssertTrue(media.bus === room?.bus)
+            XCTAssertTrue(media.training === offer)
+            XCTAssertTrue(ticket.isCurrent)
+            XCTAssertFalse(pending.isCancelled)
+            room = nil
+            XCTAssertNil(observedBus())
+            XCTAssertNil(media.bus)
+            for _ in 0..<100 where media.owner != nil { try await Task.sleep(for: .milliseconds(5)) }
+            await pending.value
+            XCTAssertNil(media.training)
+            XCTAssertNil(media.owner)
+            XCTAssertNil(offer.verification)
+            XCTAssertNil(offer.work)
+            XCTAssertNil(offer.access)
+            XCTAssertNil(offer.ticket)
+            XCTAssertFalse(ticket.isCurrent)
+            media.approveTransfer(offer, decision: decision, manual: true, checkedChat: true)
+            media.refuseTransfer(offer, decision: decision)
+            XCTAssertTrue(peer.seen.isEmpty)
+            let retained = try XCTUnwrap(media.storage.read(owner: owner).enrollment)
+            XCTAssertEqual(retained.id, saved.id)
+            XCTAssertEqual(retained.transfer, approved ? .unconfirmed : .recorded)
+        }
     }
 
     @MainActor func testPhoneBasedSendAndDeclineRequireANewReviewEvenAfterReconnect() async throws {
@@ -521,13 +597,44 @@ extension TrainerTests {
         XCTAssertEqual(media.choices.method, .paused)
     }
 
+    @MainActor func testNativeTrainingNeedsACompleteReceiptButNoReplyIdentifier() async throws {
+        let sample = try enrollmentFixture()
+        let cases: [(TrainingRoom.Receipt, WakeEnrollment.Transfer)] = [
+            (.empty(200), .sent), (.empty(204), .sent), (.interrupted, .unconfirmed)
+        ]
+        for (receipt, expected) in cases {
+            let room = TrainingRoom()
+            defer { room.clear() }
+            let set = try room.prepare(sample.label, samples: sample.recordings)
+            room.receipt = receipt
+            let media = room.media
+            let flow = try media.requestTrainingSend()
+            await flow.work?.value
+            let approval = flow.decision
+            media.approveTransfer(flow, decision: approval, manual: false, checkedChat: false)
+            await flow.work?.value
+            XCTAssertEqual(room.sends, 1)
+            XCTAssertNil(media.training)
+            XCTAssertEqual(media.choices.enrollment?.transfer, expected)
+            let saved = try media.storage.read(owner: room.owner)
+            XCTAssertEqual(saved.enrollment?.id, set.id)
+            XCTAssertEqual(saved.enrollment?.transfer, expected)
+            XCTAssertNil(saved.trained)
+            XCTAssertEqual(media.trainingStatus()["setup"] as? String, expected == .sent ? "sent" : "recorded")
+            media.approveTransfer(flow, decision: approval, manual: false, checkedChat: true)
+            XCTAssertEqual(room.sends, 1)
+            XCTAssertEqual(room.peer.seen.filter { $0.path == "/chat/stream" }.count, 1)
+            if expected == .sent { XCTAssertThrowsError(try media.requestTrainingSend()) }
+        }
+    }
+
     @MainActor func testNativeTransferLossNeedsFreshDecisionAndChatCheck() async throws {
         let room = TrainingRoom()
         defer { room.clear() }
         let sample = try enrollmentFixture()
         _ = try room.prepare(sample.label, samples: sample.recordings)
         let media = room.media
-        room.loseReceipt = true
+        room.receipt = .noResponse
         let send = try media.requestTrainingSend()
         await send.work?.value
         media.approveTransfer(send, decision: send.decision, manual: false, checkedChat: false)
@@ -546,6 +653,76 @@ extension TrainerTests {
         XCTAssertFalse(room.bus.trainingVisible)
         XCTAssertEqual(media.choices.enrollment?.transfer, .unconfirmed)
         XCTAssertNil(retry.ticket)
+        XCTAssertEqual(room.sends, 1)
+    }
+
+    @MainActor func testSameNameThreadRoundTripRetiresRecordingSendAndChangeDecisions() async throws {
+        let room = TrainingRoom()
+        defer { room.clear() }
+        let bus = room.bus
+        let media = room.media
+        let sample = try enrollmentFixture()
+        let previous = try room.prepare(sample.label, samples: sample.recordings)
+        let other = LinkDestination(name: previous.route.chatName, id: UUID())
+        bus.link.chatDestinations = [.main, other]
+        bus.link.chatNames = bus.link.chatDestinations.map(\.name)
+        @MainActor func selectOtherAndReturn() {
+            room.chat = other
+            bus.link.selectionID = other.id
+            XCTAssertEqual(bus.link.verifiedChatSelection, other)
+            room.chat = .main
+            bus.link.selectionID = nil
+            XCTAssertEqual(bus.link.verifiedChatSelection, LinkDestination.main)
+        }
+
+        let queued = try room.queuedDuringCall(previous.route)
+        selectOtherAndReturn()
+        media.finishCall(cue: false)
+        bus.conditions.inCall = false
+        bus.link.activeChat = nil
+        media.updateTraining(queued, now: media.now)
+        XCTAssertNil(media.training)
+        XCTAssertFalse(bus.media.capturing)
+        XCTAssertEqual(media.choices.enrollment, previous)
+
+        let preparing = try media.requestTrainingSend()
+        selectOtherAndReturn()
+        await preparing.work?.value
+        XCTAssertNil(preparing.ticket)
+        XCTAssertNil(media.training)
+
+        let offered = try media.requestTrainingSend()
+        await offered.work?.value
+        let oldDecision = offered.decision
+        XCTAssertTrue(media.validPress(offered, decision: oldDecision, stage: .sendReview))
+        selectOtherAndReturn()
+        media.approveTransfer(offered, decision: oldDecision, manual: false, checkedChat: false)
+        media.refuseTransfer(offered, decision: oldDecision)
+        media.updateTraining(offered, now: media.now)
+        XCTAssertNil(media.training)
+        XCTAssertNil(offered.ticket)
+        XCTAssertEqual(media.choices.enrollment, previous)
+        XCTAssertEqual(room.sends, 0)
+        XCTAssertTrue(room.peer.seen.isEmpty)
+
+        let fresh = try media.requestTrainingSend()
+        await fresh.work?.value
+        media.approveTransfer(fresh, decision: oldDecision, manual: false, checkedChat: false)
+        XCTAssertEqual(fresh.stage, .sendReview)
+        media.approveTransfer(fresh, decision: fresh.decision, manual: false, checkedChat: false)
+        await fresh.work?.value
+        XCTAssertEqual(room.sends, 1)
+        XCTAssertEqual(media.choices.enrollment?.transfer, .sent)
+        bus.download = { _, _ in sample.file }
+        let change = try media.requestTrainingResult(file: "checked.mrwake")
+        await change.work?.value
+        XCTAssertEqual(change.stage, .changeReview)
+        selectOtherAndReturn()
+        media.approveChange(change, decision: change.decision)
+        media.updateTraining(change, now: media.now)
+        XCTAssertNil(media.training)
+        XCTAssertNil(media.choices.trained)
+        XCTAssertEqual(media.choices.enrollment?.id, previous.id)
         XCTAssertEqual(room.sends, 1)
     }
 

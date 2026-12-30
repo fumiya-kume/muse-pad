@@ -5,6 +5,27 @@ import XCTest
 final class MusicRequestTests: XCTestCase {
     private let context = MusicRequestScope(generation: UUID(), queue: UUID(), conversation: UUID(), chat: "Room")
 
+    func testMusicRequestsSeparateOwnerActionsFromPlaybackAndMetadataGrants() {
+        let transport = ["media.play", "media.pause", "media.next", "media.previous", "media.restart"]
+        let listActions = ["media.play_item", "media.show_queue"]
+        for control in [false, true] {
+            for share in [false, true] {
+                func allows(_ origin: MusicOrigin, _ name: String) -> Bool {
+                    origin.denial(for: name, control: control, share: share) == nil
+                }
+                for name in transport + listActions {
+                    XCTAssertTrue(allows(.touch, name), name)
+                    XCTAssertEqual(allows(.shortcut, name), control, name)
+                    let remote = control && (transport.contains(name) || share)
+                    XCTAssertEqual(allows(.remote, name), remote, name)
+                }
+                for name in ["media.now_playing", "media.queue"] {
+                    XCTAssertEqual(allows(.remote, name), share, name)
+                }
+            }
+        }
+    }
+
     func testOnlyValidatedPlayablePositionsCanConsumeAnEcho() throws {
         var echoes = MusicEchoes()
         echoes.dispatchedLocally(.item(40), scope: context, now: 5)
@@ -65,5 +86,99 @@ final class MusicRequestTests: XCTestCase {
         XCTAssertTrue(echoes.consume(.pause, scope: context, now: 9))
         XCTAssertTrue(echoes.consume(.next, scope: context, now: 9))
         XCTAssertFalse(echoes.consume(.next, scope: context, now: 9))
+    }
+}
+
+extension MusicRequestTests {
+    #if os(iOS)
+    @MainActor func testDeniedPairedCommandsCheckGrantsBeforeOpeningThePlayer() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let bus = RoomBus()
+        let owner = UUID().uuidString
+        bus.link.vaultAccess = .ready
+        bus.link.owner = owner
+        bus.link.status = .ready
+        bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: owner))
+        let media = MuseMedia(bus: bus, storage: MediaStorage(container: directory))
+        media.owner = owner
+        media.music.attach(media)
+        media.music.registerCommands()
+
+        // No real selection or library grant is needed to reject an ungranted
+        // command. A revoked system grant can disconnect Music on every attempt.
+        let control = "Allow Music control in Settings."
+        let metadata = "Allow Music metadata in Settings."
+        let queue = "Allow Music access in Settings."
+        let attempts = [
+            ("media.play", false, false, control), ("media.restart", false, false, control),
+            ("media.pause", false, true, control), ("media.previous", false, false, control),
+            ("media.next", false, true, control), ("media.play_item", false, true, control),
+            ("media.play_item", true, false, metadata), ("media.now_playing", false, false, metadata),
+            ("media.now_playing", true, false, metadata), ("media.queue", true, false, metadata),
+            ("media.show_queue", false, true, queue), ("media.show_queue", true, false, queue)
+        ]
+        for (name, playback, sharing, reason) in attempts {
+            media.choices.musicConnected = true
+            media.choices.controlMusic = playback
+            media.choices.shareMusic = sharing
+            let command = try XCTUnwrap(bus.commands[name])
+            let input: RoomCommand.Object = name == "media.play_item" ? ["index": 1] : [:]
+            do {
+                _ = try await command.run(input)
+                XCTFail("Unexpectedly allowed \(name)")
+            } catch let failure as RoomFailure {
+                XCTAssertEqual(failure.reason, reason, name)
+            }
+            XCTAssertFalse(media.music.showingQueue)
+            XCTAssertNil(bus.player)
+        }
+    }
+
+    @MainActor func testSameChatKeepsOnlyReceiptsWhosePlaybackAndShortcutGrantsStillApply() {
+        enum Change: CaseIterable { case unchanged, destination, activeThread, presence, playback, master, newCall }
+        for change in Change.allCases {
+            let bus = RoomBus()
+            defer { withExtendedLifetime(bus) {} }
+            let media = MuseMedia(bus: bus)
+            let thread = UUID()
+            bus.link.selectionID = thread
+            media.choices.controlMusic = true
+            let previous = media.music.scope(media)
+            var echoes = MusicEchoes()
+            echoes.dispatchedLocally(.next, scope: previous, now: 1)
+            var live = bus.link
+            live.activeChat = live.selection
+            live.activeChatID = thread
+            bus.link = live
+            switch change {
+            case .unchanged: break
+            case .destination: bus.link.selection = "Other"; bus.link.selection = "Main"
+            case .activeThread: bus.link.activeChatID = UUID(); bus.link.activeChatID = thread
+            case .presence: bus.presenceAllowed = false; bus.presenceAllowed = true
+            case .playback: media.choices.controlMusic = false; media.choices.controlMusic = true
+            case .master: media.choices.shortcuts.enabled = false; media.choices.shortcuts.enabled = true
+            case .newCall: media.music.newConversation()
+            }
+            var ended = bus.link
+            ended.activeChat = nil
+            ended.activeChatID = nil
+            bus.link = ended
+            let current = media.music.scope(media)
+            XCTAssertEqual(echoes.consume(.next, scope: current, now: 2), change == .unchanged, String(describing: change))
+            XCTAssertFalse(echoes.consume(.next, scope: current, now: 3))
+        }
+    }
+    #endif
+
+    func testSameNameInSeparateChatThreadsCannotConsumeAReceipt() {
+        var echoes = MusicEchoes()
+        var thread = context
+        thread.thread = UUID()
+        echoes.dispatchedLocally(.next, scope: context, now: 1)
+        XCTAssertFalse(echoes.consume(.next, scope: thread, now: 1.5))
+        echoes.dispatchedLocally(.next, scope: thread, now: 2)
+        thread.chatGeneration &+= 1
+        XCTAssertFalse(echoes.consume(.next, scope: thread, now: 2.5))
     }
 }

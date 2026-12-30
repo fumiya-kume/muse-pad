@@ -25,6 +25,16 @@ struct RoomMinute: Codable, Equatable, Comparable, CustomStringConvertible {
     }
 
     var description: String { String(format: "%02d:%02d", minutes / 60, minutes % 60) }
+
+    func localized(_ locale: Locale = .autoupdatingCurrent) -> String {
+        // Use a fixed day and zone so the current day’s DST rules never move
+        // a wall-clock label. Wire values always keep the HH:MM format above.
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.timeStyle = .short
+        return formatter.string(from: Date(timeIntervalSinceReferenceDate: Double(minutes) * 60))
+    }
     static func < (lhs: Self, rhs: Self) -> Bool { lhs.minutes < rhs.minutes }
 }
 
@@ -47,6 +57,7 @@ struct RoomSpan: Codable, Equatable, CustomStringConvertible {
     }
 
     var description: String { "\(from)–\(to)" }
+    var localized: String { "\(from.localized()) – \(to.localized())" }
 
     func contains(_ time: RoomMinute) -> Bool {
         from < to ? time >= from && time < to : time >= from || time < to
@@ -64,6 +75,21 @@ struct PanelNotice: Codable, Equatable, Identifiable {
     let created: Date
 
     static let dayNames = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+    static func weekday(_ iso: Int, short: Bool = false, locale: Locale = .autoupdatingCurrent) -> String {
+        guard (1...7).contains(iso) else { return "" }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = locale
+        let names = short ? calendar.shortWeekdaySymbols : calendar.weekdaySymbols
+        return names[iso % 7]
+    }
+
+    static func dayList(_ weekdays: [Int]) -> String {
+        weekdays.compactMap { day -> String? in
+            guard (1...7).contains(day) else { return nil }
+            return dayNames[day - 1].prefix(3).lowercased()
+        }.joined(separator: ",")
+    }
 
     init(_ fields: RoomCommand.Object, at creation: Date) throws {
         id = UUID()
@@ -91,8 +117,17 @@ struct PanelNotice: Codable, Equatable, Identifiable {
         weekdays = set.sorted()
     }
 
-    var days: String {
-        weekdays.map { String(Self.dayNames[$0 - 1].prefix(3)) }.joined(separator: ",")
+    var days: String { Self.dayList(weekdays) }
+
+    var validStoredNotice: Bool {
+        (try? SpaceInput.name(name)) == name &&
+            request == request.trimmingCharacters(in: .whitespacesAndNewlines) &&
+            (1...600).contains(request.count) && !request.contains("\0") &&
+            ["left", "right"].contains(layout.side) && ["card", "full"].contains(layout.size) &&
+            (0..<1440).contains(span.from.minutes) && (0..<1440).contains(span.to.minutes) &&
+            span.from != span.to && weekdays.count <= 7 &&
+            weekdays.allSatisfy { (1...7).contains($0) } && weekdays == Set(weekdays).sorted() &&
+            created.timeIntervalSinceReferenceDate.isFinite
     }
 
     var summary: RoomCommand.Object {

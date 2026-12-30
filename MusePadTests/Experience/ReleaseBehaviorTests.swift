@@ -26,6 +26,22 @@ final class ReleaseBehaviorTests: XCTestCase {
         XCTAssertThrowsError(try ReleaseCatalog.history(builds, exact: nil, since: "2.0"))
     }
 
+    func testReleaseDisplayPreservesThePublishersDayAcrossLanguagesAndLeavesProtocolDatesAlone() throws {
+        let published = "2024-02-29"
+        let build = PublishedBuild(version: try XCTUnwrap(CabinVersion("1")), date: published, changes: [])
+        let report = ReleaseReport(current: "1", catalog: [build])
+        for language in ["en_US", "ja_JP", "zh_Hans_CN", "zh_Hant_TW"] {
+            let label = ReleaseCatalog.displayedDate(published, locale: Locale(identifier: language))
+            XCTAssertTrue(label.contains("29"), language)
+            XCTAssertTrue(label.contains("2024"), language)
+            XCTAssertNotEqual(label, published, language)
+            XCTAssertEqual(report.update["current_date"] as? String, published)
+        }
+        for invalid in ["", "2026-02-29", "2025-12", "unavailable"] {
+            XCTAssertEqual(ReleaseCatalog.displayedDate(invalid), invalid)
+        }
+    }
+
     func testRejectsMalformedReleaseDataWithoutReportingCurrent() {
         for invalid in ["", "v", "1.2.", "-1", "1.0+test", "0.1.2.3", "1.0002", "１.２"] {
             XCTAssertNil(CabinVersion(invalid))
@@ -84,5 +100,197 @@ final class ReleaseBehaviorTests: XCTestCase {
         }
         XCTAssertEqual(CabinPercentage.level(0), 1)
         XCTAssertEqual(CabinPercentage.level(100), 255)
+    }
+}
+
+extension ReleaseBehaviorTests {
+    func testFailureRetriesAfterTenMinutesAndEveryHandoffReportsInstallationOff() throws {
+        let launch = Date(timeIntervalSince1970: 1_800_000_000)
+        let attempted = launch.addingTimeInterval(180)
+        XCTAssertEqual(ReleaseCadence.next(launch: launch, lastAttempt: attempted, failed: true),
+                       attempted.addingTimeInterval(600))
+        let build = PublishedBuild(version: try XCTUnwrap(CabinVersion("2.1")), date: "2025-06-01", changes: [])
+        let report = ReleaseReport(current: "1", catalog: [build])
+        for state in [ReleasePageState.idle, .waiting, .opening, .opened, .failed, .cancelled] {
+            let request = report.response(installRequested: true, handoff: state)
+            let check = report.response(installRequested: false, handoff: state)
+            XCTAssertEqual(request["automatic"] as? String, "off")
+            XCTAssertEqual(request["installing"] as? Bool, false)
+            XCTAssertEqual(check["installing"] as? Bool, false)
+            XCTAssertNotEqual(request["note"] as? String, check["note"] as? String)
+            XCTAssertEqual(request["available"] as? String, "2.1.0")
+            if state != .idle {
+                XCTAssertTrue(try XCTUnwrap(request["note"] as? String).contains(state.report))
+            }
+        }
+    }
+
+    func testObservedVersionIsIndependentOfReceiptsThroughOfflineUpdatesRefusalsAndRollback() throws {
+        let grant = ReleaseConsent(owner: "unit", last: "1.0", thread: UUID())
+        let legacy = try JSONEncoder().encode(grant)
+        XCTAssertNil(try LinkWire.object(legacy)["pendingChange"])
+        let baseline = try JSONDecoder().decode(ReleaseConsent.self, from: legacy)
+        XCTAssertEqual(baseline.observing("v1.0.0"), baseline)
+        let rolledBack = baseline.observing("1.1").observing("1.0")
+        XCTAssertEqual(rolledBack, baseline)
+        XCTAssertNil(rolledBack.submitted("1"))
+        let first = try XCTUnwrap(baseline.observing("1.1").submitted("1.1"))
+        let offline = first.observing("1.2")
+        XCTAssertEqual(offline.last, "1.1")
+        XCTAssertEqual(offline.observing("v1.2.0"), offline)
+        let next = offline.observing("1.3")
+        let restored = try JSONDecoder().decode(ReleaseConsent.self, from: JSONEncoder().encode(next))
+        XCTAssertTrue(restored.notice("1.3").contains("(previously 1.2)"))
+        XCTAssertTrue(restored.needsNotice(for: "1.3"))
+        XCTAssertEqual(restored.thread, grant.thread)
+        let attempt = try XCTUnwrap(restored.submitted("1.3"))
+        let retry = try XCTUnwrap(restored.recovering("1.3", saved: attempt, failure: LinkFailure.http(429, 90),
+                                                    now: .now, uptime: 50))
+        XCTAssertEqual(retry.notice("1.3"), restored.notice("1.3"))
+        XCTAssertTrue(retry.needsNotice(for: "1.3"))
+        let back = retry.observing("1.1")
+        XCTAssertEqual(back.retryWait(at: .init(wall: .now, elapsed: 70)), 70)
+        XCTAssertNil(back.submitted("1.1"))
+        let upgrade = back.observing("1.4")
+        XCTAssertTrue(upgrade.notice("1.4").contains("(previously 1.1)"))
+        let sent = try XCTUnwrap(upgrade.submitted("1.4"))
+        XCTAssertFalse(sent.needsNotice(for: "1.4"))
+        XCTAssertNil(sent.observing("1.1").observing("1.4").submitted("1.4"))
+    }
+
+    func testReceiptBoundIncludesTheCutoffAndCannotReplayDisplacedOrUnconfirmedVersions() throws {
+        typealias Receipts = ReleaseConsent.Receipts
+        let limit = Receipts.capacity
+        let past = Set((2...(limit + 1)).map { String($0) + ".0.0" })
+        let full = Receipts(versions: past, through: nil)
+        XCTAssertTrue(full.valid)
+        let fresh = ReleaseConsent(owner: "scope", last: "1", thread: UUID(), receipts: full)
+        let submitted = try XCTUnwrap(fresh.submitted(String(limit + 2)))
+        let history = try XCTUnwrap(submitted.receipts)
+        XCTAssertTrue(history.valid)
+        XCTAssertEqual(history.versions.count + 1, limit)
+        XCTAssertEqual(history.through, "3.0.0")
+        XCTAssertFalse(history.versions.contains("2.0.0"))
+        XCTAssertFalse(history.versions.contains("3.0.0"))
+        let data = try JSONEncoder().encode(history)
+        XCTAssertEqual(Set(try LinkWire.object(data).keys), ["versions", "through"])
+        let restored = try JSONDecoder().decode(Receipts.self, from: data)
+        let next = ReleaseConsent(owner: fresh.owner, last: "0", thread: UUID(), receipts: restored)
+        XCTAssertNotEqual(next.thread, fresh.thread)
+        XCTAssertNil(next.submitted("1.0"))
+        XCTAssertNil(next.submitted("v2"))
+        XCTAssertNil(next.submitted("3.0"))
+        XCTAssertNil(next.submitted("4"))
+        XCTAssertNil(next.submitted(String(limit + 2)))
+        let later = try XCTUnwrap(next.submitted(String(limit + 3)))
+        XCTAssertEqual(later.receipts?.through, "4.0.0")
+        XCTAssertEqual(later.receipts?.versions.count, limit - 1)
+        XCTAssertNil(later.submitted("2.0.0"))
+        XCTAssertFalse(Receipts(versions: past, through: "1.0.0").valid)
+        XCTAssertFalse(Receipts(versions: ["1.0"], through: nil).valid)
+        XCTAssertFalse(Receipts(versions: ["1.0.0"], through: "2.0.0").valid)
+        XCTAssertFalse(Receipts(versions: ["1.0.0"], through: "invalid").valid)
+    }
+
+    func testVersionReceiptSurvivesRollbackAndOlderConsentWithoutAHistory() throws {
+        let grant = ReleaseConsent(owner: "unit", last: "1.0", thread: UUID())
+        let original = try JSONEncoder().encode(grant)
+        XCTAssertNil(try LinkWire.object(original)["announced"])
+        let restored = try JSONDecoder().decode(ReleaseConsent.self, from: original)
+        XCTAssertFalse(restored.needsNotice(for: "v1.0.0"))
+        XCTAssertFalse(restored.needsNotice(for: "other"))
+        let first = try XCTUnwrap(restored.submitted("1.1"))
+        let later = try XCTUnwrap(first.submitted("1.2"))
+        let cold = try JSONDecoder().decode(ReleaseConsent.self, from: JSONEncoder().encode(later))
+        XCTAssertNil(cold.submitted("v1.1.0"))
+        XCTAssertNil(cold.submitted("1.2"))
+        XCTAssertTrue(cold.needsNotice(for: "1.3"))
+        XCTAssertEqual(cold.thread, grant.thread)
+        XCTAssertFalse(cold.notice("1.3").contains("unit"))
+    }
+}
+
+extension ReleaseBehaviorTests {
+    func testRefusedVersionKeepsRetryAfterAcrossClockCorrectionsAndDeviceRestart() throws {
+        let wall = Date(timeIntervalSinceReferenceDate: 500)
+        let choice = ReleaseConsent(owner: "local", last: "1", thread: UUID())
+        let sent = try XCTUnwrap(choice.submitted("2"))
+        let held = try XCTUnwrap(choice.recovering("2", saved: sent, failure: LinkFailure.http(429, 90),
+                                                   now: wall, uptime: 50))
+        let cold = try JSONDecoder().decode(ReleaseConsent.self, from: JSONEncoder().encode(held))
+        for shift in [3600.0, -3600.0] {
+            let corrected = wall.addingTimeInterval(shift)
+            let resumed = try XCTUnwrap(cold.restored(at: .init(wall: corrected, elapsed: 55)))
+            XCTAssertEqual(resumed.retryWait(at: .init(wall: corrected, elapsed: 55)), 85)
+            XCTAssertEqual(resumed.retryWait(at: .init(wall: corrected, elapsed: 140)), 0)
+            let reboot = try XCTUnwrap(cold.restored(at: .init(wall: corrected, elapsed: 5)))
+            XCTAssertEqual(reboot.retryWait(at: .init(wall: corrected, elapsed: 5)), 85)
+            XCTAssertEqual(reboot.retryWait(at: .init(wall: corrected, elapsed: 50)), 40)
+            XCTAssertEqual(reboot.retryWait(at: .init(wall: corrected, elapsed: 90)), 0)
+        }
+        let posted = try XCTUnwrap(cold.submitted("2"))
+        XCTAssertNil(posted.serviceDelay)
+        XCTAssertNil(posted.retryAfter)
+        XCTAssertFalse(posted.needsNotice(for: "2"))
+    }
+
+    func testCivilOnlyVersionDelayMigratesOnceWithoutChangingAnnouncedVersionsOrDestination() throws {
+        let wall = Date(timeIntervalSinceReferenceDate: 500)
+        let grant = ReleaseConsent(owner: "local", last: "1", thread: UUID())
+        let choice = try XCTUnwrap(grant.submitted("2"))
+        let sent = try XCTUnwrap(choice.submitted("3"))
+        let held = try XCTUnwrap(choice.recovering("3", saved: sent, failure: LinkFailure.http(429, 90), now: wall))
+        let encoded = try JSONEncoder().encode(held)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacy.removeValue(forKey: "serviceDelay")
+        let old = try JSONDecoder().decode(ReleaseConsent.self, from: JSONSerialization.data(withJSONObject: legacy))
+        for offset in [90.0, 85, -7200] {
+            let clock = LinkInstant(wall: wall.addingTimeInterval(offset), elapsed: 1000)
+            let migrated = try XCTUnwrap(old.restored(at: clock))
+            let seconds = min(3600, 90 - offset)
+            XCTAssertEqual(migrated.retryWait(at: clock), seconds)
+            let saved = try JSONDecoder().decode(ReleaseConsent.self, from: JSONEncoder().encode(migrated))
+            let later = LinkInstant(wall: wall.addingTimeInterval(-86_400), elapsed: 1000 + seconds)
+            let resumed = try XCTUnwrap(saved.restored(at: later))
+            XCTAssertEqual(resumed.retryWait(at: later), 0)
+            XCTAssertEqual(resumed.thread, choice.thread)
+            XCTAssertEqual(resumed.owner, choice.owner)
+            XCTAssertFalse(resumed.needsNotice(for: "2"))
+            XCTAssertTrue(resumed.needsNotice(for: "3"))
+        }
+        legacy["serviceDelay"] = ["start": -1, "duration": 30]
+        let invalid = try JSONDecoder().decode(ReleaseConsent.self, from: JSONSerialization.data(withJSONObject: legacy))
+        XCTAssertNil(invalid.restored(at: .init(wall: wall, elapsed: 1)))
+    }
+
+    func testOnlyACertainRefusalCanUndoTheExactVersionMarkerAndOnlyMissingThreadsRotate() throws {
+        let time = Date(timeIntervalSinceReferenceDate: 500)
+        let original = ReleaseConsent(owner: "room", last: "1", thread: UUID())
+        let grant = try XCTUnwrap(original.submitted("2"))
+        let sent = try XCTUnwrap(grant.submitted("3"))
+        for code in [400, 403, 404, 410, 413, 422, 429] {
+            let failure = LinkFailure.http(code, 90)
+            let retry = try XCTUnwrap(grant.recovering("3", saved: sent, failure: failure, now: time))
+            XCTAssertEqual(retry.last, "2")
+            XCTAssertTrue(retry.needsNotice(for: "3"))
+            XCTAssertNil(retry.submitted("2"))
+            XCTAssertEqual(retry.thread == grant.thread, code != 404 && code != 410)
+            XCTAssertEqual(retry.retryAfter, code == 429 ? time.addingTimeInterval(90) : nil)
+            let cold = try JSONDecoder().decode(ReleaseConsent.self, from: JSONEncoder().encode(retry))
+            XCTAssertEqual(cold, retry)
+            XCTAssertNil(try XCTUnwrap(cold.submitted("3")).retryAfter)
+            XCTAssertNil(grant.recovering("3", saved: original, failure: failure, now: time))
+            var other = sent
+            other.thread = UUID()
+            XCTAssertNil(grant.recovering("3", saved: other, failure: failure, now: time))
+        }
+        for uncertain: LinkFailure in [.uncertain, .timeout, .closed, .refused, .http(408, nil),
+                                       .http(409, nil), .http(500, nil), .http(503, 120)] {
+            XCTAssertNil(grant.recovering("3", saved: sent, failure: uncertain, now: time))
+        }
+        let waiting = grant.recovering("3", saved: grant, failure: LinkFailure.http(503, 12), now: time)
+        XCTAssertEqual(waiting?.retryAfter, time.addingTimeInterval(30))
+        let throttled = grant.recovering("3", saved: sent, failure: LinkFailure.http(429, 6000), now: time)
+        XCTAssertEqual(throttled?.retryAfter, time.addingTimeInterval(3600))
     }
 }

@@ -11,6 +11,7 @@ struct BrowserRecipient: Equatable {
     let ready: Bool
     let destination: LinkDestination
     let activeChat: String?
+    let activeChatID: UUID?
     let chatGeneration: UInt64
 
     init(_ link: RoomLinkState) {
@@ -19,6 +20,7 @@ struct BrowserRecipient: Equatable {
         ready = verified && link.status == .ready && link.chatStorage == .ready
         destination = LinkDestination(name: link.selection, id: link.selectionID)
         activeChat = link.activeChat
+        activeChatID = link.activeChatID
         chatGeneration = link.chatGeneration
     }
 }
@@ -101,7 +103,7 @@ struct BrowserRecipient: Equatable {
         if let review {
             guard let targets = browser.latest, targets.approval == review,
                   targets.ticket == request.uuidString, targets.document == document,
-                  targets.lease == lease, targets.expires > Date() else {
+                  targets.lease == lease, targets.validity.current() else {
                 valid = false
                 return false
             }

@@ -9,7 +9,7 @@ struct LinkRemovalRecord: Codable {
     private let action: UInt8
 
     static func encode(_ action: LinkReset, installation: UUID) throws -> Data {
-        guard action != .recover else { throw LinkFailure.refused }
+        guard action != .recover, action != .pairAgain else { throw LinkFailure.refused }
         let record = Self(version: 1, installation: installation, action: action.rawValue)
         return try JSONEncoder().encode(record)
     }
@@ -17,7 +17,7 @@ struct LinkRemovalRecord: Codable {
     static func decode(_ data: Data, installation: UUID) throws -> LinkReset {
         guard let record = try? JSONDecoder().decode(Self.self, from: data),
               record.version == 1, record.installation == installation,
-              let action = LinkReset(rawValue: record.action), action != .recover
+              let action = LinkReset(rawValue: record.action), action != .recover, action != .pairAgain
         else { throw LinkVaultIssue.corrupt }
         return action
     }

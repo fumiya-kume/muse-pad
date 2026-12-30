@@ -172,12 +172,23 @@ struct LinkAccount: Codable {
     let preferred: String?
     var access: String
     var refresh: String
-    var saved: Date
-    var rotation: Date?
+    private(set) var saved: Date
+    private(set) var rotation: Date?
     private(set) var lastWake: Date?
+    private var periodic: LinkCooldown?
+    private var rotationHold: LinkCooldown?
+    private var wakeHold: LinkCooldown?
+    private struct WakeDelay: Codable {
+        let until: Date
+        let next: TimeInterval
+        let timer: LinkCooldown?
+    }
+    private var wakeDelays: [String: WakeDelay]?
     var boundVM: String?
+    /// A hostname fallback is adequate for routing, never for migrating data.
+    var explicitVM: String?
 
-    init(provision: LinkObject, node: String, now: Date = Date()) throws {
+    init(provision: LinkObject, node: String, now: Date = Date(), uptime: TimeInterval = LinkInstant.uptime) throws {
         guard provision["ssid"] is String, provision["password"] is String,
               provision["token_type"] as? String == "device",
               let access = LinkRules.token(provision["access_token"]),
@@ -192,6 +203,7 @@ struct LinkAccount: Codable {
         self.owner = UUID()
         self.node = node
         self.saved = now
+        self.periodic = LinkCooldown(start: uptime, duration: 10_800)
         self.access = access
         self.refresh = refresh
         self.host = LinkRules.noiseHost
@@ -200,11 +212,85 @@ struct LinkAccount: Codable {
         self.preferred = LinkRules.vmID(provision["preferred_vm_id"])
     }
 
+    /// Legacy records have only a civil date. Begin a bounded hold when
+    /// no reliable elapsed-time marker exists. Never infer a completed
+    /// cooldown from a user-adjustable clock.
+    mutating func restoreTimers(at time: LinkInstant) {
+        let elapsed = time.elapsed
+        periodic = periodic?.restored(at: elapsed) ??
+            LinkCooldown(start: elapsed, duration: min(10_800, max(0, 10_800 - time.wall.timeIntervalSince(saved))))
+        if rotation != nil {
+            rotationHold = rotationHold?.restored(at: elapsed) ?? LinkCooldown(start: elapsed, duration: 315)
+        }
+        if lastWake != nil {
+            wakeHold = wakeHold?.restored(at: elapsed) ?? LinkCooldown(start: elapsed, duration: 30)
+        }
+        wakeDelays = wakeDelays?.mapValues { record in
+            let timer = record.timer?.restored(at: elapsed) ?? LinkCooldown(start: elapsed, duration: 3_600)
+            return WakeDelay(until: record.until, next: record.next, timer: timer)
+        }
+    }
+
+    func refreshIn(at time: LinkInstant) -> TimeInterval {
+        if rotation != nil { return rotationHold?.remaining(at: time.elapsed) ?? 315 }
+        return periodic?.remaining(at: time.elapsed) ??
+            min(10_800, max(0, 10_800 - time.wall.timeIntervalSince(saved)))
+    }
+
+    mutating func markRotation(at time: LinkInstant, timeout: TimeInterval = 0) {
+        rotation = time.wall.addingTimeInterval(timeout)
+        rotationHold = LinkCooldown(start: time.elapsed, duration: 300 + timeout)
+    }
+
+    mutating func clearRotation() {
+        rotation = nil
+        rotationHold = nil
+    }
+
+    mutating func recordTokenTime(at time: LinkInstant) {
+        saved = time.wall
+        periodic = LinkCooldown(start: time.elapsed, duration: 10_800)
+    }
+
     /// Store the attempt with the paired account so foreground restoration and
     /// access-token rotation cannot reset the account-wide wake interval.
-    mutating func reserveWake(_ vm: String, at now: Date) -> Bool {
-        guard boundVM == vm, now.timeIntervalSince(lastWake ?? .distantPast) >= 30 else { return false }
-        lastWake = now
+    mutating func reserveWake(_ vm: String, at time: LinkInstant) -> Bool {
+        guard boundVM == vm, (lastWake == nil || wakeHold?.remaining(at: time.elapsed) == 0) else { return false }
+        if let delay = wakeDelays?[vm], delay.timer?.remaining(at: time.elapsed) != 0 { return false }
+        lastWake = time.wall
+        wakeHold = LinkCooldown(start: time.elapsed, duration: 30)
+        return true
+    }
+
+    /// Only the response for the current reservation can affect this VM.
+    /// Keep the unjittered interval so variation does not compound on each try.
+    mutating func finishWake(_ vm: String, reserved: LinkInstant, status: Int?, retry: TimeInterval?, now: LinkInstant,
+                             jitter: Double = .random(in: 1...1.25)) -> Bool {
+        guard boundVM == vm, reserved.wall == lastWake, reserved.elapsed == wakeHold?.start else { return false }
+        var records = wakeDelays ?? [:]
+        let delay: TimeInterval
+        let next: TimeInterval
+        switch status {
+        case 401, 403, 404:
+            delay = 600
+            next = 60
+        case 429, 503:
+            if let retry, retry.isFinite {
+                delay = min(3600, max(30, retry))
+                next = 60
+            } else {
+                let base = min(3600, max(60, records[vm]?.next ?? 60))
+                delay = min(3600, base * min(1.25, max(1, jitter)))
+                next = min(3600, base * 2)
+            }
+        default:
+            guard records.removeValue(forKey: vm) != nil else { return false }
+            wakeDelays = records.isEmpty ? nil : records
+            return true
+        }
+        records[vm] = WakeDelay(until: now.wall.addingTimeInterval(delay), next: next,
+                                timer: LinkCooldown(start: now.elapsed, duration: delay))
+        wakeDelays = records
         return true
     }
 
@@ -212,16 +298,21 @@ struct LinkAccount: Codable {
         "Bearer hatch_refresh:" + (refresh.components(separatedBy: ":").last ?? "")
     }
 
-    mutating func commitRefresh(_ object: LinkObject, now: Date) throws {
-        guard LinkWire.validReply(object) else { throw LinkFailure.authentication }
+    mutating func commitRefresh(_ object: LinkObject, now: Date, uptime: TimeInterval = LinkInstant.uptime) throws {
         let payload = object["payload"] as? LinkObject ?? object
-        guard let newAccess = LinkRules.token(payload["access_token"]),
+        // An explicit failure at either level makes the entire pair
+        // uncertain, even if the service also returned both strings.
+        guard LinkWire.validReply(object), LinkWire.validReply(payload),
+              LinkWire.bool(object["payload"]) != false,
+              object["success"] == nil || LinkWire.bool(object["success"]) == true,
+              payload["success"] == nil || LinkWire.bool(payload["success"]) == true,
+              let newAccess = LinkRules.token(payload["access_token"]),
               let newRefresh = LinkRules.token(payload["refresh_token"]),
               !newRefresh.hasSuffix(":") else { throw LinkFailure.authentication }
         access = newAccess
         refresh = newRefresh
-        saved = now
-        rotation = nil
+        recordTokenTime(at: LinkInstant(wall: now, elapsed: uptime))
+        clearRotation()
     }
 }
 
@@ -229,6 +320,8 @@ struct LinkVM {
     let id: String
     let auth: String
     let isDefault: Bool
+    let explicitID: String?
+    let suspended: Bool
 
     init?(_ entry: LinkObject) {
         guard let token = LinkRules.token(entry["vm_auth_token"]) else { return nil }
@@ -241,6 +334,8 @@ struct LinkVM {
               let id = LinkRules.vmID(entry["vm_id"]) ?? LinkRules.vmID(url.host?.components(separatedBy: ".").first)
         else { return nil }
         self.id = id
+        explicitID = LinkRules.vmID(entry["vm_id"])
+        suspended = explicitID != nil && entry["vm_state"] as? String == "SUSPENDED"
         auth = token
         isDefault = LinkWire.bool(entry["default"]) ?? LinkWire.bool(entry["is_default"]) ?? false
     }
@@ -251,6 +346,15 @@ struct LinkVM {
         }
         let machines = list.compactMap { ($0 as? LinkObject).flatMap(LinkVM.init) }
         if let bound {
+            // A suspended VM may have no usable socket parameters. Its
+            // exact authenticated identifier still proves its status, never
+            // the right to substitute a different machine or to send data.
+            if let row = list.compactMap({ $0 as? LinkObject }).first(where: {
+                LinkRules.vmID($0["vm_id"]) == bound && $0["vm_state"] as? String == "SUSPENDED"
+            }) {
+                guard let machine = LinkVM(row) else { throw LinkSuspension(vm: bound) }
+                return machine
+            }
             guard let match = machines.first(where: { $0.id == bound }) else { throw LinkFailure.unavailable }
             return match
         }

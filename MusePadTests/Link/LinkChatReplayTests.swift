@@ -24,6 +24,172 @@ final class LinkChatReplayTests: XCTestCase {
         return try await client.subscribe(room)
     }
 
+    @MainActor private func completed(_ memory: LinkChatReplay, room: LinkDestination,
+                                      user: String, events: Data) async throws -> LinkTurn {
+        let peer = LinkTestService()
+        defer { peer.mux.close() }
+        let client = LinkChatClient(mux: peer.mux, node: "unit")
+        let channel = try await subscription(client, peer: peer, room: room, bytes: events)
+        try peer.send(channel.stream.id, end: true)
+        return try await client.replies(memory.turn(room, receipt: receipt(room, user: user)),
+                                        stream: channel, replay: memory) { _ in }
+    }
+
+    @MainActor func testLongSideChatRetiresOldRowsAndTasksWithoutLosingFirstOrMultipleNewReplies() async throws {
+        let memory = LinkChatReplay()
+        let room = LinkDestination(name: "Side", id: UUID())
+        for start in [0, 100, 200] {
+            var events = Data()
+            for number in start..<(start + 100) {
+                events += try line(room, "message.assistant", ["id": "row-" + String(number),
+                    "task_id": "task-" + String(number), "content": "Earlier"])
+            }
+            let prior = try await completed(memory, room: room, user: "turn-" + String(start), events: events)
+            XCTAssertEqual(prior.rows.count, 100)
+        }
+
+        var events = try line(room, "message.assistant", ["id": "assistant-msg-row-0", "content": "Old"])
+        events += try line(room, "task.status", ["task_id": "task-0", "status": "failed"])
+        events += try line(room, "delta.message_start", ["id": "alias", "task_id": "task-1"])
+        events += try line(room, "message.assistant", ["id": "assistant-msg-alias", "content": "Old"])
+        events += try line(room, "message.assistant", ["id": "first", "content": "First"])
+        events += try line(room, "message.assistant", ["id": "second", "content": "Second",
+                                                       "reply_to_message_id": "current"])
+        events += try line(room, "message.assistant", ["id": "third", "content": "Third",
+                                                       "parent_message_id": "assistant-msg-first"])
+        let current = try await completed(memory, room: room, user: "current", events: events)
+        XCTAssertEqual(current.rows.map(\.text), ["First", "Second", "Third"])
+
+        let audio = LinkTestService()
+        defer { audio.mux.close() }
+        audio.handle = { [weak audio] request in
+            guard request.kind == 2 else { return }
+            try audio?.send(request.stream, status: 200, body: Data([1]), end: true)
+        }
+        var spoken: [String] = []
+        let client = LinkChatClient(mux: audio.mux, node: "unit")
+        await client.speak(current.rows, authorized: { true }) { _, text in spoken.append(text) }
+        XCTAssertEqual(spoken, ["First", "Second", "Third"])
+        XCTAssertEqual(audio.seen.filter { $0.kind == 2 }.map(\.path),
+                       ["first", "second", "third"].map { "/api/voice/tts-stream?message_id=" + $0 })
+
+        let other = LinkDestination(name: "Side", id: UUID())
+        for (scope, chat) in [(memory, other), (LinkChatReplay(), room)] {
+            let new = try line(chat, "message.assistant", ["id": "row-0", "task_id": "task-0", "content": "Separate"])
+            let reply = try await completed(scope, room: chat, user: "current", events: new)
+            XCTAssertEqual(reply.rows.map(\.text), ["Separate"])
+        }
+    }
+
+    @MainActor func testAnotherAuthorsLiveRowsStayExcludedAcrossOwnerEchoAndNextPost() async throws {
+        let memory = LinkChatReplay()
+        let room = LinkDestination(name: "Side", id: UUID())
+        var events = try line(room, "message.user", ["id": "guest"])
+        events += try line(room, "delta.message_start", ["id": "hidden", "task_id": "other-task"])
+        events += try line(room, "message.user", ["id": "one"])
+        events += try line(room, "message.assistant", ["id": "assistant-msg-hidden", "content": "Other reply"])
+        events += try line(room, "task.status", ["task_id": "other-task", "status": "failed"])
+        events += try line(room, "delta.message_start", ["id": "late", "task_id": "other-task"])
+        events += try line(room, "message.assistant", ["id": "assistant-msg-late", "content": "Other reply"])
+        events += try line(room, "delta.message_start", ["id": "detached", "parent_message_id": "guest"])
+        events += try line(room, "delta.message_start", ["id": "first", "task_id": "my-task"])
+        events += try line(room, "message.user", ["id": "guest-again"])
+        events += try line(room, "message.assistant", ["id": "assistant-msg-first", "content": "My correction"])
+        events += try line(room, "task.status", ["task_id": "my-task", "status": "completed"])
+        events += try line(room, "message.assistant", ["id": "second", "parent_message_id": "one",
+                                                       "content": "My second reply"])
+        let first = try await completed(memory, room: room, user: "one", events: events)
+        XCTAssertEqual(first.rows.map(\.text), ["My correction", "My second reply"])
+
+        var next = try line(room, "task.status", ["task_id": "other-task", "status": "failed"])
+        for key in ["hidden", "late", "detached"] {
+            next += try line(room, "message.assistant", ["id": "assistant-msg-" + key, "content": "Stale"])
+        }
+        next += try line(room, "message.assistant", ["id": "fresh", "content": "Next reply"])
+        let second = try await completed(memory, room: room, user: "two", events: next)
+        XCTAssertEqual(second.rows.map(\.text), ["Next reply"])
+    }
+
+    @MainActor func testLateTaskOnAnExcludedAliasCannotAddSpeechOrFailTheNewTurn() async throws {
+        for previousPost in [true, false] {
+            let memory = LinkChatReplay()
+            let room = LinkDestination(name: "Side", id: UUID())
+            var events = Data()
+            if previousPost {
+                let old = try line(room, "message.assistant", ["id": "x", "content": "Earlier"])
+                let initial = try await completed(memory, room: room, user: "earlier", events: old)
+                XCTAssertEqual(initial.rows.map(\.text), ["Earlier"])
+            } else {
+                events += try line(room, "message.user", ["id": "guest"])
+                events += try line(room, "delta.message_start", ["id": "x"])
+            }
+            events += try line(room, "message.user", ["id": "mine"])
+            events += try line(room, "delta.message_start", ["id": "first", "task_id": "active",
+                                                             "reply_to_message_id": "mine"])
+            events += try line(room, "delta.text_append", ["id": "first", "text": "Draft"])
+            events += try line(room, "message.assistant", ["id": "assistant-msg-x", "task_id": "late",
+                                                           "content": "Earlier"])
+            events += try line(room, "message.assistant", ["id": "y", "task_id": "late", "content": "Stale sibling"])
+            events += try line(room, "message.assistant", ["id": "assistant-msg-y", "content": "Stale correction"])
+            events += try line(room, "task.status", ["task_id": "late", "status": "failed"])
+            // A duplicate of x cannot invalidate a known current task.
+            events += try line(room, "message.assistant", ["id": "x", "task_id": "active", "content": "Stale"])
+            events += try line(room, "message.assistant", ["id": "assistant-msg-first", "content": "Current"])
+            events += try line(room, "message.assistant", ["id": "sibling", "task_id": "active", "content": "More"])
+            events += try line(room, "task.status", ["task_id": "active", "status": "completed"])
+            let current = try await completed(memory, room: room, user: "mine", events: events)
+            XCTAssertEqual(current.rows.map(\.text), ["Current", "More"])
+
+            let audio = LinkTestService()
+            defer { audio.mux.close() }
+            audio.handle = { [weak audio] request in
+                guard request.kind == 2 else { return }
+                try audio?.send(request.stream, status: 200, body: Data([1]), end: true)
+            }
+            var spoken = [String]()
+            let client = LinkChatClient(mux: audio.mux, node: "unit")
+            await client.speak(current.rows, authorized: { true }) { _, text in spoken.append(text) }
+            XCTAssertEqual(spoken, ["Current", "More"])
+            XCTAssertEqual(audio.seen.filter { $0.kind == 2 }.map(\.path), [
+                "/api/voice/tts-stream?message_id=assistant-msg-first", "/api/voice/tts-stream?message_id=sibling"
+            ])
+
+            var next = try line(room, "task.status", ["task_id": "late", "status": "failed"])
+            next += try line(room, "message.assistant", ["id": "y", "content": "Old"])
+            next += try line(room, "message.assistant", ["id": "new", "content": "New"])
+            let last = try await completed(memory, room: room, user: "again", events: next)
+            XCTAssertEqual(last.rows.map(\.text), ["New"])
+        }
+    }
+
+    @MainActor func testIncompleteReplayHistoryRequiresCurrentAncestryAndPreservesCorrectionsAndTaskSiblings() async throws {
+        for memory in [LinkChatReplay(referenceLimit: 1), LinkChatReplay(byteLimit: 4)] {
+            let room = LinkDestination(name: "Side", id: UUID())
+            var history = try line(room, "message.assistant", ["id": "past", "content": "Old"])
+            history += try line(room, "message.assistant", ["id": "overflow", "task_id": "old-work", "content": "Old"])
+            let old = try await completed(memory, room: room, user: "one", events: history)
+            XCTAssertEqual(old.rows.count, 2)
+
+            var events = try line(room, "message.user", ["id": "two"])
+            events += try line(room, "message.assistant", ["id": "overflow", "content": "Stale"])
+            events += try line(room, "task.status", ["task_id": "old-work", "status": "failed"])
+            events += try line(room, "delta.message_start", ["id": "first", "parent_message_id": "two",
+                                                             "task_id": "fresh"])
+            events += try line(room, "delta.text_append", ["id": "first", "text": "Initial"])
+            events += try line(room, "delta.message_done", ["id": "first"])
+            events += try line(room, "message.assistant", ["id": "assistant-msg-first", "content": "Corrected"])
+            events += try line(room, "message.assistant", ["id": "second", "task_id": "fresh", "content": "Sibling"])
+            events += try line(room, "message.assistant", ["id": "third", "parent_message_id": "first", "content": "Child"])
+            let next = try await completed(memory, room: room, user: "two", events: events)
+            XCTAssertEqual(next.rows.map(\.text), ["Corrected", "Sibling", "Child"])
+            XCTAssertEqual(next.rows.first?.server, "assistant-msg-first")
+            var later = memory.turn(room, receipt: try receipt(room, user: "three"))
+            let stale = try line(room, "message.assistant", ["id": "first", "content": "Past correction"])
+            try later.receive(XCTUnwrap(LinkChatEvent(stale)))
+            XCTAssertTrue(later.rows.isEmpty)
+        }
+    }
+
     @MainActor func testDisconnectAndCancellationRetireFinalPartialAndTaskIDsBeforeNextReceipt() async throws {
         for partial in [true, false] {
             for disconnect in [true, false] {

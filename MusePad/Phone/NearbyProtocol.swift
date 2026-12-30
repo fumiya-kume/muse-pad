@@ -65,13 +65,18 @@ struct NearbyLease {
     mutating func revoke() { confirmed = nil }
 }
 
-struct NearbyNote: Codable, Equatable {
+struct NearbyNote: Codable, Equatable, Identifiable {
     var id: UUID
     var text: String
     var source: String
+    // Set together only for an explicitly queued note from a short outage.
+    var recovery: UUID?
+    var created: Date?
+    var silent: Bool?
 
     var valid: Bool {
-        guard !source.isEmpty, source.utf8.count <= 100,
+        guard (recovery == nil) == (created == nil), created?.timeIntervalSince1970.isFinite != false,
+              !source.isEmpty, source.utf8.count <= 100,
               source.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
                   (97...122).contains($0) || $0 == 45 || $0 == 46 }),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -88,15 +93,216 @@ struct NearbyFrame: Codable, Equatable {
     var note: NearbyNote?
     var receipt: UUID?
     var withdrawn: UUID?
+    var noteScope: UUID?
 
     enum CodingKeys: String, CodingKey {
-        case accepted = "a", acceptsNotes = "b", note = "n", receipt = "r", withdrawn = "w"
+        case accepted = "a", acceptsNotes = "b", note = "n", receipt = "r", withdrawn = "w", noteScope = "s"
     }
 
     func valid(fromTablet: Bool) -> Bool {
+        if noteScope != nil && (!fromTablet || !acceptsNotes) { return false }
         if !accepted && (acceptsNotes || note != nil || receipt != nil || withdrawn != nil) { return false }
         if fromTablet { return note == nil && withdrawn == nil }
         return !acceptsNotes && receipt == nil && !(note != nil && withdrawn != nil) && (note?.valid ?? true)
+    }
+}
+
+/// An opt-in, foreground-only queue on iPhone. A new session must prove
+/// continuity of the iPad's note permission before it gets any text.
+struct NoteOutbox: Equatable {
+    private(set) var notes = [NearbyNote]()
+    private var scope: UUID?
+    private var lost: ContinuousClock.Instant?
+    private var resumed: ContinuousClock.Instant?
+    private var offered: UUID?
+    private(set) var confirmed = 0
+    private(set) var unconfirmed = 0
+
+    enum Progress: Equatable {
+        case waiting, received(UUID), noReceipt, stopped, expired
+    }
+
+    mutating func interrupted(scope: UUID, at now: ContinuousClock.Instant) {
+        self = Self()
+        self.scope = scope
+        lost = now
+    }
+
+    func waiting(at now: ContinuousClock.Instant) -> Bool {
+        guard let lost else { return false }
+        return resumed == nil && now >= lost && now <= lost.advanced(by: .seconds(120))
+    }
+
+    func candidate(_ item: NearbyNote, date: Date, at now: ContinuousClock.Instant) -> NearbyNote? {
+        guard waiting(at: now), notes.count < 40, let scope, item.silent != true else { return nil }
+        var queued = item
+        queued.recovery = scope
+        queued.created = date
+        return queued.valid ? queued : nil
+    }
+
+    mutating func queue(_ item: NearbyNote, date: Date, at now: ContinuousClock.Instant) -> Bool {
+        guard let queued = candidate(item, date: date, at: now),
+              !notes.contains(where: { $0.id == queued.id }) else { return false }
+        notes.append(queued)
+        return true
+    }
+
+    mutating func remove(_ id: UUID) {
+        if id == offered { offered = nil }
+        notes.removeAll { $0.id == id }
+    }
+
+    /// The devices alternate an authenticated poll and exactly one response.
+    /// A subsequent poll settles only the head offered on the preceding one.
+    /// Missing confirmation is never a receipt or permission to retry.
+    mutating func settle(_ poll: NearbyFrame, at now: ContinuousClock.Instant) -> Progress {
+        guard let offered, notes.first?.id == offered else { return .waiting }
+        guard poll.accepted, poll.valid(fromTablet: true) else {
+            self = Self()
+            return .stopped
+        }
+        if poll.receipt == offered {
+            remove(offered)
+            confirmed += 1
+            return .received(offered)
+        }
+        guard poll.acceptsNotes, poll.noteScope == scope else {
+            self = Self()
+            return .stopped
+        }
+        guard delivering(at: now) else {
+            self = Self()
+            return .expired
+        }
+        remove(offered)
+        unconfirmed += 1
+        return .noReceipt
+    }
+
+    mutating func next(scope current: UUID?, at now: ContinuousClock.Instant) -> NearbyNote? {
+        guard let current, current == scope, !notes.isEmpty,
+              waiting(at: now) || delivering(at: now) else {
+            self = Self()
+            return nil
+        }
+        if resumed == nil { resumed = now }
+        offered = notes.first?.id
+        return notes.first
+    }
+
+    func delivering(at now: ContinuousClock.Instant) -> Bool {
+        guard let resumed else { return false }
+        return resumed <= now && now < resumed.advanced(by: .seconds(15))
+    }
+}
+
+/// Compare the authorization at the poll with the one at publication. The
+/// receiver returns true only for a saved note or a confirmed duplicate.
+enum NoteReceipt: Equatable {
+    case unauthorized, unconfirmed, confirmed(UUID)
+
+    static func review(_ note: NearbyNote, requested: UUID?, current: UUID?,
+                       receive: (NearbyNote) -> Bool) -> Self {
+        guard let requested, requested == current, note.recovery == nil || note.recovery == requested else {
+            return .unauthorized
+        }
+        guard note.valid, note.silent != true, receive(note) else { return .unconfirmed }
+        return .confirmed(note.id)
+    }
+}
+
+/// Advance past a declined recovery item without a two-second gap. An older
+/// helper may keep offering it. Never poll rapidly for the same refused item.
+struct NotePollInterval {
+    private var refused: UUID?
+
+    mutating func next(after note: NearbyNote, requested scope: UUID, received: Bool) -> Duration {
+        guard note.recovery == scope else { return NearbyWire.interval }
+        if received {
+            refused = nil
+        } else {
+            guard refused != note.id else { return NearbyWire.interval }
+            refused = note.id
+        }
+        return .milliseconds(100)
+    }
+}
+
+/// In-memory iPad recovery window for exactly one selected sender. Long
+/// absences, permission changes and restarts create a different scope.
+struct NoteRecovery: Equatable {
+    enum Decision: Equatable { case accept, duplicate, ignore }
+    private struct Moment: Equatable {
+        let date: Date
+        let elapsed: ContinuousClock.Instant
+    }
+    private var scope: UUID?
+    private var lost: Moment?
+    private var resumed: Moment?
+    private var delivered = [NearbyNote]()
+    private var withdrawn = Set<UUID>()
+    var recovering: Bool { lost != nil }
+
+    mutating func disconnected(date: Date, at now: ContinuousClock.Instant) {
+        guard scope != nil, lost == nil || resumed != nil else { return }
+        lost = Moment(date: date, elapsed: now)
+        resumed = nil
+        delivered.removeAll()
+        withdrawn.removeAll()
+    }
+
+    mutating func connected(date: Date, at now: ContinuousClock.Instant) -> UUID {
+        if let resumed, now >= resumed.elapsed.advanced(by: .seconds(15)) {
+            self.resumed = nil
+            lost = nil
+            delivered.removeAll()
+            withdrawn.removeAll()
+        }
+        if let lost, resumed == nil {
+            let seconds = date.timeIntervalSince(lost.date)
+            if (-5...125).contains(seconds), now >= lost.elapsed, now <= lost.elapsed.advanced(by: .seconds(120)) {
+                resumed = Moment(date: date, elapsed: now)
+            } else { self = Self() }
+        }
+        if let scope { return scope }
+        let value = UUID()
+        scope = value
+        return value
+    }
+
+    mutating func withdraw(_ id: UUID) {
+        if withdrawn.count < 80 { withdrawn.insert(id) }
+    }
+
+    /// Keep the identifier of the stored card when the sender issues a
+    /// different receipt ID for the same message in this recovery window.
+    func originalID(for note: NearbyNote) -> UUID? {
+        guard let event = note.created, let scope, note.recovery == scope else { return nil }
+        return delivered.first {
+            $0.text == note.text && $0.source == note.source &&
+                ($0.id == note.id || abs(event.timeIntervalSince($0.created ?? .distantPast)) <= 5)
+        }?.id
+    }
+
+    func check(_ note: NearbyNote, date: Date, at now: ContinuousClock.Instant) -> Decision {
+        guard note.valid, note.silent != true, !withdrawn.contains(note.id) else { return .ignore }
+        guard let origin = note.recovery else { return .accept }
+        guard origin == scope, let lost, let resumed, let event = note.created,
+              now >= resumed.elapsed, now < resumed.elapsed.advanced(by: .seconds(15)),
+              (-5...20).contains(date.timeIntervalSince(resumed.date)),
+              event >= lost.date.addingTimeInterval(-5), event <= resumed.date.addingTimeInterval(5) else {
+            return .ignore
+        }
+        if let prior = delivered.first(where: { $0.id == note.id }) {
+            return prior.text == note.text && prior.source == note.source ? .duplicate : .ignore
+        }
+        if originalID(for: note) != nil { return .duplicate }
+        return delivered.count < 40 ? .accept : .ignore
+    }
+
+    mutating func published(_ note: NearbyNote) {
+        if note.recovery == scope, scope != nil, delivered.count < 40 { delivered.append(note) }
     }
 }
 

@@ -6,6 +6,25 @@ import CoreFoundation
 enum BrowserAddress {
     static let home = URL(string: "https://muse.ai/")!
 
+    /// Keep the address the owner tapped even if the page redirects while
+    /// they type. Decoding can turn data into delimiters such as /, & or #.
+    struct Edit {
+        let location: URL?
+
+        var display: String {
+            guard let location else { return "" }
+            return location.absoluteString.removingPercentEncoding ?? location.absoluteString
+        }
+
+        func destination(_ input: String) -> URL? {
+            if let location, input.utf8.elementsEqual(display.utf8) {
+                // Recheck the original spelling with the typed URL policy.
+                return BrowserAddress.parse(location.absoluteString)
+            }
+            return BrowserAddress.destination(input)
+        }
+    }
+
     static func destination(_ input: String?) -> URL? {
         guard let input else { return home }
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -92,25 +111,72 @@ enum BrowserAddress {
 /// Only ordinary link activations can become a fresh secure GET.
 /// Forms, subframes, automatic windows and redirects never get that privilege.
 enum BrowserNavigationPlan: Equatable {
-    case deny, proceed, open(URL)
+    case deny, proceed, open(URL), child(URL)
 
     init(url: URL?, activated: Bool, method: String?, mainSource: Bool, mainTarget: Bool?, download: Bool) {
         guard !download else { self = .deny; return }
         if mainTarget == nil || (activated && mainTarget == true) {
             guard activated, mainSource, method == "GET",
                   let target = BrowserAddress.secureDestination(url) else { self = .deny; return }
-            self = .open(target)
+            self = mainTarget == nil ? .child(target) : .open(target)
         } else {
             self = BrowserAddress.permits(url) ? .proceed : .deny
         }
     }
 }
 
+/// The active page is outside this stack. Entries are the root followed
+/// by the hidden children we can return to, in opening order.
+struct BrowserParents<Page> {
+    private(set) var pages: [Page] = []
+    var previous: Page? { pages.last }
+
+    mutating func push(_ page: Page) -> Page? {
+        pages.append(page)
+        return pages.count > 3 ? pages.remove(at: 1) : nil
+    }
+
+    mutating func pop() -> Page? { pages.popLast() }
+}
+
+/// Several processes can disappear together under memory pressure. There is
+/// only one outstanding recovery for this browser, regardless of page count.
+struct BrowserRecovery {
+    typealias Time = ContinuousClock.Instant
+    private(set) var due: Time?
+    private var stableSince: Time?
+    private var nextDelay = 2
+
+    mutating func stopped(now: Time = .now) {
+        guard due == nil else { return }
+        if let stableSince, now >= stableSince.advanced(by: .seconds(1800)) { nextDelay = 2 }
+        stableSince = nil
+        due = now.advanced(by: .seconds(nextDelay))
+        nextDelay = min(600, nextDelay * 2)
+    }
+
+    mutating func loaded(now: Time = .now) {
+        if due == nil, stableSince == nil { stableSince = now }
+    }
+
+    mutating func cancel() { due = nil }
+
+    mutating func destination(now: Time = .now) -> URL? {
+        guard let due, now >= due else { return nil }
+        self.due = nil
+        // Do not replay the previous URL, history, form data or JavaScript.
+        return BrowserAddress.home
+    }
+}
+
 /// A second, native pass over the already filtered, isolated-world output.
 /// Never copy an arbitrary page dictionary into a command response.
 enum BrowserPrivacy {
+    // Fixed source shared by the isolated reader, its attribute history and
+    // the native export filter. A page can use either script in any locale.
+    static let chineseMarker = #"密[码碼]|口令|通行[码碼]|通行密[钥鑰]|密[钥鑰]|私[钥鑰]|[验驗][证證][码碼]|[认認][证證][码碼]|[确確][认認][码碼]|校[验驗][码碼]|安全[码碼]|[动動][态態][码碼]|一次性|[简簡][讯訊][码碼]|令牌|憑證|凭证|登入|登[录錄]|[账帳][户戶号號]|身[份分][证證]|信用卡|[银銀]行卡|卡[号號]|出生日期|[电電][话話]|手[机機]|住址|地址|姓名|[邮郵]箱|[电電]子[邮郵]件|[电電]子信箱|[个個]人[资資]料|[个個]人信息"#
     private static let privateMarker = try! NSRegularExpression(pattern:
-        #"(?i)(?:pass[\s_-]*(?:word|code|key)|\bpwd\b|secret|access[\s_-]*key|api[\s_-]*key|token|bearer|auth(?:orization|entication)?\b|cookies?|\bsession\b|log[\s_-]*in|sign[\s_-]*in|verif(?:y|ication)|one[\s_-]*time|\b(?:otp|pin|cvv|cvc|ssn|2fa|mfa|totp)\b|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|personal[\s_-]*(?:details|data)|birth[\s_-]*date|address\s*[:=]|\bcode\s*[:=]|パス(?:ワード|コード|キー)|暗証|認証|確認コード|ワンタイム|ログイン|サインイン|秘密|トークン|口座|クレジット|カード番号|セキュリティコード|生年月日|電話番号|住所|氏名|メールアドレス|@[\p{L}\d.\-]+|[\p{Nd}][\p{Nd} ().+\-]{2,}[\p{Nd}]|[A-Za-z0-9_\-]{24,}|(?:https?://|www\.)\S+)"#)
+        #"(?i)(?:pass[\s_-]*(?:word|code|key)|\bpwd\b|secret|access[\s_-]*key|api[\s_-]*key|token|bearer|auth(?:orization|entication)?\b|cookies?|\bsession\b|log[\s_-]*in|sign[\s_-]*in|verif(?:y|ication)|one[\s_-]*time|\b(?:otp|pin|cvv|cvc|ssn|2fa|mfa|totp)\b|security[\s_-]*code|credit[\s_-]*card|card[\s_-]*number|personal[\s_-]*(?:details|data)|birth[\s_-]*date|address\s*[:=]|\bcode\s*[:=]|パス(?:ワード|コード|キー)|暗証|認証|確認コード|ワンタイム|ログイン|サインイン|秘密|トークン|口座|クレジット|カード番号|セキュリティコード|生年月日|電話番号|住所|氏名|メールアドレス|\#(chineseMarker)|@[\p{L}\d.\-]+|[\p{Nd}][\p{Nd} ().+\-]{2,}[\p{Nd}]|[A-Za-z0-9_\-]{24,}|(?:https?://|www\.)\S+)"#)
     private static let spaces = try! NSRegularExpression(pattern: #"\s+"#)
 
     static func sensitive(_ input: String) -> Bool {
@@ -202,6 +268,7 @@ struct BrowserAccess {
     private(set) var controller = Controller.person
     private(set) var sharing = false
     private(set) var allowsChanges = false
+    private(set) var playing = false
     private(set) var lease = UUID()
     private var lastUse: Time
     private var lastMuse: Time?
@@ -234,6 +301,14 @@ struct BrowserAccess {
             allowsChanges = false
         }
         lastMuse = nil
+        if stopSharing { lastUse = now }
+    }
+
+    /// Playback protects the viewing session, never the remote controller.
+    /// A fresh 15-minute interval starts when playback actually stops.
+    mutating func playback(_ active: Bool, now: Time = .now) {
+        guard active != playing else { return }
+        playing = active
         lastUse = now
     }
 
@@ -243,8 +318,31 @@ struct BrowserAccess {
     }
 
     func expiration(now: Time = .now, deciding: Bool) -> Expiry {
+        if !playing, !deciding, now >= lastUse.advanced(by: .seconds(900)) { return .close }
         if let lastMuse, now >= lastMuse.advanced(by: .seconds(45)) { return .takeBack }
-        if !deciding, now >= lastUse.advanced(by: .seconds(900)) { return .close }
         return .none
+    }
+}
+
+/// A delayed timer must never extend a browser decision or the time allowed
+/// to deliver that reviewed excerpt. The transport has its own longer limit.
+struct BrowserReviewWindow {
+    let expires: Date
+    let limit: ContinuousClock.Instant
+
+    init(date: Date = .now, now: ContinuousClock.Instant = .now) {
+        expires = date.addingTimeInterval(35)
+        limit = now.advanced(by: .seconds(35))
+    }
+
+    func current(date: Date = .now, now: ContinuousClock.Instant = .now) -> Bool {
+        date < expires && now < limit
+    }
+
+    func remaining(date: Date = .now, now: ContinuousClock.Instant = .now) -> Int {
+        guard current(date: date, now: now) else { return 0 }
+        let parts = now.duration(to: limit).components
+        let secondsLeft = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+        return Int(min(35, secondsLeft, expires.timeIntervalSince(date)).rounded(.up))
     }
 }

@@ -194,8 +194,10 @@ private struct VideoSurface: View {
             .frame(width: edge, height: edge)
             .clipShape(Circle())
             Text(stage.connected
-                 ? cabinText("Audio connected. Waiting for video.", "音声で通話中です。映像を待っています。")
-                 : cabinText("Connecting video…", "ビデオを接続中…"))
+                 ? cabinText("Audio connected. Waiting for video.", "音声で通話中です。映像を待っています。",
+                 "语音已连接。正在等待视频。", "語音已連線。正在等候視訊。")
+                 : cabinText("Connecting video…", "ビデオを接続中…",
+                 "正在连接视频…", "正在連接視訊…"))
                 .multilineTextAlignment(.center)
                 .font(.subheadline.weight(.medium))
                 .minimumScaleFactor(0.75)

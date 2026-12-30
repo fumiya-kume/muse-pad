@@ -37,6 +37,13 @@ import XCTest
         try self.handle?(request)
     }
 
+    /// Interrupt just the response being tested, leaving the authenticated
+    /// channel available for a later, independent owner decision.
+    func reset(_ stream: UInt64) throws {
+        let reset = LinkProto.bytes(5, LinkProto.number(1, 1))
+        try mux.receive(LinkProto.bytes(1, LinkProto.number(1, stream) + reset))
+    }
+
     func send(_ stream: UInt64, status: Int? = nil, body: Data = Data(),
               headers: [(String, String)] = [], end: Bool = false) throws {
         var data = Data()
@@ -96,6 +103,129 @@ final class LinkStreamTests: XCTestCase {
         await Task.yield()
         peer.mux.close()
         do { _ = try await worker.value; XCTFail() } catch LinkFailure.closed {}
+    }
+
+    func testInvocationHistoryBudgetsReserveSpaceForFreshWorkAndNeverEvictKnownIDs() {
+        var history = LinkInvocationHistory()
+        for index in 0..<LinkInvocationHistory.maxCount {
+            if index == LinkInvocationHistory.maxCount / 2 { XCTAssertTrue(history.needsRenewal) }
+            guard history.insert("n" + String(index)) == .fresh else { return XCTFail("Distinct number rejected") }
+        }
+        XCTAssertEqual(history.insert("n0"), .repeated)
+        XCTAssertEqual(history.insert("n101"), .repeated)
+        XCTAssertEqual(history.insert("snew"), .full)
+        XCTAssertEqual(history.insert("n0"), .repeated)
+
+        history = LinkInvocationHistory()
+        let width = 512
+        for index in 0..<(LinkInvocationHistory.maxBytes / width) {
+            let key = String(index).padding(toLength: width, withPad: "x", startingAt: 0)
+            guard history.insert(key) == .fresh else { return XCTFail("Distinct string rejected") }
+        }
+        XCTAssertTrue(history.needsRenewal)
+        XCTAssertEqual(history.insert("n0"), .full)
+        XCTAssertEqual(history.insert("0" + String(repeating: "x", count: width - 1)), .repeated)
+    }
+
+    @MainActor private func settled(_ condition: @MainActor () -> Bool) async throws {
+        let limit = ContinuousClock.now.advanced(by: .seconds(3))
+        while !condition() {
+            guard ContinuousClock.now < limit else { throw LinkFailure.timeout }
+            await Task.yield()
+        }
+    }
+
+    @MainActor func testOldIDStillSuppressedAfter520CompletedInvocationsAndNewIDsProceed() async throws {
+        let peer = LinkTestService()
+        var calls = 0
+        var replies = 0
+        var stream: UInt64 = 0
+        let command = RoomCommand("unit.once", "Count invocations") { _ in
+            calls += 1
+            return [:]
+        }
+        let control = LinkControl(commands: [command.name: command])
+        peer.handle = { [weak peer] frame in
+            guard let peer, frame.kind == 4 else { return }
+            var decoder = LinkRecords()
+            let record = try XCTUnwrap(decoder.read(frame.body).first)
+            if record["method"] as? String == "link.register" {
+                stream = frame.stream
+                let id = try XCTUnwrap(record["id"] as? String)
+                try peer.send(stream, status: 200, body: LinkRecords.encode(["id": id, "ok": true]))
+            } else {
+                XCTAssertEqual(LinkWire.bool(record["ok"]), true)
+                replies += 1
+            }
+        }
+        let worker = Task { @MainActor in try await control.run(peer.mux, node: "unit") }
+        defer { peer.mux.close(); worker.cancel() }
+        try await settled { control.idleForRegistration }
+        func invocation(_ id: Any) throws -> Data {
+            try LinkRecords.encode(["method": "link.invoke", "command": "unit.once", "id": id])
+        }
+        for start in stride(from: 0, to: 520, by: 4) {
+            var batch = Data()
+            for id in start..<(start + 4) { batch.append(try invocation(id)) }
+            try peer.send(stream, body: batch)
+            try await settled { replies == start + 4 && control.idleForRegistration }
+        }
+        XCTAssertEqual(calls, 520)
+        let mixed = try invocation(0) + invocation(1) + invocation("0") + invocation("another")
+        try peer.send(stream, body: mixed)
+        try await settled { replies >= 522 && control.idleForRegistration }
+        XCTAssertEqual(calls, 522)
+        XCTAssertEqual(replies, 522)
+    }
+
+    @MainActor func testDisconnectRetiresPendingInvocationBeforeReusingAnIDForAnotherOwner() async throws {
+        var pending: CheckedContinuation<Void, Never>?
+        defer { pending?.resume() }
+        var retired = false
+        for old in [true, false] {
+            let peer = LinkTestService()
+            var calls = 0
+            var results: [String] = []
+            let command = RoomCommand(protected: "unit.protected", "Hold the first reply") { _ in
+                calls += 1
+                if old { await withCheckedContinuation { pending = $0 } }
+                return RoomReply(["scope": old ? "old" : "new"], authorized: { true },
+                                 retire: { if old { retired = true } })
+            }
+            let control = LinkControl(commands: [command.name: command])
+            peer.handle = { [weak peer] frame in
+                guard let peer, frame.kind == 4 else { return }
+                var decoder = LinkRecords()
+                let record = try XCTUnwrap(decoder.read(frame.body).first)
+                if record["method"] as? String == "link.register" {
+                    let id = try XCTUnwrap(record["id"] as? String)
+                    let ack = try LinkRecords.encode(["id": id, "ok": true])
+                    let command = try LinkRecords.encode(["id": "same", "method": "link.invoke",
+                                                          "command": "unit.protected"])
+                    try peer.send(frame.stream, status: 200, body: ack + command + command)
+                } else {
+                    let payload = try XCTUnwrap(record["payload"] as? LinkObject)
+                    results.append(try XCTUnwrap(payload["scope"] as? String))
+                }
+            }
+            let worker = Task { @MainActor in try await control.run(peer.mux, node: old ? "first" : "second") }
+            defer { peer.mux.close(); worker.cancel() }
+            if old {
+                try await settled { pending != nil }
+                XCTAssertFalse(control.idleForRegistration)
+                XCTAssertTrue(results.isEmpty)
+            } else {
+                try await settled { !results.isEmpty && control.idleForRegistration }
+                pending?.resume()
+                pending = nil
+                try await settled { retired }
+                XCTAssertEqual(results, ["new"])
+            }
+            XCTAssertEqual(calls, 1)
+            peer.mux.close()
+            do { try await worker.value; XCTFail("Unexpected normal close") } catch LinkFailure.closed {}
+            XCTAssertFalse(control.registered)
+        }
     }
 
     @MainActor func testRegistrationAndDeduplicatedInvoke() async throws {
@@ -196,7 +326,7 @@ final class LinkStreamTests: XCTestCase {
     }
 
     @MainActor func testServiceCooldownSurvivesEarlyReplyAndResetAndBlocksManualWake() async throws {
-        let now = Date(timeIntervalSince1970: 0)
+        let now: TimeInterval = 0
         for status in [429, 503] {
             for step in [2, 4] {
                 for interrupted in [false, true] {
@@ -218,11 +348,11 @@ final class LinkStreamTests: XCTestCase {
                         var schedule = LinkBackoff()
                         let seconds = schedule.delay(for: received, vm: "sample", retry: retry, uptime: 31)
                         XCTAssertEqual(seconds, 120)
-                        let deadline = now.addingTimeInterval(seconds)
+                        let deadline = now + seconds
                         var plan = LinkReconnect()
                         plan.wait()
                         XCTAssertFalse(plan.request(running: true, deadline: deadline,
-                                                    now: now.addingTimeInterval(119)))
+                                                    now: now + 119))
                         XCTAssertNil(plan.takeWake(status: received, vm: "sample", retry: retry))
                         XCTAssertTrue(plan.request(running: true, deadline: deadline, now: deadline))
                     }
@@ -232,6 +362,25 @@ final class LinkStreamTests: XCTestCase {
                 }
             }
         }
+    }
+
+    @MainActor func testRetryDateUsesTheResponseClockEvenWhenTheDeviceClockIsWrong() async throws {
+        let sent = "Thu, 01 Jan 1970 00:02:00 GMT"
+        let retry = "Thu, 01 Jan 1970 00:05:00 GMT"
+        for adjustment: TimeInterval in [3_600, -3_600] {
+            let local = Date(timeIntervalSince1970: 120 + adjustment)
+            XCTAssertEqual(LinkRetryAfter.parse(retry, responseDate: sent, now: local), 180)
+            XCTAssertEqual(LinkRetryAfter.parse("240", responseDate: sent, now: local), 240)
+        }
+        let peer = LinkTestService()
+        defer { peer.mux.close() }
+        peer.handle = { [weak peer] frame in
+            guard frame.kind == 2 else { return }
+            try peer?.send(frame.stream, status: 503, headers: [("Retry-After", retry), ("Date", sent)], end: true)
+        }
+        let rejection = LinkRejection()
+        _ = try await peer.mux.request(LinkRequest("/check"), rejection: rejection)
+        XCTAssertEqual(rejection.cooldown, .http(503, 180))
     }
 
     func testResponseDelayParsesDeltaSecondsAndDatesAndRejectsInvalidValues() {

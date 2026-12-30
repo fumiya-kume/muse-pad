@@ -11,15 +11,17 @@ enum PhoneVoiceWord: Equatable {
         let value = raw.trimmingCharacters(in: .whitespaces)
             .folding(options: [.widthInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
         switch value {
-        case "yes", "はい": return .yes
-        case "no", "いいえ": return .no
+        case "yes", "はい", "是", "是的": return .yes
+        case "no", "いいえ", "否", "不", "不是": return .no
         default: return nil
         }
     }
 
     static func recognize(_ text: String, alternatives: [String], final: Bool, segments: Int,
                           duration: Double, confidence: Float) -> PhoneVoiceWord? {
-        guard final, segments == 1, (0.08...1.4).contains(duration), confidence >= 0.8, confidence <= 1,
+        let segmentedChinese = segments == 2 && ["是的", "不是"].contains(text.trimmingCharacters(in: .whitespaces))
+        guard final, segments == 1 || segmentedChinese, (0.08...1.4).contains(duration),
+              confidence >= 0.8, confidence <= 1,
               let word = parse(text), alternatives.allSatisfy({ parse($0) == word }) else { return nil }
         return word
     }
@@ -100,7 +102,11 @@ enum WidgetVoiceWord: String, Equatable {
         let text = SpokenText.normalized(raw).trimmingCharacters(in: .whitespaces)
         switch text {
         case "yes", "allow", "allow once", "はい", "許可", "今回だけ", "今回のみ許可", "この版だけ許可": return .once
-        case "always allow", "いつも許可", "常に許可": return .remember
+        case "是", "是的", "允许", "允許", "仅此一次", "僅此一次", "只允许一次", "只允許一次",
+             "允许一次", "允許一次", "仅本次允许", "僅本次允許": return .once
+        case "always allow", "いつも許可", "常に許可", "始终允许", "始終允許", "一律允许", "一律允許",
+             "总是允许", "總是允許", "一直允许", "一直允許": return .remember
+        case "否", "不", "不是", "拒绝", "拒絕", "不允许", "不允許", "不同意": return .decline
         case "no", "deny", "decline", "いいえ", "拒否", "許可しない", "だめ": return .decline
         default: return nil
         }

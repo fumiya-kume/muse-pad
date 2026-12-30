@@ -102,3 +102,35 @@ final class EnrollmentTests: XCTestCase {
         }
     }
 }
+
+extension EnrollmentTests {
+    func testAllPracticePromptsUseTheChosenLanguageWithoutRenamingTheOwnersPhrase() {
+        let phrase = "原樣 · 雪あかり"
+        let requests = ["what time is it?", "今何時？", "现在几点？", "現在幾點？"]
+        for (language, firstRequest) in zip(CabinLanguage.allCases, requests) {
+            var capture = EnrollmentCapture(now: 0, cueLength: 0)
+            for line in TrainerLine.plan {
+                let prompt = line.prompt(phrase: phrase, language: language)
+                switch line.group {
+                case .word: XCTAssertEqual(prompt, phrase)
+                case .sentences:
+                    XCTAssertTrue(prompt.hasPrefix(phrase))
+                    if line.number == 1 { XCTAssertTrue(prompt.hasSuffix(firstRequest)) }
+                case .talk:
+                    XCTAssertFalse(prompt.contains(phrase))
+                    XCTAssertFalse(prompt.isEmpty)
+                }
+            }
+            XCTAssertTrue(capture.recordings.isEmpty)
+            capture.erase()
+        }
+    }
+
+    func testChineseEverydayPromptsAvoidTheOwnersPhraseEvenWhenAStandardLineContainsIt() throws {
+        let example = try XCTUnwrap(TrainerLine.plan.first { $0.group == .talk })
+        for language: CabinLanguage in [.simplified, .traditional] {
+            let hint = example.prompt(phrase: "喝杯茶", language: language)
+            XCTAssertFalse(hint.contains("喝杯茶"))
+        }
+    }
+}

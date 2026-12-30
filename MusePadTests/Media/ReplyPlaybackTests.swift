@@ -13,8 +13,8 @@ import XCTest
     var done = [@MainActor () -> Void]()
     var failAt: Int?
 
-    init() {
-        let room = RoomBus()
+    init(in existingRoom: RoomBus? = nil) {
+        let room = existingRoom ?? RoomBus()
         bus = room
         let output = MuseMedia(bus: room)
         media = output
@@ -152,6 +152,224 @@ final class ReplyPlaybackTests: XCTestCase {
         for finish in p.done { finish() }
         XCTAssertEqual(p.call.gate.releaseTime, 0)
         XCTAssertFalse(p.bus.media.capturing)
+    }
+}
+#endif
+
+#if os(iOS)
+extension ReplyPlaybackTests {
+    @MainActor func testShortReplyGapRejectsRoomNoiseButTapEndsItImmediately() throws {
+        let p = ReplyPlayback()
+        p.call.gate.inputLatency = 0
+        p.call.gate.outputLatency = 0
+        p.receive(480)
+        p.media.event(.speechStarted, for: p.call)
+        XCTAssertEqual(p.call.gate.queuedSamples, 480)
+        try XCTUnwrap(p.done.first)()
+        let gap = p.call.replyGapUntil
+        XCTAssertFalse(p.call.acceptsInput(at: gap - 0.1))
+        p.media.event(.speechStarted, for: p.call)
+        XCTAssertEqual(p.call.speechStarts, 0)
+        p.receive(480)
+        p.media.interruptReply()
+        XCTAssertEqual(p.call.replyGapUntil, 0)
+        XCTAssertEqual(p.call.gate.queuedSamples, 0)
+        p.done.last?()
+        XCTAssertEqual(p.call.replyGapUntil, 0)
+    }
+}
+#endif
+
+#if os(iOS)
+extension ReplyPlaybackTests {
+    @MainActor func testContinuedSilentVideoPacketsAllowTheNormalIdleCountdown() throws {
+        let p = ReplyPlayback()
+        p.call.gate.video = true
+        p.receive(480, level: 440)
+        try XCTUnwrap(p.done.first)()
+        let start = max(p.call.replyGapUntil, p.call.gate.releaseTime)
+        for n in 0...15 {
+            p.receive(480, level: 0)
+            try XCTUnwrap(p.done.last)()
+            let t = start + Double(n)
+            let result = p.call.clock.check(now: t, available: p.call.acceptsInput(at: t),
+                                            busy: p.call.speaking(at: t))
+            if n == 10 { XCTAssertEqual(result, .waiting(5)) }
+            if n == 15 { XCTAssertEqual(result, .finish) }
+        }
+    }
+}
+#endif
+
+#if os(iOS)
+extension ReplyPlaybackTests {
+    @MainActor func testNoPrivateDecisionDuringCuesSentenceGapsOrSilentQueuedTail() throws {
+        let p = ReplyPlayback()
+        p.call.gate.inputLatency = 0
+        p.call.gate.outputLatency = 0
+        p.call.cueEnds = 5
+        XCTAssertFalse(p.call.permitsDecision(at: 4.99))
+        XCTAssertTrue(p.call.permitsDecision(at: 5))
+        p.call.cueEnds = 0
+        p.receive(480)
+        XCTAssertFalse(p.call.permitsDecision(at: .greatestFiniteMagnitude))
+        try XCTUnwrap(p.done.first)()
+        let gap = p.call.replyGapUntil
+        XCTAssertTrue(p.call.gate.permits(gap - 0.1))
+        XCTAssertFalse(p.call.permitsDecision(at: gap - 0.1))
+        XCTAssertTrue(p.call.permitsDecision(at: gap))
+        p.receive(480, level: 0)
+        XCTAssertFalse(p.call.permitsDecision(at: gap))
+        try XCTUnwrap(p.done.last)()
+        XCTAssertTrue(p.call.permitsDecision(at: gap))
+    }
+}
+#endif
+
+#if os(iOS)
+@MainActor private final class SpeechPlaybackSession: LinkVoiceSession {
+    var discarded = 0
+    var sent = 0
+    var interruptions = 0
+    var closes = 0
+    var onClose: (@MainActor () -> Void)?
+    func discardInput() { discarded += 1 }
+    func send(_ frame: Data) { sent += 1 }
+    func interrupt() { interruptions += 1 }
+    func close() {
+        closes += 1
+        let callback = onClose
+        onClose = nil
+        callback?()
+    }
+}
+
+extension ReplyPlaybackTests {
+    @MainActor func testRoomTapStopsFinalAudioOnceWithoutReopeningTheCall() throws {
+        for end in [LinkVoiceEvent.remoteStop, .ended(nil)] {
+            let room = RoomController(installFeatures: { _, _ in })
+            room.foreground = true
+            room.bus.link.vaultAccess = .ready
+            room.bus.link.owner = "reply-test"
+            room.bus.link.status = end == .remoteStop ? .ready : .serviceUnavailable
+            room.bus.presenceAllowed = true
+            let p = ReplyPlayback(in: room.bus)
+            p.media.bind()
+            room.bus.reconnect = { XCTFail("Interrupting audio must not reconnect") }
+            room.bus.startCall = { XCTFail("Interrupting audio must not open another call") }
+            let session = SpeechPlaybackSession()
+            p.call.session = session
+            session.onClose = { p.media.event(.ended(nil), for: p.call) }
+            p.bus.media.phase = .listen
+            p.bus.media.level = 0.5
+            p.bus.media.capturing = true
+            p.bus.media.countdown = 3
+
+            // Both events arrive before the next periodic display update.
+            p.receive(48_000)
+            let beforeEnd = session.discarded
+            p.media.event(end, for: p.call)
+            let deadline = try XCTUnwrap(p.call.drainUntil)
+            XCTAssertEqual(session.discarded, beforeEnd + 1)
+            XCTAssertEqual(p.bus.media.phase, .speak)
+            XCTAssertFalse(p.bus.media.capturing)
+            XCTAssertEqual(p.bus.media.level, 0)
+            XCTAssertNil(p.bus.media.countdown)
+            XCTAssertEqual(p.call.gate.queuedSamples, 48_000)
+            XCTAssertEqual(session.closes, 0)
+            room.tapMuse()
+            XCTAssertNil(p.media.call)
+            XCTAssertEqual(p.bus.media.phase, .idle)
+            XCTAssertFalse(p.bus.media.capturing)
+            XCTAssertEqual(p.call.gate.queuedSamples, 0)
+            XCTAssertEqual(p.call.gate.audibleSamples, 0)
+            XCTAssertEqual(p.media.closingCueUntil, 0)
+            XCTAssertEqual(session.closes, 1)
+            XCTAssertEqual(session.interruptions, 0)
+
+            // A late completion, duplicate end and expired timer belong only
+            // to this call. An independently opened reply remains playable.
+            let next = LiveAudioCall(origin: .tap, video: false, now: p.media.now,
+                                     chat: "Main", previous: [], wait: .standard)
+            p.media.call = next
+            next.ready = true
+            var played = [@MainActor () -> Void]()
+            p.media.play(VoicePCM.bytes([Int16](repeating: 500, count: 480)), in: next) { _, done in
+                played.append(done)
+            }
+            for finish in p.done { finish() }
+            p.media.event(.remoteStop, for: p.call)
+            p.media.advance(p.call, now: deadline + 1)
+            XCTAssertTrue(p.media.call === next)
+            XCTAssertEqual(next.gate.audibleSamples, 480)
+            XCTAssertEqual(p.call.replyGapUntil, 0)
+            XCTAssertEqual(session.closes, 1)
+            XCTAssertEqual(session.sent, 0)
+            try XCTUnwrap(played.first)()
+            XCTAssertEqual(next.gate.queuedSamples, 0)
+            p.media.finishCall(cue: false)
+        }
+    }
+
+    @MainActor func testUninterruptedFinalReplyPlaysThroughAfterAnEarlierTurnWasInterrupted() throws {
+        let p = ReplyPlayback()
+        let session = SpeechPlaybackSession()
+        p.call.session = session
+        p.receive(480)
+        p.media.interruptReply()
+        XCTAssertTrue(p.media.call === p.call)
+        XCTAssertEqual(session.interruptions, 1)
+        p.receive(960)
+        p.media.event(.remoteStop, for: p.call)
+        p.media.event(.ended(nil), for: p.call)
+        p.media.microphone([Int16](repeating: 700, count: 480), in: p.call)
+        p.media.advance(p.call, now: p.media.now)
+        XCTAssertEqual(p.call.pacer.count, 0)
+        XCTAssertEqual(session.sent, 0)
+        XCTAssertEqual(session.closes, 0)
+        XCTAssertEqual(p.call.gate.queuedSamples, 960)
+        try XCTUnwrap(p.done.first)()
+        XCTAssertEqual(p.call.gate.queuedSamples, 960)
+        for finish in p.done.dropFirst() { finish() }
+        XCTAssertEqual(p.call.gate.queuedSamples, 0)
+        let release = p.call.gate.releaseTime
+        p.media.advance(p.call, now: release - 0.001)
+        XCTAssertTrue(p.media.call === p.call)
+        p.media.advance(p.call, now: release)
+        XCTAssertNil(p.media.call)
+        XCTAssertEqual(session.closes, 1)
+        XCTAssertEqual(session.interruptions, 1)
+        XCTAssertEqual(session.sent, 0)
+    }
+
+    @MainActor func testBriefAmplifiedWordInAQuietReplyRevokesMicrophoneAndRetiresOnlyItsOwnBlocks() {
+        let p = ReplyPlayback()
+        let session = SpeechPlaybackSession()
+        p.call.session = session
+        p.call.pacer.add([Int16](repeating: 500, count: 480))
+        let word = [Int16](repeating: 300, count: 480)
+        let pcm = [Int16](repeating: 0, count: 480) + word + [Int16](repeating: 5, count: 5_003)
+        XCTAssertLessThan(VoicePCM.rms(pcm), 300)
+        var output = SpokenPlayback()
+        XCTAssertGreaterThan(VoicePCM.rms(output.level(word)), 300)
+        p.receive(VoicePCM.bytes(pcm))
+        XCTAssertEqual(p.portions.flatMap { $0 }, pcm)
+        XCTAssertEqual(session.discarded, 1)
+        XCTAssertEqual(p.call.pacer.count, 0)
+        XCTAssertTrue(p.call.voiced)
+        XCTAssertEqual(p.call.gate.audibleSamples, 480)
+        XCTAssertFalse(p.call.acceptsInput(at: .greatestFiniteMagnitude))
+        p.done.first?()
+        XCTAssertEqual(p.call.gate.audibleSamples, 480)
+        p.done.dropFirst().first?()
+        let release = max(p.call.gate.releaseTime, p.call.replyGapUntil)
+        XCTAssertEqual(p.call.gate.audibleSamples, 0)
+        XCTAssertEqual(p.call.gate.queuedSamples, 5_003)
+        XCTAssertFalse(p.call.acceptsInput(at: release - 0.01))
+        XCTAssertTrue(p.call.acceptsInput(at: release))
+        for finish in p.done.dropFirst(2) { finish() }
+        XCTAssertEqual(p.call.gate.queuedSamples, 0)
+        XCTAssertEqual(max(p.call.gate.releaseTime, p.call.replyGapUntil), release)
     }
 }
 #endif

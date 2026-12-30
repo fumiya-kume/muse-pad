@@ -22,7 +22,8 @@ import Foundation
                 throw RoomFailure("Unknown guide topic")
             }
             let fallback = cabinText("This iPad has no active provider for that feature. Check Settings for supported options.",
-                                     "このiPadでは現在この機能を利用できません。設定から対応状況を確認してください。")
+                                     "このiPadでは現在この機能を利用できません。設定から対応状況を確認してください。",
+                                     "这台 iPad 上没有可提供此功能的服务。请在设置中查看支持的选项。", "這部 iPad 上沒有可提供此功能的服務。請在設定中檢視支援的選項。")
             return ["topic": topic, "guide": bus?.guides[topic] ?? fallback]
         })
         bus.register(RoomCommand("display.set_brightness", "Adjust foreground iPad brightness with the owner's permission.",
