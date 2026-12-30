@@ -493,8 +493,18 @@ struct LinkTurn {
         guard try routing.permits(event, in: room, accepted: receipt.session) else { return }
         let id = event.message.map(LinkCaption.canonical)
         let body = event.payload
+        let status = event.name == "task.status" || event.name == "agent.status"
         if event.name != "message.user" {
-            if let id, retired.contains(.message(id)) { return }
+            if let id, retired.contains(.message(id)) {
+                // A persistent alias can be the first packet to name an
+                // old task. Its other rows and failure must stay outside
+                // this turn. Do not disown a proven local task on replay.
+                if event.assistant || status, let task = event.task,
+                   !retired.contains(.task(task)), !belongsToTurn(.task(task)) {
+                    try track(.task(task), excluded: true)
+                }
+                return
+            }
             if let task = event.task, retired.contains(.task(task)) {
                 // Later fragments often omit the task. Bind its replayed
                 // message alias now, even when this packet has no text.
@@ -511,15 +521,15 @@ struct LinkTurn {
         // A late visibility or ancestry marker still applies to later
         // fragments. Sequence numbers order the actual text and status.
         let hidden = try visibility.excludes(event)
-        let status = event.name == "task.status" || event.name == "agent.status"
         if event.assistant || status {
             let currentMessage = id.map { belongsToTurn(.message($0)) } == true
             let currentTask = event.task.map { belongsToTurn(.task($0)) } == true
             let otherTask = event.task.map { foreign.contains(.task($0)) } == true
+            let otherMessage = id.map { foreign.contains(.message($0)) } == true
             // An author boundary may change between a live start and the
             // final row. Preserve existing local corrections and task ends.
-            let other = event.parent.map { !known.contains($0) } ??
-                ((matchesUser == false || otherTask) && !(event.assistant ? currentMessage : currentTask))
+            let implicitOther = (matchesUser == false || otherTask) && !(event.assistant ? currentMessage : currentTask)
+            let other = event.parent.map { !known.contains($0) } ?? (otherMessage || implicitOther)
             if other, let task = event.task, !currentTask { try track(.task(task), excluded: true) }
             if event.assistant, let id {
                 if other {
@@ -530,9 +540,8 @@ struct LinkTurn {
                     live[id] = nil
                     rows.removeAll { $0.key == id }
                 }
-                if event.parent == nil && foreign.contains(.message(id)) { return }
             }
-            if other { return }
+            if other || (status && otherTask) { return }
         }
         let lane = event.name.hasPrefix("delta.") ? "live" : event.name
         if let seq = event.seq, let previous = sequences[lane], seq <= previous { return }
@@ -541,7 +550,8 @@ struct LinkTurn {
             guard let author = event.message else { matchesUser = false; return }
             matchesUser = receipt.ids.contains(author)
             if matchesUser == true {
-                if requiresProof, room.id != nil, let task = event.task, !retired.contains(.task(task)) {
+                if requiresProof, room.id != nil, let task = event.task,
+                   !retired.contains(.task(task)), !foreign.contains(.task(task)) {
                     known.insert(task)
                     try track(.task(task))
                 }
@@ -586,7 +596,7 @@ struct LinkTurn {
         guard let id, !id.isEmpty, let server = event.message, event.assistant else { return }
         known.insert(id)
         try track(.message(id))
-        if let task = event.task { try track(.task(task)) }
+        if let task = event.task, !foreign.contains(.task(task)) { try track(.task(task)) }
         if hidden {
             if event.final { silentCompletion = true; changed = now }
             return

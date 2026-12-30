@@ -110,6 +110,58 @@ final class LinkChatReplayTests: XCTestCase {
         XCTAssertEqual(second.rows.map(\.text), ["Next reply"])
     }
 
+    @MainActor func testLateTaskOnAnExcludedAliasCannotAddSpeechOrFailTheNewTurn() async throws {
+        for previousPost in [true, false] {
+            let memory = LinkChatReplay()
+            let room = LinkDestination(name: "Side", id: UUID())
+            var events = Data()
+            if previousPost {
+                let old = try line(room, "message.assistant", ["id": "x", "content": "Earlier"])
+                let initial = try await completed(memory, room: room, user: "earlier", events: old)
+                XCTAssertEqual(initial.rows.map(\.text), ["Earlier"])
+            } else {
+                events += try line(room, "message.user", ["id": "guest"])
+                events += try line(room, "delta.message_start", ["id": "x"])
+            }
+            events += try line(room, "message.user", ["id": "mine"])
+            events += try line(room, "delta.message_start", ["id": "first", "task_id": "active",
+                                                             "reply_to_message_id": "mine"])
+            events += try line(room, "delta.text_append", ["id": "first", "text": "Draft"])
+            events += try line(room, "message.assistant", ["id": "assistant-msg-x", "task_id": "late",
+                                                           "content": "Earlier"])
+            events += try line(room, "message.assistant", ["id": "y", "task_id": "late", "content": "Stale sibling"])
+            events += try line(room, "message.assistant", ["id": "assistant-msg-y", "content": "Stale correction"])
+            events += try line(room, "task.status", ["task_id": "late", "status": "failed"])
+            // A duplicate of x cannot invalidate a known current task.
+            events += try line(room, "message.assistant", ["id": "x", "task_id": "active", "content": "Stale"])
+            events += try line(room, "message.assistant", ["id": "assistant-msg-first", "content": "Current"])
+            events += try line(room, "message.assistant", ["id": "sibling", "task_id": "active", "content": "More"])
+            events += try line(room, "task.status", ["task_id": "active", "status": "completed"])
+            let current = try await completed(memory, room: room, user: "mine", events: events)
+            XCTAssertEqual(current.rows.map(\.text), ["Current", "More"])
+
+            let audio = LinkTestService()
+            defer { audio.mux.close() }
+            audio.handle = { [weak audio] request in
+                guard request.kind == 2 else { return }
+                try audio?.send(request.stream, status: 200, body: Data([1]), end: true)
+            }
+            var spoken = [String]()
+            let client = LinkChatClient(mux: audio.mux, node: "unit")
+            await client.speak(current.rows, authorized: { true }) { _, text in spoken.append(text) }
+            XCTAssertEqual(spoken, ["Current", "More"])
+            XCTAssertEqual(audio.seen.filter { $0.kind == 2 }.map(\.path), [
+                "/api/voice/tts-stream?message_id=assistant-msg-first", "/api/voice/tts-stream?message_id=sibling"
+            ])
+
+            var next = try line(room, "task.status", ["task_id": "late", "status": "failed"])
+            next += try line(room, "message.assistant", ["id": "y", "content": "Old"])
+            next += try line(room, "message.assistant", ["id": "new", "content": "New"])
+            let last = try await completed(memory, room: room, user: "again", events: next)
+            XCTAssertEqual(last.rows.map(\.text), ["New"])
+        }
+    }
+
     @MainActor func testIncompleteReplayHistoryRequiresCurrentAncestryAndPreservesCorrectionsAndTaskSiblings() async throws {
         for memory in [LinkChatReplay(referenceLimit: 1), LinkChatReplay(byteLimit: 4)] {
             let room = LinkDestination(name: "Side", id: UUID())
