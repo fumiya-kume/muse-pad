@@ -163,7 +163,11 @@ struct MusicResumeSafety {
         return MusicRequestScope(generation: media.generation, queue: revision, conversation: conversation,
                                  chat: link.activeChat ?? link.selection,
                                  thread: link.activeChat == nil ? link.selectionID : link.activeChatID,
-                                 chatGeneration: link.chatGeneration)
+                                 chatGeneration: link.chatGeneration,
+                                 destinationRevision: media.bus.shortcutDestinationRevision,
+                                 presenceRevision: media.bus.chatPermissionRevision,
+                                 playbackRevision: media.revisions.music.playback,
+                                 shortcutsRevision: media.revisions.shortcuts)
     }
 
     func registerCommands() {

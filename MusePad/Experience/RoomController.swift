@@ -78,6 +78,7 @@ enum NativeCard {
     @Published var drafts = RoomDrafts()
     @Published var brightnessAllowed = false {
         didSet {
+            if oldValue != brightnessAllowed { bus.brightnessPermissionRevision &+= 1 }
             defaults.set(brightnessAllowed, forKey: "room.brightnessAllowed")
             if !brightnessAllowed { restoreBrightness() }
         }
@@ -833,7 +834,9 @@ enum NativeCard {
         else if bus.media.invitation != nil { phase = .incoming }
         else if bus.media.phase != .idle { phase = bus.media.phase }
         else if bus.media.playing { phase = .music }
-        else if bus.link.status == .serviceUnavailable { phase = .sleep }
+        // Discovery retries can change the transport status while the
+        // verified account still reports the same suspended VM.
+        else if bus.link.suspended && bus.link.verifiedMediaOwner != nil { phase = .sleep }
         else { phase = .idle }
         let privateSheet = nextChatVisible || overlay == .consent
         let blockRoom = overlay != nil || bus.browserVisible || bus.phonePromptVisible

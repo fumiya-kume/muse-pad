@@ -164,13 +164,15 @@ struct QuickBook: Codable, Equatable {
     }
 
     func match(_ phrase: String, widget: (String) -> String?) -> [QuickStep]? {
-        guard enabled else { return nil }
+        // Normalization removes punctuation. A question must stay a question
+        // before a saved phrase can shadow the corresponding built-in action.
+        guard enabled, !SpokenText.question(phrase), !SpokenText.questionEnding(phrase) else { return nil }
         let key = Self.key(phrase)
         guard !key.isEmpty else { return nil }
         if let saved = saved.first(where: { Self.key($0.phrase) == key }) {
             return saved.disabled == true ? nil : saved.steps
         }
-        guard key.count <= 24, !SpokenText.question(phrase) else { return nil }
+        guard key.count <= 24 else { return nil }
         var body = key
         for prefix in ["你好缪斯", "你好繆斯", "嘿缪斯", "嘿繆斯", "你好muse", "嘿muse"]
             where body.hasPrefix(prefix) {

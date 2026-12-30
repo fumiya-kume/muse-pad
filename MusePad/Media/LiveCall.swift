@@ -56,6 +56,8 @@ import UIKit
     var promptItemID: String?
     var deferredUntil: Double?
     var intentUntil: Double?
+    var shortcutDestination: UInt64?
+    var actionScope: ShortcutRequestScope?
     var remoteSuccess = ExecutedShortcuts()
     var allowShortcuts = false
     var bufferedAnswer: [LinkVoiceEvent] = []
@@ -665,7 +667,9 @@ extension MuseMedia {
         }
         if first && run.allowShortcuts {
             if tryShortcut(phrase, live: run) { return }
-            if run.allowShortcuts && QuickBook.key(phrase).count <= 30 && !SpokenText.question(phrase) {
+            if run.allowShortcuts && QuickBook.key(phrase).count <= 30 &&
+                !SpokenText.question(phrase) && !SpokenText.questionEnding(phrase) {
+                run.actionScope = ShortcutRequestScope(self)
                 run.intentUntil = now + 10
                 if run.remoteSuccess.hasSuccess(now: now) { finishCall(cue: false, preserve: true); return }
                 if bus.media.deferringCard { run.deferredUntil = now + 3.5 }

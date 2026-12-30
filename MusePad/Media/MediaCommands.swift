@@ -1,6 +1,24 @@
 #if os(iOS)
 import Foundation
 
+/// A spoken request may outlast its short-lived audio connection. Bind it to
+/// the selected conversation and the grants in effect before its first step,
+/// including revisions for choices which were changed and then restored.
+struct ShortcutRequestScope: Equatable {
+    let music: MusicRequestScope
+    let owner: String?
+    let volume, brightness, wake, listening: UInt64
+
+    @MainActor init(_ media: MuseMedia) {
+        music = media.music.scope(media)
+        owner = media.owner
+        volume = media.revisions.volume
+        brightness = media.bus.brightnessPermissionRevision
+        wake = media.revisions.wake
+        listening = media.revisions.invitation
+    }
+}
+
 extension MuseMedia {
     func registerCommands() {
         registerSounds()
@@ -100,11 +118,27 @@ extension MuseMedia {
         })?.name
     }
 
+    private func sameShortcutDestination(_ live: LiveAudioCall) -> Bool {
+        let link = bus.link
+        return live === call && live.shortcutDestination == bus.shortcutDestinationRevision &&
+            link.selection == live.chat && link.selectionID == live.thread &&
+            link.chatGeneration == live.chatGeneration && link.chatStorage == .ready && !link.suspended &&
+            (link.activeChat == nil || (link.activeChat == live.chat && link.activeChatID == live.thread))
+    }
+
     func tryShortcut(_ phrase: String, live: LiveAudioCall?,
                      wakeAllowed: (@MainActor () -> Bool)? = nil) -> Bool {
+        let request = ShortcutRequestScope(self)
+        if let live {
+            guard sameShortcutDestination(live), live.actionScope == nil || live.actionScope == request else {
+                live.allowShortcuts = false
+                live.intentUntil = nil
+                live.remoteSuccess = ExecutedShortcuts()
+                return false
+            }
+        }
         guard let steps = choices.shortcuts.match(phrase, widget: widgetForPhrase), !steps.isEmpty,
               canCall, pendingAction == nil else { return false }
-        guard live == nil || live === call else { return false }
         var remaining = live?.remoteSuccess.remaining(steps, now: now) ?? steps
         if remaining.isEmpty {
             if live != nil { finishCall(cue: false, preserve: true) }
@@ -128,6 +162,7 @@ extension MuseMedia {
         if let wakeAllowed {
             guard bus.revealWakeRequest(.shortcut), wakeAllowed() else { return true }
         }
+        guard request == ShortcutRequestScope(self) else { return false }
         // Immediate settings and display steps check current permissions and
         // return actual success while the temporary call can still continue.
         if let first = remaining.first, !first.action.transport {
@@ -146,17 +181,22 @@ extension MuseMedia {
         }
         if live != nil { finishCall(cue: false, preserve: true) }
         if remaining.isEmpty { return true }
-        let ticket = generation
-        let owner = self.owner
-        let shortcuts = revisions.shortcuts
+        // Closing the connection can synchronously publish another chat.
+        // Never take a fresh snapshot on the new side of that transition.
+        guard request == ShortcutRequestScope(self), call == nil else { return true }
         pendingAction = Task { @MainActor [weak self] in
-            guard let self, !Task.isCancelled, let action = self.pendingAction else { return }
+            guard let self, let action = self.pendingAction else { return }
+            if Task.isCancelled {
+                // A new call may already have replaced the canceled task.
+                if action.isCancelled { self.pendingAction = nil }
+                return
+            }
             defer { if self.pendingAction == action { self.pendingAction = nil } }
             let active: @MainActor () -> Bool = { [weak self] in
                 guard let self else { return false }
-                return self.generation == ticket && self.owner == owner && self.canCall && self.call == nil &&
+                return ShortcutRequestScope(self) == request && self.canCall && self.call == nil &&
                     self.pendingAction == action && !action.isCancelled && self.choices.shortcuts.enabled &&
-                    self.revisions.shortcuts == shortcuts && wakeAllowed?() != false
+                    wakeAllowed?() != false
             }
             for step in remaining {
                 guard active() else { return }
@@ -213,28 +253,28 @@ extension MuseMedia {
     }
 
     private func acceptsRemoteAction(_ run: LiveAudioCall) -> Bool {
-        call === run && run.origin == .wake && !run.video && !run.voiced &&
+        sameShortcutDestination(run) && run.origin == .wake && !run.video && !run.voiced &&
         run.drainUntil == nil && !run.privacyHeld && !bus.trainingVisible &&
         bus.spokenPromptID == nil && run.spokenPromptAtStart == nil &&
         choices.shortcuts.enabled && (run.allowShortcuts || run.intentUntil != nil) &&
         run.speechStarts <= 1 && run.transcriptIDs.count <= 1 &&
         (run.speechStarts == 1 || !run.transcriptIDs.isEmpty) &&
-        (bus.link.activeChat == nil || (bus.link.activeChat == run.chat &&
-            bus.link.activeChatID == run.thread)) && canCall
+        (run.actionScope == nil || run.actionScope == ShortcutRequestScope(self)) && canCall
     }
 
     func observeRemoteAction(_ name: String, input: RoomCommand.Object) -> ((RoomCommand.Object) -> Void)? {
         guard SpokenAction(rawValue: name) != nil || name == "media.play_item",
               let run = call, let owner, acceptsRemoteAction(run) else { return nil }
-        let epoch = generation
+        let request = ShortcutRequestScope(self)
         return { [weak self, weak run] result in
-            guard let self, let run, self.generation == epoch, self.owner == owner, self.bus.link.owner == owner,
+            guard let self, let run, ShortcutRequestScope(self) == request, self.bus.link.owner == owner,
                   self.acceptsRemoteAction(run),
                   let success = ShortcutCompletion(name, arguments: input, result: result) else { return }
             let time = self.now
             if let deadline = run.intentUntil {
                 if time <= deadline { self.finishCall(cue: false, preserve: true) }
             } else {
+                run.actionScope = request
                 run.remoteSuccess.add(success, now: time)
             }
         }

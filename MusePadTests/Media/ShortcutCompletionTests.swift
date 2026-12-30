@@ -2,6 +2,16 @@ import Foundation
 import XCTest
 @testable import MusePad
 
+#if os(iOS)
+@MainActor private final class ShortcutClosingSession: LinkVoiceSession {
+    let onClose: @MainActor () -> Void
+    init(_ onClose: @escaping @MainActor () -> Void) { self.onClose = onClose }
+    func close() { onClose() }
+    func send(_ frame: Data) { XCTFail("Unexpected capture") }
+    func interrupt() {}
+}
+#endif
+
 final class ShortcutCompletionTests: XCTestCase {
     func testQueriesFailedControlsAndMismatchesDoNotCount() {
         XCTAssertNil(ShortcutCompletion("media.queue", arguments: [:], result: ["available": true]))
@@ -116,6 +126,112 @@ final class ShortcutCompletionTests: XCTestCase {
         await media.pendingAction?.value
         XCTAssertEqual(changes, [10, 20, 30, 50])
         XCTAssertNil(media.call)
+    }
+
+    @MainActor private func repeatedSteps(_ media: MuseMedia) throws {
+        let steps: [RoomCommand.Object] = [10, 30, 30, 20].map {
+            ["command": "display.set_brightness", "params": ["percent": $0]]
+        }
+        _ = try media.choices.shortcuts.register("夕方の用意", rules: steps, widgets: [])
+    }
+
+    @MainActor func testOnlyAConnectionClosingOnTheSameDestinationCanCompleteRepeatedSteps() async throws {
+        enum Change: CaseIterable { case same, nextChat, roundTrip, sameNameOtherThread, repair, reconnect }
+        for change in Change.allCases {
+            let bus = RoomBus()
+            let media = MuseMedia(bus: bus)
+            let call = wake(media)
+            bus.link.activeChat = "Main"
+            var changes = [Int]()
+            bus.setBrightness = { changes.append($0); return $0 }
+            try repeatedSteps(media)
+            call.session = ShortcutClosingSession {
+                bus.link.activeChat = nil
+                switch change {
+                case .same: break
+                case .nextChat: bus.link.selection = "Other"
+                case .roundTrip: bus.link.selection = "Other"; bus.link.selection = "Main"
+                case .sameNameOtherThread: bus.link.selectionID = UUID(); bus.link.selectionID = nil
+                case .repair: bus.link.chatGeneration &+= 1
+                case .reconnect: bus.link.status = .reconnecting; bus.link.status = .ready
+                }
+            }
+            media.ownerCaption("夕方の用意。", id: "first", in: call)
+            await media.pendingAction?.value
+            XCTAssertEqual(changes, change == .same ? [10, 30, 30, 20] : [10], String(describing: change))
+            XCTAssertNil(media.pendingAction)
+            XCTAssertNil(media.call)
+        }
+    }
+
+    @MainActor func testUnstartedStepsRetireOnCancellationOrAChangedAndRestoredDecision() async throws {
+        enum Change: CaseIterable {
+            case canceled, replacedCall, presence, destination, ownerGeneration, playback, volume
+            case brightness, master, disabled, removed, listening
+        }
+        for change in Change.allCases {
+            let bus = RoomBus()
+            let media = MuseMedia(bus: bus)
+            let call = wake(media)
+            var changes = [Int]()
+            bus.setBrightness = { changes.append($0); return $0 }
+            media.choices.allowVolume = true
+            media.choices.controlMusic = true
+            media.choices.enabled = true
+            try repeatedSteps(media)
+            media.ownerCaption("夕方の用意", id: "first", in: call)
+            let action = try XCTUnwrap(media.pendingAction)
+            switch change {
+            case .canceled: action.cancel()
+            case .replacedCall: _ = wake(media)
+            case .presence: bus.presenceAllowed = false; bus.presenceAllowed = true
+            case .destination: bus.link.selectionID = UUID(); bus.link.selectionID = nil
+            case .ownerGeneration: media.generation = UUID()
+            case .playback: media.choices.controlMusic = false; media.choices.controlMusic = true
+            case .volume: media.choices.allowVolume = false; media.choices.allowVolume = true
+            case .brightness: bus.brightnessPermissionRevision &+= 2
+            case .master: media.choices.shortcuts.enabled = false; media.choices.shortcuts.enabled = true
+            case .disabled:
+                media.choices.shortcuts.setEnabled(false, phrase: "夕方の用意")
+                media.choices.shortcuts.setEnabled(true, phrase: "夕方の用意")
+            case .removed: _ = try media.choices.shortcuts.remove("夕方の用意")
+            case .listening: media.choices.enabled = false; media.choices.enabled = true
+            }
+            await action.value
+            XCTAssertEqual(changes, [10], String(describing: change))
+            XCTAssertNil(media.pendingAction)
+            if change == .replacedCall { media.finishCall(cue: false) }
+        }
+    }
+
+    @MainActor func testLateRemoteReceiptsAndQuestionCannotSilentlyFinishAShortRequest() throws {
+        let bus = RoomBus()
+        let media = MuseMedia(bus: bus)
+        let call = wake(media)
+        try repeatedSteps(media)
+        var changes = [Int]()
+        bus.setBrightness = { changes.append($0); return $0 }
+        let completion = try XCTUnwrap(media.observeRemoteAction("display.set_brightness", input: ["percent": 30]))
+        bus.brightnessPermissionRevision &+= 2
+        completion(["percent": 30])
+        XCTAssertFalse(call.remoteSuccess.hasSuccess(now: media.now))
+        media.ownerCaption("夕方の用意？", id: "first", in: call)
+        XCTAssertTrue(changes.isEmpty)
+        XCTAssertNil(call.intentUntil)
+        XCTAssertTrue(media.call === call)
+        media.finishCall(cue: false)
+
+        let changed = wake(media)
+        let stale = try XCTUnwrap(media.observeRemoteAction("media.next", input: [:]))
+        bus.link.selectionID = UUID()
+        bus.link.selectionID = nil
+        stale(["result": "sent"])
+        XCTAssertFalse(changed.remoteSuccess.hasSuccess(now: media.now))
+        media.ownerCaption("夕方の用意", id: "first", in: changed)
+        XCTAssertTrue(changes.isEmpty)
+        XCTAssertTrue(media.call === changed)
+        XCTAssertNil(changed.intentUntil)
+        media.finishCall(cue: false)
     }
     #endif
 }

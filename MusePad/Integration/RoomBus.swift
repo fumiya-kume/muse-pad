@@ -151,8 +151,21 @@ struct RoomWidget: Identifiable, Equatable {
 /// One instance per process. Modules install callbacks before the foreground
 /// transition, keep mutable service state private, and publish display snapshots.
 @MainActor final class RoomBus: ObservableObject {
+    /// A live call can finish synchronously between two shortcut steps.
+    /// Entering or leaving the same chat keeps the request valid. A change
+    /// of destination, even a round trip, retires the earlier request.
+    private(set) var shortcutDestinationRevision: UInt64 = 0
     @Published var link = RoomLinkState() {
         didSet {
+            let previousThread = oldValue.activeChat == nil ? oldValue.selectionID : oldValue.activeChatID
+            let currentThread = link.activeChat == nil ? link.selectionID : link.activeChatID
+            if link.selection != oldValue.selection || link.selectionID != oldValue.selectionID ||
+                link.chatGeneration != oldValue.chatGeneration || link.chatStorage != oldValue.chatStorage ||
+                link.status != oldValue.status || link.suspended != oldValue.suspended ||
+                (link.activeChat ?? link.selection) != (oldValue.activeChat ?? oldValue.selection) ||
+                currentThread != previousThread {
+                shortcutDestinationRevision &+= 1
+            }
             // Wait for assignment, not the publisher's willSet. Stopping a
             // live audio session can itself clear link.activeChat.
             if link.status != oldValue.status || link.verifiedMediaOwner != oldValue.verifiedMediaOwner ||
@@ -515,6 +528,7 @@ struct RoomWidget: Identifiable, Equatable {
     var dismissPlayer: () -> Void = {}
     var dismissPausedPlayer: (() -> Void)?
     var openPlayer: (() -> Void)?
+    var brightnessPermissionRevision: UInt64 = 0
     var setBrightness: ((Int) throws -> Int)?
     var brightnessPercent: () -> Int = { 0 }
     var activity: () -> Void = {}

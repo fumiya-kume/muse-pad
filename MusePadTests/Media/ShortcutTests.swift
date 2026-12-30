@@ -93,6 +93,22 @@ extension ShortcutTests {
 }
 
 extension ShortcutTests {
+    func testSavedWordsRequireAnUnambiguousRequestBeforePunctuationIsRemoved() throws {
+        var book = QuickBook()
+        let previous = [["command": "media.previous"]]
+        for word in ["次", "Next", "早安", "早安呀", "休みますか", "what now"] {
+            _ = try book.register(word, rules: previous, widgets: [])
+        }
+        for question in ["次？", "次？。", "次?", "Next?", "Hey Muse, next please?",
+                         "早安？", "早安呀?", "休みますか。", "What now"] {
+            XCTAssertNil(book.match(question, widget: { _ in nil }), question)
+        }
+        for request in ["次。", "次、お願いします！", "次ください", "Next!", "Hey Muse, next please.",
+                        "早安！", "早安呀。"] {
+            XCTAssertEqual(book.match(request, widget: { _ in nil }), [QuickStep(action: .previous)], request)
+        }
+    }
+
     func testEveryLocalizedSettingExampleExecutesItsOwnSingleOperationOnlyWhenEnabled() {
         for language in CabinLanguage.allCases {
             for action: SpokenAction in [.next, .previous, .play, .pause, .restart, .queue, .show, .hide,

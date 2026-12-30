@@ -69,6 +69,42 @@ final class MusicRequestTests: XCTestCase {
 }
 
 extension MusicRequestTests {
+    #if os(iOS)
+    @MainActor func testSameChatKeepsOnlyReceiptsWhosePlaybackAndShortcutGrantsStillApply() {
+        enum Change: CaseIterable { case unchanged, destination, activeThread, presence, playback, master, newCall }
+        for change in Change.allCases {
+            let bus = RoomBus()
+            let media = MuseMedia(bus: bus)
+            let thread = UUID()
+            bus.link.selectionID = thread
+            media.choices.controlMusic = true
+            let previous = media.music.scope(media)
+            var echoes = MusicEchoes()
+            echoes.dispatchedLocally(.next, scope: previous, now: 1)
+            var live = bus.link
+            live.activeChat = live.selection
+            live.activeChatID = thread
+            bus.link = live
+            switch change {
+            case .unchanged: break
+            case .destination: bus.link.selection = "Other"; bus.link.selection = "Main"
+            case .activeThread: bus.link.activeChatID = UUID(); bus.link.activeChatID = thread
+            case .presence: bus.presenceAllowed = false; bus.presenceAllowed = true
+            case .playback: media.choices.controlMusic = false; media.choices.controlMusic = true
+            case .master: media.choices.shortcuts.enabled = false; media.choices.shortcuts.enabled = true
+            case .newCall: media.music.newConversation()
+            }
+            var ended = bus.link
+            ended.activeChat = nil
+            ended.activeChatID = nil
+            bus.link = ended
+            let current = media.music.scope(media)
+            XCTAssertEqual(echoes.consume(.next, scope: current, now: 2), change == .unchanged, String(describing: change))
+            XCTAssertFalse(echoes.consume(.next, scope: current, now: 3))
+        }
+    }
+    #endif
+
     func testSameNameInSeparateChatThreadsCannotConsumeAReceipt() {
         var echoes = MusicEchoes()
         var thread = context

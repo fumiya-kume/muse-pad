@@ -96,6 +96,7 @@ import UIKit
                 pendingAction?.cancel()
                 pendingAction = nil
                 music.newConversation()
+                call?.shortcutDestination = bus.shortcutDestinationRevision
             }
         }
     }
