@@ -100,15 +100,21 @@ private struct CapturedBlock {
         }
     }
 
+    private static func port(_ value: AVAudioSessionPortDescription) -> AudioRoute.Port {
+        AudioRoute.Port(kind: value.portType.rawValue, id: value.uid,
+                        source: value.selectedDataSource?.dataSourceID.intValue)
+    }
+
+    // The voice engine is normally stopped during a phone call. Read the
+    // current outputs without activating the session or changing its route.
+    var outputPorts: [AudioRoute.Port] { session.currentRoute.outputs.map { Self.port($0) } }
+
     private func currentRoute() -> AudioRoute {
-        func port(_ value: AVAudioSessionPortDescription) -> AudioRoute.Port {
-            AudioRoute.Port(kind: value.portType.rawValue, id: value.uid,
-                            source: value.selectedDataSource?.dataSourceID.intValue)
-        }
         let device = session.currentRoute
         let input = session.category == .playAndRecord
         return AudioRoute(category: session.category.rawValue, mode: session.mode.rawValue,
-                          inputs: input ? device.inputs.map(port) : [], outputs: device.outputs.map(port),
+                          inputs: input ? device.inputs.map { Self.port($0) } : [],
+                          outputs: device.outputs.map { Self.port($0) },
                           inputChannels: input && session.isInputAvailable ? session.inputNumberOfChannels : 0,
                           outputChannels: session.outputNumberOfChannels, rate: session.sampleRate,
                           bufferDuration: session.ioBufferDuration,

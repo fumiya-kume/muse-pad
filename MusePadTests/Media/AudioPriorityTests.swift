@@ -142,6 +142,73 @@ final class AudioPriorityTests: XCTestCase {
         XCTAssertFalse(pause.matches(owner: owner, queue: queue, song: 71, index: 1, position: 64))
         XCTAssertFalse(pause.matches(owner: UUID(), queue: queue, song: 71, index: 1, position: 50))
     }
+
+    func testPhoneResumeRejectsMissingOrChangedOutputEvenIfTheOriginalRouteReturns() {
+        let initial = [AudioRoute.Port(kind: "wired", id: "first", source: 1)]
+        let speaker = [AudioRoute.Port(kind: "speaker", id: "internal", source: nil)]
+        let other = [AudioRoute.Port(kind: "wired", id: "second", source: 1)]
+        let sourceChanged = [AudioRoute.Port(kind: "wired", id: "first", source: 2)]
+        let unknown = [AudioRoute.Port(kind: "wired", id: "", source: 1)]
+        var safety = MusicResumeSafety()
+        XCTAssertFalse(safety.permits(.automatic(initial), phoneBusy: false, interrupted: false))
+        for route in [[], unknown] {
+            safety.observePlayback(through: route)
+            XCTAssertFalse(safety.permits(.automatic(route), phoneBusy: false, interrupted: false))
+            XCTAssertTrue(safety.permits(.explicit, phoneBusy: false, interrupted: false))
+        }
+        for route in [[], speaker, other, sourceChanged, initial + speaker] {
+            safety.observePlayback(through: initial)
+            XCTAssertTrue(safety.permits(.automatic(initial), phoneBusy: false, interrupted: false))
+            // The last read must also catch a change whose notification is delayed.
+            XCTAssertFalse(safety.permits(.automatic(route), phoneBusy: false, interrupted: false))
+            safety.verifyOutput(route)
+            safety.verifyOutput(initial)
+            XCTAssertFalse(safety.permits(.automatic(initial), phoneBusy: false, interrupted: false))
+        }
+        safety.observePlayback(through: initial)
+        safety.verifyOutput(initial, removed: true)
+        XCTAssertFalse(safety.permits(.automatic(initial), phoneBusy: false, interrupted: false))
+        XCTAssertTrue(safety.permits(.explicit, phoneBusy: false, interrupted: false))
+        safety.observePlayback(through: speaker)
+        XCTAssertTrue(safety.permits(.automatic(speaker), phoneBusy: false, interrupted: false))
+    }
+
+    func testAnInterruptedPauseNeedsSystemApprovalButManualPlayRemainsAvailableWhenIdle() {
+        let outputs = [AudioRoute.Port(kind: "wireless", id: "first", source: nil)]
+        let track = MusicTrack(id: 42, title: nil, artist: nil)
+        for answer: Bool? in [nil, false, true] {
+            var safety = MusicResumeSafety()
+            safety.observePlayback(through: outputs)
+            safety.interruption(began: true, shouldResume: nil)
+            XCTAssertFalse(safety.permits(.explicit, phoneBusy: false, interrupted: true))
+            XCTAssertFalse(safety.permits(.automatic(outputs), phoneBusy: false, interrupted: false))
+            safety.interruption(began: false, shouldResume: answer)
+            XCTAssertFalse(safety.permits(.automatic(outputs), phoneBusy: true, interrupted: false))
+            XCTAssertFalse(safety.permits(.explicit, phoneBusy: true, interrupted: false))
+            XCTAssertEqual(safety.permits(.automatic(outputs), phoneBusy: false, interrupted: false), answer == true)
+            var dispatched = [MusicRequest]()
+            if safety.permits(.explicit, phoneBusy: false, interrupted: false) {
+                _ = MusicDispatch(request: .play, state: "paused", position: 12, before: track) {
+                    dispatched.append($0)
+                }
+            }
+            XCTAssertEqual(dispatched, [.play])
+        }
+    }
+
+    func testSystemPermissionCannotRestoreAnInvalidatedRouteOrResolveAnAmbiguousInterruption() {
+        let outputs = [AudioRoute.Port(kind: "wired", id: "first", source: nil)]
+        for cause in ["outputLost", "repeatedBegin", "orphanEnd"] {
+            var safety = MusicResumeSafety()
+            safety.observePlayback(through: outputs)
+            if cause != "orphanEnd" { safety.interruption(began: true, shouldResume: nil) }
+            if cause == "outputLost" { safety.verifyOutput([]) }
+            if cause == "repeatedBegin" { safety.interruption(began: true, shouldResume: nil) }
+            safety.interruption(began: false, shouldResume: true)
+            XCTAssertFalse(safety.permits(.automatic(outputs), phoneBusy: false, interrupted: false), cause)
+            XCTAssertTrue(safety.permits(.explicit, phoneBusy: false, interrupted: false), cause)
+        }
+    }
 }
 #endif
 

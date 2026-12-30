@@ -190,9 +190,12 @@ import UIKit
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil,
                                             queue: .main) { [weak self] notification in
             let type = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
+            let options = (notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue
+            let mayResume = options.map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) }
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.interrupted = type != AVAudioSession.InterruptionType.ended.rawValue
+                self.music.audioInterruption(began: self.interrupted, shouldResume: mayResume)
                 if self.interrupted {
                     // The system audio notification may lead CallKit.
                     self.cancelPendingAccess()
@@ -212,6 +215,11 @@ import UIKit
             observers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] note in
                 let value = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
                 let reason = value.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+                if event == AVAudioSession.routeChangeNotification {
+                    MainActor.assumeIsolated {
+                        self?.music.outputChanged(removed: reason == .oldDeviceUnavailable)
+                    }
+                }
                 if reason == .oldDeviceUnavailable,
                    let prior = note.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription {
                     let ended = MainActor.assumeIsolated {
@@ -258,6 +266,7 @@ import UIKit
     }
 
     func audioRouteChanged() {
+        music.outputChanged()
         let active = call != nil || practice != nil || testing || recordingNote ||
             sound != nil || speechID != nil || training != nil
         permissionID = UUID()
