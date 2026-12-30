@@ -45,6 +45,9 @@ import XCTest
         saved.preferences.receivesNotes = true
         saved.preferences.spokenDecisions = true
         saved.preferences.reads = .init(notifications: .ongoing, calls: .ongoing, contacts: .ongoing)
+        // This fixture starts with an existing grant for its simulated
+        // limited selection. Legacy unbound archives are exercised separately.
+        saved.preferences.reads.contactGrant = .limited(["selection"])
         saved.trust = PhoneTrust(identity: .init(key: Data(count: 32)), routingHint: UUID(), lastProof: now)
         saved.history.record(.init(id: UUID(), time: now, title: "Sample", message: "local", bundleID: "unit"), now: now)
         saved.history.record(.init(id: UUID(), outgoing: true, connected: false, held: false, ended: true), now: now)
@@ -1220,6 +1223,226 @@ final class PhoneRegistrationTests: XCTestCase {
         XCTAssertEqual(source.record?.preferences.reads.contacts, .blocked)
         XCTAssertEqual(source.record?.preferences.reads.notifications, .ongoing)
         phone.leaveSettings()
+    }
+
+    @MainActor private func approveRecurringContactRead(_ phone: MusePhone, source: RegistrationFixture) async throws -> RoomReply {
+        let before = source.fetches
+        let request = Task { @MainActor in try await phone.perform(.contacts(query: "Sample")) }
+        defer { request.cancel() }
+        await waitFor { phone.review != nil }
+        let question = try XCTUnwrap(phone.review)
+        XCTAssertEqual(question.operation?.readScope, .contacts)
+        XCTAssertEqual(source.fetches, before)
+        phone.answer(.ongoing, id: question.id)
+        let reply = try await request.value
+        XCTAssertTrue(reply.authorized)
+        XCTAssertEqual(source.fetches, before + 1)
+        return reply
+    }
+
+    @MainActor func testContactGrantRequiresFreshDecisionAfterBackgroundOrColdPermissionChange() async throws {
+        for initial in [PhoneBook.Permission.allowed, .limited] {
+            for restart in [false, true] {
+                let source = RegistrationFixture()
+                source.contactAccess = initial
+                source.record?.preferences.reads.contacts = .ask
+                let (bus, phone) = source.make()
+                defer { withExtendedLifetime(bus) {} }
+                let queued = try await approveRecurringContactRead(phone, source: source)
+                defer { queued.finish() }
+                let expected: PhoneContactGrant = initial == .allowed ? .full : .limited(["selection"])
+                XCTAssertEqual(source.record?.preferences.reads.contactGrant, expected)
+                let original = bus.conditions
+                bus.update(RoomConditions())
+                XCTAssertFalse(queued.authorized)
+                let saved = try JSONEncoder().encode(XCTUnwrap(source.record))
+                source.record = try JSONDecoder().decode(PhoneArchive.self, from: saved)
+                source.contactAccess = initial == .allowed ? .limited : .allowed
+                // No store notification while the app is not running.
+                let (nextBus, restored): (RoomBus, MusePhone)
+                if restart {
+                    (nextBus, restored) = source.make()
+                } else {
+                    bus.update(original)
+                    (nextBus, restored) = (bus, phone)
+                }
+                defer { withExtendedLifetime(nextBus) {} }
+                XCTAssertTrue(restored.usable)
+                XCTAssertEqual(source.fetches, 1)
+                XCTAssertFalse(queued.authorized)
+                XCTAssertEqual(restored.archive.preferences.selectedContacts, ["selection"])
+                XCTAssertEqual(restored.archive.preferences.reads.contacts, .ask)
+                XCTAssertNil(source.record?.preferences.reads.contactGrant)
+                XCTAssertEqual(source.record?.preferences.reads.calls, .ongoing)
+                let request = Task { @MainActor in try await restored.perform(.contacts(query: "Sample")) }
+                defer { request.cancel() }
+                await waitFor { restored.review != nil }
+                let fresh = try XCTUnwrap(restored.review)
+                XCTAssertEqual(source.fetches, 1)
+                restored.answer(.declined, id: fresh.id)
+                do { _ = try await request.value; XCTFail("Refusal disclosed contacts") }
+                catch let failure as RoomFailure { XCTAssertTrue(failure.reason.hasPrefix("declined:")) }
+                nextBus.update(RoomConditions())
+                source.contactAccess = initial
+                nextBus.update(original)
+                XCTAssertEqual(restored.archive.preferences.reads.contacts, .blocked)
+                XCTAssertNil(restored.archive.preferences.reads.contactGrant)
+                XCTAssertFalse(queued.authorized)
+                XCTAssertEqual(source.fetches, 1)
+                XCTAssertTrue(source.handoffs.isEmpty)
+            }
+        }
+    }
+
+    @MainActor func testLegacyUnboundGrantRequiresNewChoiceButDoesNotLiftARefusalOrReadContacts() throws {
+        for access in [PhoneBook.Permission.limited, .allowed] {
+            for saved in [PhoneAccess.ongoing, .blocked, .ask] {
+                let source = RegistrationFixture()
+                source.contactAccess = access
+                source.record?.preferences.reads.contacts = saved
+                source.record?.preferences.reads.contactGrant = nil
+                let legacy = try JSONEncoder().encode(XCTUnwrap(source.record))
+                XCTAssertFalse(String(decoding: legacy, as: UTF8.self).contains("contactGrant"))
+                source.record = try JSONDecoder().decode(PhoneArchive.self, from: legacy)
+                let (bus, restored) = source.make()
+                defer { withExtendedLifetime(bus) {} }
+                XCTAssertEqual(restored.archive.preferences.reads.contacts, saved == .blocked ? .blocked : .ask)
+                XCTAssertEqual(restored.archive.preferences.selectedContacts, ["selection"])
+                XCTAssertEqual(restored.archive.preferences.reads.calls, .ongoing)
+                XCTAssertEqual(restored.archive.preferences.reads.notifications, .ongoing)
+                XCTAssertNil(restored.review)
+                XCTAssertEqual(source.fetches, 0)
+                XCTAssertEqual(source.saves, saved == .ongoing ? 1 : 0)
+            }
+        }
+    }
+
+    @MainActor func testLimitedSelectionChangeInvalidatesUnchangedMatchAndNeverRecordsUnselectedPeople() async throws {
+        let source = RegistrationFixture()
+        let first = PhonePerson(identifier: "selection", name: "Sample", numbers: [
+            .init(number: "+12025550100", kind: .mobile)])
+        let second = PhonePerson(identifier: "second", name: "Other", numbers: [
+            .init(number: "+12025550101", kind: .home)])
+        let outside = PhonePerson(identifier: "outside", name: "Sample", numbers: [
+            .init(number: "+12025550102", kind: .work)])
+        source.addressBook = [first, second, outside]
+        source.record?.preferences.selectedContacts = ["selection", "second"]
+        source.record?.preferences.reads.contacts = .ask
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        let queued = try await approveRecurringContactRead(phone, source: source)
+        XCTAssertEqual(queued.payload["count"] as? Int, 1)
+        XCTAssertEqual(source.record?.preferences.reads.contactGrant, .limited(["selection", "second"]))
+        source.addressBook = [first, outside]
+        let fresh = await queued.revalidate?()
+        XCTAssertEqual(fresh, false)
+        XCTAssertFalse(queued.authorized)
+        queued.finish()
+        XCTAssertEqual(source.record?.preferences.reads.contacts, .ask)
+        XCTAssertNil(source.record?.preferences.reads.contactGrant)
+        XCTAssertEqual(phone.archive.preferences.selectedContacts, ["selection", "second"])
+
+        let answer = try await approveRecurringContactRead(phone, source: source)
+        XCTAssertEqual(answer.payload["count"] as? Int, 1)
+        XCTAssertEqual(source.record?.preferences.reads.contactGrant, .limited(["selection"]))
+        let encoded = try JSONEncoder().encode(phone.archive.preferences.reads)
+        let text = String(decoding: encoded, as: UTF8.self)
+        XCTAssertFalse(text.contains("outside") || text.contains("Sample") || text.contains("555"))
+        answer.finish()
+        bus.update(RoomConditions())
+        let attempts = source.fetches
+        let (nextBus, restored) = source.make()
+        defer { withExtendedLifetime(nextBus) {} }
+        XCTAssertEqual(source.fetches, attempts)
+        guard restored.archive.preferences.reads.contacts == .ongoing else {
+            return XCTFail("Unchanged limited access lost the owner's decision")
+        }
+        let unchanged = try await restored.perform(.contacts(query: "Sample"))
+        XCTAssertTrue(unchanged.authorized)
+        unchanged.finish()
+        let original = nextBus.conditions
+        nextBus.update(RoomConditions())
+        source.addressBook = [first, second, outside]
+        nextBus.update(original)
+        XCTAssertEqual(source.fetches, attempts + 1)
+        do {
+            let invalid = try await restored.perform(.contacts(query: "Sample"))
+            invalid.finish()
+            XCTFail("Reappearing selected contact inherited the old grant")
+        } catch { XCTAssertTrue(error is RoomFailure) }
+        XCTAssertEqual(source.record?.preferences.reads.contacts, .ask)
+        XCTAssertNil(source.record?.preferences.reads.contactGrant)
+        XCTAssertNil(restored.operationID)
+        XCTAssertNil(restored.review)
+    }
+
+    @MainActor func testQueuedOneTimeReadExpiresWhenOnlyAnUnmatchedSelectedContactDisappears() async throws {
+        let source = RegistrationFixture()
+        let first = PhonePerson(identifier: "selection", name: "Sample", numbers: [
+            .init(number: "+12025550100", kind: .mobile)])
+        let second = PhonePerson(identifier: "second", name: "Other", numbers: [
+            .init(number: "+12025550101", kind: .home)])
+        source.record?.preferences.selectedContacts = ["selection", "second"]
+        source.record?.preferences.reads.contacts = .ask
+        source.addressBook = [first, second]
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        let request = Task { @MainActor in try await phone.perform(.contacts(query: "Sample")) }
+        defer { request.cancel() }
+        await waitFor { phone.review != nil }
+        let question = try XCTUnwrap(phone.review)
+        XCTAssertEqual(source.fetches, 0)
+        phone.answer(.once, id: question.id)
+        let reply = try await request.value
+        defer { reply.finish() }
+        XCTAssertTrue(reply.authorized)
+        source.addressBook = [first]
+        let fresh = await reply.revalidate?()
+        XCTAssertEqual(fresh, false)
+        source.addressBook = [first, second]
+        XCTAssertFalse(reply.authorized)
+        XCTAssertNil(phone.operationID)
+        XCTAssertNil(source.record?.preferences.reads.contactGrant)
+        XCTAssertEqual(source.record?.preferences.reads.contacts, .ask)
+    }
+
+    @MainActor func testQueuedContactGrantCannotReappearAfterTemporarySystemChange() async throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        let queued = try await phone.perform(.contacts(query: "Sample"))
+        defer { queued.finish() }
+        XCTAssertTrue(queued.authorized)
+        source.contactAccess = .allowed
+        XCTAssertFalse(queued.authorized)
+        source.contactAccess = .limited
+        XCTAssertFalse(queued.authorized)
+        let rechecked = await queued.revalidate?()
+        XCTAssertEqual(rechecked, false)
+        XCTAssertEqual(source.fetches, 1)
+        XCTAssertEqual(source.record?.preferences.reads.contacts, .ask)
+        XCTAssertNil(source.record?.preferences.reads.contactGrant)
+    }
+
+    @MainActor func testFailedContactScopeDowngradeReplaysBeforeRestoringAccess() throws {
+        let source = RegistrationFixture()
+        source.record?.preferences.reads.contactGrant = .full
+        source.failSave = true
+        let (firstBus, suspended) = source.make()
+        defer { withExtendedLifetime(firstBus) {} }
+        XCTAssertFalse(suspended.usable)
+        XCTAssertTrue(suspended.damaged)
+        XCTAssertNotNil(source.restriction)
+        XCTAssertEqual(source.fetches, 0)
+        source.failSave = false
+        let (nextBus, restored) = source.make()
+        defer { withExtendedLifetime(nextBus) {} }
+        XCTAssertTrue(restored.usable)
+        XCTAssertNil(source.restriction)
+        XCTAssertEqual(restored.archive.preferences.reads.contacts, .ask)
+        XCTAssertNil(restored.archive.preferences.reads.contactGrant)
+        XCTAssertEqual(restored.archive.preferences.reads.notifications, .ongoing)
+        XCTAssertEqual(source.fetches, 0)
     }
 
     @MainActor private func installOtherRemovalAreas(_ bus: RoomBus) {

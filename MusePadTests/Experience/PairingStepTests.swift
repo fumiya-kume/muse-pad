@@ -1,5 +1,7 @@
 #if os(iOS)
 import Foundation
+import SwiftUI
+import UIKit
 import XCTest
 @testable import MusePad
 
@@ -53,6 +55,101 @@ final class PairingStepTests: XCTestCase {
         }
         let corrected = PairingSteps.revisedEntry(whole, replacing: prefix + "bad")
         XCTAssertTrue(EnrollmentInput.token(corrected) == whole)
+    }
+
+    @MainActor func testSelectAllCorrectionCountsTheNewWholeOrContinuationAndRejectsMalformedPastes() {
+        var value = EnrollmentInput.prefix
+        let input = PairingTokenField(prompt: "Private",
+                                      value: Binding(get: { value }, set: { value = $0 }),
+                                      editing: .constant(false), submit: { XCTFail("Editing must not submit") })
+        let coordinator = input.makeCoordinator()
+        let field = input.makeField(coordinator: coordinator)
+        XCTAssertTrue(field.isSecureTextEntry)
+        XCTAssertTrue(field.delegate === coordinator)
+        XCTAssertEqual(field.accessibilityIdentifier, "setup.token")
+        XCTAssertEqual(field.accessibilityLabel, "Private")
+        XCTAssertEqual(field.keyboardType, .asciiCapable)
+        XCTAssertEqual(field.autocorrectionType, .no)
+        XCTAssertEqual(field.returnKeyType, .done)
+        func replaceSelection(with replacement: String) {
+            let all = NSRange(location: 0, length: field.text?.utf16.count ?? 0)
+            XCTAssertTrue(coordinator.textField(field, shouldChangeCharactersIn: all, replacementString: replacement))
+            field.text = replacement
+            field.sendActions(for: .editingChanged)
+        }
+        let body = LinkWire.url64(Data(repeating: 0, count: 32))
+        let prefix = EnrollmentInput.prefix
+        for incorrect in ["MGST_" + body, "wrong" + body, String(repeating: "!", count: 48)] {
+            replaceSelection(with: "bad")
+            XCTAssertEqual(EnrollmentInput.count(value), 8)
+            XCTAssertTrue(EnrollmentInput.token(value) == nil)
+            replaceSelection(with: " \t" + incorrect + "\n")
+            XCTAssertEqual(EnrollmentInput.count(value), 48)
+            XCTAssertTrue(field.text == incorrect)
+            XCTAssertTrue(EnrollmentInput.token(value) == nil)
+            replaceSelection(with: " \n" + body + "\t ")
+            XCTAssertEqual(EnrollmentInput.count(value), 48)
+            XCTAssertTrue(EnrollmentInput.token(value) == prefix + body)
+            XCTAssertTrue(field.text == body)
+            replaceSelection(with: incorrect)
+            replaceSelection(with: String(body.dropLast()) + "!")
+            XCTAssertEqual(EnrollmentInput.count(value), 48)
+            XCTAssertTrue(EnrollmentInput.token(value) == nil)
+            replaceSelection(with: incorrect + "X")
+            XCTAssertEqual(EnrollmentInput.count(value), 49)
+            XCTAssertTrue(EnrollmentInput.token(value) == nil)
+            replaceSelection(with: "")
+            XCTAssertEqual(EnrollmentInput.count(value), 5)
+        }
+    }
+
+    @MainActor func testDeletingMalformedWholeTo43NeverSuppliesAPrefixWithoutAWholeReplacement() {
+        // The final 43 letters would be a valid continuation if selected and
+        // pasted anew. Removing one or several letters is a different edit.
+        let prefix = EnrollmentInput.prefix
+        let letters = String(repeating: "A", count: 48)
+        let original = PairingSteps.revisedEntry(letters, replacing: prefix + "bad")
+        XCTAssertEqual(EnrollmentInput.count(original), 48)
+        XCTAssertTrue(EnrollmentInput.token(original) == nil)
+        var value = original
+        for length in stride(from: 47, through: 43, by: -1) {
+            let range = NSRange(location: length, length: 1)
+            value = PairingSteps.revisedEntry(String(letters.prefix(length)), replacing: value, range: range)
+            XCTAssertEqual(EnrollmentInput.count(value), length)
+            XCTAssertTrue(EnrollmentInput.token(value) == nil)
+        }
+        let body = String(letters.prefix(43))
+        let removedHead = PairingSteps.revisedEntry(body, replacing: original, range: NSRange(location: 0, length: 5))
+        XCTAssertEqual(EnrollmentInput.count(removedHead), 43)
+        XCTAssertTrue(EnrollmentInput.token(removedHead) == nil)
+        let selected = PairingSteps.revisedEntry(body, replacing: value, range: NSRange(location: 0, length: 43))
+        XCTAssertEqual(EnrollmentInput.count(selected), 48)
+        XCTAssertTrue(EnrollmentInput.token(selected) == prefix + body)
+        for length in 44...48 {
+            let range = NSRange(location: length - 1, length: 0)
+            value = PairingSteps.revisedEntry(String(letters.prefix(length)), replacing: value, range: range)
+            XCTAssertEqual(EnrollmentInput.count(value), length)
+            XCTAssertTrue(EnrollmentInput.token(value) == nil)
+        }
+    }
+
+    @MainActor func testContinuationKeepsThePrefixWhileTypingPastTheLimitAndBack() {
+        let body = LinkWire.url64(Data(repeating: 0, count: 32))
+        var value = PairingSteps.revisedEntry(body, replacing: EnrollmentInput.prefix)
+        for extra in 1...8 {
+            let editable = PairingSteps.editableEntry(value)
+            value = PairingSteps.revisedEntry(editable + "A", replacing: value,
+                                              range: NSRange(location: editable.utf16.count, length: 0))
+            XCTAssertEqual(EnrollmentInput.count(value), 48 + extra)
+            XCTAssertTrue(EnrollmentInput.token(value) == nil)
+        }
+        for extra in stride(from: 7, through: 0, by: -1) {
+            let editable = PairingSteps.editableEntry(value)
+            value = PairingSteps.revisedEntry(String(editable.dropLast()), replacing: value,
+                                              range: NSRange(location: editable.utf16.count - 1, length: 1))
+            XCTAssertEqual(EnrollmentInput.count(value), 48 + extra)
+            XCTAssertEqual(EnrollmentInput.token(value) != nil, extra == 0)
+        }
     }
 
     private func savedToken() -> RoomLinkState {

@@ -1044,15 +1044,18 @@ extension MusePhone {
         }
     }
 
-    private func refreshContactAuthorization(storeChanged: Bool = false) {
+    func refreshContactAuthorization(storeChanged: Bool = false) {
         guard usable else { return }
-        let previous = contactsPermission
-        contactsPermission = device.contacts()
-        if !contactsPermission.canLookUp {
+        let current = device.contacts()
+        if contactsPermission != current { contactsPermission = current }
+        let reads = archive.preferences.reads
+        if !current.canLookUp {
             _ = commit { $0.preferences.clearContacts() }
-        } else if contactsPermission == .limited && (previous == .allowed || storeChanged) {
-            // The permitted subset may change without any change in the
-            // system authorization status. Do not reuse an earlier grant.
+        } else if reads.contacts == .ongoing,
+                  reads.contactGrant?.isLimited != (current == .limited) || (current == .limited && storeChanged) {
+            // A return from suspension or a cold launch may have missed the
+            // store notification. A missing or mismatched grant needs a new
+            // decision. Never fetch the directory just to mount the archive.
             _ = commit { $0.preferences.expireContactGrant() }
         }
     }

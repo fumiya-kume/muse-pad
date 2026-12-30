@@ -651,6 +651,107 @@ struct PairingCorrection: View {
     }
 }
 
+/// The protected editor can contain a malformed whole input as well as the
+/// continuation of the fixed prefix. The edited range distinguishes replacing
+/// the entire field from deleting part of it to the same character count.
+struct PairingTokenField: UIViewRepresentable {
+    let prompt: String
+    @Binding var value: String
+    @Binding var editing: Bool
+    let submit: () -> Void
+
+    @MainActor final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: PairingTokenField
+        private var pendingRange: NSRange?
+
+        init(_ parent: PairingTokenField) { self.parent = parent }
+
+        func textField(_ field: UITextField, shouldChangeCharactersIn range: NSRange,
+                       replacementString string: String) -> Bool {
+            pendingRange = range
+            return true
+        }
+
+        @objc func changed(_ field: UITextField) {
+            let old = parent.value
+            // If an input source supplied no range, retain the current mode.
+            // Only an empty editor can safely assume a whole replacement.
+            let range = pendingRange ?? NSRange(location: PairingSteps.editableEntry(old).utf16.count, length: 0)
+            pendingRange = nil
+            let revised = PairingSteps.revisedEntry(field.text ?? "", replacing: old, range: range)
+            let editable = PairingSteps.editableEntry(revised)
+            if field.text != editable { field.text = editable }
+            parent.value = revised
+        }
+
+        func textFieldDidBeginEditing(_ field: UITextField) {
+            if !parent.editing { parent.editing = true }
+        }
+
+        func textFieldDidEndEditing(_ field: UITextField) {
+            pendingRange = nil
+            if parent.editing { parent.editing = false }
+        }
+
+        func textFieldShouldReturn(_ field: UITextField) -> Bool {
+            parent.submit()
+            return false
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UITextField { makeField(coordinator: context.coordinator) }
+
+    func makeField(coordinator: Coordinator) -> UITextField {
+        let field = UITextField()
+        field.isSecureTextEntry = true
+        field.clearsOnBeginEditing = false
+        field.autocapitalizationType = .none
+        field.autocorrectionType = .no
+        field.spellCheckingType = .no
+        field.smartDashesType = .no
+        field.smartQuotesType = .no
+        field.keyboardType = .asciiCapable
+        field.returnKeyType = .done
+        field.font = .preferredFont(forTextStyle: .body)
+        field.adjustsFontForContentSizeCategory = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.accessibilityIdentifier = "setup.token"
+        field.accessibilityLabel = prompt
+        field.delegate = coordinator
+        field.addTarget(coordinator, action: #selector(Coordinator.changed(_:)), for: .editingChanged)
+        return field
+    }
+
+    func updateUIView(_ field: UITextField, context: Context) {
+        context.coordinator.parent = self
+        field.placeholder = prompt
+        field.accessibilityLabel = prompt
+        let editable = PairingSteps.editableEntry(value)
+        if field.text != editable { field.text = editable }
+        if editing && !field.isFirstResponder {
+            if field.window != nil { field.becomeFirstResponder() }
+            else {
+                // Correcting an error may recreate a row while it is being
+                // scrolled into view. Do not focus a reused or cancelled row.
+                Task { @MainActor [weak field, weak coordinator = context.coordinator] in
+                    guard let field, let coordinator, coordinator.parent.editing, field.window != nil,
+                          field.delegate === coordinator else { return }
+                    field.becomeFirstResponder()
+                }
+            }
+        }
+        if !editing && field.isFirstResponder { field.resignFirstResponder() }
+    }
+
+    static func dismantleUIView(_ field: UITextField, coordinator: Coordinator) {
+        field.delegate = nil
+        field.removeTarget(coordinator, action: #selector(Coordinator.changed(_:)), for: .editingChanged)
+        field.text = nil
+    }
+}
+
 struct PairingSteps: View {
     let page: UUID
     @Environment(\.scenePhase) private var phase
@@ -664,8 +765,7 @@ struct PairingSteps: View {
         return !text.isEmpty && text != EnrollmentInput.prefix
     }
     private var tokenEditor: Binding<String> {
-        Binding(get: { Self.editableEntry(value) }, set: { raw in
-            let next = Self.revisedEntry(raw, replacing: value)
+        Binding(get: { value }, set: { next in
             guard next != value else { return }
             // Editing, even if the original characters are entered again,
             // retires the earlier request for confirmation.
@@ -683,15 +783,19 @@ struct PairingSteps: View {
         return String(value.dropFirst(EnrollmentInput.prefix.count))
     }
 
-    static func revisedEntry(_ raw: String, replacing previous: String) -> String {
+    static func revisedEntry(_ raw: String, replacing previous: String, range: NSRange? = nil) -> String {
         let entry = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefix = EnrollmentInput.prefix
         guard !entry.isEmpty else { return prefix }
-        // Preserve a malformed whole paste for correction. Never truncate
-        // overlong input or drop a partial prefix from a 43-character body.
-        if !previous.hasPrefix(prefix) { return entry }
-        if entry.count >= 48, previous == prefix || entry.hasPrefix(prefix) { return entry }
-        return prefix + entry
+        let full = NSRange(location: 0, length: editableEntry(previous).utf16.count)
+        if (range ?? full) == full {
+            // A complete paste chooses its own mode. Do not repair the head
+            // of a malformed 48-character value, or trim an overlong input.
+            return entry.count >= 48 ? entry : prefix + entry
+        }
+        // An edit within a malformed whole cannot turn the remaining letters
+        // into a continuation merely by passing through a length of 43.
+        return previous.hasPrefix(prefix) ? prefix + entry : entry
     }
     @State private var error: String?
     @State private var waiting = false
@@ -700,7 +804,7 @@ struct PairingSteps: View {
     @State private var tokenReview: LinkRegistrationReview?
     @State private var review = PairingReview()
     @State private var confirmingPairing = false
-    @FocusState private var editing: Bool
+    @State private var editing = false
     private var saved: Bool { bus.link.tokenSuffix != nil }
 
     var body: some View {
@@ -859,7 +963,7 @@ struct PairingSteps: View {
         let prompt = cabinText("Paste or type your personal SDK token", "個人用SDKトークンを入力またはペースト",
                                "粘贴或输入个人 SDK 令牌", "貼上或輸入個人 SDK 權杖")
         return VStack(alignment: .leading, spacing: 8) {
-            // A nonempty SecureField hides its own placeholder. Keep the
+            // A nonempty secure field hides its own placeholder. Keep the
             // instruction and boundary visible when iPad masks the contents.
             Text(prompt).font(.headline).fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
@@ -872,16 +976,9 @@ struct PairingSteps: View {
                 .accessibilityIdentifier("setup.tokenHint")
             HStack(spacing: 10) {
                 Image(systemName: "lock.fill").foregroundStyle(.secondary).accessibilityHidden(true)
-                SecureField(prompt, text: tokenEditor)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1).privacySensitive()
-                    .focused($editing).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .keyboardType(.asciiCapable)
-                    .submitLabel(.done)
-                    .onSubmit { submitToken() }
+                PairingTokenField(prompt: prompt, value: tokenEditor, editing: $editing, submit: submitToken)
+                    .privacySensitive()
                     .frame(maxWidth: .infinity, minHeight: 48)
-                    .accessibilityLabel(prompt)
-                    .accessibilityIdentifier("setup.token")
             }
             .padding(.horizontal, 13)
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))

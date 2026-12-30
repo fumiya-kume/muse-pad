@@ -268,10 +268,27 @@ enum PhoneAccess: String, Codable, Sendable {
     case ask, ongoing, blocked
 }
 
+/// Bind repeated sharing to the Contacts access the owner reviewed. Under
+/// limited access only identifiers already selected on this iPad are kept.
+/// Neither names nor numbers are copied into the permission.
+enum PhoneContactGrant: Codable, Equatable, Sendable {
+    case full
+    case limited(Set<String>)
+
+    var isLimited: Bool {
+        if case .limited = self { return true }
+        return false
+    }
+}
+
 struct PhonePermissions: Codable, Equatable, Sendable {
     var notifications = PhoneAccess.ask
     var calls = PhoneAccess.ask
-    var contacts = PhoneAccess.ask
+    var contacts = PhoneAccess.ask {
+        didSet { if contacts != .ongoing { contactGrant = nil } }
+    }
+    // An older archive cannot prove which system access was reviewed.
+    var contactGrant: PhoneContactGrant?
     var light: PhoneAccess?
     var proximity: PhoneAccess?
 
@@ -333,6 +350,9 @@ struct PhonePreferences: Codable, Equatable, Sendable {
     mutating func removeContact(_ id: String) {
         selectedContacts.remove(id)
         if selectedContacts.isEmpty { expireContactGrant() }
+        else if case .limited(let visible)? = reads.contactGrant {
+            reads.contactGrant = .limited(visible.intersection(selectedContacts))
+        }
     }
 
     func accepts(_ source: String) -> Bool {

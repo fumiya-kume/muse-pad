@@ -34,11 +34,30 @@ extension MusePhone {
         guard admitted, operationID == ticket else { throw RoomFailure("Phone authorization changed.") }
     }
 
+    private func contactAccessMatches(_ expected: PhoneBook.Permission) -> Bool {
+        guard usable, expected.canLookUp, contactsPermission == expected else { return false }
+        guard device.contacts() == expected else {
+            // A queued result cannot become valid again when the system
+            // permission is changed back before its final write.
+            contactsChanged()
+            return false
+        }
+        return true
+    }
+
+    private typealias DirectoryMatch = (records: [PhonePerson], grant: PhoneContactGrant)
+
     private func people(_ query: String, for ticket: UUID) async throws -> [PhonePerson] {
+        let match = try await scopedPeople(query, for: ticket)
+        return match.records
+    }
+
+    private func scopedPeople(_ query: String, for ticket: UUID) async throws -> DirectoryMatch {
         try check(ticket)
+        let current = contactsPermission
         let selected = archive.preferences.selectedContacts
         let permit = PhoneLookupPermit(ticket: ticket, identifiers: selected)
-        guard permit.permits(operationID, allowed: selected, authorized: device.contacts().canLookUp) else {
+        guard permit.permits(operationID, allowed: selected, authorized: contactAccessMatches(current)) else {
             throw RoomFailure("Missing authorization. Select accessible contacts in Phone settings.")
         }
         let available: [PhonePerson]
@@ -46,10 +65,37 @@ extension MusePhone {
         catch { throw RoomFailure("Contact source unavailable. Check Contacts access.") }
         try check(ticket)
         guard permit.permits(operationID, allowed: archive.preferences.selectedContacts,
-                             authorized: device.contacts().canLookUp) else {
+                             authorized: contactAccessMatches(current)) else {
             throw RoomFailure("Contact permission changed.")
         }
-        return PhonePerson.search(query, authorized: selected, among: available)
+        let visible = selected.intersection(available.map(\.identifier))
+        let grant: PhoneContactGrant = current == .limited ? .limited(visible) : .full
+        let reads = archive.preferences.reads
+        if reads.contacts == .ongoing && reads.contactGrant != grant {
+            // Limited access can change without a status change or an
+            // observed notification. Compare the whole selected set before
+            // filtering the query, even when the matching person is unchanged.
+            let wasRead = operationScope == .contacts
+            guard commit({ $0.preferences.expireContactGrant() }) else {
+                throw RoomFailure("Contact permission changed.")
+            }
+            if wasRead {
+                invalidate()
+                throw RoomFailure("Contact permission changed.")
+            }
+        }
+        return (PhonePerson.search(query, authorized: selected, among: available), grant)
+    }
+
+    private func recheckPeople(_ query: String, for ticket: UUID,
+                               grant: PhoneContactGrant) async -> [PhonePerson]? {
+        guard let fresh = try? await scopedPeople(query, for: ticket), operationID == ticket else { return nil }
+        guard fresh.grant == grant else {
+            // A one-time permission must not survive a new limited selection.
+            invalidate()
+            return nil
+        }
+        return fresh.records
     }
 
     private var readState: PhoneReadPermit.State {
@@ -76,6 +122,11 @@ extension MusePhone {
               review == nil, !dialInProgress else {
             throw RoomFailure("busy: keep the room open and check the current phone connection.")
         }
+        switch incoming {
+        case .contacts: refreshContactAuthorization()
+        case .call(let target) where !PhoneDestination.requiresNumber(target): refreshContactAuthorization()
+        default: break
+        }
         let ticket = UUID()
         operationID = ticket
         operationRecipient = recipient
@@ -90,6 +141,7 @@ extension MusePhone {
         } else { request = incoming }
         guard let scope = request.readScope else { throw RoomFailure("Operation unavailable.") }
         let preferences = archive.preferences
+        let contactAccess = contactsPermission
         let policy = preferences.reads[scope]
         guard policy != .blocked else {
             throw RoomFailure("Read access disabled. The owner can review Phone settings. Do not repeat.")
@@ -98,7 +150,7 @@ extension MusePhone {
         case .light, .proximity:
             break
         case .contacts:
-            guard device.contacts().canLookUp, !preferences.selectedContacts.isEmpty else {
+            guard contactAccessMatches(contactAccess), !preferences.selectedContacts.isEmpty else {
                 throw RoomFailure("No authorized contacts selected on this iPad.")
             }
         case .notifications:
@@ -117,6 +169,7 @@ extension MusePhone {
         let measurementRevision = environment.revision
         let question = PhoneReview(operation: request, choices: [], locked: ownerCheckNeeded)
         var approvedOnce = false
+        var approvedDirectory: DirectoryMatch?
         guard let privacy = bus?.trainingPolicyRevision, let proof = bus?.trainingPhoneRevision else {
             throw RoomFailure("Owner authorization changed.")
         }
@@ -124,6 +177,7 @@ extension MusePhone {
             let answer = await decide(question)
             try check(ticket)
             guard bus?.trainingPolicyRevision == privacy, bus?.trainingPhoneRevision == proof,
+                  scope != .contacts || contactAccessMatches(contactAccess),
                   archive.preferences.selectedContacts == preferences.selectedContacts,
                   selectedHistory.matches(archive.history, for: scope) else {
                 throw RoomFailure("Owner authorization changed.")
@@ -136,15 +190,27 @@ extension MusePhone {
             switch answer {
             case .once: approvedOnce = true
             case .ongoing:
-                if case .candidates(let query, let choices) = request {
-                    let fresh = try await people(query, for: ticket)
-                    guard PhoneChoice.options(fresh) == choices, question.current,
-                          bus?.trainingPolicyRevision == privacy, bus?.trainingPhoneRevision == proof else {
+                switch request {
+                case .candidates(let query, let choices):
+                    let fresh = try await scopedPeople(query, for: ticket)
+                    guard PhoneChoice.options(fresh.records) == choices else {
                         throw RoomFailure("Contact details changed. No handoff.")
                     }
+                    approvedDirectory = fresh
+                case .contacts(let query):
+                    approvedDirectory = try await scopedPeople(query, for: ticket)
+                default: break
                 }
                 guard question.current else { throw failure(.timeout) }
-                guard commit({ $0.preferences.reads.record(.ongoing, for: scope) }) else {
+                try check(ticket)
+                guard bus?.trainingPolicyRevision == privacy, bus?.trainingPhoneRevision == proof,
+                      scope != .contacts || contactAccessMatches(contactAccess) else {
+                    throw RoomFailure("Owner authorization changed.")
+                }
+                guard commit({ state in
+                    state.preferences.reads.record(.ongoing, for: scope)
+                    if let approvedDirectory { state.preferences.reads.contactGrant = approvedDirectory.grant }
+                }) else {
                     throw RoomFailure("Unable to save the permission.")
                 }
             default: throw failure(answer)
@@ -162,21 +228,21 @@ extension MusePhone {
             guard let self, self.admitted, !self.settingsVisible, self.review == nil,
                   self.bus?.phonePromptVisible == false else { return false }
             return permit.permits(self.readState, admitted: self.admitted,
-                                  contactsAllowed: scope != .contacts || self.device.contacts().canLookUp)
+                                  contactsAllowed: scope != .contacts || self.contactAccessMatches(contactAccess))
         }
         let payload: RoomCommand.Object
         let revalidate: (@MainActor () async -> Bool)?
         let finalCheck: @MainActor () -> Bool
         switch request {
         case .candidates(let query, let choices):
-            let refreshed = try await people(query, for: ticket)
-            guard PhoneChoice.options(refreshed) == choices else {
+            let refreshed = try await scopedPeople(query, for: ticket)
+            guard PhoneChoice.options(refreshed.records) == choices else {
                 throw RoomFailure("Contact details changed. No handoff.")
             }
             payload = try PhoneResults.candidates(choices)
             finalCheck = authorized
-            revalidate = { [weak self] in
-                guard let self, let fresh = try? await self.people(query, for: ticket) else { return false }
+            revalidate = { [weak self, grant = refreshed.grant] in
+                guard let fresh = await self?.recheckPeople(query, for: ticket, grant: grant) else { return false }
                 return PhoneChoice.options(fresh) == choices
             }
         case .lightNow, .lightLog, .nearby, .nearbyLog:
@@ -187,15 +253,18 @@ extension MusePhone {
             revalidate = nil
         case .contacts(let query):
             finalCheck = authorized
-            let records = try await people(query, for: ticket)
+            let directory: DirectoryMatch
+            if let approvedDirectory { directory = approvedDirectory }
+            else { directory = try await scopedPeople(query, for: ticket) }
             try check(ticket)
-            payload = PhoneResults.contacts(records)
+            payload = PhoneResults.contacts(directory.records)
             // An iOS limited-access grant can change while its authorization
             // status remains "limited". Re-read the same scoped contacts once
             // the socket queue clears, never the whole address book.
             revalidate = { [weak self] in
-                guard let self, let fresh = try? await self.people(query, for: ticket) else { return false }
-                return fresh.sorted { $0.identifier < $1.identifier } == records.sorted { $0.identifier < $1.identifier }
+                guard let fresh = await self?.recheckPeople(query, for: ticket, grant: directory.grant) else { return false }
+                return fresh.sorted { $0.identifier < $1.identifier } ==
+                    directory.records.sorted { $0.identifier < $1.identifier }
             }
         case .notifications(let limit):
             finalCheck = authorized
