@@ -228,8 +228,8 @@ struct RoomWidget: Identifiable, Equatable {
     var chatAllowed: Bool { presenceAllowed && conditions.presenceAllowed }
 
     // Foreground entry closes the live conversation gate until the phone
-    // preferences are known. Only an unsent scheduled request can wait for
-    // this check. No existing writer keeps its conversation authorization.
+    // preferences are known. Unsent scheduled requests and confirmed update
+    // refusals can wait for this check. Every existing writer loses access.
     private enum NoticeCheck { case complete, readingPhone, waitingForRoom }
     private var noticeCheck = NoticeCheck.complete
     private(set) var noticePermissionRevision: UInt64 = 0

@@ -77,6 +77,29 @@ import XCTest
         for _ in 0..<8 { await Task.yield() }
     }
 
+    /// Follow the production callback order: releases, link, then phone.
+    /// Only transport and the phone's device interfaces are simulated.
+    func roomWithPhone(_ source: RegistrationFixture, now: @escaping () -> Date = { Date() },
+                       uptime: @escaping () -> TimeInterval = { LinkInstant.uptime },
+                       remove: @escaping RoomReleases.Remove = { try FileManager.default.removeItem(at: $0) },
+                       metadata: RoomReleases.Metadata? = nil) -> (RoomController, RoomReleases) {
+        source.record?.owner = owner
+        let service = RoomReleases(current: "1.2", record: record, preferences: preferences,
+                                   remove: remove, metadata: metadata, now: now, uptime: uptime, load: { [] })
+        let room = RoomController(defaults: preferences, installFeatures: { bus, _ in
+            service.install(in: bus)
+            bus.retain(service)
+            bus.link.owner = self.owner
+            bus.link.vaultAccess = .ready
+            bus.link.status = .ready
+            bus.onChange { [weak bus] conditions in
+                if !conditions.foreground, bus?.link.status == .ready { bus?.link.status = .reconnecting }
+            }
+            bus.retain(source.installPhone(in: bus))
+        })
+        return (room, service)
+    }
+
     private func field(_ name: String) throws -> String {
         let data = try Data(contentsOf: record)
         let saved = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -1412,8 +1435,245 @@ extension ReleaseConsentTests {
         }
     }
 
+    @MainActor func testDefiniteRefusalWaitsForTheSamePhonePolicyAcrossForegroundReentry() async throws {
+        enum Timing: CaseIterable {
+            case failedSave, protectedStaging, whileAway, afterReturn, delayed, beforePost, unreadablePhone
+        }
+        for timing in Timing.allCases {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            let original = try previousSubmission(in: store)
+            let before = try store.grant()
+            let source = RegistrationFixture()
+            let policy = UUID()
+            source.record?.noticePolicyID = policy
+            let wall = Date(timeIntervalSinceReferenceDate: 3_000)
+            var elapsed: TimeInterval = 5_000
+            var blockOnce = false
+            var stagingLocked = false
+            let failWrite = timing == .failedSave || timing == .delayed ||
+                timing == .unreadablePhone || timing == .protectedStaging
+            let failed = failWrite ? expectation(description: "Only the refusal save failed") : nil
+            let (room, _) = store.roomWithPhone(source, now: { wall }, uptime: { elapsed }, remove: { url in
+                if stagingLocked && url == store.staging { throw CocoaError(.fileWriteNoPermission) }
+                try FileManager.default.removeItem(at: url)
+            }, metadata: { url in
+                if blockOnce {
+                    blockOnce = false
+                    stagingLocked = timing == .protectedStaging
+                    failed?.fulfill()
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+                try ConsentSandbox.protect(url)
+            })
+            let bus = room.bus
+            var waiting: CheckedContinuation<Void, Never>?
+            defer {
+                room.phaseChanged(.background, protectedData: true)
+                waiting?.resume()
+            }
+            let first = expectation(description: "First attempt")
+            let refused = expectation(description: "First attempt explicitly rejected")
+            let delivered = expectation(description: "Only the new writer can send")
+            var oldAllowed: (@MainActor () -> Bool)?
+            var oldSubmit: (@MainActor () throws -> Void)?
+            var posts = [UUID]()
+            bus.postUpdate = { [weak bus] _, id, allowed, submit in
+                XCTAssertTrue(allowed())
+                XCTAssertEqual(bus?.noticePolicyID, policy)
+                XCTAssertEqual(bus?.noticePermissionPending, false)
+                posts.append(id)
+                if posts.count == 1 {
+                    XCTAssertEqual(id.uuidString, original)
+                    oldAllowed = allowed
+                    oldSubmit = submit
+                    if timing != .beforePost { try submit() }
+                    if failWrite {
+                        blockOnce = true
+                        first.fulfill()
+                    } else {
+                        await withCheckedContinuation { resume in
+                            waiting = resume
+                            first.fulfill()
+                        }
+                        XCTAssertFalse(allowed())
+                    }
+                    refused.fulfill()
+                    if timing == .delayed { throw LinkFailure.http(429, 90) }
+                    throw LinkFailure.http(410, nil)
+                }
+                XCTAssertEqual(posts.count, 2)
+                XCTAssertEqual(oldAllowed?(), false)
+                XCTAssertThrowsError(try oldSubmit?())
+                let restored = try store.grant()
+                XCTAssertEqual(restored.thread, id)
+                XCTAssertEqual(restored.receipts, before.receipts)
+                if timing == .delayed {
+                    XCTAssertEqual(id.uuidString, original)
+                    XCTAssertGreaterThanOrEqual(elapsed, 5_090)
+                } else {
+                    XCTAssertNotEqual(id.uuidString, original)
+                }
+                try submit()
+                delivered.fulfill()
+            }
+
+            room.phaseChanged(.active, protectedData: true)
+            room.sync()
+            await fulfillment(of: [first], timeout: 2)
+            if let failed { await fulfillment(of: [failed], timeout: 2) }
+            let saved = try Data(contentsOf: store.record)
+            let oldPermission = bus.chatPermissionRevision
+            let revision = bus.noticePermissionRevision
+            room.phaseChanged(.background, protectedData: true)
+            XCTAssertTrue(bus.noticePermissionPending)
+            XCTAssertFalse(bus.chatAllowed)
+            XCTAssertNotEqual(bus.chatPermissionRevision, oldPermission)
+            XCTAssertEqual(oldAllowed?(), false)
+            if timing != .afterReturn {
+                waiting?.resume()
+                waiting = nil
+                await fulfillment(of: [refused], timeout: 2)
+                for _ in 0..<6 { await Task.yield() }
+            }
+            XCTAssertEqual(try Data(contentsOf: store.record), saved)
+            if timing == .unreadablePhone {
+                source.failLoad = true
+                room.phaseChanged(.active, protectedData: true)
+                room.sync()
+                XCTAssertTrue(bus.noticePermissionPending)
+                XCTAssertFalse(bus.chatAllowed)
+                XCTAssertEqual(try Data(contentsOf: store.record), saved)
+                room.phaseChanged(.background, protectedData: true)
+                source.failLoad = false
+            }
+            elapsed += 30
+            room.phaseChanged(.active, protectedData: true)
+            XCTAssertTrue(bus.noticePermissionPending)
+            XCTAssertFalse(bus.chatAllowed)
+            XCTAssertEqual(try Data(contentsOf: store.record), saved)
+            if timing == .protectedStaging {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: store.staging.path))
+                stagingLocked = false
+            }
+            room.sync()
+            XCTAssertFalse(bus.noticePermissionPending)
+            XCTAssertTrue(bus.chatAllowed)
+            XCTAssertEqual(bus.noticePermissionRevision, revision)
+            XCTAssertEqual(posts.count, 1)
+            bus.link.status = .ready
+            room.sync()
+            if timing == .afterReturn {
+                for _ in 0..<6 { await Task.yield() }
+                XCTAssertEqual(posts.count, 1)
+                waiting?.resume()
+                waiting = nil
+                await fulfillment(of: [refused], timeout: 2)
+            } else if timing == .delayed {
+                for _ in 0..<6 { await Task.yield() }
+                let delayed = try store.grant()
+                XCTAssertEqual(posts.count, 1)
+                XCTAssertEqual(delayed.retryAfter, wall.addingTimeInterval(90))
+                XCTAssertEqual(delayed.retryWait(at: .init(wall: wall, elapsed: elapsed)), 60)
+                elapsed += 60
+                await store.reconnect(bus)
+            }
+            await fulfillment(of: [delivered], timeout: 2)
+            await store.reconnect(bus)
+            XCTAssertEqual(posts.count, 2)
+            XCTAssertEqual(try store.grant().receipts, before.submitted("1.2")?.receipts)
+            XCTAssertEqual(try store.lastVersion(), "1.2")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.staging.path))
+        }
+    }
+
+    @MainActor func testReentryCannotReuseARefusalAcrossPolicyGrantOrRegistrationChanges() async throws {
+        enum Change: CaseIterable { case policy, requiredPhone, grant, registration, uncertain }
+        for change in Change.allCases {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            _ = try previousSubmission(in: store)
+            let source = RegistrationFixture()
+            source.record?.noticePolicyID = UUID()
+            let (room, service) = store.roomWithPhone(source)
+            let bus = room.bus
+            let submitted = expectation(description: "Sent before leaving")
+            let returned = expectation(description: "Old response arrived")
+            var waiting: CheckedContinuation<Void, Never>?
+            defer {
+                room.phaseChanged(.background, protectedData: true)
+                waiting?.resume()
+            }
+            var attempts = 0
+            bus.postUpdate = { _, _, allowed, submit in
+                attempts += 1
+                guard attempts == 1 else { XCTFail("Obsolete retry"); return }
+                try submit()
+                await withCheckedContinuation { resume in
+                    waiting = resume
+                    submitted.fulfill()
+                }
+                XCTAssertFalse(allowed())
+                XCTAssertThrowsError(try submit())
+                returned.fulfill()
+                throw LinkFailure.http(change == .uncertain ? 503 : 410, nil)
+            }
+            room.phaseChanged(.active, protectedData: true)
+            room.sync()
+            await fulfillment(of: [submitted], timeout: 2)
+            let receipt = try store.grant()
+            let revision = bus.noticePermissionRevision
+            let policy = bus.noticePolicyID
+            room.phaseChanged(.background, protectedData: true)
+            switch change {
+            case .policy: source.record?.noticePolicyID = UUID()
+            case .requiredPhone: source.record?.preferences.requiresPhone = true
+            case .registration:
+                bus.link.owner = "another-registration"
+                bus.link.owner = store.owner
+            case .grant, .uncertain: break
+            }
+            room.phaseChanged(.active, protectedData: true)
+            room.sync()
+            if change == .requiredPhone {
+                XCTAssertFalse(bus.chatAllowed)
+                XCTAssertNotEqual(bus.noticePermissionRevision, revision)
+                // Even a later return to the original settings cannot
+                // restore the authorization of the interrupted writer.
+                room.phaseChanged(.background, protectedData: true)
+                source.record?.preferences.requiresPhone = false
+                room.phaseChanged(.active, protectedData: true)
+                room.sync()
+            }
+            if change == .policy {
+                XCTAssertEqual(bus.noticePermissionRevision, revision)
+                XCTAssertNotEqual(bus.noticePolicyID, policy)
+            }
+            if change == .grant {
+                service.optIn(false)
+                XCTAssertFalse(service.refreshOptIn)
+                service.optIn(true)
+                XCTAssertNotEqual(try store.grant().thread, receipt.thread)
+            }
+            XCTAssertTrue(bus.chatAllowed)
+            XCTAssertTrue(service.refreshOptIn)
+            bus.link.status = .ready
+            room.sync()
+            let expected = try store.grant()
+            if change != .grant { XCTAssertEqual(expected, receipt) }
+            waiting?.resume()
+            waiting = nil
+            await fulfillment(of: [returned], timeout: 2)
+            await store.reconnect(bus)
+            XCTAssertEqual(attempts, 1)
+            XCTAssertEqual(try store.grant(), expected)
+            XCTAssertNil(try store.grant().submitted("1.1"))
+            XCTAssertNil(try store.grant().submitted("1.2"))
+        }
+    }
+
     @MainActor func testLostOrObsoleteRefusalCannotUndoTheStoredReceipt() async throws {
-        enum Stop: CaseIterable { case uncertain, replaced, withdrawn, permission, owner, restart }
+        enum Stop: CaseIterable { case uncertain, replaced, withdrawn, permission, requiredProofLost, owner, restart }
         for stop in Stop.allCases {
             let store = try ConsentSandbox()
             defer { store.dispose() }
@@ -1426,6 +1686,13 @@ extension ReleaseConsentTests {
             let bus = app.bus
             defer { bus.update(RoomConditions()) }
             let first = expectation(description: "First submission")
+            var requiredPhone: PhoneArchive?
+            if stop == .requiredProofLost {
+                var archive = try XCTUnwrap(RegistrationFixture().record)
+                archive.owner = store.owner
+                archive.preferences.requiresPhone = true
+                requiredPhone = archive
+            }
             var attempts = 0
             bus.postUpdate = { _, _, _, submit in
                 attempts += 1
@@ -1435,6 +1702,10 @@ extension ReleaseConsentTests {
                 throw LinkFailure.http(stop == .uncertain ? 503 : 410, nil)
             }
             store.connect(bus)
+            if let requiredPhone {
+                PhonePriority.apply(requiredPhone, liveProof: true, busy: false, to: bus)
+                XCTAssertTrue(bus.chatAllowed)
+            }
             await fulfillment(of: [first], timeout: 2)
             for _ in 0..<6 { await Task.yield() }
             let original = try Data(contentsOf: store.record)
@@ -1459,6 +1730,19 @@ extension ReleaseConsentTests {
             case .permission:
                 bus.presenceAllowed = false
                 bus.presenceAllowed = true
+            case .requiredProofLost:
+                let phone = try XCTUnwrap(requiredPhone)
+                let oldPermission = bus.noticePermissionRevision
+                var background = bus.conditions
+                background.foreground = false
+                bus.update(background)
+                PhonePriority.apply(phone, liveProof: false, busy: false, to: bus)
+                XCTAssertFalse(bus.noticePermissionPending)
+                XCTAssertFalse(bus.chatAllowed)
+                XCTAssertNotEqual(bus.noticePermissionRevision, oldPermission)
+                PhonePriority.apply(phone, liveProof: true, busy: false, to: bus)
+                store.connect(bus)
+                XCTAssertTrue(bus.chatAllowed)
             case .owner:
                 bus.link.owner = "other-registration"
                 bus.link.owner = store.owner

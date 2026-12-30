@@ -46,6 +46,20 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private typealias Consent = ReleaseConsent
     private var retryOnReconnect = false
     private var connection = UUID()
+    private var grantSession = UUID()
+
+    // Foreground entry always retires the old chat writer. A confirmed
+    // refusal can outlive it only while the registration, release grant
+    // and actual phone restrictions are unchanged.
+    private struct NoticeAuthority: Equatable {
+        let session: UUID
+        let revision: UInt64
+        let policy: UUID?
+    }
+
+    private func noticeAuthority(_ bus: RoomBus) -> NoticeAuthority {
+        NoticeAuthority(session: grantSession, revision: bus.noticePermissionRevision, policy: bus.noticePolicyID)
+    }
 
     // A refusal may arrive after the receipt was published but while the
     // protected setting is unavailable. Keep the decision, not the response
@@ -54,7 +68,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         let saved: Consent
         let retry: Consent
         let installed: String
-        let permission: UInt64
+        let authority: NoticeAuthority
         let connection: UUID
     }
     private var pendingRefusal: PendingRefusal?
@@ -221,7 +235,11 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     private func chatChanged(_ next: ChatAvailability) {
         cancelRefresh()
-        if let pendingRefusal, next.owner != pendingRefusal.saved.owner { self.pendingRefusal = nil }
+        if next.owner != owner {
+            // Even a fast change away and back invalidates a late reply.
+            grantSession = UUID()
+            pendingRefusal = nil
+        }
         // A fast disconnect and reconnect can be coalesced into one
         // RoomConditions observation. Ordinary chat activity is not a retry.
         if !next.connected {
@@ -242,7 +260,10 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         chatRecovery = nil
         let ownerChanged = owner != status.owner
         owner = status.owner
-        if ownerChanged || !status.foreground || !status.ready { retryOnReconnect = false }
+        if ownerChanged || !status.foreground || !status.ready {
+            connection = UUID()
+            retryOnReconnect = false
+        }
         if ownerChanged { discardPageState() }
         else if !status.foreground { cancelPage() }
         if ownerChanged || !canCheck {
@@ -269,7 +290,18 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         // first grant. Never read or promote it, including before pairing.
         if status.foreground, !stagingChecked {
             do { try cleanStaging() }
-            catch { forgetConsent(); cannotCheckSharing = true; return }
+            catch {
+                // Protection can prevent both saving a refusal and removing
+                // the interrupted write. Keep its proof in memory only. No
+                // retry may read the staging file or bypass this cleanup.
+                if let pendingRefusal, let bus, stillCurrent(pendingRefusal, on: bus) {
+                    cancelRefresh()
+                    return
+                }
+                forgetConsent()
+                cannotCheckSharing = true
+                return
+            }
         }
         guard !awaitingOwnerErase, let owner, bus?.link.verifiedMediaOwner == owner else {
             forgetConsent()
@@ -319,6 +351,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         }
         let ticket = UUID()
         let permission = bus.chatPermissionRevision
+        let authority = noticeAuthority(bus)
         let generation = bus.link.chatGeneration
         let connection = self.connection
         refreshID = ticket
@@ -333,10 +366,10 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
             // This check remains valid after committing the new version. The
             // writer also calls it while the POST is waiting to leave the queue.
             let authorized: @MainActor () -> Bool = { [weak self] in
-                guard let self, self.refreshID == ticket, self.maySend,
-                      self.bus?.chatPermissionRevision == permission,
-                      self.bus?.link.chatGeneration == generation,
-                      self.bus?.link.deviceChatGeneration == choice.deviceChatGeneration else { return false }
+                guard let self, self.refreshID == ticket, self.maySend, let bus = self.bus,
+                      bus.chatPermissionRevision == permission, self.noticeAuthority(bus) == authority,
+                      bus.link.chatGeneration == generation,
+                      bus.link.deviceChatGeneration == choice.deviceChatGeneration else { return false }
                 return self.consent?.owner == choice.owner && self.consent?.thread == choice.thread
             }
             let wait = choice.retryWait(at: LinkInstant(wall: self.now(), elapsed: self.uptime()))
@@ -373,7 +406,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                                                     uptime: self.uptime())
                 else { return }
                 self.pendingRefusal = PendingRefusal(saved: saved, retry: retry, installed: self.current,
-                                                     permission: permission, connection: connection)
+                                                     authority: authority, connection: connection)
                 guard self.recoverRefusal() else { return }
                 if !self.retryOnReconnect, self.refreshID == nil {
                     self.changed(bus.conditions)
@@ -404,26 +437,33 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         refreshOptIn = true
     }
 
+    private func stillCurrent(_ pending: PendingRefusal, on bus: RoomBus) -> Bool {
+        pendingRefusal == pending && current == pending.installed && consent == pending.saved &&
+            !awaitingOwnerErase && !cleanupPending && refreshOptIn && !preferences.bool(forKey: Self.pendingKey) &&
+            owner == pending.saved.owner && bus.link.verifiedMediaOwner == owner &&
+            noticeAuthority(bus) == pending.authority && (bus.noticePermissionPending || bus.chatAllowed)
+    }
+
     private func recoverRefusal() -> Bool {
         guard let pending = pendingRefusal else { return true }
-        @MainActor func stillAuthorized() -> Bool {
-            guard let bus else { return false }
-            return pendingRefusal == pending && current == pending.installed && consent == pending.saved &&
-                !awaitingOwnerErase && !cleanupPending && refreshOptIn && !preferences.bool(forKey: Self.pendingKey) &&
-                owner == pending.saved.owner && bus.link.verifiedMediaOwner == owner &&
-                bus.chatAllowed && bus.chatPermissionRevision == pending.permission
-        }
+        guard let bus, stillCurrent(pending, on: bus) else { pendingRefusal = nil; return false }
+        // Releases runs before the phone service on a foreground transition.
+        // Keep the original refusal and deadline until settings are restored.
+        guard bus.conditions.foreground, !bus.noticePermissionPending, bus.chatAllowed else { return false }
         do {
             // A different, absent or invalid record permanently retires this
             // decision. A read error only defers it. The next attempt must
             // still match both the in-memory grant and the entire live file.
-            guard stillAuthorized(), try activeRecord() == pending.saved else {
+            guard try activeRecord() == pending.saved else {
                 pendingRefusal = nil
                 return false
             }
-            try persist(pending.retry) { stillAuthorized() && self.recordMatches(pending.saved) }
+            try persist(pending.retry) {
+                self.stillCurrent(pending, on: bus) && bus.conditions.foreground && !bus.noticePermissionPending &&
+                    bus.chatAllowed && self.recordMatches(pending.saved)
+            }
         } catch {
-            if !stillAuthorized() || (try? (activeRecord() == pending.saved)) == false {
+            if !stillCurrent(pending, on: bus) || (try? (activeRecord() == pending.saved)) == false {
                 pendingRefusal = nil
             }
             return false
@@ -466,7 +506,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         guard canCheck, let bus, let choice = consent, !awaitingOwnerErase, !cleanupPending,
               !preferences.bool(forKey: Self.pendingKey), bus.link.verifiedMediaOwner == choice.owner else { return false }
         let status = bus.conditions
-        return status.linked && status.ready && bus.chatAllowed && !status.pendingDecision &&
+        return status.linked && status.ready && !bus.noticePermissionPending && bus.chatAllowed && !status.pendingDecision &&
             !status.manualRest && status.owner == choice.owner && refreshOptIn &&
             ChatAvailability(bus.link).available && bus.postUpdate != nil
     }
@@ -812,6 +852,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     private func forgetConsent() {
         cancelRefresh()
+        grantSession = UUID()
         pendingRefusal = nil
         retryOnReconnect = false
         consent = nil
