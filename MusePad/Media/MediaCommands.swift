@@ -138,6 +138,12 @@ extension MuseMedia {
             return matches.contains { clue in
                 // Keep English clues whole. "Training" and "Sometimes"
                 // provide no evidence for a train or clock request.
+                if clue == "todolist" || clue == "todolists" {
+                    let list = clue == "todolist" ? "list" : "lists"
+                    if words.indices.contains(where: { i in
+                        i + 2 < words.count && words[i] == "to" && words[i + 1] == "do" && words[i + 2] == list[...]
+                    }) { return true }
+                }
                 if clue.allSatisfy(\.isASCII) || clue.count == 1 {
                     return words.contains(clue[...])
                 }

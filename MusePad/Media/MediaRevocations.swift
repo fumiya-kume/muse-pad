@@ -67,11 +67,11 @@ struct MediaRevocations: Codable, Equatable {
         result.shortcuts.disabled.formUnion(actions)
         result.shortcuts.disabledWidgets.formUnion(widgets)
         for item in saved.shortcuts.saved {
-            let key = QuickBook.revocationKey(item.phrase)
-            let legacy = QuickBook.key(item.phrase)
-            if removed.contains(key) || removed.contains(legacy) {
+            let keys = QuickBook.revocationKeys(item.phrase)
+            let identities = [keys.current, keys.previous, keys.legacy]
+            if !removed.isDisjoint(with: identities) {
                 _ = try? result.shortcuts.remove(item.phrase)
-            } else if disabled.contains(key) || disabled.contains(legacy) {
+            } else if !disabled.isDisjoint(with: identities) {
                 result.shortcuts.setEnabled(false, phrase: item.phrase)
             }
         }

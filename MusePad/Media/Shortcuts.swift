@@ -142,36 +142,52 @@ struct QuickBook: Codable, Equatable {
         // the spoken words separately so an English verb following a CJK
         // greeting still has a real token boundary.
         let stored = compact(words)
-        let greeting = joinedWake.first { stored.key.hasPrefix($0) }
-        var body = stored.key
-        var command = stored.words
-        if let greeting, hasWakeBoundary(greeting, words: command) {
-            if command.first == greeting[...] {
-                command = command.dropFirst()
-            } else if command.count >= 2, command.prefix(2).joined(separator: "") == greeting {
-                command = command.dropFirst(2)
+        var joined: String?
+        if let greeting = joinedWake.first(where: { stored.key.hasPrefix($0) }),
+           hasWakeBoundary(greeting, words: stored.words) {
+            if stored.words.first == greeting[...] {
+                words = words[stored.words.dropFirst().startIndex...]
+            } else if stored.words.count >= 2, stored.words.prefix(2).joined(separator: "") == greeting {
+                words = words[stored.words.dropFirst(2).startIndex...]
+            } else {
+                joined = greeting
             }
-            body.removeFirst(greeting.count)
         }
-        if body.hasPrefix("请") || body.hasPrefix("請") {
-            body.removeFirst()
-            if command.first == "请" || command.first == "請" { command = command.dropFirst() }
-        }
-        if command.startIndex != stored.words.startIndex, command.first == "please", body.hasPrefix("please") {
-            command = command.dropFirst()
-            body.removeFirst("please".count)
-        }
-        return (stored.key, body, command)
+        if words.first == "请" || words.first == "請" { words = words.dropFirst() }
+        // Strip politeness only after identifying the verb and its subject.
+        // For example, in "你好 Muse, Show Please" the last word is a name.
+        var command = compact(words, preserveNames: true, joined: joined)
+        if let joined, command.key.hasPrefix(joined) { command.key.removeFirst(joined.count) }
+        if command.key.hasPrefix("请") || command.key.hasPrefix("請") { command.key.removeFirst() }
+        return (stored.key, command.key, command.words)
     }
 
-    private static func compact(_ input: ArraySlice<Substring>) -> (key: String, words: ArraySlice<Substring>) {
+    private static let englishVerbs = ["show", "open", "hide", "close"]
+    private static let showVerbs = ["show", "open", "显示", "顯示", "打开", "打開", "展示", "查看"]
+    private static let hideVerbs = ["hide", "close", "收起", "隐藏", "隱藏", "关闭", "關閉"]
+
+    private static func compact(_ input: ArraySlice<Substring>, preserveNames: Bool = false, joined: String? = nil)
+        -> (key: String, words: ArraySlice<Substring>) {
         var words = input
-        if words.first == "please" { words = words.dropFirst() }
-        if words.last == "please" {
-            // In "show Please", the only possible subject is the name.
-            let onlyName = words.count == 2 && ["show", "open", "hide", "close"].contains(String(words[words.startIndex]))
+        if words.first == "please" {
+            let rest = words.dropFirst()
+            let subject = preserveNames && [SpokenAction.show, .hide].contains { action in
+                japaneseSubject(compactKey(rest), for: action) == ""
+            }
+            if !subject { words = rest }
+        }
+        if words.last == "please", let first = words.first {
+            var verb = String(first)
+            if let joined, verb.hasPrefix(joined) { verb.removeFirst(joined.count) }
+            if preserveNames && (verb.hasPrefix("请") || verb.hasPrefix("請")) { verb.removeFirst() }
+            let onlyName = words.count == 2 && (englishVerbs.contains(verb) ||
+                (preserveNames && (showVerbs.contains(verb) || hideVerbs.contains(verb))))
             if !onlyName { words = words.dropLast() }
         }
+        return (compactKey(words), words)
+    }
+
+    private static func compactKey(_ words: ArraySlice<Substring>) -> String {
         var text = words.joined(separator: "").filter { $0.isLetter || $0.isNumber }
         for prefix in ["へいみゅーず", "ねえみゅーず"] where text.hasPrefix(prefix) {
             text.removeFirst(prefix.count)
@@ -180,7 +196,7 @@ struct QuickBook: Codable, Equatable {
         for suffix in ["お願いします", "おねがいします", "くださいね", "ください", "お願い"] {
             if text.hasSuffix(suffix) { text.removeLast(suffix.count); break }
         }
-        return (text, words)
+        return text
     }
 
     // This key also identifies persisted removals and disabled phrases.
@@ -208,15 +224,19 @@ struct QuickBook: Codable, Equatable {
         return end == word.endIndex || startsWithKanaOrHan(word[end...])
     }
 
-    // Older removal keys contain only letters and numbers. Distinguish
-    // boundaries that those keys lost without changing unrelated records.
-    static func revocationKey(_ phrase: String) -> String {
+    // Keep the old compact spelling and its actual spoken form. Neither
+    // contains "/", so a new stop cannot collide with a prior unmarked key
+    // or with the older /word and /wake suffixes.
+    static func revocationKey(_ phrase: String) -> String { revocationKeys(phrase).current }
+
+    static func revocationKeys(_ phrase: String) -> (current: String, previous: String, legacy: String) {
         let request = Self.request(phrase)
-        let mixed = mixedWake.contains { request.key.hasPrefix($0) } || englishWake.contains {
-            request.key.hasPrefix($0) && startsWithKanaOrHan(request.key.dropFirst($0.count))
+        let compact = request.key
+        let mixed = mixedWake.contains { compact.hasPrefix($0) } || englishWake.contains {
+            compact.hasPrefix($0) && startsWithKanaOrHan(compact.dropFirst($0.count))
         }
-        guard mixed else { return request.key }
-        return request.key + (request.body == request.key ? "/word" : "/wake")
+        let previous = mixed ? compact + (request.body == compact ? "/word" : "/wake") : compact
+        return ("/" + compact + "/" + spokenKey(request), previous, compact)
     }
 
     private static func japaneseSubject(_ request: String, for action: SpokenAction) -> String? {
@@ -326,7 +346,7 @@ struct QuickBook: Codable, Equatable {
     private func builtIn(_ request: Request, widget: (String) -> String?) -> [QuickStep]? {
         let key = request.key
         let words = request.words
-        guard key.count <= 24 else { return nil }
+        guard Self.spokenKey(request).count <= 24 else { return nil }
         var body = request.body
         if let result = chineseAction(body) {
             guard !disabled.contains(result.action) else { return nil }
@@ -385,8 +405,7 @@ struct QuickBook: Codable, Equatable {
             return nil
         }
         for action in [SpokenAction.show, .hide] where !disabled.contains(action) {
-            let starts = action == .show ? ["show", "open", "显示", "顯示", "打开", "打開", "展示", "查看"] :
-                ["hide", "close", "收起", "隐藏", "隱藏", "关闭", "關閉"]
+            let starts = action == .show ? Self.showVerbs : Self.hideVerbs
             // A saved name or alias may itself contain a modifier. Try it
             // intact first. A disabled match must never fall through.
             var subjects = [String]()
@@ -398,11 +417,11 @@ struct QuickBook: Codable, Equatable {
                     }
                 } else if let start = starts.first(where: { verb in
                     guard request.hasPrefix(verb) else { return false }
-                    return !["show", "open", "hide", "close"].contains(verb) || words.first == verb[...]
+                    return !Self.englishVerbs.contains(verb) || words.first == verb[...]
                 }) {
                     let subject = String(request.dropFirst(start.count))
                     subjects.append(subject)
-                    if ["show", "open", "hide", "close"].contains(start),
+                    if Self.englishVerbs.contains(start),
                        let article = ["my", "the"].first(where: { subject.hasPrefix($0) && words.dropFirst().first == $0[...] }) {
                         subjects.append(String(subject.dropFirst(article.count)))
                     }

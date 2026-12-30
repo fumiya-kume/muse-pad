@@ -554,3 +554,44 @@ extension ShortcutTests {
         }
     }
 }
+
+extension ShortcutTests {
+    func testPolitenessDoesNotConsumeTheOnlyNamedWidgetAfterMixedWakes() throws {
+        var book = QuickBook()
+        let saved = [["command": "media.restart"]]
+        for phrase in ["show", "显示", "顯示", "を見せて"] {
+            _ = try book.register(phrase, rules: saved, widgets: ["Please"])
+        }
+        let names = ["please": "Please", "news": "News"]
+        for request in ["Show Please", "Hey Muse, Show Please", "ねえ Muse, Show Please",
+                        "你好缪斯，Show Please", "你好繆斯，Please show Please please",
+                        "ねえ Muse, Please を見せてください", "请显示 Please", "請顯示 Please",
+                        "你好缪斯，请，显示 Please", "你好繆斯，請，顯示 Please"] {
+            XCTAssertEqual(book.match(request, widget: { names[$0] }),
+                           [QuickStep(action: .show, name: "Please", seconds: 60)], request)
+            XCTAssertNil(book.match(request, widget: { _ in nil }), request)
+            XCTAssertThrowsError(try book.remove(request), request)
+        }
+        XCTAssertEqual(book.saved.count, 4)
+        XCTAssertEqual(book.match("ねえ Muse, show", widget: { names[$0] })?.first?.action, .restart)
+        XCTAssertEqual(book.match("你好缪斯，please show news please", widget: { names[$0] })?.first?.name, "News")
+        book.disabledWidgets.insert("Please")
+        XCTAssertNil(book.match("ねえ Muse, Show Please", widget: { names[$0] }))
+        XCTAssertNil(book.match("你好缪斯，Show Please", widget: { names[$0] }))
+    }
+
+    func testBuiltInLengthCountsTheRequestAfterEveryRecognizedGreeting() {
+        let book = QuickBook()
+        let expected = [QuickStep(action: .quieter, small: true)]
+        let limit = "turn the volume down a little"
+        let over = "turn the volume down a bit a bit"
+        XCTAssertEqual(SpokenText.key(limit).count, 24)
+        XCTAssertEqual(SpokenText.key(over).count, 25)
+        for wake in ["", "Hey Muse, ", "ねえ Muse, ", "你好 Muse, ", "你好缪斯，", "你好繆斯，"] {
+            XCTAssertEqual(book.match(wake + "turn the volume down a bit", widget: { _ in nil }), expected, wake)
+            XCTAssertEqual(book.match(wake + limit, widget: { _ in nil }), expected, wake)
+            XCTAssertNil(book.match(wake + over, widget: { _ in nil }), wake)
+            XCTAssertNil(book.match(wake + limit + "?", widget: { _ in nil }), wake)
+        }
+    }
+}

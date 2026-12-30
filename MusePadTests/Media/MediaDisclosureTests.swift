@@ -447,6 +447,33 @@ final class MediaDisclosureTests: XCTestCase {
         XCTAssertTrue(try MediaStorage(container: path).read(owner: owner).shortcuts.saved.isEmpty)
     }
 
+    @MainActor func testEarlierJoinedLatinRowsAndTheirSavedStopsRemainIndependent() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let owner = UUID().uuidString
+        let rows: [[String: Any]] = [
+            ["phrase": "次の曲にして", "steps": [["action": "media.previous"]]],
+            ["phrase": "Hey Muse次の曲にして", "steps": [["action": "media.play"]]],
+            ["phrase": "Muse次の曲にして", "steps": [["action": "media.pause"]]]
+        ]
+        let encoded: [String: Any] = ["enabled": true, "disabled": [String](),
+                                      "disabledWidgets": [String](), "saved": rows]
+        var original = MediaChoices()
+        original.shortcuts = try JSONDecoder().decode(QuickBook.self,
+            from: JSONSerialization.data(withJSONObject: encoded))
+        let storage = MediaStorage(container: path)
+        try storage.save(original, owner: owner)
+        var stops = MediaRevocations()
+        stops.removed = ["heymuse次の曲にして"]
+        stops.disabled = ["muse次の曲にして"]
+        try storage.restrict(stops, owner: owner)
+        let reopened = try MediaStorage(container: path).read(owner: owner).shortcuts
+        XCTAssertEqual(reopened.saved.map(\.phrase), ["次の曲にして", "Muse次の曲にして"])
+        XCTAssertEqual(reopened.saved.last?.disabled, true)
+        XCTAssertNil(reopened.match("Muse次の曲にして", widget: { _ in nil }))
+        XCTAssertEqual(reopened.match("次の曲にして", widget: { _ in nil }), [QuickStep(action: .previous)])
+    }
+
     @MainActor func testWakeLabelsAndCompletedInvitationsNeverCrossPairings() async throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
@@ -485,3 +512,104 @@ final class MediaDisclosureTests: XCTestCase {
     }
     #endif
 }
+
+#if os(iOS)
+extension MediaDisclosureTests {
+    @MainActor func testFailedSaveOfSpacedPolitenessDoesNotRevokeTheJoinedEnglishWord() async throws {
+        for wake in ["ねえ Muse, ", "你好 Muse, ", "缪斯, ", "繆斯, "] {
+            let first = wake + "please next"
+            let second = wake + "pleasenext"
+            for (target, retained) in [(first, second), (second, first)] {
+                let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: path) }
+                var fail = false
+                let storage = MediaStorage(container: path, commit: { bytes, url in
+                    if fail { throw LinkFailure.storage }
+                    try bytes.write(to: url, options: [.atomic, .completeFileProtection])
+                })
+                let (bus, media) = room(path, storage: storage)
+                defer { withExtendedLifetime(bus) {} }
+                let owner = try XCTUnwrap(media.owner)
+                let add = try XCTUnwrap(bus.commands["quick.add"])
+                let remove = try XCTUnwrap(bus.commands["quick.remove"])
+                _ = try await add.run(["phrase": first, "steps": [["command": "media.previous"]]])
+                _ = try await add.run(["phrase": second, "steps": [["command": "media.restart"]]])
+                let expected = retained == first ? SpokenAction.previous : .restart
+                XCTAssertEqual(media.choices.shortcuts.saved.map(\.phrase), [first, second])
+                fail = true
+                media.edit { $0.shortcuts.setEnabled(false, phrase: target) }
+                let restricted = try MediaStorage(container: path).read(owner: owner)
+                XCTAssertEqual(restricted, media.choices)
+                XCTAssertEqual(restricted.shortcuts.saved.filter { $0.disabled == true }.map(\.phrase), [target])
+                XCTAssertNil(restricted.shortcuts.match(target, widget: { _ in nil }))
+                XCTAssertEqual(restricted.shortcuts.match(retained, widget: { _ in nil })?.first?.action, expected)
+                do {
+                    _ = try await remove.run(["phrase": target])
+                    XCTFail("An interrupted primary write must report failure.")
+                } catch let failure as RoomFailure {
+                    XCTAssertEqual(failure.reason, "Cannot remove the shortcut.")
+                }
+                let after = try MediaStorage(container: path).read(owner: owner)
+                XCTAssertEqual(after, media.choices)
+                XCTAssertEqual(after.shortcuts.saved.map(\.phrase), [retained])
+                XCTAssertEqual(after.shortcuts.match(retained, widget: { _ in nil })?.first?.action, expected)
+            }
+        }
+    }
+
+    @MainActor func testNotesTopicRequiresTheWholeToDoListPhrase() {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let (bus, media) = room(path)
+        let unrelated = [RoomWidget(id: "a", name: "To-do listening"),
+                         RoomWidget(id: "b", name: "Things to do soon"),
+                         RoomWidget(id: "c", name: "Photo do list")]
+        bus.widgets = unrelated
+        assertWakeCaption("Show notes", in: media, bus: bus, shows: nil)
+        for name in ["To-do list", "To do list", "Morning To-Do Lists"] {
+            bus.widgets = [RoomWidget(id: "notes", name: name)] + unrelated
+            assertWakeCaption("Show notes", in: media, bus: bus, shows: "notes")
+            assertWakeCaption("メモを見せて", in: media, bus: bus, shows: "notes")
+            assertWakeCaption("显示笔记", in: media, bus: bus, shows: "notes")
+            assertWakeCaption("顯示筆記", in: media, bus: bus, shows: "notes")
+        }
+    }
+
+    @MainActor func testFirstWakeCaptionDoesNotDropAnExplicitPleaseWidgetForASavedVerb() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let (bus, media) = room(path)
+        bus.widgets = [RoomWidget(id: "name", name: "Please"), RoomWidget(id: "other", name: "Office")]
+        let add = try XCTUnwrap(bus.commands["quick.add"])
+        let step = QuickStep(action: .show, name: "Office")
+        _ = try await add.run(["phrase": "show", "steps": [step.object]])
+        for wake in ["Hey Muse, ", "ねえ Muse, ", "你好缪斯，", "你好繆斯，"] {
+            assertWakeCaption(wake + "Show Please", in: media, bus: bus, shows: "name")
+            assertWakeCaption(wake + "Show", in: media, bus: bus, shows: "other")
+            assertWakeCaption(wake + "Show Please?", in: media, bus: bus, shows: nil)
+        }
+    }
+
+    @MainActor func testPreviouslyMarkedWordAndWakeStopsStillApplySeparately() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let owner = UUID().uuidString
+        let storage = MediaStorage(container: path)
+        var original = MediaChoices()
+        for phrase in ["你好 MusePad", "你好 Muse, pad", "Morning"] {
+            _ = try original.shortcuts.register(phrase, rules: [["command": "media.previous"]], widgets: [])
+        }
+        try storage.save(original, owner: owner)
+        var prior = MediaRevocations()
+        prior.disabled = ["你好musepad/word"]
+        prior.removed = ["你好musepad/wake"]
+        try storage.restrict(prior, owner: owner)
+        let reopened = try MediaStorage(container: path).read(owner: owner)
+        XCTAssertEqual(reopened.shortcuts.saved.map(\.phrase), ["你好 MusePad", "Morning"])
+        XCTAssertEqual(reopened.shortcuts.saved.first?.disabled, true)
+        XCTAssertNil(reopened.shortcuts.match("你好 MusePad", widget: { _ in nil }))
+        XCTAssertNil(reopened.shortcuts.match("pad", widget: { _ in nil }))
+        XCTAssertEqual(reopened.shortcuts.match("Morning", widget: { _ in nil })?.first?.action, .previous)
+    }
+}
+#endif
