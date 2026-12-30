@@ -94,7 +94,10 @@ private struct CabinWindow: View {
             if bus.browserVisible, let browser = bus.browser { browser() }
             if let training = bus.trainingOverlay, !bus.browserVisible, !bus.phoneBusy,
                !bus.phonePromptVisible, bus.spokenPromptID == nil, !bus.phoneCardVisible {
+                let touched = room.interruptionInput
                 training()
+                    .simultaneousGesture(TapGesture().onEnded { touched?() })
+                    .simultaneousGesture(DragGesture().onEnded { _ in touched?() })
             }
             if let overlay = bus.contentOverlay {
                 let visible = bus.spokenPromptID
@@ -152,7 +155,7 @@ private struct CabinWindow: View {
             }
         }
         .tint(CabinPaint.pine)
-        .sheet(item: $room.overlay, onDismiss: room.closeOverlay) { route in
+        .sheet(item: $room.overlay, onDismiss: room.finishDismissal) { route in
             RoomSheet(route: route)
                 .disabled(shielded)
                 .accessibilityHidden(shielded)

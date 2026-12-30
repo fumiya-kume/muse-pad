@@ -107,6 +107,7 @@ struct WidgetPane: View {
     }
 
     private var pageControls: some View {
+        let shown = RoomCardPosition(room)
         let dots = CardIndicator.entries(room)
         let position = (dots.firstIndex(where: \.selected) ?? 0) + 1
         let ideal = dots.reduce(CGFloat(0)) { $0 + $1.height + 5 }
@@ -114,7 +115,7 @@ struct WidgetPane: View {
         let value = cabinText("\(position) of \(dots.count), \(size)", "\(dots.count)枚中\(position)枚目、\(size)",
                 "第 \(position) 个，共 \(dots.count) 个，\(size)", "第 \(position) 個，共 \(dots.count) 個，\(size)")
         return VStack(spacing: 0) {
-            Button { room.changeCard(.previous) } label: {
+            Button { shown.turn(.previous, in: room) } label: {
                 Image(systemName: "chevron.up").font(.system(size: 19, weight: .semibold))
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
@@ -134,7 +135,7 @@ struct WidgetPane: View {
             }
             .frame(width: 44).frame(idealHeight: ideal, maxHeight: ideal)
             .accessibilityHidden(true)
-            Button { room.changeCard(.next) } label: {
+            Button { shown.turn(.next, in: room) } label: {
                 Image(systemName: "chevron.down").font(.system(size: 19, weight: .semibold))
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
@@ -149,6 +150,7 @@ struct WidgetPane: View {
 
 struct WidgetQuickActions: View {
     @EnvironmentObject var room: RoomController
+    @EnvironmentObject private var bus: RoomBus
     let key: String
 
     var body: some View {
@@ -172,7 +174,8 @@ struct WidgetQuickActions: View {
     }
 
     private func shortcut(_ id: String, _ symbol: String, _ label: String) -> some View {
-        Button { room.open(id) } label: {
+        let shown = RoomCardPosition(room)
+        return Button { shown.open(id, in: room) } label: {
             ViewThatFits(in: .horizontal) {
                 Label(label, systemImage: symbol).fixedSize().font(.subheadline.bold())
                 Image(systemName: symbol).font(.system(size: 21, weight: .semibold))
@@ -261,8 +264,14 @@ struct TimerReadout: View {
 
 struct TimerStrip: View {
     @EnvironmentObject var room: RoomController
+    @EnvironmentObject private var bus: RoomBus
     var body: some View {
-        Button { room.open(NativeCard.timer) } label: {
+        let shown = RoomCardPosition(room)
+        let timer = room.timer
+        Button {
+            guard timer.started, timer == room.timer, room.attention == nil else { return }
+            shown.open(NativeCard.timer, in: room)
+        } label: {
             HStack(spacing: 8) {
                 Image(systemName: room.expired ? "bell.fill" : "timer").foregroundStyle(CabinPaint.honey)
                 if room.expired { Text(cabinText("Time’s up", "時間になりました", "时间到", "時間到")) }

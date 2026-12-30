@@ -314,6 +314,34 @@ extension RoomAccessTests {
 
 #if os(iOS)
 extension RoomAccessTests {
+    @MainActor func testInteractiveDismissalRetiresUnlockBeforeAnimationAndCannotCloseSuccessor() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background) }
+        room.bus.passcodeSet = true
+        room.present(.settings)
+        let former = RoomReviewTimer.Screen.sheet(room.accessSession)
+        let field = try XCTUnwrap(room.unlockTarget)
+        XCTAssertTrue(room.acceptUnlock(field))
+        XCTAssertTrue(room.settingsAllowed)
+
+        room.overlay = nil
+        XCTAssertFalse(room.unlocked)
+        XCTAssertFalse(room.settingsAllowed)
+        room.present(.settings)
+        let next = try XCTUnwrap(room.unlockTarget)
+        XCTAssertNotEqual(field, next)
+        let deadline = try XCTUnwrap(room.reviewTimer.deadline)
+        room.dismissReview(former)
+        room.finishDismissal()
+        XCTAssertEqual(room.overlay, .unlock)
+        XCTAssertEqual(room.unlockTarget, next)
+        XCTAssertEqual(room.reviewTimer.deadline, deadline)
+        XCTAssertFalse(room.acceptUnlock(field))
+        room.dismissReview(.sheet(room.accessSession))
+        XCTAssertNil(room.overlay)
+        XCTAssertFalse(room.unlocked)
+    }
+
     @MainActor func testSettingsExpiryRetiresTheUnlockAndRequiresNewAuthentication() throws {
         let room = makeRoom()
         defer { room.phaseChanged(.background) }
@@ -429,6 +457,125 @@ extension RoomAccessTests {
 
 #if os(iOS)
 extension RoomAccessTests {
+    @MainActor func testNotesArrivingDuringSleepingConsentNeitherDismissNorExtendTheQuestion() async throws {
+        for manual in [true, false] {
+            for notesFirst in [true, false] {
+                let room = makeRoom()
+                defer { room.phaseChanged(.background) }
+                room.bus.passcodeSet = true
+                room.sleep(manual: manual)
+                let (id, result) = try await request(room)
+                let field = try XCTUnwrap(room.unlockTarget)
+                let limit = try XCTUnwrap(room.approval?.limit)
+                let first = UUID(), second = UUID()
+                for ids in [[first], [first, second], [second], [second]] {
+                    room.bus.phoneNoticeIDs = ids
+                    room.sync()
+                    room.sync()
+                    XCTAssertEqual(room.approval?.id, id)
+                    XCTAssertEqual(room.unlockTarget, field)
+                    XCTAssertEqual(room.approval?.limit, limit)
+                    XCTAssertTrue(room.bus.conditions.holdInput)
+                    XCTAssertEqual(room.bus.conditions.manualRest, manual)
+                }
+                if notesFirst {
+                    room.bus.phoneNoticeIDs = []
+                    room.sync()
+                    XCTAssertEqual(room.approval?.id, id)
+                }
+                room.expireApproval(id: id, at: limit)
+                room.answerReview(true, id: id)
+                let accepted = await result.value
+                XCTAssertFalse(accepted)
+                XCTAssertFalse(room.acceptUnlock(field))
+                XCTAssertFalse(room.unlocked)
+                if !notesFirst {
+                    XCTAssertEqual(room.resting, manual ? .manual : .awake)
+                    room.bus.phoneNoticeIDs = []
+                    room.sync()
+                }
+                XCTAssertEqual(room.resting, manual ? .manual : .automatic)
+                XCTAssertFalse(room.bus.conditions.pendingDecision)
+                if manual { XCTAssertFalse(room.bus.conditions.permitsConversation(existing: false)) }
+            }
+        }
+    }
+
+    @MainActor func testQuestionDuringTemporaryWakeRecognizesCurrentInputButNeverExpiredOrStaleInput() async throws {
+        enum Activity: CaseIterable { case none, earlierScreen, onDeadline, typing, cancel, deny }
+        for activity in Activity.allCases {
+            let room = makeRoom()
+            defer { room.phaseChanged(.background) }
+            room.sleep(manual: false)
+            room.bus.phoneNoticeIDs = [UUID()]
+            room.sync()
+            let (id, result) = try await request(room)
+            let screen = RoomReviewTimer.Screen.sheet(room.accessSession)
+            let limit = try XCTUnwrap(room.approval?.limit)
+            room.bus.phoneNoticeIDs = []
+            room.sync()
+            XCTAssertEqual(room.resting, .awake)
+            XCTAssertEqual(room.approval?.id, id)
+            switch activity {
+            case .none: break
+            case .earlierScreen:
+                room.reviewInput(on: .sheet(UUID()))
+                room.answerReview(true, id: UUID())
+            case .onDeadline: room.reviewInput(on: screen, at: limit)
+            case .typing: room.reviewInput(on: screen, at: limit.advanced(by: .seconds(-1)))
+            case .cancel: room.dismissReview(screen)
+            case .deny: room.answerReview(false, id: id)
+            }
+            room.expireApproval(id: id, at: limit)
+            room.sync()
+            let sent = await result.value
+            XCTAssertFalse(sent)
+            XCTAssertNil(room.approval)
+            XCTAssertNil(room.overlay)
+            let active = [Activity.typing, .cancel, .deny].contains(activity)
+            XCTAssertEqual(room.resting, active ? .awake : .automatic)
+            XCTAssertFalse(room.unlocked)
+        }
+    }
+
+    @MainActor func testOldNoticeGestureAndTimedOutWidgetCannotTakeOverAnotherInterruption() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background) }
+        room.sleep(manual: false)
+        let bus = room.bus
+        bus.phoneNoticeIDs = [UUID()]
+        room.sync()
+        let past = try XCTUnwrap(room.interruptionInput)
+        bus.phoneNoticeIDs = []
+        room.sync()
+        XCTAssertEqual(room.resting, .automatic)
+
+        bus.phoneNoticeIDs = [UUID()]
+        let question = UUID()
+        bus.spokenPromptID = question
+        bus.deferWidgetQuestion = { [weak bus] id in
+            XCTAssertEqual(id, question)
+            bus?.spokenPromptID = nil
+        }
+        room.sync()
+        let expiry = try XCTUnwrap(room.reviewTimer.deadline)
+        past()
+        room.reviewInput(on: .widget(question), at: expiry)
+        XCTAssertNil(bus.spokenPromptID)
+        XCTAssertEqual(room.resting, .awake)
+        bus.phoneNoticeIDs = []
+        room.sync()
+        XCTAssertEqual(room.resting, .automatic)
+
+        bus.phoneNoticeIDs = [UUID()]
+        room.sync()
+        let current = try XCTUnwrap(room.interruptionInput)
+        current()
+        bus.phoneNoticeIDs = []
+        room.sync()
+        XCTAssertEqual(room.resting, .awake)
+    }
+
     @MainActor func testTemporaryWakeWaitsForLastInterruptionAndRespectsUserInput() {
         for manual in [false, true] {
             let room = makeRoom()

@@ -67,6 +67,68 @@ final class DisplayPriorityTests: XCTestCase {
         XCTAssertTrue(bus.hideWidget())
     }
 
+    @MainActor func testOldPageButtonsAndShortcutCannotCancelAReplacementOrFillAnIncomingCall() throws {
+        let room = RoomController(installFeatures: { _, _ in })
+        defer { room.phaseChanged(.background, protectedData: true) }
+        room.foreground = true
+        let bus = room.bus
+        bus.link.vaultAccess = .ready
+        bus.widgets = [RoomWidget(id: "first", name: "first"), RoomWidget(id: "next", name: "next")]
+        XCTAssertTrue(bus.showWidget("first", 10))
+        let former = RoomCardPosition(room)
+        let close = room.closeAction(for: "first")
+        XCTAssertTrue(bus.showWidget("first", 55))
+        let deadline = try XCTUnwrap(room.temporaryDeadline)
+        former.open(NativeCard.timer, in: room)
+        former.turn(.previous, in: room)
+        close()
+        XCTAssertEqual(bus.selectedWidget, "first")
+        XCTAssertEqual(room.temporaryDeadline, deadline)
+
+        let incoming = RoomCardPosition(room)
+        bus.media.phase = .listen
+        room.sync()
+        XCTAssertTrue(bus.showWidget("next", 65))
+        let during = try XCTUnwrap(room.temporaryDeadline)
+        incoming.turn(.next, in: room)
+        incoming.open(NativeCard.memo, in: room)
+        XCTAssertEqual(room.secondary, "next")
+        XCTAssertEqual(bus.selectedWidget, "next")
+        XCTAssertEqual(room.temporaryDeadline, during)
+        XCTAssertTrue(bus.media.inCall)
+        XCTAssertTrue(bus.hideWidget())
+    }
+
+    @MainActor func testCardNavigationUsesTheDisplayedOrderAndTheCurrentVisitEvenAtTheSameName() {
+        let room = RoomController(installFeatures: { _, _ in })
+        defer { room.phaseChanged(.background, protectedData: true) }
+        room.foreground = true
+        let bus = room.bus
+        bus.link.vaultAccess = .ready
+        bus.widgets = [RoomWidget(id: "first", name: "first"), RoomWidget(id: "next", name: "next")]
+        room.open("first")
+        let old = RoomCardPosition(room)
+        let close = room.closeAction(for: "first")
+        let size = CGSize(width: 320, height: 694)
+        let drag = RoomPageDrag(room: room, size: size, scrolling: false)
+        bus.widgets.insert(RoomWidget(id: "new", name: "new"), at: 1)
+        room.reconcileDeck()
+        old.turn(.next, in: room)
+        drag.finish(room: room, size: size, movement: .next)
+        XCTAssertEqual(bus.selectedWidget, "first")
+        RoomCardPosition(room).turn(.next, in: room)
+        XCTAssertEqual(bus.selectedWidget, "new")
+        bus.widgets.remove(at: 1)
+        room.reconcileDeck()
+        room.open("first")
+        close()
+        old.open(NativeCard.timer, in: room)
+        XCTAssertEqual(bus.selectedWidget, "first")
+        XCTAssertEqual(CardIndicator.entries(room).filter(\.selected).map(\.id), ["first"])
+        RoomCardPosition(room).open(NativeCard.timer, in: room)
+        XCTAssertEqual(bus.selectedWidget, NativeCard.timer)
+    }
+
     @MainActor func testDismissedInCallCardCannotReturnWithDataOrAStaleTap() throws {
         let room = RoomController(installFeatures: { _, _ in })
         let bus = room.bus

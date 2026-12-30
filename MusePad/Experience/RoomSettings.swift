@@ -32,13 +32,13 @@ struct RoomSheet: View {
                                 Text(verbatim: request.message)
                             }.fixedSize(horizontal: false, vertical: true)
                             Text(timerInterval: Date.now...max(Date.now, request.deadline), countsDown: true)
-                            Button { room.resolveApproval(true, id: request.id) } label: {
+                            Button { room.answerReview(true, id: request.id) } label: {
                                 Text(verbatim: request.action).lineLimit(nil)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .frame(minHeight: 44)
                             }.accessibilityIdentifier("consent.accept")
                             Button(cabinText("Deny", "拒否", "拒绝", "拒絕"), role: .destructive) {
-                                room.resolveApproval(false, id: request.id)
+                                room.answerReview(false, id: request.id)
                             }.accessibilityIdentifier("consent.decline")
                         }.navigationTitle(request.title)
                     }
@@ -55,7 +55,7 @@ struct RoomSheet: View {
                 }
                 ToolbarItem(placement: .cancellationAction) {
                     Button(destination == .settings ? cabinText("Done", "完了", "完成", "完成") : cabinText("Cancel", "キャンセル", "取消", "取消")) {
-                        room.closeOverlay()
+                        room.dismissReview(screen)
                     }
                     .accessibilityIdentifier("sheet.close")
                     .keyboardShortcut(.cancelAction)

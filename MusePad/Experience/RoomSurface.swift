@@ -675,8 +675,10 @@ struct RoomNoticeLayer: View {
     @Environment(\.legibilityWeight) private var weight
 
     @MainActor static func dismiss(_ notice: String, in room: RoomController) {
-        guard room.toast == notice, !room.bus.phoneCardVisible, room.bus.media.invitation == nil,
+        guard room.foreground, room.resting == .awake, !room.bus.browserVisible, room.toast == notice,
+              !room.bus.phoneCardVisible, room.bus.media.invitation == nil,
               !room.deciding, room.overlay == nil else { return }
+        room.userInput()
         room.toast = nil
     }
 
@@ -685,7 +687,10 @@ struct RoomNoticeLayer: View {
             let layout = RoomNoticeLayout(size: box.size, room: room, largeText: text.isAccessibilitySize,
                                           bold: weight == .bold)
             if let phone = bus.phoneOverlay {
+                let touched = room.interruptionInput
                 phone().environment(\.roomBannerFrame, layout.banners)
+                    .simultaneousGesture(TapGesture().onEnded { touched?() })
+                    .simultaneousGesture(DragGesture().onEnded { _ in touched?() })
             }
             if let frame = layout.toast, let notice = room.toast {
                 RoomNoticeSlot(bounds: frame) {
@@ -777,29 +782,58 @@ struct RoomPanelActions: View {
     }
 }
 
-/// Commit a page turn only if the same card and geometry still own the drag.
-/// The view never stores a fractional card offset between presentations.
-struct RoomPageDrag: Equatable {
-    let size: CGSize
+/// Buttons and drags belong to the card and page order that were visible
+/// together. An old action must not cancel a new spotlight or displace captions.
+struct RoomCardPosition: Equatable {
     let panel: RoomPanel
     let selected: String?
     let presentation: UUID?
     let session: UUID
-    let scrolling: Bool
+    let visit: UUID
+    let cards: [String]
+    let inCall: Bool
 
-    @MainActor init(room: RoomController, size: CGSize, scrolling: Bool) {
-        self.size = size
+    @MainActor init(_ room: RoomController) {
         panel = room.bus.panel
         selected = room.bus.selectedWidget
         presentation = room.cardPresentation
         session = room.accessSession
+        visit = room.cardVisit
+        cards = room.nextCards
+        inCall = room.inConversation
+    }
+
+    @MainActor func current(in room: RoomController) -> Bool {
+        room.foreground && room.resting == .awake && room.overlay == nil && !room.bus.browserVisible &&
+            !room.rightOccupied && !room.deciding && self == RoomCardPosition(room)
+    }
+
+    @MainActor func turn(_ movement: RoomMovement, in room: RoomController) {
+        guard current(in: room), panel == .widgets || room.rightWidget,
+              movement == .next || movement == .previous else { return }
+        room.changeCard(movement)
+    }
+
+    @MainActor func open(_ item: String, in room: RoomController) {
+        guard current(in: room) else { return }
+        room.open(item)
+    }
+}
+
+/// The view never stores a fractional card offset between presentations.
+struct RoomPageDrag: Equatable {
+    let size: CGSize
+    let position: RoomCardPosition
+    let scrolling: Bool
+
+    @MainActor init(room: RoomController, size: CGSize, scrolling: Bool) {
+        self.size = size
+        position = RoomCardPosition(room)
         self.scrolling = scrolling
     }
 
     @MainActor func finish(room: RoomController, size: CGSize, movement: RoomMovement) {
-        guard room.foreground, room.resting == .awake, room.overlay == nil, !room.bus.browserVisible,
-              !room.rightOccupied, !room.deciding,
-              self == RoomPageDrag(room: room, size: size, scrolling: scrolling) else { return }
+        guard size == self.size, position.current(in: room) else { return }
         room.userInput()
         room.swipe(movement, scrollingContent: scrolling)
     }
@@ -897,11 +931,17 @@ struct RoomSurface: View {
         }
         if let frame = layout.secondaryFrame, let item = room.secondary {
             let close = room.closeAction(for: item)
+            let presentation = room.cardPresentation
             Group {
                 if frame.height <= 175 {
                     HStack(spacing: 8) {
                         if !room.compactSecondary {
-                            Button { room.compactSecondary = true } label: {
+                            Button {
+                                guard room.secondary == item, room.cardPresentation == presentation,
+                                      room.foreground, room.rightOccupied, !bus.phoneCardVisible,
+                                      !room.deciding, room.overlay == nil else { return }
+                                room.compactSecondary = true
+                            } label: {
                                 Label(cabinText("Show widget", "ウィジェットを表示", "显示小组件", "顯示小工具"), systemImage: "rectangle.stack")
                                     .lineLimit(1).frame(minHeight: 44)
                             }.buttonStyle(.plain)

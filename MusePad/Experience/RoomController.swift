@@ -115,6 +115,9 @@ enum NativeCard {
     @Published var overlay: RoomOverlay? {
         didSet {
             guard oldValue != overlay else { return }
+            // A swipe can clear SwiftUI's binding before the dismissal
+            // animation completes. A new visit must already require a PIN.
+            if overlay == nil, unlocked { unlocked = false }
             accessSession = UUID()
             // The widget can briefly hand off to its own local confirmation.
             // Opening Settings or any other sheet retires that review.
@@ -143,6 +146,7 @@ enum NativeCard {
     }
     @Published private(set) var temporary: String?
     private(set) var cardPresentation: UUID?
+    @Published private(set) var cardVisit = UUID()
     private var dismissedDuringCall = Set<String>()
     private var temporaryIsExplicit = false
     private(set) var temporaryDeadline: Date?
@@ -158,7 +162,7 @@ enum NativeCard {
     private var idleTask, alertTask, expiryTask, spotlightTask: Task<Void, Never>?
     private let defaults: UserDefaults
     private var phoneInProgress = false
-    private var returnToAutomaticRest = false
+    private var temporaryWake: UUID?
     private var displayedNotes = Set<UUID>()
     private var mountedRestOwner: String?
     private let manualRestKey = "room.manualRestOwner"
@@ -282,7 +286,7 @@ enum NativeCard {
 
     var protecting: Bool {
         editingDraft || inConversation || bus.media.noteRecording || rightOccupied || bus.browserVisible ||
-            overlay != nil || bus.phoneBusy || bus.link.sending || deciding
+            overlay != nil || bus.phoneBusy || bus.link.sending || deciding || temporaryWake != nil
     }
     var shownWidget: RoomWidget? { bus.widgets.first { $0.id == chosen } }
     var rightWidget: Bool {
@@ -563,6 +567,14 @@ enum NativeCard {
             bus.spokenPromptID == nil && !bus.browserVisible && bus.presenceAllowed
     }
 
+    /// Record a decision made on the visible sheet, including VoiceOver
+    /// activation. Expiry, cancellation and service callbacks use resolveApproval.
+    func answerReview(_ allowed: Bool, id: UUID) {
+        guard let request = approval, request.id == id else { return }
+        if reviewCurrent, stillVisible(request) { userInput() }
+        resolveApproval(allowed, id: id)
+    }
+
     func resolveApproval(_ allowed: Bool, id: UUID? = nil) {
         guard let request = approval, id == nil || request.id == id else { return }
         let valid = allowed && id == request.id && settingsAllowed && stillVisible(request) &&
@@ -583,7 +595,7 @@ enum NativeCard {
     private func clearOwner() {
         if displayWindow != nil { defaults.removeObject(forKey: manualRestKey) }
         mountedRestOwner = nil
-        returnToAutomaticRest = false
+        temporaryWake = nil
         displayedNotes.removeAll()
         resting = .awake
         // A token replacement can keep setup open. Its previous navigation
@@ -687,7 +699,7 @@ enum NativeCard {
     /// not revoke the owner's request to keep the microphone asleep.
     func reconcilePhoneActivity() {
         if bus.phoneCardVisible && resting == .automatic {
-            returnToAutomaticRest = true
+            temporaryWake = UUID()
             resting = .awake
             now = Date()
         }
@@ -717,27 +729,33 @@ enum NativeCard {
             defaults.removeObject(forKey: manualRestKey)
             resting = .awake
         }
-        returnToAutomaticRest = false
+        temporaryWake = nil
         displayedNotes.removeAll()
     }
 
     private func reconcileRestInterruption() {
         let notes = Set(bus.phoneNoticeIDs)
+        if resting == .automatic, approval?.rest == .automatic {
+            // The sheet covers the room. Do not invalidate its owner check
+            // by waking behind it. A still-current note can appear afterwards.
+            displayedNotes.formIntersection(notes)
+            return
+        }
         let newNote = !notes.isSubset(of: displayedNotes)
         displayedNotes = notes
         if resting == .automatic, newNote || bus.media.invitation != nil {
-            returnToAutomaticRest = true
+            temporaryWake = UUID()
             resting = .awake
             now = Date()
         }
-        guard returnToAutomaticRest else { return }
+        guard temporaryWake != nil else { return }
         if resting != .awake || (bus.media.inCall && bus.media.invitation == nil) {
-            returnToAutomaticRest = false
+            temporaryWake = nil
             return
         }
         guard !bus.phoneBusy, !bus.phoneCardVisible, !deciding, notes.isEmpty,
               bus.media.invitation == nil, overlay == nil else { return }
-        returnToAutomaticRest = false
+        temporaryWake = nil
         cancelIdle()
         resting = .automatic
     }
@@ -745,8 +763,20 @@ enum NativeCard {
     /// Service activity and visual refreshes do not count as the user
     /// taking over the room after a temporary interruption.
     func userInput() {
-        returnToAutomaticRest = false
+        temporaryWake = nil
         touch()
+    }
+
+    /// Phone and training overlays sit outside the room's gesture tree.
+    /// A delayed gesture from an earlier interruption cannot take over a new one.
+    var interruptionInput: (@MainActor () -> Void)? {
+        guard let visit = temporaryWake else { return nil }
+        let session = accessSession
+        return { [weak self] in
+            guard let self, self.foreground, self.resting == .awake, self.temporaryWake == visit,
+                  self.accessSession == session, self.overlay == nil else { return }
+            self.userInput()
+        }
     }
 
     func sync() {
@@ -865,6 +895,11 @@ enum NativeCard {
 
     func reviewInput(on screen: RoomReviewTimer.Screen, at time: ContinuousClock.Instant = .now) {
         guard foreground, screen == reviewScreen, screen == reviewTimer.screen else { return }
+        if let request = approval, time >= request.limit {
+            expireApproval(id: request.id, at: time)
+            return
+        }
+        if reviewTimer.expired(at: time) == nil { temporaryWake = nil }
         reviewTimer.input(on: screen, sleepMinutes: sleepMinutes, at: time)
         reconcileReview(at: time, reschedule: true)
     }
@@ -1025,7 +1060,7 @@ enum NativeCard {
         if overlay != nil { closeOverlay() }
         unlocked = false
         cancelIdle()
-        returnToAutomaticRest = false
+        temporaryWake = nil
         if manual, displayWindow != nil, let owner = bus.link.verifiedMediaOwner {
             defaults.set(Data(SHA256.hash(data: Data(owner.utf8))), forKey: manualRestKey)
         }
@@ -1040,7 +1075,7 @@ enum NativeCard {
            mountedRestOwner != nil {
             defaults.removeObject(forKey: manualRestKey)
         }
-        returnToAutomaticRest = false
+        temporaryWake = nil
         resting = .awake
         now = .now
         touch()
@@ -1063,10 +1098,24 @@ enum NativeCard {
               !deciding, !bus.browserVisible, overlay == nil, (!rightOccupied || value == .nextChat),
               resting == .awake else { return }
         touch()
-        returnToAutomaticRest = false
+        temporaryWake = nil
         expectedOverlay = value
         overlay = !settingsAllowed && value != .memo ? .unlock : value
         sync()
+    }
+
+    func dismissReview(_ screen: RoomReviewTimer.Screen) {
+        guard screen == reviewScreen, case .sheet = screen else { return }
+        reviewInput(on: screen)
+        guard screen == reviewScreen else { return }
+        closeOverlay()
+    }
+
+    func finishDismissal() {
+        // The previous sheet's animation may finish after another request
+        // has acquired its own access session.
+        guard overlay == nil else { return }
+        closeOverlay()
     }
 
     func closeOverlay() {
@@ -1114,6 +1163,7 @@ enum NativeCard {
 
     func move(to panel: RoomPanel, deliberate: Bool = true, preferScheduled: Bool = true) {
         guard !rightOccupied, !deciding, !bus.browserVisible else { return }
+        cardVisit = UUID()
         let pick = deliberate && preferScheduled && bus.panel != panel && !editingDraft ?
             preferredCard(on: panel) : nil
         if panel != .chat && bus.media.noteRecording { bus.endCall() }
@@ -1207,9 +1257,11 @@ enum NativeCard {
     func closeAction(for item: String) -> @MainActor () -> Void {
         let presentation = cardPresentation
         let session = accessSession
+        let visit = cardVisit
         return { [weak self] in
             guard let self, self.accessSession == session, self.cardPresentation == presentation,
-                  self.bus.selectedWidget == item, self.overlay == nil else { return }
+                  self.cardVisit == visit, self.bus.selectedWidget == item, self.overlay == nil,
+                  self.resting == .awake, !self.deciding, !self.bus.browserVisible else { return }
             self.closeCard()
         }
     }
