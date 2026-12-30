@@ -174,7 +174,7 @@ extension MuseMedia {
             guard !Task.isCancelled, self.canCall, original.matches(self.bus, generation: self.generation),
                   let wave, wave.count <= 2_097_152 else { return }
             do {
-                try await deliver(wave, aloud) { [weak self] in
+                try await deliver(wave, aloud && self.choices.spokenNotes) { [weak self] in
                     guard let self, self.canCall else { return false }
                     return original.mayContinueUpload(self.bus, generation: self.generation)
                 }
@@ -189,7 +189,7 @@ extension MuseMedia {
     }
 
     func playReply(_ data: Data?, text: String) async {
-        guard canCall, volume > 0, !Task.isCancelled, call == nil, sound == nil, !recordingNote,
+        guard canCall, choices.spokenNotes, volume > 0, !Task.isCancelled, call == nil, sound == nil, !recordingNote,
               speechID == nil, practice == nil else { return }
         let clip = data.flatMap { $0.count <= 8_388_608 ? Self.mp3($0) : nil }
         guard clip != nil || (choices.syntheticBackup && !text.isEmpty) else {
@@ -217,17 +217,15 @@ extension MuseMedia {
                     try await Task.sleep(nanoseconds: 50_000_000)
                 }
             } else {
-                localRead = true
+                let feed = LocalSpeechFeed()
+                localSpeech = feed
                 bus.notify(cabinText("Reading aloud with the iPad voice.", "iPadの合成音声で読み上げます。",
                  "正在使用 iPad 的合成语音朗读。", "正在使用 iPad 的合成語音朗讀。"))
                 try device.prepareSpeech()
-                let message = AVSpeechUtterance(string: String(text.prefix(4_000)))
-                message.volume = device.gain
-                let language = CabinLanguage.current.recognitionLanguage(for: text)
-                message.voice = AVSpeechSynthesisVoice(language: language.speechIdentifier)
-                synthesizer.speak(message)
-                repeat { try await Task.sleep(nanoseconds: 50_000_000) }
-                while synthesizer.isSpeaking && speechID == id && !Task.isCancelled
+                // Render once. Only the player applies the current owner
+                // gain, including to audio rendered before a slider change.
+                synthesizer.write(Self.utterance(text), toBufferCallback: feed.receiver)
+                try await playLocalReply(feed, id: id, output: device.playSpeech)
             }
         } catch {
             if !Task.isCancelled && speechID == id {
@@ -238,12 +236,49 @@ extension MuseMedia {
         }
     }
 
+    static func utterance(_ text: String) -> AVSpeechUtterance {
+        let message = AVSpeechUtterance(string: String(text.prefix(4_000)))
+        message.volume = 1
+        let language = CabinLanguage.current.recognitionLanguage(for: text)
+        message.voice = AVSpeechSynthesisVoice(language: language.speechIdentifier)
+        return message
+    }
+
+    func playLocalReply(_ feed: LocalSpeechFeed, id: UUID,
+                        output: (AVAudioPCMBuffer, @escaping @MainActor () -> Void) throws -> Void) async throws {
+        var burst = 0
+        while speechID == id, localSpeech === feed, choices.spokenNotes, choices.syntheticBackup,
+              canCall, call == nil, sound == nil, !recordingNote, practice == nil, volume > 0 {
+            try Task.checkCancellation()
+            switch try feed.next(at: now, latency: device.outputLatency) {
+            case .play(let packet):
+                let length = packet.frameLength
+                try output(packet) {
+                    feed.played(frames: length, at: ProcessInfo.processInfo.systemUptime)
+                }
+                burst += 1
+                if burst == 8 {
+                    // Even a stream of very small packets must leave room
+                    // for touch, phone and route-change events.
+                    burst = 0
+                    await Task.yield()
+                }
+            case .wait:
+                burst = 0
+                try await Task.sleep(for: .milliseconds(15))
+            case .finished:
+                return
+            }
+        }
+    }
+
     func stopReply() {
         guard speechID != nil else { return }
         speechID = nil
-        localRead = false
-        _ = synthesizer.stopSpeaking(at: .immediate)
+        localSpeech?.stop()
+        localSpeech = nil
         device.stop()
+        _ = synthesizer.stopSpeaking(at: .immediate)
         announce(false)
         blockedUntil = now + 1
     }

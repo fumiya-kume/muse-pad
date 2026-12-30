@@ -1,4 +1,5 @@
 #if os(iOS)
+import AVFoundation
 import SwiftUI
 import UIKit
 import XCTest
@@ -73,9 +74,113 @@ import XCTest
         for _ in 0..<4 { media.record(voice) }
         XCTAssertTrue(media.note.spoke)
     }
+
+    func syntheticReply() throws -> (UUID, LocalSpeechFeed) {
+        let id = UUID()
+        let feed = LocalSpeechFeed()
+        media.choices.spokenNotes = true
+        media.choices.syntheticBackup = true
+        media.speechID = id
+        media.localSpeech = feed
+        media.announce(true)
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1))
+        let sample = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1))
+        sample.frameLength = 1
+        for level: Float in [0.25, 0, -0.125] {
+            sample.floatChannelData?[0][0] = level
+            feed.receiver(sample)
+        }
+        sample.frameLength = 0
+        feed.receiver(sample)
+        return (id, feed)
+    }
 }
 
 final class VoiceNoteComposerTests: XCTestCase {
+    @MainActor func testLocalReplyKeepsVoiceAndAdjustsOnlyTheCurrentPlayer() async throws {
+        let f = try NoteRoom()
+        let old = UserDefaults.standard.object(forKey: "voice.gain")
+        defer {
+            f.media.stopReply()
+            f.close()
+            UserDefaults.standard.set(old, forKey: "voice.gain")
+        }
+        for text in ["Read this", "読み上げます", "你好", String(repeating: "聲", count: 4_001)] {
+            let utterance = MuseMedia.utterance(text)
+            XCTAssertEqual(utterance.speechString, String(text.prefix(4_000)))
+            XCTAssertEqual(utterance.volume, 1)
+            let language = CabinLanguage.current.recognitionLanguage(for: text)
+            if let voice = AVSpeechSynthesisVoice(language: language.speechIdentifier) {
+                XCTAssertEqual(utterance.voice?.language, voice.language)
+            }
+        }
+        let (id, feed) = try f.syntheticReply()
+        f.media.applyGain(85, feedback: false)
+        // The same node and gain setter as live output. No hardware, session
+        // activation, speech generation, microphone, or network request.
+        let graph = AVAudioEngine()
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1))
+        try graph.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 1_024)
+        let speaker = f.media.device.installSpeaker(on: graph, format: format)
+        XCTAssertEqual(speaker.volume, 0.85, accuracy: 0.001)
+        var levels = [Float]()
+        try await f.media.playLocalReply(feed, id: id) { packet, done in
+            levels.append(try XCTUnwrap(packet.floatChannelData?[0][0]))
+            let gain = levels.count == 1 ? 10 : (levels.count == 2 ? 11 : 70)
+            f.media.applyGain(gain, feedback: false)
+            XCTAssertEqual(speaker.volume, Float(gain) / 100, accuracy: 0.001)
+            XCTAssertEqual(f.media.speechID, id)
+            done()
+        }
+        XCTAssertEqual(levels, [0.25, 0, -0.125])
+        XCTAssertEqual(f.media.volume, 70)
+        XCTAssertTrue(f.posted.isEmpty)
+    }
+
+    @MainActor func testMuteLossOfOutputPhoneAndConsentCannotRequeueAReply() async throws {
+        let f = try NoteRoom()
+        let old = UserDefaults.standard.object(forKey: "voice.gain")
+        defer {
+            f.media.stopReply()
+            f.close()
+            UserDefaults.standard.set(old, forKey: "voice.gain")
+        }
+        for interruption in 0...4 {
+            let (id, feed) = try f.syntheticReply()
+            f.media.applyGain(65, feedback: false)
+            var scheduled = 0
+            try await f.media.playLocalReply(feed, id: id) { _, done in
+                scheduled += 1
+                switch interruption {
+                case 0:
+                    f.media.applyGain(0, feedback: false)
+                    f.media.applyGain(65, feedback: false)
+                case 1: f.media.audioRouteChanged()
+                case 2:
+                    f.media.interrupted = true
+                    f.media.halt()
+                    f.media.interrupted = false
+                case 3:
+                    f.media.choices.syntheticBackup = false
+                    f.media.choices.syntheticBackup = true
+                default:
+                    f.media.choices.spokenNotes = false
+                    f.media.choices.spokenNotes = true
+                }
+                done()
+            }
+            XCTAssertEqual(scheduled, 1)
+            XCTAssertNil(f.media.speechID)
+            XCTAssertFalse(f.media.localRead)
+            XCTAssertFalse(f.bus.media.announcement)
+            XCTAssertThrowsError(try feed.next(at: f.media.now))
+            let (next, _) = try f.syntheticReply()
+            try await f.media.playLocalReply(feed, id: id) { _, _ in XCTFail("Late reply") }
+            XCTAssertEqual(f.media.speechID, next)
+            f.media.stopReply()
+        }
+    }
+
     @MainActor func testLatePermissionCannotStartBehindEditorOrReplacedControls() throws {
         let f = try NoteRoom()
         defer { f.close() }

@@ -183,14 +183,7 @@ private struct CapturedBlock {
         guard let mix = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1) else {
             throw RoomFailure("No audio output.")
         }
-        let speaker = AVAudioPlayerNode()
-        speaker.volume = gain
-        engine.attach(speaker)
-        engine.connect(speaker, to: engine.mainMixerNode, format: mix)
-        engine.mainMixerNode.outputVolume = 1
-        self.engine = engine
-        self.player = speaker
-        playbackFormat = mix
+        installSpeaker(on: engine, format: mix)
         let id = UUID()
         captureID = id
         boundary = CaptureBoundary()
@@ -276,7 +269,52 @@ private struct CapturedBlock {
         clip.volume = gain
         guard clip.prepareToPlay(), clip.play() else { throw RoomFailure("Cannot play this sound.") }
     }
-    func prepareSpeech() throws { try configure(input: false, purpose: .reply) }
+    /// Live and synthesized speech share the same adjustable output. PCM
+    /// is always scheduled at its native level, even when queued ahead.
+    @discardableResult
+    func installSpeaker(on engine: AVAudioEngine, format: AVAudioFormat) -> AVAudioPlayerNode {
+        let speaker = AVAudioPlayerNode()
+        engine.attach(speaker)
+        engine.connect(speaker, to: engine.mainMixerNode, format: format)
+        engine.mainMixerNode.outputVolume = 1
+        speaker.volume = gain
+        self.engine = engine
+        player = speaker
+        playbackFormat = format
+        return speaker
+    }
+
+    func prepareSpeech() throws {
+        guard engine == nil, gain > 0 else { throw RoomFailure("Audio unavailable.") }
+        try configure(input: false, purpose: .reply)
+    }
+
+    func playSpeech(_ packet: AVAudioPCMBuffer, done: @escaping @MainActor () -> Void) throws {
+        guard mix.purpose == .reply, gain > 0, !installed,
+              let active = route.active, active.outputs == outputPorts else {
+            throw RoomFailure("Audio route changed.")
+        }
+        if engine == nil {
+            let engine = AVAudioEngine()
+            installSpeaker(on: engine, format: packet.format)
+            engine.prepare()
+            try engine.start()
+            let activated = currentRoute()
+            guard activated.usable(input: false), activated.outputs == active.outputs else {
+                throw RoomFailure("Audio route changed.")
+            }
+            route.set(activated)
+        }
+        guard engine?.isRunning == true, let speaker = player,
+              playbackFormat?.isEqual(packet.format) == true else {
+            throw RoomFailure("Audio output unavailable.")
+        }
+        speaker.scheduleBuffer(packet, completionCallbackType: .dataPlayedBack) { _ in
+            Task { @MainActor in done() }
+        }
+        if !speaker.isPlaying { speaker.play() }
+    }
+
     func stopEffect() { shortPlayer?.stop(); shortPlayer = nil }
 
     /// Two original short filtered noise puffs form a nonmusical UI cue.

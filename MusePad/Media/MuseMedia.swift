@@ -19,6 +19,11 @@ import UIKit
     @Published var choices = MediaChoices() {
         didSet {
             revisions.change(from: oldValue, to: choices)
+            if (oldValue.spokenNotes && !choices.spokenNotes) ||
+                (oldValue.syntheticBackup && !choices.syntheticBackup && localRead) {
+                bus.linkAudio.stopSpeech()
+                stopReply()
+            }
             if oldValue.musicConnected != choices.musicConnected ||
                 oldValue.shareMusic != choices.shareMusic || oldValue.controlMusic != choices.controlMusic {
                 music.permissionsChanged()
@@ -66,7 +71,8 @@ import UIKit
     @Published var testing = false
     @Published var recordingNote = false
     @Published var noteSeconds = 0
-    @Published var localRead = false
+    var localSpeech: LocalSpeechFeed?
+    var localRead: Bool { localSpeech != nil }
     @Published var permissionWaiting = false
 
     var generation = UUID()
@@ -104,7 +110,7 @@ import UIKit
     var note = VoiceNoteBuffer()
     var noteTarget: VoiceNoteDestination?
     var noteTask: Task<Void, Never>?
-    var speechID: UUID?
+    @Published var speechID: UUID?
     var activeTask: Task<Void, Never>?
     var pendingAction: Task<Void, Never>?
     var closingCueUntil = 0.0

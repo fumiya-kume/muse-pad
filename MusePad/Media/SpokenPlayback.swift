@@ -43,6 +43,129 @@ struct SpokenPlayback {
 import AudioToolbox
 import AVFoundation
 
+/// One utterance, including its final zero-length buffer. The synthesizer
+/// lends us its PCM only for the callback. Each private mono copy passes to
+/// the player exactly once. The lock protects the queue across callbacks,
+/// including callbacks that arrive after the owner has stopped this reply.
+final class LocalSpeechFeed: @unchecked Sendable {
+    enum Step {
+        case play(AVAudioPCMBuffer)
+        case wait
+        case finished
+    }
+
+    private enum State { case accepting, ended, failed, stopped }
+    private let lock = NSLock()
+    private var state = State.accepting
+    private var queue: [AVAudioPCMBuffer?] = []
+    private var head = 0
+    private var rate: Double?
+    private var buffered = 0
+    private var playing = 0
+    private var packetsPlaying = 0
+    private var lastProgress: TimeInterval?
+
+    var receiver: @Sendable (AVAudioBuffer) -> Void { { [self] in receive($0) } }
+
+    private func receive(_ raw: AVAudioBuffer) {
+        guard lock.withLock({ state == .accepting }) else { return }
+        let input = raw as? AVAudioPCMBuffer
+        let copy = input.flatMap(Self.copyMono)
+        lock.withLock {
+            guard state == .accepting else { return }
+            if input?.frameLength == 0 {
+                state = rate == nil ? .failed : .ended
+                return
+            }
+            // Fast voices can render well ahead of the speaker, especially
+            // with a long 4,000-character reply. Bound both PCM and objects.
+            guard let copy, rate == nil || rate == copy.format.sampleRate,
+                  queue.count - head < 65_536,
+                  buffered + Int(copy.frameLength) <= 32 * 1_024 * 1_024 else {
+                state = .failed
+                return
+            }
+            rate = copy.format.sampleRate
+            buffered += Int(copy.frameLength)
+            queue.append(copy)
+        }
+    }
+
+    private static func copyMono(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let source = input.format
+        let count = input.frameLength
+        guard count > 0, count <= input.frameCapacity, count <= 524_288,
+              (8_000...96_000).contains(source.sampleRate), (1...8).contains(source.channelCount),
+              let format = AVAudioFormat(standardFormatWithSampleRate: source.sampleRate, channels: 1),
+              let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count),
+              let samples = output.floatChannelData?[0] else { return nil }
+        if source.channelCount == 1, let mono = input.floatChannelData?[0] {
+            output.frameLength = count
+            samples.update(from: mono, count: Int(count))
+        } else if source.channelCount == 1, let mono = input.int16ChannelData?[0] {
+            output.frameLength = count
+            for index in 0..<Int(count) { samples[index] = Float(mono[index]) / 32_768 }
+        } else {
+            // Preserve the native voice rate. Let Core Audio handle sample
+            // representation, interleaving and any channel conversion.
+            guard let converter = AVAudioConverter(from: source, to: format) else { return nil }
+            do { try converter.convert(to: output, from: input) } catch { return nil }
+            guard output.frameLength == count else { return nil }
+        }
+        for index in 0..<Int(count) {
+            guard samples[index].isFinite else { return nil }
+            samples[index] = min(1, max(-1, samples[index]))
+        }
+        return output
+    }
+
+    func next(at now: TimeInterval, latency: TimeInterval = 0) throws -> Step {
+        try lock.withLock {
+            if state == .stopped { throw CancellationError() }
+            if state == .failed { throw RoomFailure("Speech synthesis failed.") }
+            if state == .ended && playing == 0 && buffered == 0 { return .finished }
+            let scheduled = Double(playing) / (rate ?? 1)
+            // Start with the first packet. Keep only a short lead in the
+            // player, and wait for playback, not just synthesis, to finish.
+            if packetsPlaying < 2_048, packetsPlaying < 2 || scheduled < 1 + PlaybackGate.latency(latency),
+               head < queue.count, let packet = queue[head] {
+                queue[head] = nil
+                head += 1
+                if head >= 256 && head * 2 >= queue.count {
+                    queue.removeFirst(head)
+                    head = 0
+                }
+                playing += Int(packet.frameLength)
+                packetsPlaying += 1
+                buffered -= Int(packet.frameLength)
+                lastProgress = now
+                return .play(packet)
+            }
+            if let lastProgress, now - lastProgress > 15 + scheduled {
+                throw RoomFailure("Speech playback stalled.")
+            }
+            if lastProgress == nil { lastProgress = now }
+            return .wait
+        }
+    }
+
+    func played(frames: AVAudioFrameCount, at now: TimeInterval) {
+        lock.withLock {
+            guard state != .stopped else { return }
+            playing = max(0, playing - Int(frames))
+            packetsPlaying = max(0, packetsPlaying - 1)
+            lastProgress = now
+        }
+    }
+
+    func stop() {
+        lock.withLock {
+            state = .stopped
+            queue.removeAll()
+        }
+    }
+}
+
 /// The decoder and its callbacks stay inside the lifetime of an immutable
 /// memory buffer. No private announcement is copied to a scratch file.
 enum RecordedSpeech {
