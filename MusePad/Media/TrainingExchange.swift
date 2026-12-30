@@ -30,7 +30,11 @@ extension MuseMedia {
         run.transferDeadline = now + 179
         run.enter(.preparing, until: now + 59)
         run.work = Task { @MainActor [weak self, weak run] in
-            guard let self, let run, let port = self.bus?.linkAudio, !Task.isCancelled, self.trainingAllowed(run) else { return }
+            guard let self, let run else { return }
+            guard let port = self.bus?.linkAudio, !Task.isCancelled, self.trainingAllowed(run) else {
+                self.cancelTraining(run, error: .changed)
+                return
+            }
             do {
                 let ticket = try await port.prepareTraining(set.route, check, set.recordings)
                 guard let bus = self.bus, !Task.isCancelled, self.trainingAllowed(run), self.now < run.deadline,
@@ -128,7 +132,11 @@ extension MuseMedia {
         run.setID = set.id
         showTraining(run)
         run.work = Task { @MainActor [weak self, weak run] in
-            guard let self, let run, self.trainingAllowed(run), !Task.isCancelled else { return }
+            guard let self, let run else { return }
+            guard self.trainingAllowed(run), !Task.isCancelled else {
+                self.cancelTraining(run, error: .changed)
+                return
+            }
             let data: Data
             do {
                 data = try await download(path, 1_000_000)

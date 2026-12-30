@@ -81,6 +81,8 @@ enum TrainingProblem {
     let owner: String
     let generation: UUID
     let route: LinkTrainingRoute
+    private let selectionRevision: UInt64
+    private let permissionRevision: UInt64
     var setID: UUID?
     @Published private(set) var stage: Stage
     @Published private(set) var decision = UUID()
@@ -105,12 +107,23 @@ enum TrainingProblem {
     var result: Result<RoomCommand.Object, RoomFailure>?
     var claimed = false
 
-    init(owner: String, generation: UUID, route: LinkTrainingRoute, stage: Stage, deadline: Double) {
+    init(owner: String, generation: UUID, route: LinkTrainingRoute, stage: Stage, deadline: Double, bus: RoomBus) {
         self.owner = owner
         self.generation = generation
         self.route = route
         self.stage = stage
         self.deadline = deadline
+        selectionRevision = bus.shortcutDestinationRevision
+        permissionRevision = bus.chatPermissionRevision
+    }
+
+    func stillSelected(in bus: RoomBus) -> Bool {
+        // Recording may wait for the current call to end. Leaving that
+        // same chat for a different one retires all stages of this request.
+        selectionRevision == bus.shortcutDestinationRevision && permissionRevision == bus.chatPermissionRevision &&
+            bus.link.verifiedChatSelection == route.chatDestination &&
+            (bus.link.activeChat == nil ||
+                (bus.link.activeChat == route.chatName && bus.link.activeChatID == route.chatDestination.id))
     }
     func review(using access: TrainingReviewAccess?) {
         guard stage.review else { return }
@@ -225,10 +238,9 @@ extension MuseMedia {
         guard let bus, (starting ? training == nil : training === run), run.result == nil, run.generation == generation,
               run.owner == owner, owner == bus.link.owner, physicalAccess, conditions.ready,
               conditions.linked, !conditions.autoRest, bus.link.status == .ready,
-              bus.link.selection == run.route.chatName, !bus.browserVisible, !bus.phoneCardVisible,
+              run.stillSelected(in: bus), !bus.browserVisible, !bus.phoneCardVisible,
               !bus.phonePromptVisible, bus.spokenPromptID == nil, !recordingNote, sound == nil,
-              call == nil || call?.chat == run.route.chatName,
-              bus.link.activeChat == nil || bus.link.activeChat == run.route.chatName,
+              call == nil || (call?.chat == run.route.chatName && call?.thread == run.route.chatDestination.id),
               speechID == nil, practice == nil, !testing, pendingAction == nil,
               !conditions.modal || run.verifying, !bus.link.sending || run.stage == .sending,
               run.stage.mayShareCall || (call == nil && bus.link.activeChat == nil),
