@@ -121,6 +121,78 @@ extension EnvironmentHistoryTests {
         }
     }
 
+    func testColdStartAfterNormalAbsenceProtectsTheNewDayAcrossFurtherClockErrors() throws {
+        for direction in [-1.0, 1.0] {
+            var history = EnvironmentHistory()
+            history.record(.init(time: base, screen: 2, range: .unknown), now: base)
+            let today = base.addingTimeInterval(2 * EnvironmentHistory.day)
+            let valid = EnvironmentEntry(time: today, screen: 37, range: .away)
+            history.record(valid, now: today, stableClock: true, elapsed: 60)
+            let saved = try JSONEncoder().encode(history)
+            XCTAssertNil((try JSONSerialization.jsonObject(with: saved) as? [String: Any])?["additional"])
+            history = try JSONDecoder().decode(EnvironmentHistory.self, from: saved)
+
+            for days in [30.0, 45.0] {
+                let wrong = today.addingTimeInterval(direction * days * EnvironmentHistory.day)
+                history.record(.init(time: wrong, screen: 89, range: .unknown), now: wrong,
+                               stableClock: true, elapsed: 60)
+                history = try JSONDecoder().decode(EnvironmentHistory.self, from: JSONEncoder().encode(history))
+                XCTAssertEqual(history.visible(at: wrong, proximity: false).map { $0.screenPercent }, [89])
+            }
+
+            let fixed = today.addingTimeInterval(600)
+            for nearby in [false, true] {
+                XCTAssertEqual(history.visible(at: fixed, proximity: nearby), [valid])
+            }
+            history.record(.init(time: fixed, screen: 40, range: .away), now: fixed,
+                           stableClock: true, elapsed: 480)
+            XCTAssertEqual(history.rows.map { $0.screenPercent }, [37, 40])
+            XCTAssertTrue(history.visible(at: base, proximity: false).isEmpty)
+            XCTAssertTrue(history.visible(at: today.addingTimeInterval(direction * 30 * EnvironmentHistory.day),
+                                          proximity: true).isEmpty)
+        }
+    }
+
+    func testRepeatedStartupClockChangesShareOneRecoveryRowLimit() throws {
+        var history = EnvironmentHistory()
+        for index in 0..<130 {
+            let date = base.addingTimeInterval(Double(index * 600))
+            history.record(.init(time: date, screen: 12, range: .away), now: date)
+        }
+        for offset in 1...80 {
+            let date = base.addingTimeInterval(Double(offset * 2) * EnvironmentHistory.day)
+            history.record(.init(time: date, screen: 72, range: .unknown), now: date,
+                           stableClock: true, elapsed: 60)
+            let data = try JSONEncoder().encode(history)
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let first = try XCTUnwrap(object["prior"] as? [String: Any])
+            let others = object["additional"] as? [[String: Any]] ?? []
+            let stored = try ([first] + others).map { try XCTUnwrap($0["rows"] as? [Any]).count }
+            XCTAssertLessThanOrEqual(stored.reduce(0, +), 150)
+            XCTAssertLessThanOrEqual(history.rows.count, 150)
+        }
+        let anchor = base.addingTimeInterval(129 * 600)
+        XCTAssertEqual(history.visible(at: anchor, proximity: false).count, 130)
+        let newest = base.addingTimeInterval(158 * EnvironmentHistory.day)
+        XCTAssertEqual(history.visible(at: newest, proximity: true).map { $0.screenPercent }, [72])
+    }
+
+    func testRecoveryAfterARealDayCannotReviveDisplacedReadings() {
+        var history = EnvironmentHistory()
+        for days in [0.0, 4.0, 8.0] {
+            let day = base.addingTimeInterval(days * EnvironmentHistory.day)
+            history.record(.init(time: day, screen: 42, range: .away), now: day, stableClock: true, elapsed: 60)
+        }
+        let end = base.addingTimeInterval(9 * EnvironmentHistory.day)
+        history.record(.init(time: end, screen: 62, range: .away), now: end,
+                       stableClock: true, elapsed: EnvironmentHistory.day)
+        for days in [0.0, 4.0, 8.0] {
+            let corrected = base.addingTimeInterval(days * EnvironmentHistory.day + 600)
+            XCTAssertTrue(history.visible(at: corrected, proximity: false).isEmpty)
+        }
+        XCTAssertEqual(history.visible(at: end, proximity: false).map { $0.screenPercent }, [62])
+    }
+
     func testLongAbsenceStartsFreshReadingsAndPriorWindowExpiresAfterARealDay() {
         var history = EnvironmentHistory()
         history.record(.init(time: base, screen: 37, range: .away), now: base)

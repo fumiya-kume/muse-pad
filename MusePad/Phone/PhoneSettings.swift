@@ -478,10 +478,10 @@ struct PhoneSettings: View {
                 "使用期間，這部 iPad 約每 10 分鐘加密記錄時間、螢幕亮度以及所選 iPhone 的連線狀態和訊號強度。無法讀取環境光照度。"))
                 .font(.footnote).foregroundStyle(.secondary)
             Text(cabinText(
-                "Only readings from the past 24 hours can appear or be shared with permission. If the clock changes unexpectedly, this iPad may keep an earlier day’s readings longer to recover them when the time is corrected. Turn recording off to erase all readings, including those kept for recovery. You can still allow sharing of current readings.",
-                "表示や許可を得て共有する履歴は、直近24時間分に限ります。時計が大きくずれた場合、時刻を直したときに復旧できるよう、以前の1日分の記録をこのiPadに長く保管することがあります。記録をオフにすると、復旧用も含めてすべての計測履歴を消去します。停止中も許可した現在値は共有できます。",
-                "只有过去 24 小时的记录可以显示或经你允许后共享。如果时钟异常，这台 iPad 可能会延长保存之前一天的记录，以便校准时间后恢复。关闭记录会清除所有测量历史，包括为恢复而保留的数据。你仍可允许共享当前读数。",
-                "只有過去 24 小時的記錄可以顯示或經你允許後分享。如果時鐘異常，這部 iPad 可能會延長保存之前一天的記錄，以便校準時間後復原。關閉記錄會清除所有量測歷史，包括為復原而保留的資料。你仍可允許分享目前讀數。"))
+                "Only readings from the past 24 hours can appear or be shared with permission. If the clock changes unexpectedly, this iPad may retain up to 150 earlier readings in total for recovery when the time is corrected. Turn recording off to erase all readings, including those kept for recovery. You can still allow sharing of current readings.",
+                "表示や許可を得て共有する履歴は、直近24時間分に限ります。時計が大きくずれた場合、時刻を直したときに復旧できるよう、このiPadに過去の記録を合計で最大150件、通常より長く保管することがあります。記録をオフにすると、復旧用も含めてすべての計測履歴を消去します。停止中も許可した現在値は共有できます。",
+                "只有过去 24 小时的记录可以显示或经你允许后共享。如果时钟异常，这台 iPad 可能会额外保留总计最多 150 条历史记录，以便校准时间后恢复。关闭记录会清除所有测量历史，包括为恢复而保留的数据。你仍可允许共享当前读数。",
+                "只有過去 24 小時的記錄可以顯示或經你允許後分享。如果時鐘異常，這部 iPad 可能會額外保留合計最多 150 筆歷史記錄，以便校準時間後復原。關閉記錄會清除所有量測歷史，包括為復原而保留的資料。你仍可允許分享目前讀數。"))
                 .font(.footnote).foregroundStyle(.secondary)
             Toggle(cabinText("Announcements and invitations only when the iPhone is near",
                              "iPhoneが近いときだけ案内や招待を受ける",

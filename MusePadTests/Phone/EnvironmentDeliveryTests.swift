@@ -347,6 +347,46 @@ final class EnvironmentDeliveryTests: XCTestCase {
 
 #if os(iOS)
 extension EnvironmentDeliveryTests {
+    @MainActor func testLoggingOffAndPhoneReplacementEraseEveryClockRecoveryWindow() async throws {
+        for replace in [false, true] {
+            let source = RegistrationFixture()
+            var history = EnvironmentHistory()
+            let today = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-03-24T10:35:00Z"))
+            for days in Array(stride(from: -320, through: 0, by: 2)) + [20] {
+                let day = today.addingTimeInterval(Double(days) * EnvironmentHistory.day)
+                history.record(.init(time: day, screen: 37, range: .away), now: day, stableClock: true, elapsed: 60)
+            }
+            source.record?.environment = history
+            source.record?.preferences.reads[.light] = .ongoing
+            source.record?.preferences.reads[.proximity] = .ongoing
+            let (bus, phone) = source.make()
+            defer { withExtendedLifetime(bus) {} }
+            phone.environment.source.now = { today.addingTimeInterval(600) }
+            phone.environment.source.connection = { _ in .disconnected }
+            let pending = try await phone.perform(.nearbyLog)
+            XCTAssertTrue(pending.authorized)
+            XCTAssertEqual(pending.payload["count"] as? Int, 1)
+            if replace {
+                XCTAssertTrue(phone.commit {
+                    $0.trust = PhoneTrust(identity: .init(key: Data(repeating: 5, count: 32)),
+                                          routingHint: UUID(), lastProof: .now)
+                })
+            } else {
+                phone.enterSettings()
+                phone.setEnvironmentLogging(false)
+                phone.setEnvironmentLogging(true)
+                phone.leaveSettings()
+            }
+            XCTAssertFalse(pending.authorized)
+            pending.finish()
+            XCTAssertNil(source.record?.environment)
+            XCTAssertNil(phone.archive.environment)
+            let current = try await phone.perform(.lightLog)
+            XCTAssertEqual(current.payload["count"] as? Int, 0)
+            current.finish()
+        }
+    }
+
     @MainActor func testWrongClockAtLaunchPreservesOldReadingsAndBothWindowsObeyOwnerRemoval() async throws {
         enum Action: CaseIterable { case correct, stop, forget }
         let base = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-02-13T21:05:00Z"))
