@@ -750,7 +750,15 @@ extension MuseMedia {
         device.flush()
     }
     func interruptReply() {
-        guard let run = call, run.ready, !run.waitingAnswer, run.drainUntil == nil else { return }
+        guard let run = call, run.ready, !run.waitingAnswer else { return }
+        if run.drainUntil != nil {
+            // The peer has finished. Retire the local tail before stopping
+            // the device, without cancelling a turn or reopening input.
+            run.replyGapUntil = 0
+            run.gate.flush(now: now)
+            finishCall(cue: false)
+            return
+        }
         run.session?.interrupt()
         flush(run)
         run.pending = false
@@ -764,10 +772,20 @@ extension MuseMedia {
         run.phoneVoice.cancel()
         run.widgetVoice.cancel()
         guard run.ready, !run.waitingAnswer else { finishCall(cue: false); return }
-        run.drainUntil = now + 5.2 + device.outputLatency
+        let instant = now
+        run.drainUntil = instant + 5.2 + device.outputLatency
         run.pacer.discard()
+        run.session?.discardInput()
         device.stopInput()
-        bus?.media.capturing = false
+        // Audio and the end event can arrive before the next display tick.
+        // Keep the room tap available while the final reply is audible.
+        guard let bus else { return }
+        var state = bus.media
+        state.phase = run.speaking(at: instant) ? .speak : .wait
+        state.capturing = false
+        state.level = 0
+        state.countdown = nil
+        bus.media = state
     }
     func endTapped() {
         if permissionWaiting { cancelPendingAccess() }
