@@ -548,13 +548,19 @@ struct MusicResumeSafety {
         return ["result": "shown", "count": selected.count]
     }
 
-    func touch(_ command: String, index: Int? = nil) {
+    func touch(_ command: String, choice: MusicQueueChoice? = nil) {
         guard hasCurrentOwner, let generation = media?.generation else { return }
         let queue = revision
         Task { @MainActor [weak self] in
-            guard let self, self.hasCurrentOwner, self.media?.generation == generation,
+            guard let self, let media = self.media, self.hasCurrentOwner, media.generation == generation,
                   self.revision == queue else { return }
-            do { _ = try await self.perform(command, input: index.map { ["index": $0] } ?? [:], origin: .touch) }
+            if let choice {
+                let visible = self.showingQueue && self.canList && media.now < self.queueUntil &&
+                    media.bus.selectedWidget == NativeCard.player
+                guard choice.available(in: self.revision, count: self.selected.count,
+                                       showing: visible) else { return }
+            }
+            do { _ = try await self.perform(command, input: choice.map { ["index": $0.number] } ?? [:], origin: .touch) }
             catch {
                 self.media?.bus.notify(cabinText("Music control unavailable. Check the queue.",
                                                 "ミュージックを操作できません。再生リストを確認してください。",

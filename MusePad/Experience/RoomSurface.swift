@@ -548,6 +548,166 @@ struct RoomPaneLayout {
     }
 }
 
+/// Phone notes and short local messages share one space. It is recalculated
+/// with the pane on every resize, including a keyboard or a change of text size.
+struct RoomNoticeLayout {
+    let banners: CGRect?
+    let toast: CGRect?
+
+    @MainActor init(size: CGSize, room: RoomController, largeText: Bool, bold: Bool) {
+        let bus = room.bus
+        let notes = !bus.phoneNoticeIDs.isEmpty
+        let message = room.toast != nil
+        guard (notes || message), room.resting == .awake, !room.deciding, !bus.browserVisible,
+              !bus.phoneCardVisible, bus.media.invitation == nil, room.overlay == nil else {
+            banners = nil
+            toast = nil
+            return
+        }
+        let pane = RoomPaneLayout(size: size, room: room, largeText: largeText)
+        let inset = pane.inset
+        let side = bus.panel != .center || room.rightOccupied
+        let paneTop = size.height - pane.bottom - pane.paneSize.height
+        let gap: CGFloat = 8
+        let wide = !pane.compact && side && pane.secondaryFrame == nil
+        let above = pane.settings == .header ? pane.headerTop + pane.settingsSize + gap : 8
+        let start = max(above, pane.attentionTop.map { $0 + 44 + gap } ?? 0)
+        var top = start
+        var bottom = size.height - (side ? pane.bottom : (room.local ? 172 : 115))
+        if let strips = pane.strips {
+            if strips.docked { bottom = min(bottom, strips.top - gap) }
+            else { top = max(top, strips.top + strips.height + gap) }
+        }
+        var left = inset
+        var right = size.width - inset
+        if wide {
+            // A shallow landscape widget moves all three buttons to the
+            // upper right of the *left* column. Use its empty neighbour.
+            if bus.panel == .widgets && !room.rightOccupied {
+                if paneTop - top >= 152 { bottom = paneTop - gap }
+                else { left += pane.paneSize.width + gap }
+            } else { right -= pane.paneSize.width + gap }
+        } else if let second = pane.secondaryFrame {
+            // Keep the independent close button and the right-hand transcript
+            // clear. In a stacked layout the caption controls sit below.
+            left = second.minX
+            right = second.maxX - 76
+            top = max(top, second.minY)
+            bottom = min(bottom - 76, max(second.maxY, top + 110))
+        } else if side {
+            let need: CGFloat = notes && message ? 106 : 58
+            if paneTop - top >= need + gap {
+                bottom = paneTop - gap
+            } else if room.rightOccupied {
+                right -= 76
+                bottom -= 84
+            } else {
+                // Compact layouts need an in-pane position. Leave room for
+                // the title, inline update, settings and close controls.
+                top = max(top, paneTop + (largeText || bold ? 90 : 84))
+                bottom -= 64
+                if bus.panel == .widgets || room.rightWidget { right -= 70 }
+            }
+        }
+        let width = min(400, max(0, right - left))
+        // Stay near the clock where there is room to keep it readable.
+        if pane.showClock && left == inset {
+            let digits = CabinClock.digitSize(size, narrow: pane.compact)
+            let end = pane.headerTop + ceil((max(36, digits) + CabinClock.dateSize(digits)) * 1.3) + 1 + gap
+            if bottom - end >= 132 { top = max(top, end) }
+        }
+        let x = left
+        let height = max(0, bottom - top)
+        guard width >= 120, height >= 44 else {
+            banners = nil
+            toast = nil
+            return
+        }
+        let both = notes && message
+        if both && height < 88 && width >= 280 {
+            let first = floor((width - gap) * 0.58)
+            banners = CGRect(x: x, y: top, width: first, height: height)
+            toast = CGRect(x: x + first + gap, y: top, width: width - first - gap, height: height)
+            return
+        }
+        let separation = both ? min(gap, max(0, height - 88)) : 0
+        let textHeight: CGFloat
+        if !message || (both && height < 88) { textHeight = 0 }
+        else if both { textHeight = min(112, max(44, floor((height - separation) * 0.39))) }
+        else { textHeight = min(height, 142) }
+        let first = notes ? min(390, height - textHeight - separation) : 0
+        banners = notes ? CGRect(x: x, y: top, width: width, height: first) : nil
+        toast = textHeight > 0 ? CGRect(x: x, y: top + first + separation, width: width, height: textHeight) : nil
+    }
+}
+
+private struct RoomBannerFrame: EnvironmentKey {
+    static let defaultValue: CGRect? = nil
+}
+
+extension EnvironmentValues {
+    var roomBannerFrame: CGRect? {
+        get { self[RoomBannerFrame.self] }
+        set { self[RoomBannerFrame.self] = newValue }
+    }
+}
+
+/// A long notice may need to scroll in a shallow window.
+struct RoomNoticeSlot<Content: View>: View {
+    let bounds: CGRect
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content().fixedSize(horizontal: false, vertical: true)
+            ScrollView { content() }.scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(width: bounds.width, height: bounds.height, alignment: .top)
+        .clipped()
+        .position(x: bounds.midX, y: bounds.midY)
+    }
+}
+
+struct RoomNoticeLayer: View {
+    @EnvironmentObject private var room: RoomController
+    @EnvironmentObject private var bus: RoomBus
+    @Environment(\.dynamicTypeSize) private var text
+    @Environment(\.legibilityWeight) private var weight
+
+    @MainActor static func dismiss(_ notice: String, in room: RoomController) {
+        guard room.toast == notice, !room.bus.phoneCardVisible, room.bus.media.invitation == nil,
+              !room.deciding, room.overlay == nil else { return }
+        room.toast = nil
+    }
+
+    var body: some View {
+        GeometryReader { box in
+            let layout = RoomNoticeLayout(size: box.size, room: room, largeText: text.isAccessibilitySize,
+                                          bold: weight == .bold)
+            if let phone = bus.phoneOverlay {
+                phone().environment(\.roomBannerFrame, layout.banners)
+            }
+            if let frame = layout.toast, let notice = room.toast {
+                RoomNoticeSlot(bounds: frame) {
+                    Button {
+                        Self.dismiss(notice, in: room)
+                    } label: {
+                        Text(notice)
+                            .font(.headline).multilineTextAlignment(.center)
+                            .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 16).padding(.vertical, 13)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .cabinGlass()
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.white)
+                    .accessibilityIdentifier("room.notice.dismiss")
+                }
+            }
+        }
+    }
+}
+
 private struct RoomSettingsButton: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus

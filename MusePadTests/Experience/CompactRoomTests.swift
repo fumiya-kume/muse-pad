@@ -547,6 +547,151 @@ final class CompactRoomTests: XCTestCase {
         }
     }
 
+    @MainActor func testNotesAndLocalMessagesAvoidSettingsUpdateCloseAndReconnectAtEveryWidth() throws {
+        try withLiveRoom { room in
+            let bus = room.bus
+            bus.link.owner = "fixture"
+            bus.link.status = .ready
+            bus.passcodeSet = false
+            bus.phoneNoticeIDs = [UUID(), UUID()]
+            room.toast = "Saved"
+            let sizes = [CGSize(width: 320, height: 320), CGSize(width: 320, height: 1024),
+                         CGSize(width: 579, height: 750), CGSize(width: 580, height: 750),
+                         CGSize(width: 694, height: 320), CGSize(width: 1024, height: 320),
+                         CGSize(width: 1024, height: 768), CGSize(width: 768, height: 1024)]
+            for outage in [false, true] {
+                bus.link.status = outage ? .offline : .ready
+                bus.link.unavailableSince = outage ? Date.now.addingTimeInterval(-180) : nil
+                for panel in [RoomPanel.widgets, .chat, .center] {
+                    room.move(to: panel, preferScheduled: false)
+                    for size in sizes {
+                        for large in [false, true] {
+                            for bold in [false, true] {
+                                let pane = RoomPaneLayout(size: size, room: room, largeText: large)
+                                let notes = RoomNoticeLayout(size: size, room: room, largeText: large, bold: bold)
+                                let phone = try XCTUnwrap(notes.banners)
+                                let local = try XCTUnwrap(notes.toast)
+                                let tag = "\(panel) \(size) bold=\(bold) large=\(large) offline=\(outage)"
+                                XCTAssertFalse(phone.intersects(local), tag)
+                                var reserved = [CGRect]()
+                                if pane.settings == .header {
+                                    reserved.append(CGRect(x: 0, y: pane.headerTop, width: size.width,
+                                                           height: pane.settingsSize))
+                                }
+                                if panel != .center {
+                                    let x = panel == .widgets ? pane.inset : size.width - pane.inset - pane.paneSize.width
+                                    let y = size.height - pane.bottom - pane.paneSize.height
+                                    // Includes inline update, settings, and independent close.
+                                    reserved.append(CGRect(x: x, y: y, width: pane.paneSize.width, height: 76))
+                                }
+                                if let top = pane.attentionTop {
+                                    reserved.append(CGRect(x: 0, y: top, width: size.width, height: 44))
+                                }
+                                for frame in [phone, local] {
+                                    XCTAssertGreaterThanOrEqual(frame.height, 44, tag)
+                                    XCTAssertGreaterThanOrEqual(frame.width, 88, tag)
+                                    XCTAssertTrue(CGRect(origin: .zero, size: size).contains(frame), tag)
+                                    XCTAssertFalse(reserved.contains(where: { $0.intersects(frame) }), tag)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor func testMountedNoticesFitBoldTextAndActionsStayIndependentWithoutPhoneServices() async throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        bus.link.owner = "fixture"
+        bus.link.status = .ready
+        room.move(to: .widgets)
+        let build = PublishedBuild(version: try XCTUnwrap(CabinVersion("2")), date: "2025-03-01", changes: [])
+        let releases = RoomReleases(current: "1", load: { [build] })
+        releases.install(in: bus)
+        room.sync()
+        await releases.lookup()
+        let card = PhoneNotice(id: UUID(), time: Date(), title: "Example",
+                               message: String(repeating: "確認用メッセージ ", count: 20), bundleID: "fixture")
+        let next = PhoneNotice(id: UUID(), time: Date(), title: "Next", message: "Hello", bundleID: "fixture")
+        var stack = PhoneBannerStack()
+        stack.show(card, now: next.time)
+        stack.show(next, now: next.time)
+        bus.phoneNoticeIDs = stack.cards.map(\.id)
+        let dismiss: (UUID) -> Void = { [weak bus] id in
+            stack.remove(id)
+            bus?.phoneNoticeIDs = stack.cards.map(\.id)
+        }
+        bus.phoneOverlay = { AnyView(PhoneNoticeCards(cards: stack.cards, dismiss: dismiss)) }
+        room.toast = "Check the connection before opening the room again."
+        let first = try XCTUnwrap(room.toast)
+        let badge = try XCTUnwrap(RoomStandbyAction.visible(in: room, releases: releases))
+        XCTAssertEqual(badge, .updates)
+        let view = ZStack {
+            RoomSurface()
+            RoomNoticeLayer()
+        }
+        .environmentObject(room).environmentObject(bus)
+        .environment(\.dynamicTypeSize, .accessibility5)
+        let host = UIHostingController(rootView: view)
+        host.safeAreaRegions = []
+        host.traitOverrides.legibilityWeight = .bold
+        for size in [CGSize(width: 320, height: 1024), CGSize(width: 1024, height: 320),
+                     CGSize(width: 694, height: 320), CGSize(width: 1024, height: 768)] {
+            host.view.frame = CGRect(origin: .zero, size: size)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let fitted = host.sizeThatFits(in: size)
+            XCTAssertGreaterThan(fitted.width, 0)
+            XCTAssertGreaterThan(fitted.height, 0)
+            XCTAssertLessThanOrEqual(fitted.width, size.width + 1)
+            XCTAssertLessThanOrEqual(fitted.height, size.height + 1)
+        }
+
+        // Run the actual actions while both notifications are mounted.
+        dismiss(card.id)
+        XCTAssertEqual(bus.phoneNoticeIDs, [next.id])
+        XCTAssertEqual(room.toast, first)
+        room.present(.settings)
+        XCTAssertEqual(room.overlay, .settings)
+        room.closeOverlay()
+        var retries = 0
+        bus.reconnect = { retries += 1 }
+        bus.link.status = .offline
+        bus.link.unavailableSince = Date.now.addingTimeInterval(-180)
+        let problem = try XCTUnwrap(room.attention)
+        badge.perform(in: room, releases: releases)
+        XCTAssertNil(room.overlay)
+        room.performAttention(problem)
+        XCTAssertEqual(retries, 1)
+        let followup = try XCTUnwrap(room.toast)
+        XCTAssertNotEqual(followup, first)
+        RoomNoticeLayer.dismiss(first, in: room)
+        XCTAssertEqual(room.toast, followup)
+        bus.phoneCardVisible = true
+        let ringing = RoomNoticeLayout(size: CGSize(width: 320, height: 320), room: room, largeText: true, bold: true)
+        XCTAssertNil(ringing.banners)
+        XCTAssertNil(ringing.toast)
+        RoomNoticeLayer.dismiss(followup, in: room)
+        XCTAssertEqual(room.toast, followup)
+        room.performAttention(problem)
+        XCTAssertEqual(retries, 1)
+        bus.phoneCardVisible = false
+        bus.link.status = .ready
+        bus.link.unavailableSince = nil
+        room.performAttention(problem)
+        XCTAssertEqual(retries, 1)
+        RoomNoticeLayer.dismiss(followup, in: room)
+        XCTAssertNil(room.toast)
+        dismiss(next.id)
+        XCTAssertTrue(bus.phoneNoticeIDs.isEmpty)
+        let live = try XCTUnwrap(RoomStandbyAction.visible(in: room, releases: releases))
+        live.perform(in: room, releases: releases)
+        XCTAssertEqual(room.overlay, .updates)
+    }
+
     @MainActor func testStandbyActionStaysBoundToTrackOrVerifiedUpdateAndYieldsToPriorityAlerts() async throws {
         let room = makeRoom()
         defer { room.phaseChanged(.background, protectedData: true) }

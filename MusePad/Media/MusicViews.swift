@@ -121,61 +121,89 @@ private struct LibraryPicker: UIViewControllerRepresentable {
     }
 }
 
+/// Keep the selection bound to the list the owner actually touched, even
+/// if another queue with the same number of rows takes its place.
+struct MusicQueueChoice: Equatable {
+    let number: Int
+    let revision: UUID
+
+    func available(in current: UUID, count: Int, showing: Bool) -> Bool {
+        showing && revision == current && number > 0 && number <= count
+    }
+}
+
+/// The in-call panel can have space for only one row. In that case give
+/// the list and its back button the full row, without covering the call.
+struct MusicCardLayout {
+    enum QueuePlacement: Equatable { case hidden, inline, stacked, regular }
+    let size: CGSize
+    let canList: Bool
+    let queue: QueuePlacement
+
+    init(size: CGSize, canList: Bool, showingQueue: Bool) {
+        self.size = size
+        self.canList = canList
+        if !canList || !showingQueue { queue = .hidden }
+        else if size.height < 94 { queue = .inline }
+        else if size.height < 164 { queue = .stacked }
+        else { queue = .regular }
+    }
+    var compact: Bool { size.height < 164 }
+    var needsToggle: Bool { compact && canList }
+    var inlinePause: Bool { queue == .inline && size.width >= 192 }
+    var separateSkips: Bool { size.width >= (needsToggle ? 176 : 132) }
+    var controlCount: Int { (needsToggle ? 2 : 1) + (separateSkips ? 2 : 1) }
+    var playSize: CGFloat { compact || size.width < 152 ? 44 : 54 }
+    var spacing: CGFloat {
+        let gaps = CGFloat(controlCount - 1)
+        return min(10, max(0, (size.width - playSize) / gaps - 44))
+    }
+}
+
 struct MusicCard: View {
     @ObservedObject var deck: MusicDeck
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         GeometryReader { box in
-            let compact = box.size.height < 164
+            let layout = MusicCardLayout(size: box.size, canList: deck.canList, showingQueue: deck.showingQueue)
             if !deck.hasSelection {
                 Image(systemName: "music.note")
                     .font(.largeTitle)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .accessibilityLabel(cabinText("No song selected", "曲が選択されていません", "尚未选曲", "尚未選曲"))
+            } else if layout.queue == .inline {
+                HStack(spacing: 4) {
+                    queue(compact: true)
+                    if layout.inlinePause { playPause(size: 44) }
+                    queueToggle
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.opacity)
             } else {
                 VStack(spacing: 6) {
-                    if !compact {
+                    if layout.queue == .stacked {
+                        queue(compact: true).transition(.opacity)
+                    } else if !layout.compact {
                         HStack {
                             Label(cabinText("iPad Music", "ミュージック",
                  "iPad 音乐", "iPad 音樂"), systemImage: "music.note")
                                 .lineLimit(1).foregroundStyle(.secondary)
                             Spacer()
-                            if deck.canList {
-                                Button { deck.toggleQueue() } label: {
-                                    Image(systemName: deck.showingQueue ? "rectangle.stack" : "list.bullet")
-                                        .frame(width: 44, height: 44)
-                                }.accessibilityLabel(deck.showingQueue ? cabinText("Show song", "曲を表示",
-                 "显示歌曲", "顯示歌曲") :
-                                                        cabinText("Show queue", "再生リストを表示",
-                 "显示播放队列", "顯示播放佇列"))
-                            }
+                            if deck.canList { queueToggle }
                         }.font(.subheadline.weight(.semibold))
-                        if deck.showingQueue, deck.canList { queue.transition(.opacity) }
+                        if layout.queue == .regular { queue(compact: box.size.height < 235).transition(.opacity) }
                         else if box.size.height > 235 { details.transition(.opacity) }
                         else { shortTitle }
-                    } else if box.size.height >= 94 {
+                    } else if box.size.height >= 86 {
                         shortTitle
                     }
-                    HStack(spacing: box.size.width < 184 ? 2 : 10) {
-                        control("backward.fill", cabinText("Previous song", "前の曲",
-                 "上一首", "上一首"), "media.previous")
-                        Button { deck.touch(deck.playing ? "media.pause" : "media.play") } label: {
-                            Image(systemName: deck.playing ? "pause.fill" : "play.fill")
-                                .font(.title2.bold()).foregroundStyle(.black.opacity(0.82)).frame(width: 54, height: 54)
-                                .background(.white, in: Circle())
-                        }
-                        .accessibilityLabel(deck.playing ? cabinText("Pause", "一時停止",
-                 "暂停", "暫停") : cabinText("Play", "再生",
-                 "播放", "播放"))
-                        control("forward.fill", cabinText("Next song", "次の曲",
-                 "下一首", "下一首"), "media.next")
-                    }.fixedSize()
+                    transport(layout)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
             }
         }
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: deck.showingQueue)
         .foregroundStyle(.white).padding(.horizontal, 8)
         .buttonStyle(.plain)
@@ -185,9 +213,49 @@ struct MusicCard: View {
         ScrollingSongText(text: deck.displayTitle)
             .font(.headline)
     }
+    private var queueToggle: some View {
+        Button { deck.toggleQueue() } label: {
+            Image(systemName: deck.showingQueue ? "rectangle.stack" : "list.bullet")
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel(deck.showingQueue
+                            ? cabinText("Show song", "曲を表示", "显示歌曲", "顯示歌曲")
+                            : cabinText("Show queue", "再生リストを表示", "显示播放队列", "顯示播放佇列"))
+        .accessibilityIdentifier("player.toggleQueue")
+    }
+    private func playPause(size: CGFloat) -> some View {
+        Button { deck.touch(deck.playing ? "media.pause" : "media.play") } label: {
+            Image(systemName: deck.playing ? "pause.fill" : "play.fill")
+                .font(.title2.bold()).foregroundStyle(.black.opacity(0.82)).frame(width: size, height: size)
+                .background(.white, in: Circle())
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(deck.playing ? cabinText("Pause", "一時停止", "暂停", "暫停")
+                            : cabinText("Play", "再生", "播放", "播放"))
+        .accessibilityIdentifier("player.playPause")
+    }
+    private func transport(_ layout: MusicCardLayout) -> some View {
+        let previous = cabinText("Previous song", "前の曲", "上一首", "上一首")
+        let next = cabinText("Next song", "次の曲", "下一首", "下一首")
+        return HStack(spacing: layout.spacing) {
+            if layout.separateSkips {
+                control("backward.fill", previous, "media.previous")
+            } else {
+                Menu {
+                    Button(previous) { deck.touch("media.previous") }
+                    Button(next) { deck.touch("media.next") }
+                } label: {
+                    Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel(previous + ", " + next)
+            }
+            playPause(size: layout.playSize)
+            if layout.separateSkips { control("forward.fill", next, "media.next") }
+            if layout.needsToggle { queueToggle }
+        }.fixedSize()
+    }
     private func control(_ icon: String, _ caption: String, _ command: String) -> some View {
         Button { deck.touch(command) } label: {
-            Image(systemName: icon).font(.title3).frame(width: 44, height: 44)
+            Image(systemName: icon).font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
         }.accessibilityLabel(caption)
     }
     private var details: some View {
@@ -223,39 +291,76 @@ struct MusicCard: View {
         let seconds = Int(min(3_600_000, max(0, value)))
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
-    private var queue: some View {
+    private func queue(compact: Bool) -> some View {
+        let selection = deck.selection
+        let revision = deck.queueRevision
+        return MusicQueueList(count: selection.count, current: deck.current, compact: compact, revision: revision,
+                              metadata: { index in
+                                  let song = selection[index]
+                                  return (song.title, song.artist)
+                              },
+                              play: { deck.touch("media.play_item", choice: $0) },
+                              renew: { deck.spotlight(touch: true) })
+            .id(revision)
+    }
+}
+
+struct MusicQueueList: View {
+    let count: Int
+    let current: Int?
+    let compact: Bool
+    let revision: UUID
+    let metadata: (Int) -> (title: String?, artist: String?)
+    let play: (MusicQueueChoice) -> Void
+    let renew: () -> Void
+
+    func choose(_ index: Int) {
+        guard index >= 0, index < count else { return }
+        play(MusicQueueChoice(number: index + 1, revision: revision))
+    }
+
+    private func row(_ index: Int) -> some View {
+        let song = metadata(index)
+        let number = index + 1
+        let selected = current == number
+        let title = song.title.flatMap { $0.isEmpty ? nil : $0 }
+            ?? cabinText("Unknown title", "曲名なし", "未知曲名", "未知曲名")
+        return Button { choose(index) } label: {
+            HStack(spacing: compact ? 4 : 10) {
+                if selected { Image(systemName: "speaker.wave.2.fill").font(.caption) }
+                else { Text("\(number)").font(.caption.monospacedDigit()) }
+                VStack(alignment: .leading) {
+                    Text(verbatim: title).font(compact ? .subheadline : .body).lineLimit(1)
+                    if !compact, let artist = song.artist, !artist.isEmpty {
+                        Text(artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: compact ? 44 : 46).padding(.horizontal, compact ? 4 : 10)
+            .background(.white.opacity(selected ? 0.18 : 0), in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel([String(number), title, song.artist ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityIdentifier("player.item.\(number)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    var body: some View {
         ScrollViewReader { reader in
             ScrollView {
-                LazyVStack(spacing: 3) {
-                    ForEach(deck.selection.indices, id: \.self) { index in
-                        let song = deck.selection[index]
-                        Button { deck.touch("media.play_item", index: index + 1) } label: {
-                            HStack(spacing: 10) {
-                                if deck.current == index + 1 { Image(systemName: "speaker.wave.2.fill") }
-                                else { Text("\(index + 1)").font(.caption.monospacedDigit()) }
-                                VStack(alignment: .leading) {
-                                    Text(song.title ?? cabinText("Unknown title", "曲名なし",
-                 "未知曲名", "未知曲名")).lineLimit(1)
-                                    if let artist = song.artist, !artist.isEmpty {
-                                        Text(artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                    }
-                                }
-                                Spacer()
-                            }
-                            .frame(minHeight: 46).padding(.horizontal, 10)
-                            .background(.white.opacity(deck.current == index + 1 ? 0.18 : 0), in: RoundedRectangle(cornerRadius: 10))
-                        }
-                        .accessibilityAddTraits(deck.current == index + 1 ? .isSelected : [])
-                        .id(index)
+                LazyVStack(spacing: compact ? 0 : 3) {
+                    ForEach(0..<count, id: \.self) { index in
+                        row(index).id(index)
                     }
                 }
             }
             .frame(minHeight: 44, idealHeight: 270, maxHeight: 375)
             .background(CardScrollRegionReader())
-            .onChange(of: deck.current, initial: true) { _, value in
+            .onChange(of: current, initial: true) { _, value in
                 if let value { reader.scrollTo(value - 1, anchor: .top) }
             }
-            .simultaneousGesture(DragGesture(minimumDistance: 8).onEnded { _ in deck.spotlight(touch: true) })
+            .simultaneousGesture(DragGesture(minimumDistance: 8).onEnded { _ in renew() })
         }
     }
 }

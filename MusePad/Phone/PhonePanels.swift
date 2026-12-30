@@ -58,55 +58,67 @@ struct PhoneOverlay: View {
             .privacySensitive()
         } else if phone.usable, !phone.banners.cards.isEmpty,
                   !phone.bus.phoneCardVisible, phone.bus.media.invitation == nil {
-            GeometryReader { box in
-                let narrow = box.size.width < 580
-                let top: CGFloat = narrow ? 80 : 14
-                let width = min(400, max(0, box.size.width - (narrow ? 32 : 216)))
-                // Leave the update badge, settings and the in-call buttons free.
-                ViewThatFits(in: .vertical) {
-                    stack
-                    ScrollView { stack }.scrollBounceBehavior(.basedOnSize)
+            PhoneNoticeCards(cards: phone.banners.cards) { id in
+                guard phone.usable, !phone.bus.phoneCardVisible, phone.bus.media.invitation == nil,
+                      phone.banners.cards.contains(where: { $0.id == id }) else { return }
+                phone.dismissNote(id)
+            }
+        }
+    }
+}
+
+struct PhoneNoticeCards: View {
+    let cards: [PhoneNotice]
+    let dismiss: (UUID) -> Void
+    @Environment(\.roomBannerFrame) private var bounds
+
+    var body: some View {
+        if let bounds {
+            RoomNoticeSlot(bounds: bounds) {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(cards) { card in banner(card) }
                 }
-                .frame(width: width)
-                .frame(maxHeight: max(72, box.size.height - top - 95), alignment: .top)
-                .padding(.leading, 16).padding(.top, top)
             }
             .privacySensitive()
         }
     }
 
-    private var stack: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(phone.banners.cards) { card in banner(card) }
-        }
-    }
-
     private func banner(_ card: PhoneNotice) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "iphone").font(.title2).accessibilityHidden(true)
+        let compact = (bounds?.width ?? 0) < 285
+        let padding = min(14, max(0, ((bounds?.height ?? 72) - 44) / 2))
+        let close = Button { dismiss(card.id) } label: {
+            Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("room.phoneNotice.dismiss")
+        .accessibilityLabel(cabinText("Hide note", "メモを隠す", "隐藏备忘录", "隱藏備忘錄"))
+        return HStack(alignment: .top, spacing: 8) {
+            if !compact {
+                Image(systemName: "iphone").font(.title2).accessibilityHidden(true)
+            }
             VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: card.heading()).font(.headline).lineLimit(2)
+                HStack(spacing: 5) {
+                    if compact { Image(systemName: "iphone").accessibilityHidden(true) }
+                    Text(verbatim: card.heading()).font(.headline).lineLimit(2)
+                }
                 Text(verbatim: card.message).lineLimit(2)
                 HStack {
-                    Text("MusePad")
+                    if !compact { Text("MusePad") }
                     Text(card.time, style: .relative)
                 }.font(.caption)
             }
-            Spacer(minLength: 0)
-            Button { phone.dismissNote(card.id) } label: {
-                Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(cabinText("Hide note", "メモを隠す", "隐藏备忘录", "隱藏備忘錄"))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            close
         }
-        .padding(14)
+        .padding(.horizontal, compact ? 10 : 14)
+        .padding(.vertical, padding)
         .foregroundStyle(.white)
         .cabinGlass()
         .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .environment(\.colorScheme, .dark)
-        .gesture(DragGesture(minimumDistance: 24).onEnded { gesture in
+        .simultaneousGesture(DragGesture(minimumDistance: 24).onEnded { gesture in
             if gesture.translation.height < -26 && -gesture.translation.height > abs(gesture.translation.width) {
-                phone.dismissNote(card.id)
+                dismiss(card.id)
             }
         })
     }

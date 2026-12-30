@@ -58,7 +58,7 @@ struct WidgetPane: View {
         switch key {
         case NativeCard.memo: return cabinText("Memo", "メモ", "备忘", "備忘")
         case NativeCard.timer: return cabinText("Timer", "タイマー", "计时器", "計時器")
-        case NativeCard.player: return cabinText("Now playing", "再生中", "正在播放", "正在播放")
+        case NativeCard.player: return cabinText("Music", "ミュージック", "音乐", "音樂")
         case NativeCard.today: return cabinText("Today", "今日", "今天", "今天")
         default: return bus.widgets.first { $0.id == key }?.name ?? cabinText("Widget", "ウィジェット", "小组件", "小工具")
         }

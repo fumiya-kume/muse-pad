@@ -106,7 +106,7 @@ private struct CabinWindow: View {
                         if let visible { room.reviewInput(on: .widget(visible)) }
                     })
             }
-            if let phone = bus.phoneOverlay { phone() }
+            RoomNoticeLayer()
             if bus.media.inCall, room.overlay == nil, bus.phonePromptVisible || bus.spokenPromptID != nil || bus.trainingVisible {
                 VStack {
                     HStack {
@@ -118,22 +118,6 @@ private struct CabinWindow: View {
                     }
                     Spacer()
                 }.padding(12)
-            }
-            if let notice = room.toast, room.resting == .awake, !room.deciding, !bus.browserVisible,
-               !bus.phoneCardVisible, bus.media.invitation == nil {
-                VStack {
-                    Button { room.toast = nil } label: {
-                        Text(notice)
-                            .font(.headline).multilineTextAlignment(.center).lineLimit(4)
-                            .dynamicTypeSize(...DynamicTypeSize.xLarge)
-                            .padding(.horizontal, 16).padding(.vertical, 13)
-                            .cabinGlass()
-                    }.buttonStyle(.plain).foregroundStyle(.white)
-                    Spacer()
-                }
-                .padding(.leading, 16)
-                .padding(.trailing, room.rightOccupied ? 16 : 132)
-                .padding(.top, 14)
             }
         }
     }
