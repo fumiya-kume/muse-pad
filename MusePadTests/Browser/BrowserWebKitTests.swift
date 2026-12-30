@@ -47,6 +47,9 @@ final class BrowserWebKitTests: XCTestCase {
         private weak var previousKey: UIWindow?
         let web: WKWebView
         let recoveries: RecoveryLog
+        // Each probe must observe the exact title for the current fixture
+        // stage, including pages that echo a private field into their title.
+        var expectedTitle = "Garden book"
         private var observed = "not probed"
         private var invocation: Task<RoomCommand.Object, Error>?
         private var held: RoomReply?
@@ -149,7 +152,7 @@ final class BrowserWebKitTests: XCTestCase {
                         state = try await web.callAsyncJavaScript("""
                             if (document.readyState !== "complete") return "loading";
                             if (document.visibilityState !== "visible") return "hidden";
-                            if (!document.body || document.title !== "Garden book") return "different document";
+                            if (!document.body || document.title !== expectedTitle) return "different document";
                             if (!innerWidth || !innerHeight) return "empty viewport";
                             for (const id of ["erase", "lookup", "more"]) {
                                 const element = document.getElementById(id);
@@ -158,7 +161,7 @@ final class BrowserWebKitTests: XCTestCase {
                                 if (!rect.width || !rect.height) return "empty layout";
                             }
                             return "ready";
-                        """, arguments: [:], in: nil, contentWorld: BrowserPage.world)
+                        """, arguments: ["expectedTitle": expectedTitle], in: nil, contentWorld: BrowserPage.world)
                     } catch {
                         throw failure("Reader probe failed during " + stage)
                     }
@@ -779,7 +782,8 @@ final class BrowserWebKitTests: XCTestCase {
 
     @MainActor func testChineseTextFieldsStayPrivateAcrossLabelsRevealAndActionReview() async throws {
         let f = try await readyFixture()
-        _ = try await f.web.evaluateJavaScript("""
+        let originalDocument = f.service.document
+        let changed = try await f.web.evaluateJavaScript("""
             const group = document.createElement("div");
             group.innerHTML = '<label>密码<input type="text" value="Mossy"></label>' +
                 '<input type="text" name="密碼" placeholder="TestA" value="Grove">' +
@@ -797,8 +801,11 @@ final class BrowserWebKitTests: XCTestCase {
             });
             group.querySelector("[name='動態碼']").removeAttribute("name");
             document.title = "Garden Grove";
-            true;
+            document.title === "Garden Grove";
         """)
+        XCTAssertEqual(changed as? Bool, true)
+        XCTAssertEqual(f.service.document, originalDocument)
+        f.expectedTitle = "Garden Grove"
         f.service.grant(control: true)
         func verify(_ snapshot: RoomCommand.Object) throws {
             let bytes = try JSONSerialization.data(withJSONObject: snapshot)
@@ -807,6 +814,7 @@ final class BrowserWebKitTests: XCTestCase {
                                 "Mossy", "Grove", "Elmwood", "Lilac", "Juniper"] {
                 XCTAssertFalse(body.contains(privatePart), privatePart)
             }
+            XCTAssertFalse(body.contains("Garden book"), "A stale page was shared")
             let items = try XCTUnwrap(snapshot["items"] as? [RoomCommand.Object])
             XCTAssertEqual(items.count, 4)
             XCTAssertTrue(body.contains("Find a flower"))
