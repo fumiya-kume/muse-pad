@@ -331,8 +331,12 @@ struct LinkAPI {
         return data.isEmpty ? [:] : try LinkWire.object(data)
     }
 
+    func discovery(_ account: LinkAccount) async throws -> LinkObject {
+        try await send(request(.discovery, for: account))
+    }
+
     func machine(_ account: LinkAccount) async throws -> LinkVM {
-        let response = try await send(request(.discovery, for: account))
+        let response = try await discovery(account)
         return try LinkVM.select(response, preferred: account.preferred, bound: account.boundVM)
     }
 }
@@ -390,18 +394,21 @@ enum LinkRotationIssue: Error { case notSent }
         let rotated = before.rotation != nil || nextRotation <= 0
         if rotated { try await rotate() }
         let current = try account()
-        let selected: LinkVM
+        let response: LinkObject
         var revision = credentialRevision
         do {
-            selected = try await api.machine(current)
+            response = try await api.discovery(current)
         } catch LinkFailure.http(401, _) where !rotated {
             if try account().refresh == current.refresh { try await rotate() }
             revision = credentialRevision
-            selected = try await api.machine(account())
+            response = try await api.discovery(account())
         }
         try Task.checkCancellation()
         var latest = try account()
         guard revision == credentialRevision, latest.rotation == nil else { throw LinkFailure.closed }
+        // Selection itself can signal suspension when the VM supplies no
+        // socket credentials. Retire stale discovery replies before that too.
+        let selected = try LinkVM.select(response, preferred: latest.preferred, bound: latest.boundVM)
         if let bound = latest.boundVM {
             guard bound == selected.id else { throw LinkFailure.unavailable }
         } else {

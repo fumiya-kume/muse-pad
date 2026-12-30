@@ -195,19 +195,32 @@ import CoreBluetooth
         watcher.start(queue: DispatchQueue(label: "MusePad.link.path"))
     }
 
-    private func report(_ status: LinkStatus, suspended: Bool = false) {
-        guard let bus, bus.link.verifiedMediaOwner != nil else { return }
-        var state = bus.link
+    /// An outage alone cannot establish suspension. Keep an authenticated
+    /// finding across transport retries until registration succeeds.
+    static func serviceState(_ current: RoomLinkState, account: LinkAccount?, reporting status: LinkStatus,
+                             suspension: LinkSuspension? = nil, at time: Date = .now) -> RoomLinkState? {
+        guard [.ready, .reconnecting, .offline, .serviceUnavailable].contains(status),
+              failureStatus(current, account: account, selected: suspension?.vm) != .unavailable,
+              suspension == nil || status == .serviceUnavailable || status == .offline else { return nil }
+        var state = current
         state.status = status
         if status == .ready {
             state.unavailableSince = nil
             state.suspended = false
+        } else {
+            state.unavailableSince = state.unavailableSince ?? time
+            if suspension != nil { state.suspended = true }
+        }
+        return state
+    }
+
+    private func report(_ status: LinkStatus, suspension: LinkSuspension? = nil) {
+        guard let bus, let state = Self.serviceState(bus.link, account: authority?.entry.account,
+                                                      reporting: status, suspension: suspension) else { return }
+        if status == .ready {
             suspendedPoll = LinkSuspendedPoll()
             recovery.lost()
             cancelProbe()
-        } else {
-            state.unavailableSince = state.unavailableSince ?? Date()
-            if suspended { state.suspended = true }
         }
         if state != bus.link { bus.link = state }
     }
@@ -241,7 +254,7 @@ import CoreBluetooth
 
     func checkSuspendedControl(scope owner: String) {
         guard active, scope == owner, bus?.link.suspended == true, registered != nil else { return }
-        report(.serviceUnavailable, suspended: true)
+        report(.serviceUnavailable)
         disconnect()
         launch()
     }
@@ -316,7 +329,7 @@ import CoreBluetooth
                           self.scope == owner, self.registered == nil else { return }
                     switch error {
                     case let sleeping as LinkSuspension where sleeping.vm == vm:
-                        self.report(.serviceUnavailable, suspended: true)
+                        self.report(.serviceUnavailable, suspension: sleeping)
                     case LinkFailure.http(let code, let wait):
                         if let wait, [429, 503].contains(code) {
                             self.retryAt = max(self.retryAt, LinkInstant.uptime + min(3600, max(30, wait)))
@@ -835,9 +848,9 @@ import CoreBluetooth
                 if required || ([401, 403, 404].contains(status ?? 0) && wait >= 30) {
                     retryAt = max(retryAt, LinkInstant.uptime + wait)
                 }
-                guard online != false else { report(.offline); return }
+                guard online != false else { report(.offline, suspension: sleeping); return }
                 let noRoute = (error as? URLError)?.code == .notConnectedToInternet
-                report(noRoute ? .offline : next, suspended: sleeping != nil)
+                report(noRoute ? .offline : next, suspension: sleeping)
                 if bus.link.suspended { wait = max(15, wait) }
                 if let vm = reconnect.takeWake(status: status, vm: selected, retry: delay) {
                     await authority.wakeIfNeeded(vm)

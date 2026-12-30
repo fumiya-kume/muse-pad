@@ -63,12 +63,11 @@ extension RoomController {
         guard foreground, shown == attention else { return }
         switch shown.kind {
         case .offline, .service:
-            bus.reconnect()
-            show(cabinText("Reconnecting. Check Wi-Fi in iPad Settings if needed.",
+            showServiceAdvice(cabinText("Reconnecting. Check Wi-Fi in iPad Settings if needed.",
                            "再接続しています。必要に応じて、iPadの設定でWi-Fiを確認してください。",
-                           "正在重新连接。必要时请在 iPad 设置中检查无线局域网。", "正在重新連線。如有需要，請在 iPad 設定中檢查 Wi-Fi。"))
+                           "正在重新连接。必要时请在 iPad 设置中检查无线局域网。", "正在重新連線。如有需要，請在 iPad 設定中檢查 Wi-Fi。"), retry: true)
         case .suspended:
-            show(cabinText("Open Muse on your other device to wake the service.",
+            showServiceAdvice(cabinText("Open Muse on your other device to wake the service.",
                            "別の端末でMuseを開いて、接続先の復帰をお試しください。", "请在另一台设备上打开 Muse 以唤醒服务。", "請在另一部裝置上開啟 Muse 以喚醒服務。"))
         case .registration: present(.setup)
         case .wake: present(.wakeSettings)

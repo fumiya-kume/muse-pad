@@ -135,7 +135,9 @@ enum NativeCard {
     @Published var tour = LocalTour.off
     @Published var sampleAnswer: Int?
     @Published var chosen = NativeCard.today
-    @Published var toast: String?
+    @Published var toast: String? {
+        didSet { serviceAdvice = nil }
+    }
     @Published var now = Date()
     @Published var foreground = false
     @Published var unlocked = false {
@@ -167,6 +169,7 @@ enum NativeCard {
     private var mountedRestOwner: String?
     private let manualRestKey = "room.manualRestOwner"
     private var tourVisit = UUID()
+    private var serviceAdvice: (owner: String, suspended: Bool, since: Date?)?
     private var outageOwner: String?
     private(set) var outageSince: Date?
     @Published var preparingConversation: RoomCallRequest?
@@ -835,6 +838,7 @@ enum NativeCard {
             if bus.selectedWidget != secondary { bus.selectedWidget = secondary }
         }
         restoreDisplay()
+        dismissRetiredServiceAdvice()
         // Retrying alternates between discovery and an unavailable service.
         // Those transitions are one outage for the same foreground owner.
         let waiting = foreground && bus.link.waitingForService ? bus.link.owner : nil
@@ -1146,14 +1150,13 @@ enum NativeCard {
             return
         }
         if bus.link.status == .offline {
-            show(LinkStatus.offline.caption, seconds: 1.5)
+            showServiceAdvice(LinkStatus.offline.caption, seconds: 1.5)
         } else if bus.link.waitingForService, let prepare = bus.prepareConversation {
             prepareCall(using: prepare)
         } else if bus.link.waitingForService {
             // Without a scoped connection service, this tap can only reconnect.
-            bus.reconnect()
-            show(cabinText("Reconnecting. Tap again when ready.", "再接続中です。接続後にもう一度タップしてください。",
-                    "正在重新连接，请在连接后再次点按。", "正在重新連線，請在連線後再點一次。"), seconds: 1.5)
+            showServiceAdvice(cabinText("Reconnecting. Tap again when ready.", "再接続中です。接続後にもう一度タップしてください。",
+                    "正在重新连接，请在连接后再次点按。", "正在重新連線，請在連線後再點一次。"), seconds: 1.5, retry: true)
         } else if bus.link.status == .ready, let start = bus.startCall {
             start()
         } else {
@@ -1341,6 +1344,29 @@ enum NativeCard {
         }
         resumeSchedule()
         return true
+    }
+
+    // An outage can end before the transient explanation times out. Keep
+    // the explanation with the same owner, outage and suspension diagnosis.
+    func showServiceAdvice(_ text: String, seconds: Double = 8, retry: Bool = false) {
+        guard let owner = bus.link.verifiedMediaOwner, bus.link.waitingForService || bus.link.suspended else { return }
+        show(text, seconds: seconds)
+        serviceAdvice = (owner, bus.link.suspended, bus.link.unavailableSince)
+        if retry {
+            bus.reconnect()
+            dismissRetiredServiceAdvice()
+        }
+    }
+
+    private func dismissRetiredServiceAdvice() {
+        guard let advice = serviceAdvice else { return }
+        guard foreground, bus.link.verifiedMediaOwner == advice.owner,
+              bus.link.unavailableSince == advice.since, bus.link.suspended == advice.suspended,
+              bus.link.suspended || bus.link.waitingForService else {
+            alertTask?.cancel()
+            toast = nil
+            return
+        }
     }
 
     func show(_ text: String, seconds: Double = 8) {
