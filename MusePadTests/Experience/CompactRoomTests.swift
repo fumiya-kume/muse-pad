@@ -681,6 +681,85 @@ final class CompactRoomTests: XCTestCase {
         }
     }
 
+    @MainActor func testBothRestModesHideClockAndCardsWhileKeepingTheSleepingSceneAndSelection() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        bus.link.owner = "rest-display"
+        bus.link.status = .ready
+        PhonePriority.apply(PhoneArchive(owner: bus.link.owner), liveProof: false, busy: false, to: bus)
+        bus.media.wakeEnabled = true
+        bus.startCall = { XCTFail("Waking the screen must not place a call") }
+        // Keep the sleeping art identical across panels so a visible clock,
+        // memo or control would change the rendered image.
+        bus.customScene = true
+        bus.scene = { _, _, _, _ in AnyView(Color.indigo) }
+        room.sync()
+        @MainActor func picture() throws -> Data {
+            let view = RoomSurface().environmentObject(room).environmentObject(bus)
+                .frame(width: 768, height: 1024)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 0.25
+            return try XCTUnwrap(renderer.uiImage?.pngData())
+        }
+        let awake = try picture()
+        room.sleep(manual: true)
+        let asleep = try picture()
+        XCTAssertNotEqual(awake, asleep)
+        XCTAssertEqual(bus.conditions.phase, .sleep)
+        XCTAssertFalse(bus.conditions.permitsConversation(existing: false))
+        room.wake()
+        XCTAssertEqual(bus.panel, .center)
+        bus.memo = "予定のメモ"
+        room.open(NativeCard.memo)
+        room.sleep(manual: false)
+        room.now = room.now.addingTimeInterval(5400)
+        XCTAssertEqual(try picture(), asleep)
+        XCTAssertTrue(bus.conditions.autoRest)
+        XCTAssertTrue(bus.conditions.permitsConversation(existing: false))
+        room.wake()
+        XCTAssertEqual(bus.selectedWidget, NativeCard.memo)
+        XCTAssertNotEqual(try picture(), asleep)
+        room.present(.settings)
+        room.sleep(manual: true)
+        XCTAssertNil(room.overlay)
+        XCTAssertEqual(try picture(), asleep)
+        bus.scene = { _, _, _, _ in AnyView(Color.orange) }
+        let otherArt = try picture()
+        XCTAssertNotEqual(otherArt, asleep)
+        bus.phoneCard = { AnyView(Color.green) }
+        bus.phoneCardVisible = true
+        room.sync()
+        XCTAssertTrue(bus.conditions.manualRest)
+        XCTAssertFalse(room.restingCoverVisible)
+        XCTAssertNotEqual(try picture(), otherArt)
+        XCTAssertFalse(bus.conditions.permitsConversation(existing: false))
+    }
+
+    @MainActor func testRestAndFirstWakePreserveDraftWithoutSendingOrStartingVoice() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        bus.link.owner = "rest-display"
+        bus.link.status = .ready
+        PhonePriority.apply(PhoneArchive(owner: bus.link.owner), liveProof: false, busy: false, to: bus)
+        bus.startCall = { XCTFail("The wake action must not place a call") }
+        bus.sendText = { _ in XCTFail("Waking must not send an unfinished draft") }
+        room.sync()
+        room.move(to: .chat)
+        let destination = try XCTUnwrap(room.draftDestination)
+        room.editDraft("まだ送らない文章", for: destination)
+        for manual in [true, false] {
+            room.sleep(manual: manual)
+            XCTAssertTrue(room.restingCoverVisible)
+            room.wake()
+            XCTAssertEqual(bus.panel, .chat)
+            XCTAssertEqual(room.draft(for: destination)?.text, "まだ送らない文章")
+            XCTAssertFalse(bus.link.sending)
+            XCTAssertFalse(bus.media.inCall)
+        }
+    }
+
     @MainActor func testManualRestShowsOnlyPermittedPhoneCardsAndReservesWakeSpaceAcrossRotation() throws {
         let room = makeRoom()
         defer { room.phaseChanged(.background, protectedData: true) }

@@ -139,7 +139,7 @@ private struct CabinArt: View {
                 }
             }.clipShape(Circle())
             .overlay(Circle().stroke(.white.opacity(0.3), lineWidth: 1.5))
-            if bus.panel == .center {
+            if bus.panel == .center && !room.restingCoverVisible {
                 Text(cabinText("Ask Muse to design your room", "Museに部屋のデザインを頼んでみましょう", "请 Muse 帮你设计房间", "請 Muse 幫你設計房間"))
                     .font(.headline).multilineTextAlignment(.center).foregroundStyle(.white)
             }
@@ -919,6 +919,11 @@ struct RoomSurface: View {
                 liveExtras(size: size, layout: layout)
             }
             .frame(width: size.width, height: size.height)
+            // The dimming layer is translucent so the sleeping artwork can
+            // remain visible. Hide the entire foreground without replacing
+            // its views, which keeps the selected card and editor state.
+            .opacity(room.restingCoverVisible ? 0 : 1)
+            .animation(nil, value: room.restingCoverVisible)
             .background(CabinArt())
             .animation(reduced ? nil : .easeInOut(duration: 0.25), value: bus.panel)
             .simultaneousGesture(DragGesture(minimumDistance: 16)
@@ -934,6 +939,7 @@ struct RoomSurface: View {
                     drag = nil
                 })
             .onChange(of: room.foreground) { _, _ in drag = nil }
+            .onChange(of: room.restingCoverVisible) { _, _ in drag = nil }
             .onChange(of: bus.browserVisible) { _, _ in drag = nil }
             .onDisappear { drag = nil }
             .coordinateSpace(name: CardScrollRegion.space)
@@ -941,6 +947,7 @@ struct RoomSurface: View {
             .simultaneousGesture(TapGesture().onEnded { room.userInput() })
             .foregroundStyle(.white)
             .tint(CabinPaint.honey)
+            .allowsHitTesting(!room.restingCoverVisible)
         }
     }
 
