@@ -1,6 +1,30 @@
 import XCTest
 import UIKit
 
+/// Query latency on a loaded simulator can exceed an entire short polling
+/// interval. Always make two observations, and give a late first valid frame
+/// one confirming sample. Never repeat a tap to obtain the desired outcome.
+@MainActor
+func stableTapTarget(_ name: String, observe: () -> CGRect?) -> Bool {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+    var previous: CGRect?
+    var observations = 0
+    var finalConfirmation = false
+    repeat {
+        observations += 1
+        let current = observe()
+        if let current, !current.isEmpty, previous == current { return true }
+        previous = current
+        if observations >= 2 && ContinuousClock.now >= deadline {
+            guard current != nil, !finalConfirmation else { break }
+            finalConfirmation = true
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+    } while true
+    print("MusePad unstable control", name, "observations", observations)
+    return false
+}
+
 @MainActor
 final class RoomJourney: XCTestCase {
     private let app = XCUIApplication()
@@ -68,8 +92,10 @@ final class RoomJourney: XCTestCase {
     private func actionableFrame(_ buttons: XCUIElementQuery, in bounds: CGRect) -> CGRect? {
         guard buttons.count == 1 else { return nil }
         let button = buttons.firstMatch
-        guard button.exists, button.isEnabled, button.isHittable else { return nil }
-        let frame = button.frame
+        // Resolve existence, enabled state and geometry together. Hit testing
+        // remains a live query against the unique control before each sample.
+        guard let state = try? button.snapshot(), state.isEnabled, button.isHittable else { return nil }
+        let frame = state.frame
         return !frame.isEmpty && bounds.contains(frame) ? frame : nil
     }
 
@@ -84,18 +110,13 @@ final class RoomJourney: XCTestCase {
 
         // The window can settle before the adaptive welcome buttons do.
         // Require consecutive valid observations of the same tap target.
-        var previous: CGRect?
-        guard eventually(6, {
-            let last = previous
-            previous = nil
-            guard window.exists, !sheet.exists, !close.exists else { return false }
-            let bounds = window.frame
-            guard self.matches(bounds.size, portrait: portrait),
+        guard stableTapTarget("room.tour", observe: {
+            guard let bounds = (try? window.snapshot())?.frame, !sheet.exists, !close.exists,
+                  self.matches(bounds.size, portrait: portrait),
                   let neighbor = self.actionableFrame(pair, in: bounds),
                   let target = self.actionableFrame(tour, in: bounds),
-                  !target.intersects(neighbor) else { return false }
-            previous = target
-            return last == target
+                  !target.intersects(neighbor) else { return nil }
+            return target
         }) else {
             describeTour()
             XCTFail("Expected one stable, tappable room.tour clear of room.pair")

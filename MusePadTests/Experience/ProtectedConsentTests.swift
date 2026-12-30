@@ -369,13 +369,41 @@ extension ProtectedConsentTests {
             .environment(\.dynamicTypeSize, .accessibility5)
         let host = UIHostingController(rootView: root)
         host.safeAreaRegions = []
-        host.view.frame = bounds
-        host.beginAppearanceTransition(true, animated: false)
-        host.endAppearanceTransition()
-        defer {
-            host.beginAppearanceTransition(false, animated: false)
-            host.endAppearanceTransition()
+        // A detached hosting controller can answer sizeThatFits without
+        // mounting the UIKit scroll view. Present an actual child of the
+        // foreground scene and constrain only that child to the test size.
+        try await waitForDecision {
+            UIApplication.shared.connectedScenes.contains {
+                $0 is UIWindowScene && $0.activationState == .foregroundActive
+            }
         }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let window = UIWindow(windowScene: scene)
+        let container = UIViewController()
+        window.rootViewController = container
+        container.addChild(host)
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        container.view.addSubview(host.view)
+        NSLayoutConstraint.activate([
+            host.view.widthAnchor.constraint(equalToConstant: bounds.width),
+            host.view.heightAnchor.constraint(equalToConstant: bounds.height),
+            host.view.centerXAnchor.constraint(equalTo: container.view.centerXAnchor),
+            host.view.centerYAnchor.constraint(equalTo: container.view.centerYAnchor)
+        ])
+        host.didMove(toParent: container)
+        window.isHidden = false
+        defer {
+            window.isHidden = true
+            host.willMove(toParent: nil)
+            host.view.removeFromSuperview()
+            host.removeFromParent()
+            window.rootViewController = nil
+        }
+        window.layoutIfNeeded()
+        container.view.layoutIfNeeded()
+        XCTAssertTrue(host.view.window === window)
+        XCTAssertEqual(host.view.bounds.size, bounds.size)
         let size = host.sizeThatFits(in: bounds.size)
         XCTAssertGreaterThan(size.width, 0)
         XCTAssertGreaterThanOrEqual(size.height, 44)
@@ -384,10 +412,11 @@ extension ProtectedConsentTests {
         try await waitForDecision {
             host.view.setNeedsLayout()
             host.view.layoutIfNeeded()
-            guard let scroll = self.scrollView(in: host.view) else { return false }
+            guard let scroll = self.scrollView(in: host.view), scroll.window === window else { return false }
             return scroll.bounds.height > 0 && scroll.contentSize.height > scroll.bounds.height
         }
-        let scroll = try XCTUnwrap(scrollView(in: host.view))
+        let scroll = try XCTUnwrap(scrollView(in: host.view), "The mounted consent panel needs a vertical scroll view")
+        XCTAssertTrue(scroll.window === window)
         XCTAssertTrue(scroll.isScrollEnabled && scroll.isUserInteractionEnabled)
         let visible = scroll.convert(scroll.bounds, to: host.view).intersection(bounds)
         XCTAssertGreaterThanOrEqual(visible.width, 200)
@@ -412,20 +441,32 @@ extension ProtectedConsentTests {
         defer { withExtendedLifetime(bus) {} }
         for operation in [PhoneOperation.contacts(query: longName), .call(to: longName)] {
             let request = Task { @MainActor in try await phone.perform(operation) }
-            defer { request.cancel() }
-            let prompt = try await pending(phone)
-            XCTAssertEqual(prompt.operation, operation)
-            if operation.readScope == nil {
-                XCTAssertEqual(prompt.choices.map(\.name), [longName])
-                XCTAssertEqual(prompt.choices.map(\.destination.number), ["+12025550128"])
-            }
-            try await withCompactPanel(PhoneOverlay(phone: phone), in: bus) {
-                XCTAssertTrue(bus.phonePromptVisible)
-                XCTAssertEqual(phone.review?.id, prompt.id)
-                XCTAssertFalse(phone.verificationPending)
-                phone.answer(.declined, id: prompt.id)
-                XCTAssertNil(phone.review)
-                XCTAssertFalse(bus.phonePromptVisible)
+            do {
+                let prompt = try await pending(phone)
+                XCTAssertTrue(phone.usable)
+                XCTAssertEqual(prompt.operation, operation)
+                if operation.readScope == nil {
+                    XCTAssertEqual(prompt.choices.map(\.name), [longName])
+                    XCTAssertEqual(prompt.choices.map(\.destination.number), ["+12025550128"])
+                }
+                try await withCompactPanel(PhoneOverlay(phone: phone), in: bus) {
+                    XCTAssertTrue(bus.phonePromptVisible)
+                    XCTAssertEqual(phone.review?.id, prompt.id)
+                    XCTAssertFalse(phone.verificationPending)
+                    phone.answer(.declined, id: prompt.id)
+                    XCTAssertNil(phone.review)
+                    XCTAssertFalse(bus.phonePromptVisible)
+                }
+            } catch {
+                // Keep the room alive until the operation and any approval
+                // continuation finish, even if mounting the panel failed.
+                phone.invalidate()
+                request.cancel()
+                if case .success(let reply) = await request.result {
+                    reply.finish()
+                    XCTFail("A cancelled review released a result")
+                }
+                throw error
             }
             do { _ = try await request.value; XCTFail("Decline permitted the operation") }
             catch let error as RoomFailure { XCTAssertTrue(error.reason.hasPrefix("declined")) }
