@@ -244,7 +244,7 @@ enum NativeCard {
 
     var restingCoverVisible: Bool { resting != .awake && !bus.phoneCardVisible }
     var verifiedOwner: Bool {
-        foreground && (unlocked || (registrationAvailable && bus.trustedDevicePresent && bus.presenceAllowed))
+        foreground && reviewCurrent && (unlocked || (registrationAvailable && bus.trustedDevicePresent && bus.presenceAllowed))
     }
     var settingsAllowed: Bool { reviewCurrent && (!bus.passcodeSet || verifiedOwner) }
 
@@ -286,7 +286,7 @@ enum NativeCard {
 
     var protecting: Bool {
         editingDraft || inConversation || bus.media.noteRecording || rightOccupied || bus.browserVisible ||
-            overlay != nil || bus.phoneBusy || bus.link.sending || deciding || temporaryWake != nil
+            overlay != nil || bus.phoneBusy || bus.link.sending || deciding
     }
     var shownWidget: RoomWidget? { bus.widgets.first { $0.id == chosen } }
     var rightWidget: Bool {
@@ -933,7 +933,7 @@ enum NativeCard {
             bus.deferWidgetQuestion?(id)
             guard bus.spokenPromptID != id else { return }
         }
-        if foreground, (1...15).contains(sleepMinutes), resting == .awake, !protecting {
+        if foreground, (1...15).contains(sleepMinutes), resting == .awake, temporaryWake == nil, !protecting {
             sleep(manual: false)
         } else {
             sync()
@@ -947,7 +947,7 @@ enum NativeCard {
     }
 
     func handleIdle() {
-        guard foreground, resting == .awake else { return }
+        guard foreground, resting == .awake, temporaryWake == nil else { return }
         switch activity.event(at: Date(), sleepMinutes: sleepMinutes, protected: protecting) {
         case .stay: break
         case .recenter: resumeSchedule()
@@ -1169,7 +1169,7 @@ enum NativeCard {
         if panel != .chat && bus.media.noteRecording { bus.endCall() }
         if bus.panel == .center && panel != .center { tourVisit = UUID() }
         if deliberate {
-            touch()
+            userInput()
             chosenByUser = true
             schedulePending = false
             cancelSpotlight()

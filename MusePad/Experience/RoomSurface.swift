@@ -366,8 +366,18 @@ enum RoomStandbyAction: Equatable {
         return .updates
     }
 
+    @MainActor func tap(in room: RoomController, releases: RoomReleases) -> @MainActor () -> Void {
+        let owner = room.bus.link.owner
+        let session = room.accessSession
+        return { [weak room, weak releases] in
+            guard let room, let releases, room.bus.link.owner == owner, room.accessSession == session else { return }
+            self.perform(in: room, releases: releases)
+        }
+    }
+
     @MainActor func perform(in room: RoomController, releases: RoomReleases) {
         guard room.foreground, self == Self.visible(in: room, releases: releases) else { return }
+        room.userInput()
         switch self {
         case .track: room.bus.openPlayer?()
         case .updates: room.present(.updates)
@@ -440,7 +450,7 @@ struct RoomLiveStrips: View {
                     .layoutPriority(1)
             }
             if let title = layout.title {
-                Button { RoomStandbyAction.track(title).perform(in: room, releases: room.releases) } label: {
+                Button(action: RoomStandbyAction.track(title).tap(in: room, releases: room.releases)) {
                     HStack(spacing: 7) {
                         Image(systemName: "music.note").font(.system(size: 18, weight: .semibold))
                         Text(title).lineLimit(1).minimumScaleFactor(0.6)
@@ -558,9 +568,23 @@ struct RoomNoticeLayout {
         let bus = room.bus
         let notes = !bus.phoneNoticeIDs.isEmpty
         let message = room.toast != nil
-        guard (notes || message), room.resting == .awake, !room.deciding, !bus.browserVisible,
-              !bus.phoneCardVisible, bus.media.invitation == nil, room.overlay == nil else {
+        guard (notes || message), !room.deciding, !bus.browserVisible, !bus.phoneCardVisible,
+              bus.media.invitation == nil, room.overlay == nil else {
             banners = nil
+            toast = nil
+            return
+        }
+        if room.resting != .awake {
+            // Phone owns display permission and the lifetime of each note.
+            // Manual rest keeps the dark cover and its wake control beneath
+            // the authorized stack. Never expose a room toast or start input.
+            let width = min(400, size.width - 32)
+            let reserve: CGFloat = largeText ? 200 : 124
+            let height = min(390, size.height - 16 - reserve)
+            if room.resting == .manual, room.foreground, bus.link.verifiedMediaOwner != nil,
+               notes, !bus.phoneBusy, width >= 120, height >= 44 {
+                banners = CGRect(x: 16, y: 16, width: width, height: height)
+            } else { banners = nil }
             toast = nil
             return
         }
@@ -1117,9 +1141,10 @@ struct RoomSurface: View {
 private struct UpdateBadge: View {
     @ObservedObject var releases: RoomReleases
     @EnvironmentObject var room: RoomController
+    @EnvironmentObject private var bus: RoomBus
     var body: some View {
-        if RoomStandbyAction.visible(in: room, releases: releases) == .updates {
-            Button { RoomStandbyAction.updates.perform(in: room, releases: releases) } label: {
+        if !bus.phoneCardVisible, RoomStandbyAction.visible(in: room, releases: releases) == .updates {
+            Button(action: RoomStandbyAction.updates.tap(in: room, releases: releases)) {
                 Image(systemName: "arrow.down.circle")
             }.buttonStyle(CabinOrb(size: 44))
             .accessibilityLabel(cabinText("New MusePad version", "MusePadの新しいバージョン", "MusePad 有新版本", "MusePad 有新版本"))

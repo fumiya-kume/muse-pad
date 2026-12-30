@@ -601,6 +601,57 @@ final class CompactRoomTests: XCTestCase {
         }
     }
 
+    @MainActor func testManualRestShowsOnlyPermittedPhoneCardsAndReservesWakeSpaceAcrossRotation() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        bus.link.owner = "fixture"
+        bus.link.status = .ready
+        bus.media.wakeEnabled = true
+        room.sleep(manual: true)
+        room.toast = "Private room status"
+        let first = UUID(), second = UUID()
+        let sizes = [CGSize(width: 320, height: 320), CGSize(width: 320, height: 694),
+                     CGSize(width: 694, height: 320), CGSize(width: 1024, height: 768)]
+        for ids in [[first], [first, second], [second], [second]] {
+            bus.phoneNoticeIDs = ids
+            room.sync()
+            for size in sizes {
+                let layout = RoomNoticeLayout(size: size, room: room, largeText: true, bold: true)
+                let notes = try XCTUnwrap(layout.banners)
+                XCTAssertTrue(CGRect(origin: .zero, size: size).contains(notes))
+                XCTAssertGreaterThanOrEqual(notes.width, 120)
+                XCTAssertGreaterThanOrEqual(notes.height, 44)
+                XCTAssertLessThanOrEqual(notes.maxY, size.height - 200)
+                XCTAssertNil(layout.toast)
+            }
+            XCTAssertTrue(room.restingCoverVisible)
+            XCTAssertTrue(bus.conditions.manualRest)
+            XCTAssertFalse(bus.conditions.permitsConversation(existing: false))
+            XCTAssertNil(room.interruptionInput)
+        }
+        @MainActor func visible(_ room: RoomController) -> Bool {
+            RoomNoticeLayout(size: CGSize(width: 320, height: 320), room: room,
+                             largeText: true, bold: true).banners != nil
+        }
+        bus.phoneCardVisible = true
+        XCTAssertFalse(visible(room))
+        bus.phoneCardVisible = false
+        bus.phonePromptVisible = true
+        XCTAssertFalse(visible(room))
+        bus.phonePromptVisible = false
+        bus.link.vaultAccess = .locked
+        XCTAssertFalse(visible(room))
+        bus.link.vaultAccess = .ready
+        XCTAssertTrue(visible(room))
+        bus.phoneNoticeIDs = []
+        room.sync()
+        XCTAssertFalse(visible(room))
+        XCTAssertEqual(room.resting, .manual)
+        room.wake()
+        XCTAssertEqual(room.resting, .awake)
+    }
+
     @MainActor func testMountedNoticesFitBoldTextAndActionsStayIndependentWithoutPhoneServices() async throws {
         let room = makeRoom()
         defer { room.phaseChanged(.background, protectedData: true) }
@@ -737,6 +788,43 @@ final class CompactRoomTests: XCTestCase {
         let unlock = try XCTUnwrap(room.unlockTarget)
         XCTAssertTrue(room.acceptUnlock(unlock))
         XCTAssertEqual(room.destination(for: .unlock), .updates)
+    }
+
+    @MainActor func testIdenticalStandbyLabelsCannotReuseThePreviousSheetOrOwnerTap() async throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        bus.link.owner = "first"
+        bus.link.status = .ready
+        let release = PublishedBuild(version: try XCTUnwrap(CabinVersion("2")), date: "2025-03-01", changes: [])
+        let store = RoomReleases(current: "1", load: { [release] })
+        store.install(in: bus)
+        room.sync()
+        await store.lookup()
+        let update = try XCTUnwrap(RoomStandbyAction.visible(in: room, releases: store))
+        XCTAssertEqual(update, .updates)
+        let previous = update.tap(in: room, releases: store)
+        room.present(.settings)
+        room.closeOverlay()
+        previous()
+        XCTAssertNil(room.overlay)
+        update.tap(in: room, releases: store)()
+        XCTAssertEqual(room.overlay, .updates)
+        room.closeOverlay()
+
+        bus.player = { AnyView(Color.clear) }
+        bus.media.playerTitle = "Morning"
+        bus.media.playing = true
+        let track = try XCTUnwrap(RoomStandbyAction.visible(in: room, releases: store))
+        XCTAssertEqual(track, .track("Morning"))
+        let old = track.tap(in: room, releases: store)
+        bus.link.owner = "second"
+        room.sync()
+        old()
+        XCTAssertNil(bus.selectedWidget)
+        track.tap(in: room, releases: store)()
+        XCTAssertEqual(bus.selectedWidget, NativeCard.player)
+        room.closeCard()
     }
 
     @MainActor func testReleaseBadgeCannotCancelAudioOrPreparationBeforeOwnerUnlock() async throws {
