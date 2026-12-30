@@ -102,7 +102,8 @@ import UIKit
     }
 
     /// A large forward or backward jump cannot evict an intact saved day.
-    /// Require a full, steady interval before replacing history after a gap.
+    /// Compare consecutive wall and elapsed readings before opening a
+    /// separate window after a gap. No missing interval gets a sample.
     func record(_ phone: MusePhone) async {
         let expected = revision
         let session = phone.sessionRevision
@@ -119,21 +120,19 @@ import UIKit
         let start = source.now()
         let instant = source.instant()
         guard EnvironmentHistory.plausible(start) else { clock = nil; return }
-        var stable = false
-        if let (wall, elapsed) = clock {
+        let previous = clock
+        clock = (start, instant)
+        var observed: TimeInterval = 0
+        if let (wall, priorInstant) = previous {
             let change = start.timeIntervalSince(wall)
-            let delta = elapsed.duration(to: instant).components
-            guard change >= 0, abs(change - Double(delta.seconds)) < 10 else {
-                clock = (start, instant)
-                return
-            }
-            stable = change >= 600
-        } else { clock = (start, instant) }
+            observed = Double(priorInstant.duration(to: instant).components.seconds)
+            guard observed >= 0, change >= 0, abs(change - observed) < 10 else { return }
+        }
         let screen = source.brightness()
         let value = await range(selected, allowed: allowed)
         guard allowed(), let value else { return }
         let entry = EnvironmentEntry(time: start, screen: screen, range: value)
-        phone.storeEnvironment(entry, at: source.now(), stableClock: stable)
+        phone.storeEnvironment(entry, at: source.now(), elapsed: observed)
     }
 }
 #endif

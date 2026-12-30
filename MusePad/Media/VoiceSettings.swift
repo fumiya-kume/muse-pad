@@ -317,9 +317,9 @@ private struct PracticeView: View {
                 }
             } else {
                 Section {
-                    Text(cabinText("Choose a distinctive phrase of 4–12 Japanese beats. Use a short display label and write the reading in kana.",
+                    Text(cabinText("Choose a distinctive phrase of 4–12 Japanese beats. Use a display label of up to 20 characters and write the reading in kana.",
                                    "聞き分けやすい4〜12拍の言葉を選んでください。表示名は20文字まで、読みはかなで入力します。",
-                 "请选择读音为 4 至 12 拍、易于区分的日语短语。使用简短的显示名称，并用假名填写读音。", "請選擇讀音為 4 至 12 拍、容易區分的日文詞語。使用簡短的顯示名稱，並用假名填寫讀音。"))
+                 "请选择读音为 4 至 12 拍、易于区分的日语短语。显示名称最多可用 20 个字符，请用假名填写读音。", "請選擇讀音為 4 至 12 拍、容易區分的日文詞語。顯示名稱最多可用 20 個字元，請用假名填寫讀音。"))
                     TextField(cabinText("Display label", "表示名",
                  "显示名称", "顯示名稱"), text: $phrase).autocorrectionDisabled()
                     TextField(cabinText("Reading in kana", "読み（かな）",

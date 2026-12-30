@@ -92,3 +92,67 @@ final class EnvironmentHistoryTests: XCTestCase {
         XCTAssertEqual(history.rows.first?.time, base.addingTimeInterval(600))
     }
 }
+
+extension EnvironmentHistoryTests {
+    func testLargeStartupDateErrorCannotEvictTheExistingWindowOrBlockCorrectedMeasurements() throws {
+        for direction in [-1.0, 1.0] {
+            var history = EnvironmentHistory()
+            let original = EnvironmentEntry(time: base, screen: 37, range: .away)
+            history.record(original, now: base)
+            let jumped = base.addingTimeInterval(direction * 30 * EnvironmentHistory.day)
+            for offset in [60.0, 660, 1260] {
+                let date = jumped.addingTimeInterval(offset)
+                history.record(.init(time: date, screen: 80, range: .unknown), now: date,
+                               stableClock: true, elapsed: offset == 60 ? 60 : 600)
+            }
+            let saved = try JSONEncoder().encode(history)
+            history = try JSONDecoder().decode(EnvironmentHistory.self, from: saved)
+            let returned = base.addingTimeInterval(1800)
+            for nearby in [false, true] {
+                XCTAssertEqual(history.visible(at: returned, proximity: nearby), [original])
+                let csv = try XCTUnwrap(history.result(at: returned, logging: true, proximity: nearby,
+                                                       zone: utc)["csv"] as? String)
+                XCTAssertFalse(csv.contains(",80") || csv.contains("unknown"))
+            }
+            history.record(.init(time: returned, screen: 38, range: .unknown), now: returned,
+                           stableClock: true, elapsed: 540)
+            XCTAssertEqual(history.rows.map { $0.screenPercent }, [37, 38])
+            XCTAssertTrue(history.visible(at: jumped.addingTimeInterval(1800), proximity: false).isEmpty)
+        }
+    }
+
+    func testLongAbsenceStartsFreshReadingsAndPriorWindowExpiresAfterARealDay() {
+        var history = EnvironmentHistory()
+        history.record(.init(time: base, screen: 37, range: .away), now: base)
+        let after = base.addingTimeInterval(30 * EnvironmentHistory.day)
+        for index in 0...144 {
+            let date = after.addingTimeInterval(60 + Double(index) * 600)
+            history.record(.init(time: date, screen: 40, range: .away), now: date,
+                           stableClock: true, elapsed: index == 0 ? 60 : 600)
+            let visible = history.visible(at: date, proximity: false)
+            XCTAssertFalse(visible.isEmpty)
+            XCTAssertTrue(visible.allSatisfy { $0.screenPercent == 40 })
+            XCTAssertTrue(visible.allSatisfy { (0..<86_400).contains(date.timeIntervalSince($0.time)) })
+        }
+        XCTAssertEqual(history.rows.count, 144)
+        XCTAssertTrue(history.visible(at: base.addingTimeInterval(600), proximity: true).isEmpty)
+    }
+
+    func testDisplacedRowsStayIsolatedThroughRepeatedJumpsAndCalendarCorrection() throws {
+        var history = EnvironmentHistory()
+        let oldest = EnvironmentEntry(time: base, screen: 10, range: .away)
+        history.record(oldest, now: base)
+        let last = base.addingTimeInterval(22 * 3600)
+        history.record(.init(time: last, screen: 12, range: .unknown), now: last)
+        for gap in [3, 300, 900] {
+            let wrong = last.addingTimeInterval(Double(gap * 3600))
+            history.record(.init(time: wrong, screen: 81, range: .unknown), now: wrong,
+                           stableClock: true, elapsed: 60)
+            XCTAssertFalse(history.visible(at: wrong, proximity: false).contains(oldest))
+            XCTAssertEqual(history.visible(at: last.addingTimeInterval(600), proximity: false).first, oldest)
+        }
+        let restored = last.addingTimeInterval(1200)
+        history.record(.init(time: restored, screen: 15, range: .away), now: restored, stableClock: true, elapsed: 600)
+        XCTAssertEqual(history.rows.map { $0.screenPercent }, [10, 12, 15])
+    }
+}

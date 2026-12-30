@@ -189,3 +189,106 @@ final class NoteRecoveryTests: XCTestCase {
     }
     #endif
 }
+
+extension NoteRecoveryTests {
+    func testSilentLossAndRealEndHaveDifferentRecoveryRules() throws {
+        let start = ContinuousClock.now
+        let wall = Date.now
+        var calls = ObservedCalls()
+        var window = ObservationWindow()
+        var call = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+        XCTAssertTrue(calls.receive(call, now: wall))
+        call.connected = true
+        let connected = wall.addingTimeInterval(3)
+        XCTAssertTrue(calls.receive(call, now: connected))
+        window.observe(call, at: start.advanced(by: .seconds(3)))
+        window.refresh([], at: start.advanced(by: .seconds(5)), calls: &calls)
+        window.refresh([], at: start.advanced(by: .seconds(13)), calls: &calls)
+        XCTAssertTrue(window.monitoring)
+        XCTAssertFalse(calls.busy)
+        XCTAssertFalse(calls.receive(call, now: wall.addingTimeInterval(14)))
+        XCTAssertTrue(calls.receive(call, now: wall.addingTimeInterval(15), confirmedActive: true))
+        XCTAssertTrue(calls.busy)
+        XCTAssertEqual(calls.card?.connectedSince, connected)
+        call.ended = true
+        XCTAssertTrue(calls.receive(call, now: wall.addingTimeInterval(16)))
+        window.observe(call, at: start.advanced(by: .seconds(16)))
+        XCTAssertFalse(window.monitoring)
+        call.ended = false
+        XCTAssertFalse(calls.receive(call, now: wall.addingTimeInterval(17), confirmedActive: true))
+        XCTAssertFalse(calls.busy)
+    }
+
+    func testObservationStopsAtTheOriginalDeadlineForAnAbsentCall() {
+        let start = ContinuousClock.now
+        for connected in [false, true] {
+            var calls = ObservedCalls()
+            var window = ObservationWindow()
+            let event = PhoneObservation(id: UUID(), outgoing: false, connected: connected, held: false, ended: false)
+            calls.receive(event, now: .now)
+            window.observe(event, at: start)
+            window.refresh([], at: start, calls: &calls)
+            window.refresh([], at: start.advanced(by: .seconds(8)), calls: &calls)
+            XCTAssertTrue(window.monitoring)
+            XCTAssertFalse(calls.busy)
+            window.refresh([], at: start.advanced(by: .seconds(connected ? 14_400 : 180)), calls: &calls)
+            XCTAssertFalse(window.monitoring)
+            XCTAssertFalse(calls.busy)
+        }
+    }
+
+    #if os(iOS)
+    @MainActor func testReturningSnapshotRegainsAudioPriorityWithoutDuplicatingOrRestoringErasedHistory() throws {
+        for erase in [false, true] {
+            let source = RegistrationFixture()
+            let (bus, phone) = source.make()
+            var event = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+            source.current = [event]
+            source.changed?(event)
+            event.connected = true
+            source.current = [event]
+            source.changed?(event)
+            let connected = try XCTUnwrap(phone.calls.card?.connectedSince)
+            let first = try XCTUnwrap(phone.archive.history.calls.first)
+            let start = ContinuousClock.now
+            source.current = []
+            phone.reconcileObservedCalls(at: start)
+            phone.reconcileObservedCalls(at: start.advanced(by: .seconds(8)))
+            XCTAssertFalse(bus.phoneCardVisible || bus.phoneBusy)
+            source.changed?(event)
+            XCTAssertFalse(bus.phoneCardVisible || bus.phoneBusy)
+            if erase {
+                phone.enterSettings()
+                phone.eraseHistory(.calls)
+                phone.leaveSettings()
+                XCTAssertTrue(phone.archive.history.calls.isEmpty)
+            }
+            event.held = true
+            source.current = [event]
+            if erase {
+                var stale = event
+                stale.held = false
+                source.changed?(stale)
+            } else {
+                phone.reconcileObservedCalls(at: start.advanced(by: .seconds(9)))
+            }
+            XCTAssertTrue(bus.phoneBusy && phone.callInProgress)
+            XCTAssertTrue(phone.calls.active.first?.event.held == true)
+            XCTAssertEqual(bus.phoneCardVisible, !erase)
+            XCTAssertEqual(phone.calls.active.first?.connectedSince, connected)
+            if erase { XCTAssertTrue(phone.archive.history.calls.isEmpty) }
+            else { XCTAssertEqual(phone.archive.history.calls.filter { $0.id == event.id }, [first]) }
+            event.ended = true
+            source.current = []
+            source.changed?(event)
+            XCTAssertFalse(bus.phoneBusy)
+            event.ended = false
+            source.current = [event]
+            source.changed?(event)
+            XCTAssertFalse(bus.phoneBusy || phone.callInProgress)
+            if erase { XCTAssertTrue(phone.archive.history.calls.isEmpty) }
+            else { XCTAssertTrue(phone.archive.history.calls.first?.ended == true) }
+        }
+    }
+    #endif
+}

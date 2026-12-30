@@ -24,12 +24,22 @@ struct RoomSheet: View {
                 case .consent:
                     if let request = room.approval {
                         Form {
-                            Text(request.message)
+                            // A long title may be elided by the navigation bar.
+                            // Keep the full subject and decision in the form.
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(verbatim: request.title).font(.headline)
+                                    .accessibilityAddTraits(.isHeader)
+                                Text(verbatim: request.message)
+                            }.fixedSize(horizontal: false, vertical: true)
                             Text(timerInterval: Date.now...max(Date.now, request.deadline), countsDown: true)
-                            Button(request.action) { room.resolveApproval(true, id: request.id) }
+                            Button { room.resolveApproval(true, id: request.id) } label: {
+                                Text(verbatim: request.action).lineLimit(nil)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(minHeight: 44)
+                            }.accessibilityIdentifier("consent.accept")
                             Button(cabinText("Deny", "拒否", "拒绝", "拒絕"), role: .destructive) {
                                 room.resolveApproval(false, id: request.id)
-                            }
+                            }.accessibilityIdentifier("consent.decline")
                         }.navigationTitle(request.title)
                     }
                 }
@@ -559,6 +569,34 @@ enum PairingStep: Equatable {
     func updateUIViewController(_ observer: Observer, context: Context) {}
 }
 
+struct PairingTokenStatus: View {
+    let count: Int
+    let valid: Bool
+    @Environment(\.dynamicTypeSize) private var typography
+
+    var body: some View {
+        let layout = typography.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 10))
+        layout {
+            Text("\(count) / 48").monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.65)
+                .accessibilityIdentifier("setup.tokenCount")
+            if valid {
+                Label(cabinText("Valid format", "形式は正しいです", "格式正确", "格式正確"), systemImage: "checkmark.circle")
+                    .foregroundStyle(.green)
+            } else if count >= 48 {
+                Label(cabinText("Invalid format", "形式が正しくありません", "格式错误", "格式錯誤"), systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.red)
+            } else {
+                Text(cabinText("Incomplete", "入力途中です", "未填完", "未填完")).foregroundStyle(.secondary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(minHeight: 44)
+    }
+}
+
 struct PairingSteps: View {
     let page: UUID
     @Environment(\.scenePhase) private var phase
@@ -619,9 +657,10 @@ struct PairingSteps: View {
                 HStack(spacing: 14) {
                     Text("\(step.number)")
                         .font(.title2.bold().monospacedDigit()).foregroundStyle(CabinPaint.cream)
+                        .lineLimit(1).minimumScaleFactor(0.5)
                         .frame(width: 43, height: 43)
                         .background(Circle().fill(CabinPaint.pine))
-                    Text(heading).font(.title2.bold())
+                    Text(heading).font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
                 }
                 ProgressView(value: Double(step.number), total: 4).accessibilityLabel(cabinText("Setup", "初期設定", "设置向导", "設定精靈"))
             }
@@ -744,20 +783,8 @@ struct PairingSteps: View {
                 .submitLabel(.done)
                 .onSubmit { submitToken() }
                 .accessibilityIdentifier("setup.token")
-            HStack {
-                Text("\(EnrollmentInput.count(value)) / 48")
-                    .monospacedDigit().accessibilityIdentifier("setup.tokenCount")
-                if EnrollmentInput.token(value) != nil {
-                    Label(cabinText("Valid format", "形式は正しいです", "格式正确", "格式正確"), systemImage: "checkmark.circle")
-                        .foregroundStyle(.green)
-                } else if EnrollmentInput.count(value) >= 48 {
-                    Label(cabinText("Invalid format", "形式が正しくありません", "格式错误", "格式錯誤"), systemImage: "exclamationmark.circle")
-                        .foregroundStyle(.red)
-                } else {
-                    Text(cabinText("Incomplete", "入力途中です", "未填完", "未填完")).foregroundStyle(.secondary)
-                }
-            }
-            .id("setup.tokenStatus")
+            PairingTokenStatus(count: EnrollmentInput.count(value), valid: EnrollmentInput.token(value) != nil)
+                .id("setup.tokenStatus")
             Button(cabinText("Save token", "トークンを保存", "保存令牌", "儲存權杖"), action: submitToken)
                 .disabled(!hasInput || waiting).accessibilityIdentifier("setup.save")
             if hasInput {

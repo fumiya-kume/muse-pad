@@ -325,4 +325,24 @@ extension VoicePolicyTests {
             XCTAssertEqual(InvitationAnswer.classify(reply), .yes, reply)
         }
     }
+
+    func testInvitationPunctuationIsNotEvidenceOfConsent() {
+        for answer in ["はい、今は話せません", "はい、断ります", "うん、今は時間がありません",
+                       "はい、後ほどかけ直してください", "Yes, please call me back tomorrow",
+                       "Sure, can we talk later?", "Okay, I cannot take the call", "Yes, I don't have time",
+                       "好，现在没时间", "好，現在沒時間", "可以，明天再打给我", "嗯，現在接不了"] {
+            XCTAssertEqual(InvitationAnswer.classify(answer), .no, answer)
+        }
+        for answer in ["はい、どうしよう", "はい、どうかな", "うん、考え中", "はいしゃの場所を教えて",
+                       "うんどうかいは何時", "Yes, I’m undecided", "OK, let me think", "Sure, I haven't decided",
+                       "好，我还没决定", "好，我還沒決定", "好，我不太确定", "好，我現在不確定",
+                       "好朋友告诉我", "好，我想想看"] {
+            XCTAssertEqual(InvitationAnswer.classify(answer), .unclear, answer)
+        }
+        for answer in ["はい明日の予定を調べて", "うん、来週の予定を教えてください",
+                       "Yes, will it rain later today?", "Okay, I need help with my calendar",
+                       "好明天几点出发", "好的，幫我查下週的行程"] {
+            XCTAssertEqual(InvitationAnswer.classify(answer), .yes, answer)
+        }
+    }
 }

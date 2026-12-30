@@ -462,10 +462,10 @@ private struct PhoneRecipient: Equatable {
 
     /// A missed automatic sample can wait for the next interval. Keep the
     /// last successfully published archive if storage is temporarily full.
-    func storeEnvironment(_ entry: EnvironmentEntry, at now: Date, stableClock: Bool) {
+    func storeEnvironment(_ entry: EnvironmentEntry, at now: Date, elapsed: TimeInterval) {
         guard usable, archive.preferences.logging else { return }
         var history = archive.environment ?? EnvironmentHistory()
-        history.record(entry, now: now, stableClock: stableClock)
+        history.record(entry, now: now, stableClock: elapsed >= 30, elapsed: elapsed)
         guard !history.rows.isEmpty, history != archive.environment else { return }
         var next = archive
         next.environment = history
@@ -752,7 +752,7 @@ extension MusePhone {
         reconnect?.cancel()
         resumePermission = nil
         if commit({ $0.forgetPhone() }) {
-            ignoredCalls.formUnion(calls.active.map(\.id))
+            ignoredCalls.formUnion(calls.trackedIDs)
             radio.stop(forget: true)
             banners.clear()
             publishAccess()
@@ -764,11 +764,21 @@ extension MusePhone {
 // MARK: - Observable calls and companion notes
 
 extension MusePhone {
-    private func observe(_ event: PhoneObservation) {
+    private func observe(_ callback: PhoneObservation, snapshot: [PhoneObservation]? = nil) {
         guard usable else { return }
+        let verify = !callback.ended && calls.needsConfirmation(callback.id)
+        let event: PhoneObservation
+        if verify {
+            // A delayed callback is not evidence that the call returned.
+            // Use the live snapshot, including its current hold state.
+            guard let activeCall = (snapshot ?? device.calls.current).first(where: {
+                $0.id == callback.id && !$0.ended
+            }) else { return }
+            event = activeCall
+        } else { event = callback }
         let wasBusy = calls.busy
         let visible = calls.card
-        guard calls.receive(event, now: .now) else { return }
+        guard calls.receive(event, now: .now, confirmedActive: verify) else { return }
         callWindow.observe(event, at: .now)
         if calls.busy { startCallWatch() }
         if ignoredCalls.contains(event.id) { calls.dismiss(event.id) }
@@ -809,25 +819,25 @@ extension MusePhone {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self, self.observation == token else { return }
-                if self.usable && self.calls.busy { self.reconcileObservedCalls(at: .now) }
-                if !self.usable || !self.calls.busy { self.callWatch = nil; return }
+                if self.usable { self.reconcileObservedCalls(at: .now) }
+                if !self.usable || !self.callWindow.monitoring { self.callWatch = nil; return }
             }
         }
     }
 
     func reconcileObservedCalls(at instant: ContinuousClock.Instant) {
-        guard usable, calls.busy else { return }
+        guard usable, callWindow.monitoring else { return }
         let reported = device.calls.current
         for event in reported where !calls.active.contains(where: { $0.event == event }) {
-            observe(event)
+            observe(event, snapshot: reported)
         }
-        guard usable, calls.busy else { return }
+        guard usable, callWindow.monitoring else { return }
         let present = Set(reported.filter { !$0.ended }.map(\.id))
         var next = calls
         callWindow.refresh(present, at: instant, calls: &next)
         guard calls != next else { return }
         calls = next
-        ignoredCalls.formIntersection(Set(next.active.map(\.id)))
+        ignoredCalls.formIntersection(next.trackedIDs)
         publishCall()
         if !next.busy { scheduleReconnect() }
     }
@@ -916,7 +926,7 @@ extension MusePhone {
             notes = NoteRecovery()
             _ = commit { $0.history.eraseNotices() }
         case .calls:
-            ignoredCalls.formUnion(calls.active.map(\.id))
+            ignoredCalls.formUnion(calls.trackedIDs)
             _ = commit { $0.history.eraseCalls() }
         case .contacts:
             directory.removeAll()

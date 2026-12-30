@@ -570,6 +570,34 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     }
 }
 
+private struct PublishedNotesView: View {
+    let notes: ReleaseNotes
+
+    var body: some View {
+        let parts = notes.parts(in: .current)
+        if parts.isEmpty {
+            Text(cabinText("No release notes were provided.", "この版には変更内容の記載がありません。",
+                           "此版本未提供更新说明。", "此版本未提供更新說明。"))
+                .foregroundStyle(.secondary)
+        }
+        ForEach(parts.indices, id: \.self) { index in
+            let part = parts[index]
+            VStack(alignment: .leading, spacing: 6) {
+                if part.original {
+                    Text(cabinText("Original text from the publisher", "配布元の原文",
+                                   "发布者提供的原文", "發佈者提供的原文"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.isHeader)
+                }
+                Text(verbatim: part.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+}
+
 struct VersionPage: View {
     @ObservedObject var releases: RoomReleases
     @EnvironmentObject var bus: RoomBus
@@ -693,7 +721,7 @@ struct VersionPage: View {
                 }
                 ForEach(history) { release in
                     DisclosureGroup(release.id + "  ·  " + ReleaseCatalog.displayedDate(release.date)) {
-                        ForEach(release.changes.indices, id: \.self) { row in Text(release.changes[row]) }
+                        PublishedNotesView(notes: release.notes)
                     }
                 }
             }

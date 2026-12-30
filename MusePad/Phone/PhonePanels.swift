@@ -413,8 +413,8 @@ struct PhoneDecisionPanel: View {
                 .tint(Color(red: 0.04, green: 0.38, blue: 0.35))
                 .accessibilityIdentifier("phone.handoff")
             } else if phone.archive.preferences.systemDialing == false {
-                Text(cabinText("System handoff is off in Phone settings.", "発信の引き継ぎは設定でオフになっています。",
-                               "电话设置已关闭系统拨号。", "電話設定已關閉系統撥號。")).font(.callout)
+                Text(cabinText("System handoff is off in Phone settings.", "「スマートフォン」設定で発信の引き継ぎがオフになっています。",
+                               "已在“手机”设置中关闭系统拨号。", "已在「手機」設定中關閉系統撥號。")).font(.callout)
             } else {
                 Text(phone.handoffUnavailable).font(.callout)
             }

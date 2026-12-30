@@ -19,8 +19,19 @@ struct CabinVersion: Comparable, Hashable {
 struct PublishedBuild: Identifiable, Equatable {
     let version: CabinVersion
     let date: String
-    let changes: [String]
+    let notes: ReleaseNotes
     var id: String { version.text }
+    var changes: [String] { notes.changes(in: .current) }
+
+    init(version: CabinVersion, date: String, notes: ReleaseNotes) {
+        self.version = version
+        self.date = date
+        self.notes = notes
+    }
+
+    init(version: CabinVersion, date: String, changes: [String]) {
+        self.init(version: version, date: date, notes: ReleaseNotes(changes.joined(separator: "\n")))
+    }
 }
 
 /// Only completed catalog reads produce a report. An empty catalog is valid, but
@@ -122,11 +133,8 @@ enum ReleaseCatalog {
                   row.html_url == page + "/tag/" + row.tag_name,
                   let stamp = row.published_at, time.date(from: stamp) != nil,
                   unique.insert(value).inserted else { continue }
-            let notes = (row.body ?? "").split(whereSeparator: { $0.isNewline })
-                .map { String($0.prefix(240)).trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty && $0.rangeOfCharacter(from: .controlCharacters) == nil }
             versions.append(PublishedBuild(version: value, date: String(stamp.prefix(10)),
-                                           changes: Array(notes.prefix(12))))
+                                           notes: ReleaseNotes(row.body ?? "")))
         }
         if versions.isEmpty && entries.contains(where: { !$0.draft && !$0.prerelease }) {
             throw RoomFailure("No recognized published versions")

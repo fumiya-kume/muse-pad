@@ -149,6 +149,12 @@ struct ObservedCalls: Equatable {
     private var hidden = Set<UUID>()
     private var selected: UUID?
     private var ended = [UUID]()
+    // An empty observer snapshot does not establish an end. Keep the
+    // original display time and dismissal across a longer route change,
+    // but never restore on a delayed callback alone.
+    private var absent = [Active]()
+    var trackedIDs: Set<UUID> { Set(active.map(\.id)).union(absent.map(\.id)) }
+    func needsConfirmation(_ id: UUID) -> Bool { absent.contains { $0.id == id } }
     var busy: Bool { !active.isEmpty }
     private var visible: [Active] { active.filter { !hidden.contains($0.id) } }
     var card: Active? {
@@ -172,10 +178,13 @@ struct ObservedCalls: Equatable {
 
     /// Returns false for duplicate or out-of-order terminal callbacks.
     @discardableResult
-    mutating func receive(_ event: PhoneObservation, now: Date) -> Bool {
+    mutating func receive(_ event: PhoneObservation, now: Date, confirmedActive: Bool = false) -> Bool {
         guard !ended.contains(event.id) else { return false }
+        let missing = absent.first(where: { $0.id == event.id })
+        guard missing == nil || event.ended || confirmedActive else { return false }
         let previous = active.first(where: { $0.id == event.id })
         guard previous?.event != event else { return false }
+        absent.removeAll { $0.id == event.id }
         active.removeAll { $0.id == event.id }
         if event.ended {
             hidden.remove(event.id)
@@ -184,8 +193,8 @@ struct ObservedCalls: Equatable {
         } else {
             // Do not invent a start time if observation began during a call.
             let transition = previous?.event.connected == false && event.connected
-            let since = transition ? now : previous?.connectedSince
-            active.insert(Active(event: event, connectedSince: previous?.connectedSince ?? since), at: 0)
+            let since = previous?.connectedSince ?? missing?.connectedSince ?? (transition ? now : nil)
+            active.insert(Active(event: event, connectedSince: since), at: 0)
         }
         selectConnected()
         return true
@@ -194,12 +203,10 @@ struct ObservedCalls: Equatable {
     /// A call can disappear during suspension with no terminal callback.
     /// Remove its card silently, leaving the historical outcome unchanged.
     mutating func retain(_ live: Set<UUID>) {
-        for previous in active where !live.contains(previous.id) {
-            ended.append(previous.id)
-        }
-        if ended.count > 128 { ended.removeFirst(ended.count - 128) }
+        absent.append(contentsOf: active.filter { !live.contains($0.id) })
+        if absent.count > 128 { absent.removeFirst(absent.count - 128) }
         active.removeAll { !live.contains($0.id) }
-        hidden.formIntersection(live)
+        hidden.formIntersection(trackedIDs)
         selectConnected()
     }
 }
@@ -212,8 +219,10 @@ struct ObservationWindow {
         let started: ContinuousClock.Instant
         let connected: Bool
         var missing: ContinuousClock.Instant?
+        var expiry: ContinuousClock.Instant { started.advanced(by: .seconds(connected ? 4 * 3600 : 180)) }
     }
     private var entries: [UUID: Entry] = [:]
+    var monitoring: Bool { !entries.isEmpty }
 
     mutating func observe(_ event: PhoneObservation, at now: ContinuousClock.Instant) {
         if event.ended { entries[event.id] = nil; return }
@@ -233,20 +242,21 @@ struct ObservationWindow {
             if current.contains(id) {
                 entry.missing = nil
             } else if let since = entry.missing {
-                if now >= since.advanced(by: .seconds(8)) {
-                    entries[id] = nil
-                    keep.remove(id)
-                    continue
-                }
+                if now >= since.advanced(by: .seconds(8)) { keep.remove(id) }
             } else { entry.missing = now }
             entries[id] = entry
-            let maximum = entry.connected ? 4 * 3600 : 180
-            if now >= entry.started.advanced(by: .seconds(maximum)) {
+            if now >= entry.expiry {
                 // Never reopen the microphone while the system still reports a call.
                 calls.dismiss(id)
             }
         }
         calls.retain(keep)
+        // Watch for a returning snapshot even when no callback arrives.
+        // Stop polling an absent call at its original observation expiry.
+        let tracked = calls.trackedIDs
+        entries = entries.filter { id, entry in
+            keep.contains(id) || (tracked.contains(id) && now < entry.expiry)
+        }
     }
 }
 

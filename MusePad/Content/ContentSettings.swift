@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 
 struct ContentSettings: View {
     @ObservedObject var model: MuseContent
+    @Environment(\.dynamicTypeSize) private var typography
+    @Environment(\.horizontalSizeClass) private var widthClass
     let session: UUID
     @State private var destination = 0
     @State private var action = ""
@@ -116,13 +118,21 @@ struct ContentSettings: View {
 
     private var importer: some View {
         Section {
-            Picker(cabinText("Destination", "保存先", "保存位置", "儲存位置"), selection: $destination) {
+            let title = cabinText("Destination", "保存先", "保存位置", "儲存位置")
+            let picker = Picker(title, selection: $destination) {
                 Text(cabinText("Day", "昼", "白天", "白天")).tag(0)
                 Text(cabinText("Night", "夜", "夜晚", "夜晚")).tag(1)
                 Text(cabinText("Action", "動作", "动作", "動作")).tag(2)
             }
-            .pickerStyle(.segmented)
             .accessibilityIdentifier("content.target")
+            if typography.isAccessibilitySize || widthClass == .compact {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).accessibilityHidden(true)
+                    picker.labelsHidden().pickerStyle(.menu).frame(minHeight: 44)
+                }
+            } else {
+                picker.pickerStyle(.segmented)
+            }
             if destination == 2 {
                 TextField(cabinText("Name, e.g. wave or listen-night", "動作名（例 wave、listen-night）",
                         "动作名称，例如 wave 或 listen-night", "動作名稱，例如 wave 或 listen-night"), text: $action)
@@ -233,7 +243,7 @@ struct ContentSettings: View {
     private func panelDescription(_ panel: SavedPanel) -> String {
         let schedule: String = panel.window?.localized ?? cabinText("Manual", "手動", "手动", "手動")
         let side: String = panel.layout.side == "left" ? cabinText("Left", "左", "左侧", "左側") : cabinText("Right", "右", "右侧", "右側")
-        let canvas: String = panel.layout.canvas
+        let canvas = "\(CardLayout.width) × \(panel.layout.height)"
         return [schedule, side, canvas].joined(separator: " · ")
     }
 
@@ -348,6 +358,8 @@ private struct HostPermission: View {
                     .frame(minHeight: 44)
             }
             .accessibilityIdentifier("content.host")
+            .accessibilityLabel(panel.name + " · " + host)
+            .accessibilityValue(label)
         }
         .onAppear { appearance = UUID() }
         .onDisappear { appearance = nil }
@@ -430,14 +442,15 @@ struct WidgetApproval: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("content.answerStatus")
                         Button(cabinText("Allow this version", "この版だけ許可", "允许此版本", "允許此版本")) { model.choose(.revision, for: prompt) }
-                            .buttonStyle(CabinPill()).accessibilityIdentifier("content.allow.once")
+                            .buttonStyle(CabinPill(wrap: true)).accessibilityIdentifier("content.allow.once")
                         Button(cabinText("Always allow", "常に許可", "始终允许", "始終允許")) { model.choose(.remember, for: prompt) }
-                            .buttonStyle(CabinPill(primary: false)).accessibilityIdentifier("content.allow.always")
-                        HStack {
+                            .buttonStyle(CabinPill(primary: false, wrap: true)).accessibilityIdentifier("content.allow.always")
+                        RoomActionPair {
                             Button(cabinText("Decline", "拒否", "拒绝", "拒絕")) { model.choose(.decline, for: prompt) }
-                                .buttonStyle(CabinPill(primary: false)).accessibilityIdentifier("content.decline")
+                                .buttonStyle(CabinPill(primary: false, wrap: true)).accessibilityIdentifier("content.decline")
                             Button(cabinText("Later", "あとで", "稍后", "稍後")) { model.later(prompt) }
                                 .buttonStyle(.plain).frame(minHeight: 44).padding(.horizontal)
+                                .accessibilityIdentifier("content.later")
                                 .keyboardShortcut(.cancelAction)
                         }
                     }

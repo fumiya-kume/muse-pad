@@ -344,3 +344,72 @@ final class EnvironmentDeliveryTests: XCTestCase {
     }
 }
 #endif
+
+#if os(iOS)
+extension EnvironmentDeliveryTests {
+    @MainActor func testWrongClockAtLaunchPreservesOldReadingsAndBothWindowsObeyOwnerRemoval() async throws {
+        enum Action: CaseIterable { case correct, stop, forget }
+        let base = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-02-13T21:05:00Z"))
+        for action in Action.allCases {
+            let source = RegistrationFixture()
+            var history = EnvironmentHistory()
+            history.record(.init(time: base, screen: 37, range: .away), now: base)
+            source.record?.environment = history
+            source.record?.preferences.reads[.light] = .ongoing
+            source.record?.preferences.reads[.proximity] = .ongoing
+            let (bus, phone) = source.make()
+            defer { withExtendedLifetime(bus) {} }
+            let monitor = phone.environment
+            var now = base.addingTimeInterval(30 * EnvironmentHistory.day)
+            var instant = ContinuousClock.now
+            monitor.source.now = { now }
+            monitor.source.instant = { instant }
+            monitor.source.brightness = { 81 }
+            monitor.source.connection = { _ in .unknown }
+            monitor.start(phone)
+            for seconds in [60, 600] {
+                instant = instant.advanced(by: .seconds(seconds))
+                now.addTimeInterval(Double(seconds))
+                await monitor.record(phone)
+            }
+            let wrong = try await phone.perform(.lightLog)
+            XCTAssertEqual(wrong.payload["count"] as? Int, 2)
+            XCTAssertFalse(try XCTUnwrap(wrong.payload["csv"] as? String).contains(",37"))
+            now = base.addingTimeInterval(660)
+            XCTAssertFalse(wrong.authorized)
+            wrong.finish()
+            for scope: PhoneOperation in [.lightLog, .nearbyLog] {
+                let prior = try await phone.perform(scope)
+                XCTAssertEqual(prior.payload["count"] as? Int, 1)
+                let text = try XCTUnwrap(prior.payload["csv"] as? String)
+                XCTAssertTrue(text.hasSuffix(scope == .lightLog ? ",37" : ",away,"))
+                prior.finish()
+            }
+            switch action {
+            case .correct:
+                // Reject the abrupt change, then accept a normal interval.
+                await monitor.record(phone)
+                instant = instant.advanced(by: .seconds(600))
+                now.addTimeInterval(600)
+                monitor.source.brightness = { 39 }
+                await monitor.record(phone)
+                let readings = try XCTUnwrap(source.record?.environment)
+                XCTAssertEqual(readings.rows.map { $0.screenPercent }, [37, 39])
+                let visible = try await phone.perform(.lightLog)
+                XCTAssertEqual(visible.payload["count"] as? Int, 2)
+                XCTAssertFalse(try XCTUnwrap(visible.payload["csv"] as? String).contains(",81"))
+                visible.finish()
+            case .stop, .forget:
+                phone.enterSettings()
+                if action == .stop {
+                    phone.setEnvironmentLogging(false)
+                    phone.setEnvironmentLogging(true)
+                } else { phone.forget() }
+                XCTAssertNil(source.record?.environment)
+                XCTAssertNil(phone.archive.environment)
+                phone.leaveSettings()
+            }
+        }
+    }
+}
+#endif

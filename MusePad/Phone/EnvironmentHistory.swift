@@ -72,19 +72,63 @@ struct EnvironmentHistory: Codable, Equatable, Sendable {
     static let day: TimeInterval = 86_400
     private(set) var rows: [EnvironmentEntry] = []
 
+    /// The wall clock alone cannot distinguish a long shutdown from a
+    /// bad date on startup. Keep one previous window in the same protected
+    /// archive, aging it with observed elapsed time. Never join two clocks.
+    private struct PriorWindow: Codable, Equatable, Sendable {
+        var rows: [EnvironmentEntry]
+        var elapsed: TimeInterval = 0
+
+        mutating func advance(_ seconds: TimeInterval) {
+            guard let latest = rows.last else { return }
+            elapsed += seconds
+            let cutoff = latest.time.addingTimeInterval(elapsed - EnvironmentHistory.day)
+            rows.removeAll { $0.time <= cutoff }
+        }
+    }
+    private var prior: PriorWindow?
+
+    private func matchesPrior(_ date: Date) -> Bool {
+        guard let previous = prior?.rows.last, let latest = rows.last else { return false }
+        let distance = abs(date.timeIntervalSince(previous.time))
+        return distance < Self.day && distance < abs(date.timeIntervalSince(latest.time))
+    }
+
     static func plausible(_ date: Date) -> Bool {
         // A reset clock near the system epoch cannot produce a fresh sample.
         (1_735_689_600 ..< 4_102_444_800).contains(date.timeIntervalSince1970)
     }
 
-    mutating func record(_ entry: EnvironmentEntry, now: Date, stableClock: Bool = false) {
-        guard Self.plausible(now), Self.plausible(entry.time),
+    mutating func record(_ entry: EnvironmentEntry, now: Date, stableClock: Bool = false,
+                         elapsed: TimeInterval = 0) {
+        guard Self.plausible(now), Self.plausible(entry.time), elapsed.isFinite, elapsed >= 0,
               (0...20).contains(now.timeIntervalSince(entry.time)),
               entry.screenPercent != nil || entry.lightLux != nil || entry.proximity != nil else { return }
+        if matchesPrior(entry.time), let previous = prior {
+            // The clock returned to the protected window. Discard the
+            // provisional readings, even if this sample is too soon.
+            rows = previous.rows
+            prior = nil
+        }
         if let last = rows.last {
             let gap = entry.time.timeIntervalSince(last.time)
-            guard gap >= 580, gap <= Self.day || stableClock else { return }
+            let detached = gap >= Self.day || gap <= -580
+            if detached {
+                guard stableClock else { return }
+                // Never use the apparent jump itself as evidence that the
+                // previous readings have expired.
+                if prior == nil { prior = PriorWindow(rows: rows) }
+                rows = []
+            } else if gap < 580 {
+                return
+            } else if stableClock, prior == nil, gap - elapsed > 580 {
+                // A shorter clock error can still push the oldest rows
+                // beyond the wall-clock limit before their actual expiry.
+                prior = PriorWindow(rows: rows)
+            }
         }
+        prior?.advance(elapsed)
+        if prior?.rows.isEmpty == true { prior = nil }
         rows.removeAll { now.timeIntervalSince($0.time) >= Self.day }
         rows.append(entry)
         if rows.count > 150 { rows.removeFirst(rows.count - 150) }
@@ -92,7 +136,8 @@ struct EnvironmentHistory: Codable, Equatable, Sendable {
 
     func visible(at now: Date, proximity: Bool) -> [EnvironmentEntry] {
         guard Self.plausible(now) else { return [] }
-        return rows.filter {
+        let readings = matchesPrior(now) ? (prior?.rows ?? []) : rows
+        return readings.filter {
             Self.plausible($0.time) && (0..<Self.day).contains(now.timeIntervalSince($0.time)) &&
                 (!proximity || ($0.proximity != nil && $0.proximity != .unavailable))
         }.sorted { $0.time < $1.time }

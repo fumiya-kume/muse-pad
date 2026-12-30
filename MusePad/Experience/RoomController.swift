@@ -1175,6 +1175,14 @@ enum NativeCard {
         sampleAnswer = nil
     }
 
+    /// The tour is a local view with no chat, microphone, or persistence
+    /// side effects. Ignore delayed taps once the owner has left the example.
+    func chooseSample(_ index: Int?) {
+        guard localExampleVisible, tour == .sample, bus.panel == .chat,
+              !rightWidget, !bus.phoneBusy else { return }
+        sampleAnswer = index
+    }
+
     func swipe(_ movement: RoomMovement, scrollingContent: Bool = false) {
         guard !rightOccupied else { return }
         let next = movement.position(from: bus.panel)

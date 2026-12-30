@@ -45,6 +45,33 @@ final class CompactRoomTests: XCTestCase {
         XCTAssertNil(room.overlay)
     }
 
+    @MainActor func testPairingStatusAndConsentActionsFitNarrowFormsAtLargeSizes() {
+        let room = makeRoom()
+        // The form and the padded 320-point permission card can leave just
+        // 220 points for labels. Both have vertically scrolling content.
+        for (count, valid) in [(5, false), (48, false), (48, true)] {
+            let row = PairingTokenStatus(count: count, valid: valid)
+            let regular = fitted(row, room: room, width: 430, height: 150, type: .large)
+            for type in [DynamicTypeSize.accessibility1, .accessibility3, .accessibility5] {
+                let stacked = fitted(row, room: room, width: 220, height: 580, type: type)
+                XCTAssertGreaterThan(stacked.height, regular.height)
+            }
+        }
+        for language in CabinLanguage.allCases {
+            let label = language.select("Allow this version", "この版だけ許可", "允许此版本", "允許此版本")
+            let action = Button(label) {}.buttonStyle(CabinPill(wrap: true))
+            _ = fitted(action, room: room, width: 220, height: 580, type: .accessibility5)
+            let alternatives = RoomActionPair {
+                Button(language.select("Decline", "拒否", "拒绝", "拒絕")) {}
+                    .buttonStyle(CabinPill(primary: false, wrap: true))
+                Button(language.select("Later", "あとで", "稍后", "稍後")) {}
+                    .buttonStyle(.plain).frame(minHeight: 44).padding(.horizontal)
+            }
+            let pair = fitted(alternatives, room: room, width: 220, height: 580, type: .accessibility5)
+            XCTAssertGreaterThanOrEqual(pair.height, 49 + 12 + 44)
+        }
+    }
+
     @MainActor func testWidgetShortcutsSettingsAndCallEndFitActualInsetsAt320Points() {
         let room = makeRoom()
         room.tour = .widgets
@@ -177,6 +204,41 @@ final class CompactRoomTests: XCTestCase {
             XCTAssertEqual(bus.panel, .center)
             XCTAssertEqual(room.tour, .off)
             XCTAssertNotNil(room.tourButtonAction)
+        }
+    }
+
+    @MainActor func testExampleAnswersStayOutsideMessagesMicrophoneAndSavedContent() throws {
+        try withLiveRoom { room in
+            let bus = room.bus
+            let original = [RoomLine(id: "original", speaker: .owner, text: "青い本")]
+            bus.lines = original
+            bus.sendText = { _ in XCTFail("A local example must never send a message") }
+            bus.startCall = { XCTFail("A local example must never start a call") }
+            bus.saveMemo = { _ in XCTFail("A local example must never save content") }
+            room.startTour()
+            room.sample()
+            room.chooseSample(0)
+            XCTAssertEqual(room.sampleAnswer, 0)
+            room.chooseSample(nil)
+            room.chooseSample(1)
+            XCTAssertEqual(room.sampleAnswer, 1)
+            room.move(to: .center)
+            room.chooseSample(0)
+            XCTAssertEqual(room.tour, .off)
+            XCTAssertNil(room.sampleAnswer)
+            room.move(to: .chat)
+            XCTAssertEqual(room.tour, .off)
+            XCTAssertEqual(bus.lines, original)
+            XCTAssertFalse(bus.link.sending)
+            XCTAssertFalse(bus.media.capturing)
+            XCTAssertFalse(bus.media.noteRecording)
+            XCTAssertFalse(bus.media.inCall)
+            room.sample()
+            XCTAssertEqual(room.tour, .sample)
+            XCTAssertNil(room.sampleAnswer)
+            bus.phoneBusy = true
+            room.chooseSample(1)
+            XCTAssertNil(room.sampleAnswer)
         }
     }
 

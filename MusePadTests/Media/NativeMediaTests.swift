@@ -241,5 +241,45 @@ extension NativeMediaTests {
             }
         }
     }
+
+    @MainActor func testSpokenInvitationOnlyMovesAnUnambiguousRequestIntoTheLiveSessionOnce() throws {
+        let examples = [
+            ("はい、今は話せません", "はい、どうしよう", "はい、明日の予定を教えて"),
+            ("Yes, please call me back tomorrow", "Yes, I’m undecided", "Yes, how is the weather today?"),
+            ("好，现在没时间", "好，我还没决定", "好，告诉我几点出发"),
+            ("好，現在沒時間", "好，我還沒決定", "好的，請問有什麼事？")
+        ]
+        for (refusal, hesitation, request) in examples {
+            for accept in [false, true] {
+                let bus = RoomBus()
+                let media = MuseMedia(bus: bus)
+                let prompt = SoundOperation("muserooms.call", started: media.now, chat: "Main", pairing: media.generation)
+                prompt.phase = .answering
+                prompt.window.ready(at: media.now)
+                let call = LiveAudioCall(origin: .answer, video: false, now: media.now, chat: "Main",
+                                         previous: [], wait: .standard)
+                let wire = RecordedSession()
+                call.session = wire
+                media.call = call
+                media.sound = prompt
+                bus.media.invitation = "Summary"
+                media.event(.speechStarted, for: call)
+                media.event(.transcript(id: "first", text: hesitation), for: call)
+                XCTAssertNil(prompt.result)
+                XCTAssertEqual(bus.media.invitationPresentation, .clarify)
+                XCTAssertTrue(bus.lines.isEmpty)
+                media.event(.speechStarted, for: call)
+                let reply = accept ? request : refusal
+                media.event(.transcript(id: "second", text: reply), for: call)
+                media.event(.transcript(id: "second", text: request), for: call)
+                let decision = try XCTUnwrap(prompt.result).get()
+                XCTAssertEqual(decision["answer"] as? String, accept ? "accepted" : "declined", reply)
+                XCTAssertEqual(bus.lines.map(\.text), accept ? [request] : [], reply)
+                XCTAssertEqual(media.call === call, accept, reply)
+                XCTAssertEqual(wire.closed, accept ? 0 : 1)
+                if accept { media.finishCall(cue: false) }
+            }
+        }
+    }
 }
 #endif

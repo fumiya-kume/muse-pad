@@ -141,33 +141,39 @@ private struct SampleDialogue: View {
             VStack(alignment: .leading, spacing: 17) {
                 Label(cabinText("Offline · microphone off", "オフライン・マイク不使用", "离线 · 麦克风已关闭", "離線 · 麥克風已關閉"), systemImage: "mic.slash")
                     .font(.subheadline).foregroundStyle(.white.opacity(0.8))
+                    .accessibilityIdentifier("sample.offline")
                 if let index = room.sampleAnswer, samples.indices.contains(index) {
                     Text(samples[index].0).font(.body)
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         .accessibilityIdentifier("sample.prompt")
                     Text(samples[index].1).font(.title2.weight(.medium)).lineSpacing(4)
                         .accessibilityIdentifier("sample.answer")
-                    Button(cabinText("Try another", "ほかの例を見る", "换一个", "換一個")) { room.sampleAnswer = nil }
+                    Button(cabinText("Try another", "ほかの例を見る", "换一个", "換一個")) { room.chooseSample(nil) }
                         .buttonStyle(CabinPill(primary: false))
+                        .accessibilityIdentifier("sample.again")
                 } else {
                     Text(cabinText("Pick a question to see a sample reply.", "質問を選んで応答例を見てみましょう。", "选择一个问题，看看示例回答。", "選擇一個問題，看看範例回答。"))
                         .font(.title3.weight(.medium))
                     ForEach(samples.indices, id: \.self) { index in
-                        Button { room.sampleAnswer = index } label: {
+                        Button { room.chooseSample(index) } label: {
                             HStack {
                                 Text(samples[index].0).font(.body.weight(.medium))
                                     .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 Spacer(minLength: 4)
-                                Image(systemName: "arrow.up.right")
+                                Image(systemName: "arrow.up.right").accessibilityHidden(true)
                             }
                             .padding(15)
                             .background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 17))
                         }
                         .buttonStyle(.plain).accessibilityIdentifier("sample.choice.\(index)")
+                        .accessibilityLabel(samples[index].0)
                     }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
-        }.scrollBounceBehavior(.basedOnSize)
+        }
+        .id(room.sampleAnswer)
+        .scrollBounceBehavior(.basedOnSize)
         Button(cabinText("Finish tour", "体験を終える", "结束导览", "結束導覽")) { room.move(to: .center) }
             .buttonStyle(CabinPill()).accessibilityIdentifier("sample.finish")
     }

@@ -31,7 +31,7 @@ enum TrainingProblem {
         case .unavailable: return cabinText("Check the trainer and microphone in Conversation settings.",
                                             "会話の設定で学習先とマイクを確認してください。",
                  "请在“对话”设置中检查训练设备和麦克风。", "請在「對話」設定中檢查訓練裝置和麥克風。")
-        case .missing: return cabinText("A complete set of recordings is required.", "25件の録音を完了してください。",
+        case .missing: return cabinText("Complete all 25 recordings.", "25件の録音を完了してください。",
                  "请完成全部 25 条录音。", "請完成全部 25 則錄音。")
         case .expired: return cabinText("Run the compatibility check again.", "学習環境を再確認してください。",
                  "请重新检查兼容性。", "請重新檢查相容性。")

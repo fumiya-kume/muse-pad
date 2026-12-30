@@ -75,9 +75,9 @@ struct ChatSelection: View {
                     }
                 } label: {
                     HStack {
-                        Text(chat.label)
+                        Text(verbatim: chat.label).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                         Spacer()
-                        if selected { Image(systemName: "checkmark") }
+                        if selected { Image(systemName: "checkmark").fixedSize() }
                     }
                 }
                 .disabled(working || bus.link.chatCreating || bus.switchDestination == nil || bus.link.sending)

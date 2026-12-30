@@ -29,10 +29,12 @@ extension View {
 struct CabinPill: ButtonStyle {
     var primary = true
     var warning = false
+    var wrap = false
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.headline)
-            .lineLimit(2)
+            .lineLimit(wrap ? nil : 2)
+            .fixedSize(horizontal: false, vertical: wrap)
             .minimumScaleFactor(0.78)
             .multilineTextAlignment(.center)
             .padding(.horizontal, 21)

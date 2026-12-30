@@ -63,6 +63,13 @@ struct WidgetCanvas: View {
     @State private var attempt = UUID()
     @State private var waiting = false
 
+    private var status: String {
+        if failed { return cabinText("Widget unavailable", "表示できません", "小组件暂不可用", "小工具暫時無法使用") }
+        if waiting { return cabinText("Trying again shortly", "しばらくして再表示します", "即将重试", "即將重試") }
+        if page == nil && image == nil { return cabinText("Loading", "読み込み中", "加载中", "載入中") }
+        return ""
+    }
+
     var body: some View {
         GeometryReader { box in
             let width = CGFloat(CardLayout.width)
@@ -70,9 +77,9 @@ struct WidgetCanvas: View {
             let scale = max(0, min(box.size.width / width, box.size.height / height))
             ZStack {
                 if failed {
-                    Label(cabinText("Widget unavailable", "表示できません", "小组件暂不可用", "小工具暫時無法使用"), systemImage: "exclamationmark.circle")
+                    Label(status, systemImage: "exclamationmark.circle")
                 } else if waiting {
-                    Label(cabinText("Trying again shortly", "しばらくして再表示します", "即将重试", "即將重試"), systemImage: "arrow.clockwise")
+                    Label(status, systemImage: "arrow.clockwise")
                 } else if let image {
                     Image(decorative: image, scale: 1).resizable().scaledToFill()
                         .frame(width: width, height: height)
@@ -95,6 +102,7 @@ struct WidgetCanvas: View {
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(panel.name)
+        .accessibilityValue(status)
         .task(id: attempt) {
             guard !Task.isCancelled, current() else { return }
             if panel.asset.kind == .image {
