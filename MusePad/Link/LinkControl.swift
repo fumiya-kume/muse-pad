@@ -40,7 +40,13 @@ enum LinkCommands {
         return args.allSatisfy { key, value in
             guard let field = command.required[key] ?? command.optional[key] else { return false }
             switch field.type {
-            case .array: return value is [Any]
+            case .array:
+                // Keep the advertised array type. Only widget.save accepts
+                // the older comma-separated spelling of its host list.
+                if command.name == "widget.save", key == "hosts" {
+                    return value is [String] || value is String
+                }
+                return value is [Any]
             case .boolean: return LinkWire.bool(value) != nil
             case .string: return value is String
             case .object: return value is LinkObject
