@@ -290,6 +290,61 @@ final class LinkChatCommandTests: XCTestCase {
         XCTAssertTrue(host.peer.seen.isEmpty)
     }
 
+    @MainActor func testRemoteFirstPostLosingItsConnectionLeavesAdviceOnlyForTheApprovingRegistration() async throws {
+        enum Event: CaseIterable { case beforePost, refused, disconnected, protected, replaced }
+        for event in Event.allCases {
+            let host = try ChatCommandHost()
+            defer { host.peer.mux.close() }
+            let bus = host.room
+            _ = try await host.run("chat.switch", ["name": "Alpha"])
+            let previous = try host.book.active()
+            var messages = [String]()
+            bus.notify = { messages.append($0) }
+            bus.confirmChat = { label, _ in label == "Test destination" }
+            host.peer.handle = { [weak host] frame in
+                guard let host, frame.kind == 2 else { return }
+                if frame.path == "/chat/subscribe" {
+                    if event == .beforePost { host.peer.mux.close() }
+                    else { try host.peer.send(frame.stream, status: 200) }
+                    return
+                }
+                XCTAssertEqual(frame.path, "/chat/stream")
+                if event == .refused {
+                    try host.peer.send(frame.stream, status: 403, end: true)
+                    return
+                }
+                host.chats.disconnected()
+                bus.link.status = .offline
+                if event == .protected { bus.link.vaultAccess = .locked }
+                if event == .replaced { bus.link.owner = "another-registration" }
+                host.peer.mux.close()
+            }
+            let input: LinkObject = ["name": "Test destination", "confirmed": true, "select": true]
+            await host.expect(event == .beforePost ? "disconnected" : "create_unconfirmed", "chat.create", input)
+            XCTAssertEqual(host.posts.count, event == .beforePost ? 0 : 1)
+            XCTAssertEqual(try host.book.active(), previous)
+            XCTAssertFalse(host.book.rooms.contains { $0.name == "Test destination" })
+            XCTAssertNil(ChatCreationNotice.current(in: bus))
+            let expected = event == .disconnected || event == .protected
+            XCTAssertEqual(bus.link.chatCreationNotice != nil, expected)
+            XCTAssertEqual(messages.count, event == .disconnected ? 1 : 0)
+            bus.update(RoomConditions(foreground: true, modal: true, authorized: true, linked: true, owner: bus.link.owner))
+            if event == .protected {
+                XCTAssertNil(ChatCreationNotice.current(in: bus))
+                bus.link.vaultAccess = .ready
+            }
+            guard expected else {
+                XCTAssertNil(ChatCreationNotice.current(in: bus))
+                continue
+            }
+            let notice = try XCTUnwrap(ChatCreationNotice.current(in: bus))
+            XCTAssertFalse(notice.message().contains("Test destination"))
+            if event == .disconnected { XCTAssertEqual(messages, [notice.message()]) }
+            bus.link.owner = "replacement"
+            XCTAssertNil(ChatCreationNotice.current(in: bus))
+        }
+    }
+
     @MainActor func testRegisteredCreationRetiresPermissionAndDistinguishesLostReceiptFromSaveFailure() async throws {
         enum Event: String, CaseIterable {
             case decline, phoneRoundTrip, disconnect, receiptLost, saveFailed

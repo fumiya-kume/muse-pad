@@ -20,6 +20,21 @@ struct ChatCreationNotice: Equatable, Identifiable {
         bus.link.chatCreationNotice = Self(id: review.id, owner: review.owner)
     }
 
+    /// Bind a lost remote reply to the registration that approved it, even
+    /// while the control channel is offline. No chat content is retained.
+    @MainActor static func recordRemote(for owner: String, in bus: RoomBus) {
+        guard bus.link.owner == owner else { return }
+        let notice = Self(id: UUID(), owner: owner)
+        bus.link.chatCreationNotice = notice
+        let state = bus.conditions
+        guard state.foreground, state.owner == owner, bus.link.verifiedMediaOwner == owner,
+              !state.manualRest, !state.autoRest, !state.pendingDecision, !state.modal,
+              !state.phoneBusy, !bus.phoneBusy, !bus.phoneCardVisible, !bus.phonePromptVisible,
+              !bus.browserVisible, !bus.trainingVisible, bus.spokenPromptID == nil,
+              bus.media.invitation == nil else { return }
+        bus.notify(notice.message())
+    }
+
     static func immediateMessage(_ error: Error, state: LinkChatStorage.State,
                                  in language: CabinLanguage = .current) -> String {
         if error is LinkGreetingRefusal {

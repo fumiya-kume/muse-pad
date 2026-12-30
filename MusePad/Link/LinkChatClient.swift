@@ -211,6 +211,7 @@ extension LinkChatStorage {
     /// to this exact reservation, file snapshot and authenticated connection.
     func create(_ name: String, select: Bool, greeting: String, client: LinkChatClient,
                 reserved: Creation? = nil, authorized: @escaping () -> Bool,
+                onUnconfirmed: () -> Void = {},
                 confirm: (String, String) async -> Bool) async throws {
         try Task.checkCancellation()
         guard authorized() else { throw LinkFailure.refused }
@@ -232,11 +233,18 @@ extension LinkChatStorage {
         } catch {
             // Only Settings holds a local reservation. The public chat.create
             // result codes stay unchanged for requests from a connection.
-            if reserved != nil, error is LinkGreetingRefusal { throw error }
-            if admission.started { throw LinkChatIssue.unconfirmed }
-            throw error
+            if error is LinkGreetingRefusal {
+                if reserved != nil { throw error }
+                throw LinkChatIssue.unconfirmed
+            }
+            guard admission.started else { throw error }
+            onUnconfirmed()
+            throw LinkChatIssue.unconfirmed
         }
-        guard authorized() else { throw LinkChatIssue.unconfirmed }
+        guard authorized() else {
+            onUnconfirmed()
+            throw LinkChatIssue.unconfirmed
+        }
         do { try complete(request, select: select) }
         catch { throw LinkChatIssue.storage }
     }
@@ -700,6 +708,7 @@ extension MuseLink: LinkChatHost {}
         guard let bus, !bus.link.sending else { throw LinkFailure.busy }
         let permission = try bus.chatPermission()
         let storage = try access(local: reviewed != nil, choosing: false, reserved: reviewed != nil)
+        guard let registration = scope else { throw LinkChatIssue.unpaired }
         let api = try client()
         let epoch = generation
         let revision = selectionRevision
@@ -709,6 +718,10 @@ extension MuseLink: LinkChatHost {}
             let local = reviewed == nil || (try? self.localStorage()) === storage
             return local && permission() && self.storage === storage && self.generation == epoch && self.selectionRevision == revision &&
                 self.owner?.registered === api.mux && self.owner?.scope == self.scope
+        }, onUnconfirmed: {
+            // A remote result may never get back over a lost connection.
+            // Local creation already records its own settings review ID.
+            if reviewed == nil { ChatCreationNotice.recordRemote(for: registration, in: bus) }
         }, confirm: { label, initial in
             if let reviewed { return reviewed.greeting == initial && reviewed.request.room.name == label }
             return await bus.confirmChat?(label, initial) == true
