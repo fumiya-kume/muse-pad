@@ -58,6 +58,7 @@ extension MuseMedia {
         device.gain = Float(volume) / 100
         UserDefaults.standard.set(volume, forKey: "voice.gain")
         if volume == 0 {
+            bus.linkAudio.stopSpeech()
             if let call { flush(call) }
             if sound != nil { cancelSound(error: RoomFailure("Audio muted.")) }
             stopReply()
@@ -215,7 +216,8 @@ extension MuseMedia {
         choices.shortcuts.enabled && (run.allowShortcuts || run.intentUntil != nil) &&
         run.speechStarts <= 1 && run.transcriptIDs.count <= 1 &&
         (run.speechStarts == 1 || !run.transcriptIDs.isEmpty) &&
-        (bus.link.activeChat == nil || bus.link.activeChat == run.chat) && canCall
+        (bus.link.activeChat == nil || (bus.link.activeChat == run.chat &&
+            bus.link.activeChatID == run.thread)) && canCall
     }
 
     func observeRemoteAction(_ name: String, input: RoomCommand.Object) -> ((RoomCommand.Object) -> Void)? {

@@ -163,11 +163,8 @@ struct LinkTrainingRoute: Codable, Equatable {
         try begin(captured)
         defer { finish(captured) }
         let file = LinkAttachment(file: TrainerArchive.filename, mime: TrainerArchive.mimeType, bytes: bytes)
-        let post = LinkPost(destination: captured.chat, text: ticket.note, attachment: file)
-        let (_, subscription) = try await captured.client.post(post, creating: false, authorized: { [weak ticket] in
-            ticket?.canTransmit == true
-        })
-        subscription?.stream.cancel()
+        let document = LinkMaterial(chat: captured.chat, note: ticket.note, attachment: file)
+        try await captured.client.deliver(document) { [weak ticket] in ticket?.canTransmit == true }
         try Task.checkCancellation()
         guard ticket.canTransmit else { throw LinkFailure.uncertain }
     }

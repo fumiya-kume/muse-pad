@@ -212,6 +212,14 @@ enum LinkCommands {
             return
         }
         let params = record["params"] ?? LinkObject()
+        if name == "chat.create", LinkWire.bool((params as? LinkObject)?["confirmed"]) != true {
+            send(id, key: key, error: LinkChatIssue.confirmation.rawValue)
+            return
+        }
+        if ["chat.create", "chat.switch"].contains(name), (params as? LinkObject)?["name"] as? String == nil {
+            send(id, key: key, error: LinkChatIssue.invalidName.rawValue)
+            return
+        }
         guard let args = params as? LinkObject, LinkCommands.accepts(command, args: args),
               let budget = LinkWire.integer(record["timeout_ms"] ?? command.timeoutMS), budget > 0 else {
             send(id, key: key, error: "Invalid parameters")

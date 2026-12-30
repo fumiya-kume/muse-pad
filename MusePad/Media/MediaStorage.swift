@@ -84,8 +84,11 @@ struct MediaStorage {
         try bytes.write(to: file, options: [.atomic, .completeFileProtection])
     }
 
-    func read(owner: String) throws -> MediaChoices {
-        guard try exists(file) else { return MediaChoices() }
+    func read(owner: String, requireExisting: Bool = false) throws -> MediaChoices {
+        guard try exists(file) else {
+            if requireExisting { throw LinkFailure.storage }
+            return MediaChoices()
+        }
         let info = try file.resourceValues(forKeys: [.fileSizeKey])
         guard let bytes = info.fileSize, bytes <= 12 * 1024 * 1024 else { throw RoomFailure("Unreadable audio preferences.") }
         let record = try JSONDecoder().decode(Record.self, from: Data(contentsOf: file))
@@ -93,6 +96,7 @@ struct MediaStorage {
             throw RoomFailure("Damaged audio preferences.")
         }
         guard record.scope == digest(Data(owner.utf8)) else {
+            if requireExisting { throw LinkFailure.storage }
             try erase()
             return MediaChoices()
         }

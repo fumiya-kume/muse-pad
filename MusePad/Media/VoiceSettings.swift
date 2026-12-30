@@ -4,6 +4,7 @@ import UIKit
 
 struct VoiceSettings: View {
     @ObservedObject var media: MuseMedia
+    var showPhraseFirst = false
     @Environment(\.openURL) private var openURL
     @State private var phrase = ""
     @State private var deleting = false
@@ -18,11 +19,16 @@ struct VoiceSettings: View {
     }
     var body: some View {
         Form {
-            conversation
-            listening
-            methodSettings
-            privacy
-            output
+            if showPhraseFirst {
+                methodSettings
+                listening
+            } else {
+                conversation
+                listening
+                methodSettings
+                privacy
+                output
+            }
             if let warning = media.warning {
                 Section {
                     Label(warning, systemImage: "exclamationmark.triangle")
@@ -32,7 +38,8 @@ struct VoiceSettings: View {
                 }
             }
         }
-        .navigationTitle(cabinText("Conversation", "会話"))
+        .navigationTitle(showPhraseFirst ? cabinText("Choose a wake phrase", "合言葉の選択") :
+                         cabinText("Conversation", "会話"))
         .onAppear { phrase = media.choices.personalText }
         .alert(cabinText("Delete private practice?", "端末内の練習データを消去しますか？"), isPresented: $deleting) {
             Button(cabinText("Delete", "消去"), role: .destructive) { media.deleteProfile() }
@@ -90,7 +97,6 @@ struct VoiceSettings: View {
             if media.cleanupPending {
                 Label(cabinText("The last call end is unconfirmed. Automatic listening is paused.",
                                 "前回の通話の終了を確認できません。待ち受けを一時停止しました。"), systemImage: "exclamationmark.triangle")
-                Button(cabinText("Resume listening anyway", "待ち受けを再開する")) { media.bus.linkAudio.resumeWake() }
             }
             if media.recognitionFailures >= 5 && media.choices.enabled {
                 Button(cabinText("Retry listening", "待ち受けを再試行")) { media.setWake(true) }
@@ -161,8 +167,8 @@ struct VoiceSettings: View {
         } header: {
             Text(cabinText("Incoming invitations", "Museからのお誘い"))
         } footer: {
-            Text(cabinText("With listening enabled, after a spoken invitation ends, the microphone opens for up to 15 seconds and sends your answer to Muse. Leave off for buttons only.",
-                           "待ち受け中にお誘いの音声が終わると、最長15秒間マイクを開き、お返事の音声をMuseに送ります。オフではボタンだけで返事できます。"))
+            Text(cabinText("After the invitation, the microphone sends your answer to Muse. Each answer has 15 seconds, plus up to 6 seconds for a reply in progress. MusePad can ask twice more. Leave off for buttons only.",
+                           "案内のあと、マイクでお返事をMuseに送ります。1回15秒で、返事の途中なら最長6秒延長します。聞き直しは2回までです。オフではボタンだけで応答できます。"))
         }
     }
     private var output: some View {

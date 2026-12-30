@@ -6,7 +6,7 @@ struct TalkPane: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: bus.media.inCall ? 6 : 12) {
             HStack(spacing: 10) {
                 if room.local && room.tour == .sample {
                     Label(cabinText("Sample chat", "サンプル会話"), systemImage: "sparkles")
@@ -17,6 +17,16 @@ struct TalkPane: View {
                         .font(.title2.bold()).lineLimit(1)
                 }
                 Spacer()
+                if bus.media.inCall {
+                    Label(bus.media.video ? cabinText("Video", "映像通話") : cabinText("Voice", "音声通話"),
+                          systemImage: bus.media.video ? "video.fill" : "phone.fill")
+                        .font(.subheadline.bold())
+                        .lineLimit(1)
+                        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                        .foregroundStyle(CabinPaint.honey)
+                        .layoutPriority(1)
+                        .accessibilityIdentifier("chat.method")
+                }
                 if bus.media.inCall, bus.switchChat != nil {
                     Button { room.present(.nextChat) } label: {
                         Image(systemName: "bubble.left.and.bubble.right")
@@ -29,6 +39,12 @@ struct TalkPane: View {
                         room.move(to: .center)
                     }
                 }
+            }
+            if bus.link.awaitingCallEnd, bus.media.inCall {
+                Label(cabinText("Call end pending · Listening paused", "終話確認中・待受停止"),
+                      systemImage: "phone.down.fill")
+                    .font(.callout.bold()).foregroundStyle(CabinPaint.honey)
+                    .accessibilityIdentifier("chat.pendingEnd")
             }
             if room.local {
                 if room.tour == .sample { SampleDialogue() }
@@ -51,7 +67,7 @@ struct TalkPane: View {
                 }
             }
         }
-        .padding(.vertical, 20).padding(.horizontal, 24)
+        .padding(.vertical, bus.media.inCall ? 10 : 20).padding(.horizontal, bus.media.inCall ? 16 : 24)
         .foregroundStyle(.white)
     }
 
@@ -161,33 +177,85 @@ private struct InviteCard: View {
     @EnvironmentObject var bus: RoomBus
     let topic: String
     var body: some View {
+        // Bind both buttons to this invitation before SwiftUI delivers a tap.
+        let answer = bus.answer
+        let presentation = bus.media.invitationPresentation
         ScrollView {
-            VStack(spacing: 18) {
+            VStack(spacing: 14) {
                 if bus.link.vaultAccess == .ready, let url = bus.link.avatar, let image = UIImage(contentsOfFile: url.path) {
-                    Image(uiImage: image).resizable().scaledToFill().frame(width: 88, height: 88).clipShape(Circle())
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .frame(maxWidth: 180, maxHeight: 154)
+                        .accessibilityHidden(true)
                 } else {
                     Image(systemName: "person.crop.circle.fill")
                         .font(.system(size: 58)).foregroundStyle(CabinPaint.cream)
+                        .accessibilityHidden(true)
                 }
                 Text(topic).font(.title2.bold()).multilineTextAlignment(.center)
-                if let detail = bus.media.invitationDetail { Text(detail).font(.headline) }
+                    .accessibilityIdentifier("invitation.topic")
+                if let detail = bus.media.invitationDetail {
+                    if presentation == .clarify {
+                        Label(detail, systemImage: "questionmark.bubble.fill")
+                            .font(.headline).foregroundStyle(.black)
+                            .padding(14)
+                            .background(.yellow, in: RoundedRectangle(cornerRadius: 15))
+                            .accessibilityIdentifier("invitation.clarify")
+                    } else {
+                        Text(detail).font(.headline).multilineTextAlignment(.center)
+                    }
+                }
             }.frame(maxWidth: .infinity)
         }
-        RoomActionPair {
-            Button(cabinText("Decline", "辞退")) { bus.answer?(false) }.buttonStyle(CabinPill(warning: true))
-            Button(cabinText("Answer", "応答")) { bus.answer?(true) }
-                .font(.headline).padding(.horizontal, 20).frame(minHeight: 49)
-                .foregroundStyle(.white).background(Color(red: 0.01, green: 0.47, blue: 0.31), in: Capsule())
-                .buttonStyle(.plain)
+        if presentation == .connecting {
+            ProgressView().tint(.white).frame(maxWidth: .infinity, minHeight: 49)
+                .accessibilityLabel(cabinText("Connecting", "接続中"))
+        } else {
+            RoomActionPair {
+                Button(cabinText("Decline", "辞退")) { answer?(false) }
+                    .buttonStyle(CabinPill(warning: true))
+                    .accessibilityIdentifier("invitation.decline")
+                Button(cabinText("Answer", "応答")) { answer?(true) }
+                    .font(.headline).padding(.horizontal, 20).frame(minHeight: 49)
+                    .foregroundStyle(.white).background(Color(red: 0.01, green: 0.47, blue: 0.31), in: Capsule())
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("invitation.answer")
+            }
         }
+    }
+}
+
+struct TranscriptPosition {
+    private(set) var following = true
+    private(set) var dragging = false
+    private var height: CGFloat = 0
+    private var bottom: CGFloat?
+
+    var shouldScroll: Bool { following && !dragging }
+
+    mutating func drag(_ value: Bool) { dragging = value }
+    mutating func latest() { following = true }
+
+    mutating func resize(_ visible: CGFloat) {
+        height = visible
+        reconcile()
+    }
+
+    mutating func move(to edge: CGFloat) {
+        bottom = edge
+        reconcile()
+    }
+
+    private mutating func reconcile() {
+        guard let bottom, height > 0 else { return }
+        if bottom <= height + 1 { following = true }
+        else if dragging { following = false }
     }
 }
 
 private struct Transcript: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
-    @State private var following = true
-    @State private var dragging = false
+    @State private var position = TranscriptPosition()
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -219,27 +287,34 @@ private struct Transcript: View {
             .background(GeometryReader { frame in
                 Color.clear.preference(key: HeightPreference.self, value: frame.size.height)
             })
-            .onPreferenceChange(HeightPreference.self) { visibleHeight = $0 }
-            .onPreferenceChange(BottomPreference.self) { y in
-                if y <= visibleHeight + 12 { following = true }
-                else if dragging { following = false }
+            .onPreferenceChange(HeightPreference.self) { height in
+                position.resize(height)
+                if position.shouldScroll { proxy.scrollTo("bottom", anchor: .bottom) }
             }
-            .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in dragging = true }
-                .onEnded { _ in dragging = false })
+            .onPreferenceChange(BottomPreference.self) { position.move(to: $0) }
+            .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in position.drag(true) }
+                .onEnded { _ in position.drag(false) })
             .simultaneousGesture(TapGesture().onEnded { if !room.rightOccupied { room.tapMuse() } })
             .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
             .onChange(of: bus.lines) { _, _ in
-                if following && !dragging { proxy.scrollTo("bottom", anchor: .bottom) }
+                if position.shouldScroll { proxy.scrollTo("bottom", anchor: .bottom) }
             }
-            if !following {
-                Button(cabinText("Latest", "最新へ")) {
-                    following = true
+            if !position.following {
+                Button {
+                    position.latest()
                     proxy.scrollTo("bottom", anchor: .bottom)
-                }.frame(minHeight: 44)
+                } label: {
+                    Label(cabinText("Latest", "最新へ"), systemImage: "arrow.down.circle.fill")
+                        .font(.headline).foregroundStyle(CabinPaint.pine)
+                        .padding(.horizontal, 18).frame(minHeight: 44)
+                        .background(CabinPaint.cream, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("chat.latest")
             }
         }
     }
-    @State private var visibleHeight: CGFloat = 0
 }
 
 private struct HeightPreference: PreferenceKey {

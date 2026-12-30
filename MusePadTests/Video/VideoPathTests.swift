@@ -168,3 +168,22 @@ final class VideoPathTests: XCTestCase {
     }
     #endif
 }
+
+extension VideoPathTests {
+    func testCongestedUDPDoesNotTearDownTheSocketOrExtendTheMediaDeadline() throws {
+        for path in try paths() {
+            for code: POSIXErrorCode in [.EAGAIN, .EINTR, .ENOBUFS, .ENETUNREACH, .ETIMEDOUT] {
+                XCTAssertEqual(path.canDropDatagram(code), !path.tcp)
+            }
+            XCTAssertFalse(path.canDropDatagram(.EBADF))
+            var consent = VideoConsent()
+            consent.ready(path, now: 0)
+            let check = try XCTUnwrap(consent.checks(now: 0).first)
+            XCTAssertTrue(consent.consume(check.transaction, path: path, now: 0))
+            consent.receivedRTP(on: path, now: 1)
+            consent.ready(path, now: 10)
+            XCTAssertNil(consent.failure(now: 10.99))
+            XCTAssertEqual(consent.failure(now: 11), "media_lost")
+        }
+    }
+}

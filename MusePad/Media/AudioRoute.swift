@@ -62,3 +62,24 @@ struct AudioRouteWatch {
         return true
     }
 }
+
+/// Input ownership and recognition failures have different lifecycles.
+/// Only the former can be retried after a route or availability change.
+struct AudioInputRecovery {
+    private(set) var retryAt: Double?
+    private var delay = 1.0
+    var waiting: Bool { retryAt != nil }
+    func permits(_ now: Double) -> Bool { retryAt.map { now >= $0 } ?? true }
+
+    mutating func failed(_ now: Double) {
+        retryAt = now + delay
+        delay = min(60, delay * 2)
+    }
+
+    mutating func available(_ now: Double) {
+        guard let retryAt else { return }
+        self.retryAt = min(retryAt, now + 0.5)
+    }
+
+    mutating func reset() { self = AudioInputRecovery() }
+}

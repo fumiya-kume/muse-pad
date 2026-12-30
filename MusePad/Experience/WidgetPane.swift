@@ -11,12 +11,26 @@ struct CardScrollRegion: PreferenceKey {
     }
 }
 
-private struct CardScrollRegionReader: View {
+struct CardScrollRegionReader: View {
     var body: some View {
         GeometryReader { box in
             Color.clear.preference(key: CardScrollRegion.self, value: box.frame(in: .named(CardScrollRegion.space)))
         }
     }
+}
+
+struct CardIndicator: Equatable, Identifiable {
+    let id: String
+    let selected: Bool
+    let full: Bool
+
+    @MainActor static func entries(_ room: RoomController) -> [Self] {
+        let cards = room.nextCards
+        guard cards.count > 1 else { return [] }
+        return cards.map { CardIndicator(id: $0, selected: room.chosen == $0, full: room.fullCard($0)) }
+    }
+
+    var height: CGFloat { full ? 11 : 5 }
 }
 
 private struct CardScrollView<Content: View>: View {
@@ -64,7 +78,8 @@ struct WidgetPane: View {
                     }
                 }
                 Spacer(minLength: 1)
-                RoomPanelActions(showSettings: showSettings, closeID: "widgets.close", close: room.closeCard)
+                RoomPanelActions(showSettings: showSettings, closeID: "widgets.close",
+                                 close: room.closeAction(for: key))
             }
             HStack(spacing: 9) {
                 content
@@ -85,17 +100,18 @@ struct WidgetPane: View {
         case NativeCard.timer: TimerFace()
         case NativeCard.memo: MemoFace()
         case NativeCard.player:
-            if let player = bus.player { player().background(CardScrollRegionReader()) }
+            if let player = bus.player { player() }
         default:
             if let panel = bus.widget { panel(key) }
         }
     }
 
     private var pageControls: some View {
-        let cards = room.nextCards
-        let selected = cards.firstIndex(of: key) ?? 0
-        let first = max(0, min(selected - 2, cards.count - 5))
-        let dots = first..<min(first + 5, cards.count)
+        let dots = CardIndicator.entries(room)
+        let position = (dots.firstIndex(where: \.selected) ?? 0) + 1
+        let ideal = dots.reduce(CGFloat(0)) { $0 + $1.height + 5 }
+        let size = room.fullCard(key) ? cabinText("Tall", "縦長") : cabinText("Short", "標準")
+        let value = cabinText("\(position) of \(dots.count), \(size)", "\(dots.count)枚中\(position)枚目、\(size)")
         return VStack(spacing: 0) {
             Button { room.changeCard(.previous) } label: {
                 Image(systemName: "chevron.up").font(.system(size: 19, weight: .semibold))
@@ -103,13 +119,19 @@ struct WidgetPane: View {
             }
             .accessibilityIdentifier("widgets.previous")
             .accessibilityLabel(cabinText("Previous widget", "前のウィジェット"))
-            VStack(spacing: 5) {
-                ForEach(dots, id: \.self) { index in
-                    Capsule()
-                        .fill(index == selected ? CabinPaint.honey : Color.white.opacity(0.5))
-                        .frame(width: 5, height: index == selected ? 13 : 5)
+            .accessibilityValue(value)
+            GeometryReader { box in
+                let scale = min(1, max(0, box.size.height) / max(1, ideal))
+                VStack(spacing: 5 * scale) {
+                    ForEach(dots) { dot in
+                        Capsule()
+                            .fill(dot.selected ? CabinPaint.honey : Color.white.opacity(0.55))
+                            .frame(width: dot.selected ? 12 : 5, height: dot.height * scale)
+                    }
                 }
+                .frame(width: box.size.width, height: box.size.height)
             }
+            .frame(width: 44).frame(idealHeight: ideal, maxHeight: ideal)
             .accessibilityHidden(true)
             Button { room.changeCard(.next) } label: {
                 Image(systemName: "chevron.down").font(.system(size: 19, weight: .semibold))
@@ -117,6 +139,7 @@ struct WidgetPane: View {
             }
             .accessibilityIdentifier("widgets.next")
             .accessibilityLabel(cabinText("Next widget", "次のウィジェット"))
+            .accessibilityValue(value)
         }
         .font(.headline)
         .buttonStyle(.plain)

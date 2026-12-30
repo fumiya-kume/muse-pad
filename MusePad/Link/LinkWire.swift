@@ -176,6 +176,8 @@ struct LinkAccount: Codable {
     var rotation: Date?
     private(set) var lastWake: Date?
     var boundVM: String?
+    /// A hostname fallback is adequate for routing, never for migrating data.
+    var explicitVM: String?
 
     init(provision: LinkObject, node: String, now: Date = Date()) throws {
         guard provision["ssid"] is String, provision["password"] is String,
@@ -229,6 +231,8 @@ struct LinkVM {
     let id: String
     let auth: String
     let isDefault: Bool
+    let explicitID: String?
+    let suspended: Bool
 
     init?(_ entry: LinkObject) {
         guard let token = LinkRules.token(entry["vm_auth_token"]) else { return nil }
@@ -241,6 +245,8 @@ struct LinkVM {
               let id = LinkRules.vmID(entry["vm_id"]) ?? LinkRules.vmID(url.host?.components(separatedBy: ".").first)
         else { return nil }
         self.id = id
+        explicitID = LinkRules.vmID(entry["vm_id"])
+        suspended = entry["vm_state"] as? String == "SUSPENDED"
         auth = token
         isDefault = LinkWire.bool(entry["default"]) ?? LinkWire.bool(entry["is_default"]) ?? false
     }

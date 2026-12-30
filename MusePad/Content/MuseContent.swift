@@ -215,6 +215,7 @@ import UIKit
         bus.memo = ""
         bus.widgets = []
         bus.scheduledWidget = nil
+        bus.scheduledWidgetsBySide = [:]
         bus.selectedWidget = nil
         bus.customScene = false
         bus.contentRevision = UUID()
@@ -488,7 +489,9 @@ extension MuseContent {
     private func updateWindow() {
         var calendar = Calendar.autoupdatingCurrent
         calendar.timeZone = delivery.zone()
-        let due = library.scheduled(at: RoomMinute(at: now(), calendar: calendar))
+        let dueBySide = library.scheduledBySide(at: RoomMinute(at: now(), calendar: calendar))
+        if bus?.scheduledWidgetsBySide != dueBySide { bus?.scheduledWidgetsBySide = dueBySide }
+        let due = dueBySide.values.min()
         if bus?.scheduledWidget != due { bus?.scheduledWidget = due }
     }
 

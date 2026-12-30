@@ -13,6 +13,9 @@ struct RoomSheet: View {
             Group {
                 switch destination {
                 case .settings: RoomSettings()
+                case .wakeSettings:
+                    if let choose = bus.wakeChoiceSettings { choose() }
+                    else { RoomSettings() }
                 case .memo: MemoEditor()
                 case .nextChat: ChatSelection()
                 case .updates: VersionPage(releases: room.releases)
@@ -116,6 +119,7 @@ struct RoomSettings: View {
                         Button(cabinText("Reconnect", "再接続"), action: bus.reconnect)
                         if let upload = bus.fileTransfer { upload() }
                         pairingLink(cabinText("Manage pairing", "ペアリングを管理"))
+                        RegistrationRemoval(recovery: false, repeatPairing: true)
                         RegistrationRemoval(recovery: false)
                     }
                     if bus.link.tokenSuffix != nil {
@@ -292,6 +296,28 @@ private struct RegistrationHelp: View {
 private struct RegistrationRemoval: View {
     @EnvironmentObject var bus: RoomBus
     let recovery: Bool
+    var repeatPairing = false
+    private var request: LinkRegistrationRequest {
+        if repeatPairing { return .pairAgain }
+        return recovery ? .recover : .remove
+    }
+    private var buttonName: String {
+        if repeatPairing { return cabinText("Pair again with the same account", "同じ本人で再登録") }
+        if bus.link.status == .damaged { return cabinText("Erase all saved data", "保存データをすべて消去") }
+        return recovery ? cabinText("Review registration reset", "登録情報の初期化を確認")
+                        : cabinText("Remove account", "アカウントを解除")
+    }
+    private var question: String {
+        if repeatPairing { return cabinText("Reset this pairing?", "現在の登録をやり直しますか？") }
+        return recovery ? cabinText("Erase and set up again?", "消去して設定をやり直しますか？")
+                        : cabinText("Remove this account?", "このアカウントを解除しますか？")
+    }
+    private var warning: String {
+        guard repeatPairing else { return eraseWarning }
+        return cabinText(
+            "This removes the current pairing and its local data now. Only the chat list and selection can return after pairing with the same personal token and verified destination. Enter your token again and start pairing when ready.",
+            "今の登録とこの端末の個人データを消去します。会話の一覧と選択だけは、同じ本人のトークンと接続先を再確認できた場合に戻ります。トークンを再入力し、準備ができたらペアリングを開始してください。")
+    }
     @State private var checking: UUID?
     @State private var review: LinkRegistrationReview?
     @State private var confirming = false
@@ -306,7 +332,7 @@ private struct RegistrationRemoval: View {
             Task {
                 defer { if checking == attempt { checking = nil } }
                 do {
-                    let choice = try await prepare(recovery ? .recover : .remove)
+                    let choice = try await prepare(request)
                     guard checking == attempt, !Task.isCancelled else { bus.cancelRegistration(choice); return }
                     review = choice
                     confirming = true
@@ -314,16 +340,14 @@ private struct RegistrationRemoval: View {
                 catch { if checking == attempt { self.error = verificationHelp } }
             }
         } label: {
-            Text(recovery ? cabinText("Review registration reset", "登録情報の初期化を確認") :
-                            cabinText("Remove account", "アカウントを解除"))
+            Text(buttonName)
         }
         .disabled(checking != nil || bus.reviewRegistration == nil)
-        .accessibilityIdentifier(recovery ? "setup.reviewRecovery" : "settings.reviewRemoval")
-        .alert(recovery ? cabinText("Erase and set up again?", "消去して設定をやり直しますか？") :
-                          cabinText("Remove this account?", "このアカウントを解除しますか？"),
-               isPresented: $confirming) {
+        .accessibilityIdentifier(repeatPairing ? "settings.pairAgain" : recovery ? "setup.reviewRecovery" : "settings.reviewRemoval")
+        .alert(question, isPresented: $confirming) {
             Button(cabinText("Cancel", "キャンセル"), role: .cancel) { dismiss() }
-            Button(recovery ? cabinText("Erase registration and data", "登録とデータを消去") :
+            Button(repeatPairing ? cabinText("Reset pairing", "再登録の準備をする") :
+                   recovery ? cabinText("Erase registration and data", "登録とデータを消去") :
                               cabinText("Remove", "解除"), role: .destructive) {
                 guard let choice = review, let erase = bus.unpair else { dismiss(); return }
                 review = nil
@@ -333,9 +357,9 @@ private struct RegistrationRemoval: View {
                     self.error = cabinText("Couldn’t complete removal. Check your registration again.",
                                            "消去を完了できませんでした。登録情報を再読み込みしてください。")
                 }
-            }.accessibilityIdentifier("setup.confirmRemoval")
+            }.accessibilityIdentifier(repeatPairing ? "setup.confirmPairAgain" : "setup.confirmRemoval")
         } message: {
-            Text(eraseWarning)
+            Text(warning)
         }
         .onChange(of: bus.conditions.foreground) { _, active in
             if !active { dismiss() }
@@ -646,6 +670,7 @@ struct PairingSteps: View {
                 Label(cabinText("This pairing is no longer valid. Save your token and pair this iPad again.",
                                 "ペアリングが無効になりました。トークンを保存して、このiPadをもう一度接続してください。"),
                       systemImage: "exclamationmark.triangle")
+                RegistrationRemoval(recovery: false)
             }
         }
         Section {

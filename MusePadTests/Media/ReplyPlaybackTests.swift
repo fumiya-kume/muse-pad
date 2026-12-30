@@ -155,3 +155,48 @@ final class ReplyPlaybackTests: XCTestCase {
     }
 }
 #endif
+
+#if os(iOS)
+extension ReplyPlaybackTests {
+    @MainActor func testShortReplyGapRejectsRoomNoiseButTapEndsItImmediately() throws {
+        let p = ReplyPlayback()
+        p.call.gate.inputLatency = 0
+        p.call.gate.outputLatency = 0
+        p.receive(480)
+        p.media.event(.speechStarted, for: p.call)
+        XCTAssertEqual(p.call.gate.queuedSamples, 480)
+        try XCTUnwrap(p.done.first)()
+        let gap = p.call.replyGapUntil
+        XCTAssertFalse(p.call.acceptsInput(at: gap - 0.1))
+        p.media.event(.speechStarted, for: p.call)
+        XCTAssertEqual(p.call.speechStarts, 0)
+        p.receive(480)
+        p.media.interruptReply()
+        XCTAssertEqual(p.call.replyGapUntil, 0)
+        XCTAssertEqual(p.call.gate.queuedSamples, 0)
+        p.done.last?()
+        XCTAssertEqual(p.call.replyGapUntil, 0)
+    }
+}
+#endif
+
+#if os(iOS)
+extension ReplyPlaybackTests {
+    @MainActor func testContinuedSilentVideoPacketsAllowTheNormalIdleCountdown() throws {
+        let p = ReplyPlayback()
+        p.call.gate.video = true
+        p.receive(480, level: 440)
+        try XCTUnwrap(p.done.first)()
+        let start = max(p.call.replyGapUntil, p.call.gate.releaseTime)
+        for n in 0...15 {
+            p.receive(480, level: 0)
+            try XCTUnwrap(p.done.last)()
+            let t = start + Double(n)
+            let result = p.call.clock.check(now: t, available: p.call.acceptsInput(at: t),
+                                            busy: p.call.speaking(at: t))
+            if n == 10 { XCTAssertEqual(result, .waiting(5)) }
+            if n == 15 { XCTAssertEqual(result, .finish) }
+        }
+    }
+}
+#endif

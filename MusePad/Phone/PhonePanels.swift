@@ -53,18 +53,28 @@ struct PhoneOverlay: View {
             }
             .accessibilityAddTraits(.isModal)
             .privacySensitive()
-        } else if phone.usable, !phone.banners.cards.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(phone.banners.cards) { card in
-                    banner(card)
+        } else if phone.usable, !phone.banners.cards.isEmpty,
+                  !phone.bus.phoneCardVisible, phone.bus.media.invitation == nil {
+            GeometryReader { box in
+                let narrow = box.size.width < 580
+                let top: CGFloat = narrow ? 80 : 14
+                let width = min(400, max(0, box.size.width - (narrow ? 32 : 216)))
+                // Leave the update badge, settings and the in-call buttons free.
+                ViewThatFits(in: .vertical) {
+                    stack
+                    ScrollView { stack }.scrollBounceBehavior(.basedOnSize)
                 }
+                .frame(width: width)
+                .frame(maxHeight: max(72, box.size.height - top - 95), alignment: .top)
+                .padding(.leading, 16).padding(.top, top)
             }
-            .frame(maxWidth: 400)
-            .padding(.leading, 16)
-            .padding(.trailing, 66)
-            .padding(.top, 14)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .privacySensitive()
+        }
+    }
+
+    private var stack: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(phone.banners.cards) { card in banner(card) }
         }
     }
 
@@ -88,7 +98,8 @@ struct PhoneOverlay: View {
         }
         .padding(14)
         .foregroundStyle(.white)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .cabinGlass()
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .environment(\.colorScheme, .dark)
         .gesture(DragGesture(minimumDistance: 24).onEnded { gesture in
             if gesture.translation.height < -26 && -gesture.translation.height > abs(gesture.translation.width) {

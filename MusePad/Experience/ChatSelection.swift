@@ -6,23 +6,15 @@ struct ChatSelection: View {
     @State private var name = ""
     @State private var choice = true
     @State private var working = false
-    private struct Greeting: Identifiable {
-        let id = UUID()
-        let owner: String
-        let generation: UInt64
-        let permission: UInt64
-        let label: String
-        let select: Bool
-        let text: String
-    }
-    @State private var confirm: Greeting?
+    @State private var confirm: LinkChatStorage.Confirmation?
+    @State private var operation: Task<Void, Never>?
     @State private var issue: String?
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var valid: Bool {
         !trimmed.isEmpty && trimmed.count <= 32 &&
             trimmed.rangeOfCharacter(from: .controlCharacters) == nil &&
             !bus.link.chatNames.contains(trimmed) &&
-            !["main", "main chat", "メイン", "メインチャット"].contains(trimmed.lowercased())
+            !LinkDestination.isMain(trimmed)
     }
 
     var body: some View {
@@ -37,43 +29,59 @@ struct ChatSelection: View {
         .navigationTitle(cabinText("Chat destination", "会話の保存先"))
         .alert(item: $confirm) { item in
             Alert(title: Text(cabinText("Send this first message?", "この挨拶を送信しますか？")),
-                  message: Text(item.text),
+                  message: Text(item.request.room.name + "\n\n" + item.greeting),
                   primaryButton: .default(Text(cabinText("Send and create", "送信して作成"))) {
                 perform {
-                    guard let create = bus.createChat, bus.link.owner == item.owner,
-                          bus.link.chatStorage == .ready, bus.link.chatGeneration == item.generation,
-                          bus.chatAllowed, item.permission == bus.chatPermissionRevision,
-                          bus.link.greeting == item.text else { throw RoomFailure("Chat unavailable") }
-                    try await create(item.label, item.select)
+                    guard let approve = bus.approveChat else { throw LinkChatIssue.unpaired }
+                    try await approve(item)
                     name = ""
                 }
-            }, secondaryButton: .cancel())
+            }, secondaryButton: .cancel { bus.cancelChat(item) })
         }
-        .onChange(of: bus.link.owner) { _, _ in name = ""; confirm = nil }
-        .onChange(of: bus.link.chatStorage) { _, _ in confirm = nil }
-        .onChange(of: bus.chatPermissionRevision) { _, _ in confirm = nil }
+        .onChange(of: bus.link.owner) { _, _ in name = ""; cancel() }
+        .onChange(of: bus.link.chatStorage) { _, _ in dismissReview() }
+        .onChange(of: bus.link.status) { _, next in if next != .ready { dismissReview() } }
+        .onChange(of: bus.chatPermissionRevision) { _, _ in dismissReview() }
+        .onDisappear { cancel() }
+    }
+
+    private func dismissReview() {
+        if let confirm { bus.cancelChat(confirm) }
+        confirm = nil
+    }
+
+    private func cancel() {
+        operation?.cancel()
+        operation = nil
+        dismissReview()
     }
 
     @ViewBuilder private var destinations: some View {
         Section {
             if let current = bus.link.activeChat {
-                LabeledContent(cabinText("In progress", "会話中"), value: current)
+                let admitted = LinkDestination(name: current, id: bus.link.activeChatID)
+                LabeledContent(cabinText("In progress", "会話中"), value: admitted.label)
             }
-            ForEach(bus.link.chatNames, id: \.self) { chat in
+            ForEach(bus.link.chatDestinations, id: \.id) { chat in
+                let selected = bus.link.selectionID == chat.id && bus.link.selection == chat.name
                 Button {
+                    let owner = bus.link.verifiedMediaOwner
+                    let revision = bus.link.chatGeneration
                     perform {
-                        guard let select = bus.switchChat else { throw RoomFailure("No selection available") }
+                        guard let select = bus.switchDestination else { throw LinkChatIssue.unpaired }
+                        guard let owner, owner == bus.link.verifiedMediaOwner else { throw LinkChatIssue.changed }
+                        guard revision == bus.link.chatGeneration else { throw LinkChatIssue.invalidChats }
                         try await select(chat)
                     }
                 } label: {
                     HStack {
-                        Text(chat == "Main" ? cabinText("Main", "メイン") : chat)
+                        Text(chat.label)
                         Spacer()
-                        if bus.link.selection == chat { Image(systemName: "checkmark") }
+                        if selected { Image(systemName: "checkmark") }
                     }
                 }
-                .disabled(working || bus.link.chatCreating || bus.switchChat == nil)
-                .accessibilityAddTraits(bus.link.selection == chat ? .isSelected : [])
+                .disabled(working || bus.link.chatCreating || bus.switchDestination == nil || bus.link.sending)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         } header: {
             Text(cabinText("Next conversation", "次の会話"))
@@ -88,12 +96,12 @@ struct ChatSelection: View {
             Toggle(cabinText("Use for next conversation", "次の会話で使う"), isOn: $choice)
             Text(bus.link.greeting).italic()
             Button(cabinText("Review first message", "最初のメッセージを確認")) {
-                guard let owner = bus.link.owner, bus.chatAllowed else { return }
-                confirm = Greeting(owner: owner, generation: bus.link.chatGeneration,
-                                   permission: bus.chatPermissionRevision,
-                                   label: trimmed, select: choice, text: bus.link.greeting)
+                guard let review = bus.reviewChat else { return }
+                issue = nil
+                do { confirm = try review(trimmed, choice) }
+                catch { issue = LinkChatIssue.classify(error, state: bus.link.chatStorage).explanation }
             }
-            .disabled(!valid || working || !bus.chatAllowed || bus.createChat == nil || bus.link.chatCreating ||
+            .disabled(!valid || working || !bus.chatAllowed || bus.reviewChat == nil || bus.approveChat == nil || bus.link.chatCreating ||
                       bus.link.status != .ready || bus.link.greeting.isEmpty || bus.link.sending)
         } header: { Text(cabinText("New chat", "新しいチャット")) }
         footer: {
@@ -114,12 +122,12 @@ struct ChatSelection: View {
         guard !working else { return }
         working = true
         issue = nil
-        Task {
-            defer { working = false }
+        self.operation = Task { @MainActor in
+            defer { working = false; self.operation = nil }
             do { try await operation() }
             catch {
-                issue = cabinText("The change wasn’t confirmed. Check your connection and chats before trying again.",
-                                  "変更を確認できません。再試行の前に接続とチャットを確認してください。")
+                guard !Task.isCancelled else { return }
+                issue = LinkChatIssue.classify(error, state: bus.link.chatStorage).explanation
             }
         }
     }

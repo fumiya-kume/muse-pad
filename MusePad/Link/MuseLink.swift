@@ -76,9 +76,16 @@ import CoreBluetooth
         }
         bus.unpair = { [weak self] review, approved in
             guard let self else { throw LinkFailure.closed }
-            let request: LinkRegistrationRequest = review.effect == .recover ? .recover : .remove
-            let effect = try self.registration.consume(review, for: request, approved: approved, current: self.binding)
-            try self.remove(effect == .recover ? .recover : .remove)
+            let request: LinkRegistrationRequest
+            let action: LinkReset
+            switch review.effect {
+            case .pairAgain: request = .pairAgain; action = .pairAgain
+            case .recover: request = .recover; action = .recover
+            case .removeAccount: request = .remove; action = .remove
+            default: throw LinkFailure.refused
+            }
+            _ = try self.registration.consume(review, for: request, approved: approved, current: self.binding)
+            try self.remove(action)
         }
         bus.reconnect = { [weak self] in self?.retry() }
         bus.finishRemoval = { [weak self, weak bus] ticket in
@@ -292,8 +299,14 @@ import CoreBluetooth
         if effect == .unchanged { return }
         if effect == .replaceAccount { try remove(.remove) }
         guard scope == nil, authority == nil else { throw LinkFailure.refused }
-        do { try vault.save(.init(installation: device.installation, sdk: token)) }
-        catch { blockRegistration(.locked); throw error }
+        do {
+            guard let (current, prior) = try readRegistration(), current == device, prior.account == nil else {
+                throw LinkFailure.closed
+            }
+            let keep = prior.destinations?.held(for: token, installation: device.installation) == true
+            try vault.save(.init(installation: device.installation, sdk: token,
+                                 continuation: keep ? prior.continuation : nil))
+        } catch { blockRegistration(.locked); throw error }
         sdk = token
         bus.link.tokenSuffix = "••••"
         bus.link.status = .unpaired
@@ -334,16 +347,30 @@ import CoreBluetooth
                 bus.pairingAccess.cancel()
                 throw CancellationError()
             }
+            let destinations: Data?
             do {
                 guard let (current, stored) = try self.readRegistration(), current == identity,
                       stored.sdk == sdk, stored.account == nil, stored.repair != true else { throw LinkFailure.locked }
+                destinations = stored.destinations?.verified(installation: current.installation, sdk: sdk,
+                                                            account: account, authenticated: vm)
             } catch {
                 self.blockRegistration(error is LinkVaultIssue ? .corrupt : .locked)
                 throw error
             }
             try bus.pairingAccess.commit(id, binding: credentials, bus: bus) {
                 let entry = LinkVault.Entry(installation: identity.installation, sdk: sdk, account: account)
-                try self.vault.save(entry)
+                var staged: URL?
+                if let destinations {
+                    let owner = try LinkOwnerStore.scope(account)
+                    let file = try LinkOwnerStore.folder(owner).appendingPathComponent("destinations.json")
+                    try destinations.write(to: file, options: [.atomic, .completeFileProtection])
+                    staged = file
+                }
+                do { try self.vault.save(entry) }
+                catch {
+                    if let staged { try? LinkVault.removeIfPresent(staged) }
+                    throw error
+                }
                 try self.attach(entry, vm: vm)
             }
         }, ended: { [weak self] message in
@@ -387,6 +414,13 @@ import CoreBluetooth
     private func completeErase() throws {
         guard let bus, let action = erasure.pending else { throw LinkFailure.closed }
         let device = try erasure.complete {
+            vault.pendingDestinations = nil
+            if action.preservesDestinations, let sdk, let account = authority?.entry.account,
+               let owner = try? LinkOwnerStore.scope(account), let device = identity,
+               let book = chats.validatedBook(for: owner) {
+                vault.pendingDestinations = LinkChatContinuity(installation: device.installation, sdk: sdk,
+                                                               account: account, book: book)
+            }
             registration.invalidate()
             bus.pairingAccess.dismiss()
             pairing?.stop()
@@ -407,11 +441,12 @@ import CoreBluetooth
         }
         // Publish a fresh registration only after both stores, the room
         // files and the durable removal records have all been handled.
+        vault.pendingDestinations = nil
         identity = device
         var fresh = RoomLinkState()
         fresh.deviceName = device.name
         fresh.vaultAccess = .ready
-        fresh.status = action == .revoked ? .damaged : .unpaired
+        fresh.status = action.preservesDestinations ? .damaged : .unpaired
         bus.link = fresh
     }
 

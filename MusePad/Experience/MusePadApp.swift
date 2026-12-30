@@ -51,8 +51,12 @@ private struct CabinSnapshot: Equatable {
     var deferring, recording, unlocked, playing, trusted, phonePrompt, training: Bool
     var browserDecision, browserPlaying: Bool
     var spokenPrompt: UUID?
+    var phoneNotes: [UUID]
     var call, invitation, browser, phone, busy, allowed, protected, muted, linked, night: Bool
     var owner: String?
+    var unavailableSince: Date?
+    var suspended: Bool
+    var awaitingEnd: Bool
     var status: LinkStatus
     var vault: LinkVaultAccess
     var rest: CabinRest
@@ -68,12 +72,14 @@ private struct CabinWindow: View {
                       unlocked: room.unlocked, playing: bus.media.playing, trusted: bus.trustedDevicePresent,
                       phonePrompt: bus.phonePromptVisible, training: bus.trainingVisible,
                       browserDecision: bus.browserDecisionVisible, browserPlaying: bus.browserPlaying,
-                      spokenPrompt: bus.spokenPromptID,
+                      spokenPrompt: bus.spokenPromptID, phoneNotes: bus.phoneNoticeIDs,
                       call: bus.media.inCall,
                       invitation: bus.media.invitation != nil, browser: bus.browserVisible,
                       phone: bus.phoneCardVisible, busy: bus.phoneBusy, allowed: bus.presenceAllowed,
                       protected: bus.passcodeSet, muted: room.muted, linked: !room.local,
-                      night: room.isNight, owner: bus.link.owner, status: bus.link.status, vault: bus.link.vaultAccess,
+                      night: room.isNight, owner: bus.link.owner, unavailableSince: bus.link.unavailableSince,
+                      suspended: bus.link.suspended, awaitingEnd: bus.link.awaitingCallEnd,
+                      status: bus.link.status, vault: bus.link.vaultAccess,
                       rest: room.resting, overlay: room.overlay)
     }
 
@@ -111,16 +117,21 @@ private struct CabinWindow: View {
                     Spacer()
                 }.padding(12)
             }
-            if let notice = room.toast, room.resting == .awake, !room.deciding, !bus.browserVisible {
+            if let notice = room.toast, room.resting == .awake, !room.deciding, !bus.browserVisible,
+               !bus.phoneCardVisible, bus.media.invitation == nil {
                 VStack {
                     Button { room.toast = nil } label: {
                         Text(notice)
-                            .font(.headline).multilineTextAlignment(.center)
-                            .padding(.horizontal, 22).padding(.vertical, 13)
-                            .cabinGlass(radius: 24)
+                            .font(.headline).multilineTextAlignment(.center).lineLimit(4)
+                            .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                            .padding(.horizontal, 16).padding(.vertical, 13)
+                            .cabinGlass()
                     }.buttonStyle(.plain).foregroundStyle(.white)
                     Spacer()
-                }.padding(24)
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, room.rightOccupied ? 16 : 132)
+                .padding(.top, 14)
             }
         }
     }

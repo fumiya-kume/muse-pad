@@ -325,7 +325,14 @@ final class CompactRoomTests: XCTestCase {
                             XCTAssertEqual(live.title, music ? room.bus.media.playerTitle : nil)
                             XCTAssertGreaterThanOrEqual(live.top - layout.headerTop - layout.settingsSize, 7.99)
                             let top = size.height - layout.bottom - layout.paneSize.height
-                            XCTAssertGreaterThanOrEqual(top - live.top - live.height, 7.99)
+                            if music {
+                                XCTAssertTrue(live.docked)
+                                XCTAssertGreaterThanOrEqual(live.top - top - layout.paneSize.height, 7.99)
+                                XCTAssertLessThanOrEqual(live.top + live.height, size.height - 53)
+                            } else {
+                                XCTAssertFalse(live.docked)
+                                XCTAssertGreaterThanOrEqual(top - live.top - live.height, 7.99)
+                            }
                             XCTAssertGreaterThanOrEqual(layout.paneSize.height, 299.99)
                             XCTAssertLessThanOrEqual(live.width, size.width - 2 * layout.inset)
                             XCTAssertGreaterThanOrEqual(live.rowHeight, 44)
@@ -375,6 +382,116 @@ final class CompactRoomTests: XCTestCase {
             room.timer.cancel()
             XCTAssertNil(strips())
         }
+    }
+
+    @MainActor func testInCallCardsKeepCaptionAndEndControlSpaceAcrossRotation() throws {
+        try withLiveRoom { room in
+            let bus = room.bus
+            bus.link.owner = "owner"
+            bus.link.status = .ready
+            bus.media.phase = .speak
+            bus.panel = .chat
+            let sizes = [CGSize(width: 320, height: 320), CGSize(width: 320, height: 694),
+                         CGSize(width: 694, height: 320), CGSize(width: 1024, height: 768),
+                         CGSize(width: 768, height: 1024)]
+            for video in [false, true] {
+                bus.media.video = video
+                for item in ["right", NativeCard.player] {
+                    XCTAssertTrue(bus.showWidget(item, 30))
+                    let deadline = room.temporaryDeadline
+                    for size in sizes {
+                        let layout = RoomPaneLayout(size: size, room: room, largeText: true)
+                        let card = try XCTUnwrap(layout.secondaryFrame)
+                        XCTAssertGreaterThanOrEqual(card.minX, 0)
+                        XCTAssertGreaterThanOrEqual(card.minY, 0)
+                        XCTAssertLessThanOrEqual(card.maxX, size.width)
+                        XCTAssertLessThanOrEqual(card.maxY, size.height)
+                        let chat = CGRect(x: size.width - layout.inset - layout.paneSize.width,
+                                          y: size.height - layout.bottom - layout.paneSize.height,
+                                          width: layout.paneSize.width, height: layout.paneSize.height)
+                        XCTAssertFalse(card.intersects(chat))
+                        XCTAssertGreaterThanOrEqual(chat.height, 191)
+                        XCTAssertFalse(layout.showClock)
+                        if layout.sideBySide {
+                            XCTAssertEqual(card.maxY, chat.maxY, accuracy: 0.5)
+                            if item == "right" { XCTAssertGreaterThanOrEqual(card.height, chat.height - 1) }
+                        }
+                        XCTAssertEqual(room.temporaryDeadline, deadline)
+                    }
+                    room.closeCard()
+                    XCTAssertTrue(bus.media.inCall)
+                    XCTAssertNil(room.secondary)
+                }
+            }
+        }
+    }
+
+    @MainActor func testStandbyActionStaysBoundToTrackOrVerifiedUpdateAndYieldsToPriorityAlerts() async throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        let release = PublishedBuild(version: try XCTUnwrap(CabinVersion("1.5")), date: "2025-02-01", changes: [])
+        let store = RoomReleases(current: "1.2", load: { [release] })
+        store.install(in: bus)
+        bus.update(RoomConditions(foreground: true))
+        await store.lookup()
+        XCTAssertEqual(store.state, .newer)
+        XCTAssertNil(room.overlay)
+        for panel in [RoomPanel.widgets, .chat, .center] {
+            room.move(to: panel)
+            XCTAssertEqual(RoomStandbyAction.visible(in: room, releases: store), .updates)
+        }
+        bus.player = { AnyView(Color.clear) }
+        bus.media.playerTitle = "Morning"
+        bus.media.playing = true
+        let song = try XCTUnwrap(RoomStandbyAction.visible(in: room, releases: store))
+        XCTAssertEqual(song, .track("Morning"))
+        RoomStandbyAction.updates.perform(in: room, releases: store)
+        XCTAssertNil(room.overlay)
+        bus.phoneCardVisible = true
+        XCTAssertNil(RoomStandbyAction.visible(in: room, releases: store))
+        song.perform(in: room, releases: store)
+        XCTAssertNil(room.temporary)
+        bus.phoneCardVisible = false
+        bus.media.wakeUnavailable = true
+        XCTAssertNil(RoomStandbyAction.visible(in: room, releases: store))
+        bus.media.wakeUnavailable = false
+        song.perform(in: room, releases: store)
+        XCTAssertEqual(bus.selectedWidget, NativeCard.player)
+        room.closeCard()
+        bus.media.playing = false
+        song.perform(in: room, releases: store)
+        XCTAssertNil(room.temporary)
+        bus.passcodeSet = true
+        let update = try XCTUnwrap(RoomStandbyAction.visible(in: room, releases: store))
+        XCTAssertEqual(update, .updates)
+        update.perform(in: room, releases: store)
+        XCTAssertEqual(room.overlay, .unlock)
+        XCTAssertEqual(room.expectedOverlay, .updates)
+        let unlock = try XCTUnwrap(room.unlockTarget)
+        XCTAssertTrue(room.acceptUnlock(unlock))
+        XCTAssertEqual(room.destination(for: .unlock), .updates)
+    }
+
+    func testTranscriptLatestDisappearsAtBottomOrWhenResizingRevealsIt() {
+        var position = TranscriptPosition()
+        position.resize(200)
+        position.move(to: 200)
+        XCTAssertTrue(position.shouldScroll)
+        position.drag(true)
+        position.move(to: 210)
+        position.drag(false)
+        XCTAssertFalse(position.following)
+        position.move(to: 350)
+        XCTAssertFalse(position.shouldScroll)
+        position.move(to: 200)
+        XCTAssertTrue(position.following)
+        position.drag(true)
+        position.move(to: 280)
+        position.drag(false)
+        XCTAssertFalse(position.following)
+        position.resize(300)
+        XCTAssertTrue(position.following)
     }
 
     @MainActor func testRotationAndAppSwitchKeepTheDraftPrivateAndRestoreItsOwnThread() throws {

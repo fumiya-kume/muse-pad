@@ -57,6 +57,8 @@ extension LinkVoiceSession {
     var resumeWake: () -> Void = {}
     /// Owned by Media. Each spokenReply suspends until that message has finished.
     var spokenReply: ((Data?, String) async -> Void)?
+    /// Invalidate delayed chat playback as well as audio already in progress.
+    var stopSpeech: () -> Void = {}
     var cancelSpeech: () -> Void = {}
     var wakePaused: (Bool) -> Void = { _ in }
     /// Hold unattended listening while the first acknowledgement is in flight.

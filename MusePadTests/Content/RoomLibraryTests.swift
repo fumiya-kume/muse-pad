@@ -93,6 +93,14 @@ final class RoomLibraryTests: XCTestCase {
         XCTAssertEqual(library.panels.count, 12)
         XCTAssertEqual(library.actions.count, 16)
         XCTAssertEqual(library.scheduled(at: try RoomMinute("7:00")), "b0")
+        let right = try SavedPanel(name: "agenda", asset: RoomAsset(.html, bytes: 5),
+                                   layout: CardLayout(["side": "right"]), window: span,
+                                   words: [], access: WidgetAccess(requesting: []))
+        library.panels.removeLast()
+        try library.put(right)
+        XCTAssertEqual(library.scheduledBySide(at: try RoomMinute("7:00")), [.chat: "agenda", .widgets: "b0"])
+        XCTAssertEqual(library.scheduled(at: try RoomMinute("7:00")), "agenda")
+        XCTAssertTrue(library.scheduledBySide(at: try RoomMinute("8:00")).isEmpty)
         XCTAssertNil(library.scheduled(at: try RoomMinute("8:00")))
         XCTAssertTrue(JSONSerialization.isValidJSONObject(try card("gold").entry))
     }

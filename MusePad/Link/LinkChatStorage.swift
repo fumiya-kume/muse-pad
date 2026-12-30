@@ -27,6 +27,17 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
         let room: LinkDestination
     }
 
+    struct Confirmation: Identifiable, Equatable {
+        let id = UUID()
+        let request: Creation
+        let greeting: String
+        let select: Bool
+        let owner: String
+        let connection: UUID
+        let revision: UUID
+        let permission: UInt64
+    }
+
     private let read: () throws -> Data?
     private let write: (Data) throws -> Void
     private let writable: () -> Bool
@@ -113,6 +124,7 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
     }
 
     func active() throws -> LinkDestination { try checked().active() }
+    func checkedBook() throws -> LinkChatBook { try checked() }
 
     @discardableResult
     private func commit(_ next: LinkChatBook) throws -> Data {
@@ -132,6 +144,13 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
         guard !creating else { throw LinkFailure.busy }
         var next = try checked()
         try next.choose(name)
+        try commit(next)
+    }
+
+    func choose(destination: LinkDestination) throws {
+        guard !creating else { throw LinkChatIssue.busy }
+        var next = try checked()
+        try next.choose(destination: destination)
         try commit(next)
     }
 
@@ -222,8 +241,9 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
     }
 
     func beginCreation(_ name: String) throws -> Creation {
-        guard !creating, writable() else { throw LinkFailure.busy }
+        guard !creating else { throw LinkChatIssue.busy }
         let next = Creation(room: try checked().proposed(name))
+        guard writable() else { throw LinkChatIssue.storage }
         creation = next
         changed?()
         return next

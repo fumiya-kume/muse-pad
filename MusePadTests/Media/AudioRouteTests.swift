@@ -109,3 +109,50 @@ final class AudioRouteTests: XCTestCase {
     func close() { closes += 1 }
 }
 #endif
+
+extension AudioRouteTests {
+    func testInputRecoveryBacksOffAndCanBePromptedByAnAvailabilityChange() {
+        var recovery = AudioInputRecovery()
+        XCTAssertTrue(recovery.permits(0))
+        recovery.failed(2)
+        XCTAssertFalse(recovery.permits(2.99))
+        XCTAssertTrue(recovery.permits(3))
+        recovery.failed(3)
+        XCTAssertEqual(recovery.retryAt, 5)
+        recovery.available(3.1)
+        XCTAssertTrue(recovery.permits(3.61))
+        recovery.reset()
+        XCTAssertFalse(recovery.waiting)
+    }
+
+    #if os(iOS)
+    @MainActor func testSystemInputMuteDoesNotAlterUserLockOrRedial() {
+        let bus = RoomBus()
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
+        bus.link.owner = "test"
+        bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "test"))
+        let media = MuseMedia(bus: bus)
+        media.owner = "test"
+        let run = LiveAudioCall(origin: .tap, video: false, now: media.now, chat: "Main",
+                                previous: [], wait: .standard)
+        let transport = RouteVoiceSession()
+        run.ready = true
+        run.session = transport
+        media.call = run
+        media.observeInputMute(true, at: media.now)
+        XCTAssertEqual(transport.closes, 1)
+        XCTAssertEqual(transport.discards, 1)
+        XCTAssertFalse(media.canCall)
+        XCTAssertFalse(bus.conditions.muted)
+        bus.conditions.muted = true
+        media.observeInputMute(false, at: media.now + 1)
+        XCTAssertTrue(bus.conditions.muted)
+        XCTAssertFalse(media.canCall)
+        bus.conditions.muted = false
+        XCTAssertTrue(media.canCall)
+        XCTAssertNil(media.call)
+        XCTAssertFalse(media.device.capturing)
+    }
+    #endif
+}

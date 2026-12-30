@@ -7,7 +7,21 @@ struct LinkDestination: Codable, Equatable {
     var thread: String? { id?.uuidString.lowercased() }
 
     static func isMain(_ value: String) -> Bool {
-        ["main", "main chat", "メイン", "メインチャット"].contains(value.lowercased())
+        ["main", "main chat", "メイン", "メインチャット", "主对话", "主對話"].contains(value.lowercased())
+    }
+
+    static func validLocalName(_ name: String) -> Bool {
+        (1...32).contains(name.count) && name.trimmingCharacters(in: .whitespacesAndNewlines) == name
+            && name.rangeOfCharacter(from: .controlCharacters) == nil
+    }
+
+    var valid: Bool { self == .main || (id != nil && Self.validLocalName(name)) }
+
+    var label: String {
+        guard valid else { return cabinText("Check chat settings", "保存先を確認") }
+        guard id != nil else { return cabinText("Main", "メイン") }
+        if Self.isMain(name) { return name + cabinText(" (separate chat)", "（別の会話）") }
+        return name
     }
 }
 
@@ -28,10 +42,10 @@ struct LinkChatBook: Codable {
     func proposed(_ raw: String) throws -> LinkDestination {
         _ = try active()
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (1...32).contains(name.count), name.rangeOfCharacter(from: .controlCharacters) == nil,
-              !LinkDestination.isMain(name), !rooms.contains(where: { $0.name == name }) else {
-            throw LinkFailure.invalid
+        guard LinkDestination.validLocalName(name), !LinkDestination.isMain(name) else {
+            throw LinkChatIssue.invalidName
         }
+        guard !rooms.contains(where: { $0.name == name }) else { throw LinkChatIssue.duplicate }
         return LinkDestination(name: name, id: UUID())
     }
 
@@ -59,9 +73,25 @@ struct LinkChatBook: Codable {
 
     mutating func choose(_ name: String) throws {
         _ = try active()
-        if LinkDestination.isMain(name) { selected = nil }
-        else if let room = rooms.first(where: { $0.name == name }) { selected = room.id }
-        else { throw LinkFailure.missing }
+        if let room = rooms.first(where: { $0.name == name }) { selected = room.id }
+        else if LinkDestination.isMain(name) { selected = nil }
+        else { throw LinkChatIssue.unknown }
+    }
+
+    mutating func choose(destination: LinkDestination) throws {
+        _ = try active()
+        guard all.contains(destination) else { throw LinkChatIssue.unknown }
+        selected = destination.id
+    }
+
+    /// One-use attempts for notices and updates stay with the old pairing.
+    func transferable() throws -> Data {
+        _ = try active()
+        var copy = self
+        copy.attemptedDeviceChats = nil
+        let data = try JSONEncoder().encode(copy)
+        guard !Self.restore(data).damaged else { throw LinkChatIssue.invalidChats }
+        return data
     }
 
     private static func records(_ data: Data) -> Self? {
@@ -69,10 +99,9 @@ struct LinkChatBook: Codable {
               (saved.attemptedDeviceChats?.count ?? 0) <= 512 else { return nil }
         var names = Set<String>()
         var ids = saved.attemptedDeviceChats ?? []
-        let blank = LinkChatBook()
         for room in saved.rooms {
             guard let id = room.id, ids.insert(id).inserted, names.insert(room.name).inserted,
-                  (try? blank.proposed(room.name).name) == room.name else { return nil }
+                  LinkDestination.validLocalName(room.name) else { return nil }
         }
         return saved
     }
@@ -175,6 +204,12 @@ enum LinkCaption {
             remaining = remaining[end.upperBound...]
         }
         output += remaining
+        // A stream can stop in the middle of the marker name. Never display
+        // that prefix, even when no colon or closing brackets have arrived.
+        if let marker = output.range(of: "[[", options: .backwards),
+           "[[hatch_widget:".hasPrefix(output[marker.lowerBound...]) {
+            output.removeSubrange(marker.lowerBound...)
+        }
         var result = ""
         for scalar in output.unicodeScalars {
             if CharacterSet.controlCharacters.contains(scalar), ![9, 10, 13].contains(scalar.value) { continue }
@@ -184,6 +219,13 @@ enum LinkCaption {
         return result
     }
 
+    static func readable(_ raw: String) -> String {
+        clean(raw).replacingOccurrences(of: "**", with: "")
+            .components(separatedBy: .newlines)
+            .filter { $0.rangeOfCharacter(from: .alphanumerics) != nil }
+            .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func canonical(_ id: String) -> String {
         let prefix = "assistant-msg-"
         return id.hasPrefix(prefix) ? String(id.dropFirst(prefix.count)) : id
@@ -191,7 +233,9 @@ enum LinkCaption {
 
     static func hidden(_ row: LinkObject) -> Bool {
         let metadata = row["metadata"] as? LinkObject
-        return LinkWire.bool(metadata?["is_commentary"]) == true || row["recipient"] as? String == "commentary" ||
+        return LinkWire.bool(metadata?["is_commentary"]) == true || LinkWire.bool(row["is_commentary"]) == true ||
+            LinkWire.bool(metadata?["is_private"]) == true || LinkWire.bool(row["is_private"]) == true ||
+            row["recipient"] as? String == "commentary" ||
             row["channel"] as? String == "commentary" || row["to"] as? String == "commentary"
     }
 
@@ -237,6 +281,7 @@ struct LinkChatEvent {
     let seq: Int?
     let session: String?
     let threaded: Bool?
+    let earliestMS: Int?
     let commentary: Bool
 
     var assistant: Bool {
@@ -252,10 +297,22 @@ struct LinkChatEvent {
         guard let value = try? LinkWire.object(line), value["type"] as? String == "event",
               let name = value["event"] as? String, let body = value["payload"] as? LinkObject else { return nil }
         let outer = value["session_id"] as? String, inner = body["session_id"] as? String
-        if let outer, let inner, inner != outer { return nil }
-        if let raw = body["session_id"] ?? value["session_id"], !(raw is String || raw is NSNull) { return nil }
+        if value["session_id"] != nil, body["session_id"] != nil, inner != outer { return nil }
+        var earliest: Int?
+        for fields in [value, body] {
+            if let raw = fields["session_id"], !(raw is String || raw is NSNull) { return nil }
+            if let raw = fields["is_thread"], LinkWire.bool(raw) == nil { return nil }
+            for key in ["ts_ms", "created_at_ms", "timestamp_ms"] {
+                guard let raw = fields[key] else { continue }
+                earliest = min(earliest ?? Int.max, LinkWire.integer(raw) ?? Int.min)
+            }
+        }
+        let outerThread = LinkWire.bool(value["is_thread"])
+        let innerThread = LinkWire.bool(body["is_thread"])
+        if let outerThread, let innerThread, outerThread != innerThread { return nil }
         self.session = inner ?? outer
-        self.threaded = LinkWire.bool(body["is_thread"] ?? value["is_thread"])
+        self.threaded = innerThread ?? outerThread
+        self.earliestMS = earliest
         self.name = name
         payload = body
         let server = LinkWire.identifier(body["message_id"] ?? value["message_id"] ?? body["id"], maximum: 512)

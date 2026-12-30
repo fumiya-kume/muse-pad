@@ -58,6 +58,8 @@ private struct CapturedBlock {
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var playbackFormat: AVAudioFormat?
+    private var lead = ReplyLead()
+    private var spoken = SpokenPlayback()
     private var loop: Task<Void, Never>?
     private var shortPlayer: AVAudioPlayer?
     private var configured = false
@@ -111,10 +113,16 @@ private struct CapturedBlock {
         route.changed(now: now, notified: notified, read: currentRoute)
     }
 
+    static func external(_ route: AVAudioSessionRouteDescription) -> Bool {
+        route.outputs.contains { $0.portType != .builtInReceiver && $0.portType != .builtInSpeaker }
+    }
+
     private func configure(input: Bool, duck: Bool) throws {
+        let privateOutput = Self.external(session.currentRoute)
         var options: AVAudioSession.CategoryOptions = [.mixWithOthers]
         if input {
-            options.insert(.defaultToSpeaker)
+            if !privateOutput { options.insert(.defaultToSpeaker) }
+            options.formUnion([.allowBluetoothA2DP, .allowAirPlay])
             #if compiler(>=6.2)
             if #available(iOS 26.0, *) {
                 options.insert(.allowBluetoothHFP)
@@ -133,7 +141,8 @@ private struct CapturedBlock {
         let active = currentRoute()
         // Reusing the standby tap is safe only with its original input and
         // timing. An engine built for a different route must not be reused.
-        guard active.usable(input: input), !installed || (input && active == route.active) else {
+        guard !privateOutput || Self.external(session.currentRoute), active.usable(input: input),
+              !installed || (input && active == route.active) else {
             throw RoomFailure("Audio route changed.")
         }
         route.set(active)
@@ -143,7 +152,9 @@ private struct CapturedBlock {
     /// The caller decides if it may keep a running input across a standby-to-call
     /// transition. On any error the caller tears it down synchronously.
     func capture(duck: Bool, receive: @escaping @MainActor ([Int16]) -> Void) throws {
-        guard Self.microphoneGranted else { throw RoomFailure("Allow microphone access.") }
+        guard Self.microphoneGranted, !AVAudioApplication.shared.isInputMuted else {
+            throw RoomFailure("Allow microphone access.")
+        }
         if capturing {
             if duck != ducking { try configure(input: true, duck: duck) }
             guard capturing, currentRoute() == route.active else { throw RoomFailure("Audio route changed.") }
@@ -217,15 +228,28 @@ private struct CapturedBlock {
               (1...96_000).contains(mono.count),
               let output = AVAudioPCMBuffer(pcmFormat: mix, frameCapacity: AVAudioFrameCount(mono.count)),
               let samples = output.floatChannelData?[0] else { throw RoomFailure("Audio output unavailable.") }
+        let prefix = lead.append(samples: mono.count, at: ProcessInfo.processInfo.systemUptime)
+        if prefix > 0 {
+            guard let silence = AVAudioPCMBuffer(pcmFormat: mix, frameCapacity: AVAudioFrameCount(prefix)),
+                  let target = silence.floatChannelData?[0] else { throw RoomFailure("Audio output unavailable.") }
+            silence.frameLength = silence.frameCapacity
+            target.update(repeating: 0, count: prefix)
+            speaker.scheduleBuffer(silence, completionHandler: nil)
+        }
         output.frameLength = output.frameCapacity
-        for i in mono.indices { samples[i] = Float(mono[i]) / 32_768 }
+        let voice = spoken.level(mono)
+        for i in voice.indices { samples[i] = Float(voice[i]) / 32_768 }
         speaker.scheduleBuffer(output, completionCallbackType: .dataPlayedBack) { _ in
             Task { @MainActor in done() }
         }
         if !speaker.isPlaying { speaker.play() }
     }
 
-    func flush() { player?.stop() }
+    func flush() {
+        lead.reset()
+        spoken = SpokenPlayback()
+        player?.stop()
+    }
     func stopInput() {
         captureID = UUID()
         loop?.cancel()
@@ -265,6 +289,8 @@ private struct CapturedBlock {
         catch { stopEffect(); return 0 }
     }
     func stop() {
+        lead.reset()
+        spoken = SpokenPlayback()
         route.set(nil)
         stopInput()
         stopEffect()

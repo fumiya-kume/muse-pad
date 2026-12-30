@@ -277,7 +277,7 @@ extension MuseContent {
         // Refreshing an already displayed panel updates its contents in place.
         // Preserve that panel's original deadline even when a different save finishes.
         if let showing = bus.selectedWidget { return showing == panel.name }
-        return bus.showWidget(panel.name, 30)
+        return (bus.showWidgetOnUpdate ?? bus.showWidget)(panel.name, 30)
     }
 }
 #endif

@@ -190,3 +190,56 @@ final class NativeMediaTests: XCTestCase {
     }
 }
 #endif
+
+#if os(iOS)
+extension NativeMediaTests {
+    @MainActor func testAmbiguousInvitationClearsOldReplyAndReasksAtMostTwice() throws {
+        for accepted in [true, false] {
+            let bus = RoomBus()
+            let media = MuseMedia(bus: bus)
+            let prompt = SoundOperation("muserooms.call", started: media.now, chat: "Main", pairing: media.generation)
+            prompt.phase = .answering
+            prompt.window.ready(at: media.now)
+            let call = LiveAudioCall(origin: .answer, video: false, now: media.now, chat: "Main",
+                                     previous: [], wait: .standard)
+            let wire = RecordedSession()
+            call.session = wire
+            media.call = call
+            media.sound = prompt
+            bus.media.invitation = "Summary"
+            for attempt in 1...2 {
+                media.event(.speechStarted, for: call)
+                media.event(.audio(Data(count: 800)), for: call)
+                media.event(.response(id: "old", text: "Do not play", final: true), for: call)
+                media.event(.transcript(id: "a\(attempt)", text: "たぶん"), for: call)
+                media.event(.transcript(id: "a\(attempt)", text: "yes"), for: call)
+                media.event(.audio(Data(count: 800)), for: call)
+                XCTAssertTrue(call.bufferedAnswer.isEmpty)
+                XCTAssertEqual(call.bufferedBytes, 0)
+                XCTAssertTrue(bus.lines.isEmpty)
+                XCTAssertEqual(bus.media.invitationPresentation, .clarify)
+                XCTAssertEqual(wire.interrupted, attempt)
+                XCTAssertEqual(prompt.window.retries, attempt)
+                XCTAssertNil(prompt.result)
+            }
+            let final = accepted ? "はい、明日の集合時間をもう一回教えてください。" : "ちょっとわからない"
+            media.event(.transcript(id: "last", text: final), for: call)
+            media.answerByTouch(false)
+            media.settleInvitation(.missed)
+            let result = try XCTUnwrap(prompt.result).get()
+            XCTAssertEqual(result["answer"] as? String, accepted ? "accepted" : "unclear")
+            XCTAssertNil(bus.media.invitation)
+            XCTAssertEqual(bus.media.invitationPresentation, .normal)
+            XCTAssertEqual(wire.closed, accepted ? 0 : 1)
+            if accepted {
+                XCTAssertTrue(media.call === call)
+                XCTAssertEqual(bus.lines.map(\.text), [final])
+                media.finishCall(cue: false)
+            } else {
+                XCTAssertNil(media.call)
+                XCTAssertTrue((result["note"] as? String)?.contains("unclear") == true)
+            }
+        }
+    }
+}
+#endif

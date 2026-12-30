@@ -8,9 +8,18 @@ import UIKit
     let video: Bool
     let start: Double
     let chat: String
+    let thread: UUID?
+    let chatGeneration: UInt64
     let previous: [RoomLine]
     var session: (any LinkVoiceSession)?
     var gate = PlaybackGate()
+    var replyGapUntil = 0.0
+    func speaking(at time: Double) -> Bool {
+        gate.audibleSamples > 0 || time < replyGapUntil
+    }
+    func acceptsInput(at time: Double) -> Bool {
+        !speaking(at: time) && gate.permits(time)
+    }
     var pacer = FramePacer()
     var log = ConversationLog()
     var clock: CallClock
@@ -47,15 +56,19 @@ import UIKit
     var remoteSuccess = ExecutedShortcuts()
     var allowShortcuts = false
     var bufferedAnswer: [LinkVoiceEvent] = []
+    var awaitingNewAnswer = false
     var bufferedBytes = 0
     var bufferedText = 0
     var userSpeakingUntil = 0.0
 
-    init(origin: Origin, video: Bool, now: Double, chat: String, previous: [RoomLine], wait: AnswerWait) {
+    init(origin: Origin, video: Bool, now: Double, chat: String, previous: [RoomLine], wait: AnswerWait,
+         thread: UUID? = nil, chatGeneration: UInt64 = 0) {
         self.origin = origin
         self.video = video
         start = now
         self.chat = chat
+        self.thread = thread
+        self.chatGeneration = chatGeneration
         self.previous = previous
         clock = CallClock(now: now, preset: wait)
         waitingAnswer = origin == .answer
@@ -112,11 +125,13 @@ extension MuseMedia {
         }
         if origin == .wake { stopStandby(keepDevice: true) } else { stopStandby() }
         if sound != nil && origin != .answer { cancelSound() }
+        bus.linkAudio.stopSpeech()
         stopReply()
         device.stopEffect()
         closingCueUntil = 0
         let run = LiveAudioCall(origin: origin, video: video, now: now, chat: bus.link.selection,
-                                previous: bus.priorLines(in: bus.link.selection), wait: wait)
+                                previous: bus.priorLines(in: bus.link.selection), wait: wait,
+                                thread: bus.link.selectionID, chatGeneration: bus.link.chatGeneration)
         run.allowShortcuts = origin == .wake && choices.shortcuts.enabled && !video
         run.preRoll = origin == .wake && !initial.isEmpty
         for frame in initial.prefix(50) { run.pacer.add(frame, buffered: true) }
@@ -172,6 +187,22 @@ extension MuseMedia {
     func event(_ event: LinkVoiceEvent, for run: LiveAudioCall) {
         guard call === run, run.drainUntil == nil else { return }
         if run.waitingAnswer {
+            guard let op = sound, op.invitation, op.phase != .connecting, op.result == nil else { return }
+            guard op.currentDestination(), op.phase != .answering || !op.expired(at: now) else {
+                settleInvitation(.missed)
+                return
+            }
+            if run.awaitingNewAnswer {
+                switch event {
+                case .speechStarted: run.awaitingNewAnswer = false
+                case .transcript(let id, let text):
+                    guard !run.transcriptIDs.contains(id),
+                          !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                    run.awaitingNewAnswer = false
+                case .audio, .response, .supplemental, .pending, .thinking: return
+                default: break
+                }
+            }
             switch event {
             case .audio(let bytes): run.bufferedBytes += bytes.count
             case .response(_, let text, _), .supplemental(_, let text): run.bufferedText += text.utf8.count
@@ -205,7 +236,7 @@ extension MuseMedia {
             run.gate.outputLatency = device.outputLatency
             run.ready = true
             if run.waitingAnswer {
-                sound?.responseDue = now + 15
+                sound?.window.ready(at: now)
                 bus.media.invitationDetail = cabinText("Listening for your answer", "お返事を聞いています")
             }
         case .audio(let data):
@@ -217,6 +248,8 @@ extension MuseMedia {
             if held { run.pacer.discard() }
             else { device.discardCaptured(before: now) }
         case .speechStarted:
+            guard !run.speaking(at: now) else { run.pacer.discard(); return }
+            if run.waitingAnswer { sound?.window.speech(at: now) }
             run.speechStarts += 1
             if !run.privacyHeld { beginWidgetUtterance(run) }
             if !run.openingUtterance {
@@ -243,13 +276,24 @@ extension MuseMedia {
                 updateLines(run)
                 scheduleCard(run)
             }
-        case .pending(let pending): run.pending = pending
+        case .pending(let pending):
+            run.pending = pending
+            if run.waitingAnswer { sound?.window.work(pending || run.thinking, at: now) }
         case .thinking(let thinking):
             run.thinking = thinking
+            if run.waitingAnswer { sound?.window.work(thinking || run.pending, at: now) }
             if thinking {
                 // Link emits thinking(true) for an accepted turn. Pending
                 // work alone may instead be an unconfirmed reply or greeting.
-                if run.firstAcceptedAtStart == nil { run.firstAcceptedAtStart = run.speechStarts }
+                if run.firstAcceptedAtStart == nil {
+                    run.firstAcceptedAtStart = run.speechStarts
+                } else {
+                    // Only a new, accepted turn emits this event a second
+                    // time. VAD may not have reported its leading edge.
+                    run.allowShortcuts = false
+                    run.intentUntil = nil
+                    expand(run)
+                }
                 scheduleCard(run)
             }
         case .remoteStop: drain(run)
@@ -287,7 +331,7 @@ extension MuseMedia {
                   self.bus.phonePromptVisible, !self.bus.passcodeSet, !self.bus.trainingVisible,
                   !self.bus.phoneBusy, !self.bus.browserVisible, self.bus.spokenPromptID == nil,
                   self.bus.media.inCall, !self.bus.media.announcement, self.bus.media.invitation == nil,
-                  self.bus.link.activeChat == run.chat else { return .blocked }
+                  self.bus.link.activeChat == run.chat, self.bus.link.activeChatID == run.thread else { return .blocked }
             let instant = self.now
             guard self.conditions.pendingDecision, self.conditions.holdInput, run.privacyHeld,
                   instant >= run.cueEnds, run.gate.permits(instant), run.gate.queuedSamples == 0,
@@ -317,12 +361,12 @@ extension MuseMedia {
                   self.bus.spokenPromptID != nil, run.ready, !run.video, !run.waitingAnswer,
                   run.session != nil, run.drainUntil == nil, self.canCall, self.device.capturing,
                   DeviceAudio.microphoneGranted, AppleListener.authorized, !UIAccessibility.isVoiceOverRunning,
-                  WidgetAuthority(self.bus, on: .prompt)?.canGrant == true, self.bus.media.inCall, self.bus.link.activeChat == run.chat, !self.bus.phonePromptVisible,
+                  WidgetAuthority(self.bus, on: .prompt)?.canGrant == true, self.bus.media.inCall, self.bus.link.activeChat == run.chat, self.bus.link.activeChatID == run.thread, !self.bus.phonePromptVisible,
                   !self.bus.trainingVisible, !self.bus.browserVisible, !self.bus.phoneCardVisible,
                   self.bus.media.invitation == nil, !self.conditions.modal, !self.conditions.holdInput
             else { return .blocked }
             guard self.conditions.pendingDecision, run.privacyHeld, self.now >= run.cueEnds,
-                  run.gate.permits(self.now), run.gate.queuedSamples == 0,
+                  run.acceptsInput(at: self.now), run.gate.queuedSamples == 0,
                   !self.bus.media.playing, self.bus.media.phase != .speak, !self.device.effectPlaying
             else { return .waiting }
             return .ready
@@ -397,7 +441,7 @@ extension MuseMedia {
         }
         let instant = now
         guard !conditions.holdInput, !run.privacyHeld, run.drainUntil == nil,
-              instant >= run.cueEnds, run.gate.permits(instant) else {
+              instant >= run.cueEnds, run.acceptsInput(at: instant) else {
             run.pacer.discard()
             return
         }
@@ -406,10 +450,13 @@ extension MuseMedia {
             return
         }
         let level = VoicePCM.rms(frame)
-        run.clock.meter(level: level, samples: frame.count)
+        if !run.pending && !run.thinking { run.clock.meter(level: level, samples: frame.count) }
         if level >= 120 {
             if run.firstLevel == 0 { run.firstLevel = instant }
-            if instant - run.firstLevel >= 0.06 { run.userSpeakingUntil = instant + 0.20 }
+            if instant - run.firstLevel >= 0.06 {
+                run.userSpeakingUntil = instant + 0.20
+                if run.waitingAnswer { sound?.window.speech(at: instant) }
+            }
         } else { run.firstLevel = 0 }
         if instant - run.lastLevel >= 0.08 {
             run.lastLevel = instant
@@ -466,7 +513,12 @@ extension MuseMedia {
                     guard let self, let run, self.call === run, run.gate.epoch == id, !retired else { return }
                     retired = true
                     run.gate.played(samples: count, audible: audible, epoch: id, now: self.now)
-                    if audible { self.device.discardCaptured(before: run.gate.releaseTime) }
+                    if audible {
+                        // Preserve a short pause between sentences even when
+                        // playback has consumed the last network buffer.
+                        run.replyGapUntil = self.now + 0.55
+                        self.device.discardCaptured(before: run.gate.releaseTime)
+                    }
                 }
             }
         } catch {
@@ -490,7 +542,7 @@ extension MuseMedia {
             return
         }
         synchronizePrivacy(run, held: conditions.holdInput || bus.trainingVisible)
-        let safe = !run.privacyHeld && run.gate.permits(instant) && instant >= run.cueEnds
+        let safe = !run.privacyHeld && run.acceptsInput(at: instant) && instant >= run.cueEnds
         if safe {
             if let frame = run.pacer.packet(now: instant) { run.session?.send(frame) }
         } else {
@@ -499,7 +551,7 @@ extension MuseMedia {
                 run.session?.send(silence)
             }
         }
-        let speaking = run.gate.audibleSamples > 0
+        let speaking = run.speaking(at: instant)
         if run.log.drain(now: instant, speaking: speaking, report: { run.clock.caption($0) }) != nil {
             updateLines(run)
             scheduleCard(run)
@@ -532,7 +584,37 @@ extension MuseMedia {
         run.transcriptIDs.append(id)
         if run.transcriptIDs.count > 128 { run.transcriptIDs.removeFirst() }
         if run.waitingAnswer {
-            guard SpokenText.acceptsInvitation(phrase) else { settleInvitation(.declined); return }
+            guard let op = sound, op.invitation, op.result == nil, op.phase != .connecting,
+                  op.currentDestination() else { return }
+            if op.phase == .answering && op.expired(at: now) { settleInvitation(.missed); return }
+            switch InvitationAnswer.classify(phrase) {
+            case .no:
+                settleInvitation(.declined)
+                return
+            case .unclear:
+                guard op.window.retry(at: now) else { settleInvitation(.unclear); return }
+                // The next answer has its own reply. Drop the previous one
+                // both here and at the transport before inviting more input.
+                run.awaitingNewAnswer = true
+                run.bufferedAnswer.removeAll()
+                run.bufferedBytes = 0
+                run.bufferedText = 0
+                run.pending = false
+                run.thinking = false
+                run.firstLevel = 0
+                run.userSpeakingUntil = 0
+                run.pacer.discard()
+                run.log = ConversationLog()
+                run.session?.interrupt()
+                guard call === run, sound === op else { return }
+                device.discardCaptured(before: now)
+                bus.media.invitationPresentation = .clarify
+                bus.media.invitationDetail = cabinText(
+                    "I couldn’t tell. Say “yes” or “no”, or use the buttons. Try \(op.window.retries + 1) of 3.",
+                    "お返事がわかりませんでした。「はい」「いいえ」と話すか、ボタンを選んでください（\(op.window.retries + 1)/3回目）。")
+                return
+            case .yes: break
+            }
             run.waitingAnswer = false
             settleInvitation(.accepted, keepSession: true)
             guard call === run else { return }
@@ -607,6 +689,7 @@ extension MuseMedia {
         }
     }
     func flush(_ run: LiveAudioCall) {
+        run.replyGapUntil = 0
         run.gate.flush(now: now)
         device.discardCaptured(before: run.gate.releaseTime)
         run.pacer.discard()
@@ -665,10 +748,11 @@ extension MuseMedia {
         let exchange = run.log.lastExchange.map(convert)
         // close() may have synchronously switched the room to its next
         // chat. Never restore these captions under a different destination.
-        if bus.link.selection == run.chat {
+        if bus.link.selection == run.chat && bus.link.selectionID == run.thread &&
+            bus.link.chatGeneration == run.chatGeneration {
             bus.lineDestination = run.chat
             bus.lines = preserve || exchange.isEmpty ? run.previous : exchange
-        } else if bus.lineDestination != bus.link.selection {
+        } else if bus.lineDestination != bus.link.selection || bus.lineThread != bus.link.selectionID {
             bus.lineDestination = bus.link.selection
             bus.lines = []
         }

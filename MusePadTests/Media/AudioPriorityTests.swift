@@ -220,3 +220,55 @@ extension AudioPriorityTests {
     }
 }
 #endif
+
+#if os(iOS)
+extension AudioPriorityTests {
+    @MainActor func testCallEndReleaseReevaluatesEveryCurrentStandbyPermission() {
+        let bus = RoomBus()
+        let media = MuseMedia(bus: bus)
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
+        bus.link.owner = "scope"
+        bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "scope"))
+        media.owner = "scope"
+        media.bind()
+        media.choices.enabled = true
+        @MainActor func eligible() -> Bool { media.eligibleForStandby(microphoneGranted: true) }
+        XCTAssertTrue(eligible())
+        bus.linkAudio.wakeClosing(true)
+        XCTAssertFalse(eligible())
+        bus.linkAudio.wakePaused(true)
+        bus.linkAudio.wakeClosing(false)
+        XCTAssertFalse(eligible())
+        // Keep the transport's other receipt pending until both callback
+        // flags have cleared. No callback can start real audio in this test.
+        bus.link.awaitingCallEnd = true
+        bus.linkAudio.wakePaused(false)
+        XCTAssertFalse(eligible())
+        bus.link.awaitingCallEnd = false
+        XCTAssertTrue(eligible())
+        XCTAssertFalse(media.eligibleForStandby(microphoneGranted: false))
+        bus.conditions.muted = true
+        XCTAssertFalse(eligible())
+        bus.conditions.muted = false
+        bus.conditions.manualRest = true
+        XCTAssertFalse(eligible())
+        bus.conditions.manualRest = false
+        bus.link.status = .offline
+        XCTAssertFalse(eligible())
+        bus.link.status = .ready
+        bus.link.suspended = true
+        XCTAssertFalse(eligible())
+        bus.link.suspended = false
+        media.choices.enabled = false
+        XCTAssertFalse(eligible())
+        media.choices.enabled = true
+        media.choices.method = .paused
+        XCTAssertFalse(eligible())
+        media.choices.method = .standard
+        XCTAssertTrue(eligible())
+        XCTAssertEqual(media.canListen, DeviceAudio.microphoneGranted)
+        XCTAssertFalse(media.device.installed)
+    }
+}
+#endif

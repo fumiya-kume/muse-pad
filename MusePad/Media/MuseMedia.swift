@@ -33,7 +33,14 @@ import UIKit
     }
     @Published var volume = min(100, max(0, UserDefaults.standard.object(forKey: "voice.gain") as? Int ?? 85))
     @Published var warning: String?
-    @Published var damaged = false
+    private(set) var wakeReload = WakeReloadSchedule()
+    @Published var damaged = false {
+        didSet {
+            guard oldValue != damaged else { return }
+            if damaged { wakeReload.failed(at: now) } else { wakeReload.clear() }
+            bus.media.wakeUnavailable = damaged
+        }
+    }
     @Published var cleanupPending = false
     private(set) var waitingForClose = false
     @Published var owner: String?
@@ -57,6 +64,13 @@ import UIKit
     var generation = UUID()
     var permissionID = UUID()
     var interrupted = false
+    var inputRecovery = AudioInputRecovery()
+    private var systemMuted = false
+    private var nextMuteCheck = 0.0
+    var inputUnavailableMessage: String {
+        cabinText("Microphone unavailable. Listening will retry when the input is available.",
+                  "マイクを使用できません。利用可能になったら待ち受けを再確認します。")
+    }
     var blockedUntil = 0.0
     var listeningStarted = 0.0
     var listenerID = UUID()
@@ -125,10 +139,10 @@ import UIKit
             self.music.phonePriority(self.bus.phoneBusy)
         }
         bus.interrupt = { [weak self] in self?.interruptReply() }
-        bus.answer = { [weak self] yes in self?.answerByTouch(yes) }
         bus.setWake = { [weak self] on in self?.setWake(on) }
         bus.trainingOverlay = { [unowned self] in AnyView(TrainingOverlay(media: self)) }
         bus.mediaSettings = { [unowned self] in AnyView(VoiceSettings(media: self)) }
+        bus.wakeChoiceSettings = { [unowned self] in AnyView(VoiceSettings(media: self, showPhraseFirst: true)) }
         bus.shortcutSettings = { [unowned self] in AnyView(QuickSettings(media: self)) }
         bus.musicSettings = { [unowned self] in AnyView(MusicSettings(media: self, deck: music)) }
         bus.voiceNote = { [unowned self] in AnyView(NoteButtons(media: self)) }
@@ -159,25 +173,48 @@ import UIKit
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil,
                                             queue: .main) { [weak self] notification in
             let type = (notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 self.interrupted = type != AVAudioSession.InterruptionType.ended.rawValue
                 if self.interrupted {
                     // The system audio notification may lead CallKit.
+                    self.cancelPendingAccess()
                     self.interruptForPhone(observed: self.bus.phoneBusy)
                     self.halt()
+                } else {
+                    self.inputRecovery.available(self.now)
+                    self.blockedUntil = self.now + 1
+                    self.refreshStandby()
                 }
-                else { self.blockedUntil = self.now + 1; self.refreshStandby() }
             }
         })
         // The reason alone cannot distinguish our own category switch from
         // a physical change. Compare the actual active route after the current
         // synchronous setup completes. Also cover an in-place engine change.
         for event in [AVAudioSession.routeChangeNotification, Notification.Name.AVAudioEngineConfigurationChange] {
-            observers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
+            observers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] note in
+                let value = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
+                let reason = value.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+                if reason == .oldDeviceUnavailable,
+                   let prior = note.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription {
+                    let ended = MainActor.assumeIsolated {
+                        guard let self, DeviceAudio.external(prior),
+                              !DeviceAudio.external(AVAudioSession.sharedInstance().currentRoute) else { return false }
+                        // May arrive during download or before the engine is
+                        // installed, when routeChanged has no active route.
+                        self.audioRouteChanged()
+                        self.inputRecovery.available(self.now)
+                        return true
+                    }
+                    if ended { return }
+                }
                 Task { @MainActor in
-                    guard let self, self.device.routeChanged(now: self.now, notified: true) else { return }
-                    self.audioRouteChanged()
+                    guard let self else { return }
+                    if self.device.routeChanged(now: self.now, notified: true) { self.audioRouteChanged() }
+                    if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable ||
+                        reason == .routeConfigurationChange {
+                        self.inputRecovery.available(self.now)
+                    }
                 }
             })
         }
@@ -193,7 +230,12 @@ import UIKit
                       AVAudioSession.mediaServicesWereLostNotification,
                       UIApplication.didEnterBackgroundNotification] {
             observers.append(center.addObserver(forName: event, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.invalidate() }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if event == AVAudioSession.mediaServicesWereResetNotification { self.interrupted = false }
+                    if event == AVAudioSession.mediaServicesWereLostNotification { self.interrupted = true }
+                    self.invalidate()
+                }
             })
         }
     }
@@ -213,6 +255,7 @@ import UIKit
     }
 
     func invalidate() {
+        inputRecovery.reset()
         permissionID = UUID()
         permissionWaiting = false
         generation = UUID()
@@ -233,7 +276,7 @@ import UIKit
     }
     var physicalAccess: Bool {
         hasCurrentOwner && conditions.foreground && !conditions.muted && !conditions.manualRest &&
-        !interrupted && !conditions.phoneBusy && !bus.phoneBusy &&
+        !interrupted && !systemMuted && !conditions.phoneBusy && !bus.phoneBusy &&
         conditions.presenceAllowed && bus.presenceAllowed
     }
     var canCall: Bool {
@@ -244,11 +287,14 @@ import UIKit
         physicalAccess && training == nil && conditions.authorized && conditions.modal && !conditions.pendingDecision &&
             !conditions.preserveCall && !bus.browserVisible && call == nil
     }
-    var canListen: Bool {
+    var canListen: Bool { eligibleForStandby(microphoneGranted: DeviceAudio.microphoneGranted) }
+
+    func eligibleForStandby(microphoneGranted: Bool) -> Bool {
         canCall && choices.enabled && choices.method != .paused && !waitingForClose && !cleanupPending && !damaged &&
+        !bus.link.suspended && !bus.link.awaitingCallEnd && bus.link.chatStorage == .ready &&
         !bus.phoneCardVisible && !bus.phonePromptVisible && !bus.browserVisible && !bus.trainingVisible &&
         bus.spokenPromptID == nil && bus.link.activeChat == nil && !bus.link.chatCreating &&
-        recognitionFailures < 5 && !permissionWaiting && DeviceAudio.microphoneGranted &&
+        recognitionFailures < 5 && inputRecovery.permits(now) && !permissionWaiting && microphoneGranted &&
         now >= blockedUntil && now >= closingCueUntil && call == nil && speechID == nil &&
         practice == nil && !testing && sound == nil && !recordingNote && pendingAction == nil &&
         !bus.link.sending && noteTask == nil
@@ -314,6 +360,7 @@ import UIKit
             }
             bus.media.wakeEnabled = choices.enabled
         }
+        if state.foreground { observeInputMute(AVAudioApplication.shared.isInputMuted, at: now) }
         if let current = training, !trainingAllowed(current) { cancelTraining(current, error: .changed) }
         if !state.foreground { bus.trustedDevicePresent = false; music.cancelResume() }
         music.phonePriority(state.phoneBusy || bus.phoneBusy)
@@ -365,6 +412,7 @@ import UIKit
     }
 
     func halt() {
+        bus.linkAudio.stopSpeech()
         if let current = training { cancelTraining(current, error: .interrupted) }
         blockedUntil = now + 0.5
         bridge = nil
@@ -415,8 +463,51 @@ import UIKit
         }
     }
 
+    func retryWakeData(at time: Double) {
+        guard damaged, wakeReload.due(at: time), conditions.foreground, hasCurrentOwner, let owner,
+              call == nil, sound == nil, !recordingNote, practice == nil, training == nil,
+              !permissionWaiting, !testing else { return }
+        do {
+            let restored = try storage.read(owner: owner, requireExisting: true)
+            guard choices.method == .paused || choices.method == restored.method else {
+                throw LinkFailure.storage
+            }
+            if restored.method == .trained {
+                guard let trained = restored.trained else { throw LinkFailure.storage }
+                _ = try trained.restore()
+            }
+            choices = restored
+            bus.media.wakeEnabled = restored.enabled
+            damaged = false
+            recognitionFailures = 0
+            warning = nil
+        } catch {
+            wakeReload.failed(at: time)
+        }
+    }
+
+    func observeInputMute(_ muted: Bool, at time: Double) {
+        guard muted != systemMuted else { return }
+        systemMuted = muted
+        if muted {
+            cancelPendingAccess()
+            call?.session?.discardInput()
+            halt()
+            warning = inputUnavailableMessage
+        } else {
+            inputRecovery.available(time)
+            blockedUntil = max(blockedUntil, time + 0.5)
+            if warning == inputUnavailableMessage { warning = nil }
+        }
+    }
+
     func tick() -> UInt64 {
         let time = now
+        if time >= nextMuteCheck {
+            nextMuteCheck = time + 0.25
+            observeInputMute(AVAudioApplication.shared.isInputMuted, at: time)
+        }
+        retryWakeData(at: time)
         if closingCueUntil > 0 && time >= closingCueUntil {
             closingCueUntil = 0
             if call == nil && sound == nil && speechID == nil && !device.capturing { device.stop() }
@@ -432,8 +523,8 @@ import UIKit
         if device.routeChanged(now: time) {
             audioRouteChanged()
         } else if device.installed && (!device.capturing || time - device.lastInput > 3) {
-            warning = cabinText("Check the microphone route.", "マイクの接続先を確認してください。")
-            recognitionFailures += 1
+            warning = inputUnavailableMessage
+            inputRecovery.failed(time)
             audioRouteChanged()
         }
         if approvedTrainer != nil && time >= trainerRecheckAt {
@@ -447,7 +538,7 @@ import UIKit
         if let call { advance(call, now: time) }
         if let sound { advance(sound, now: time) }
         music.refreshIfDue(now: time)
-        if call == nil && sound == nil && !bus.media.wakeListening && bridge == nil { refreshStandby() }
+        if call == nil && sound == nil { refreshStandby() }
         return call == nil && sound == nil ? 65_000_000 : 5_000_000
     }
 

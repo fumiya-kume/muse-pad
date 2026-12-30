@@ -92,35 +92,50 @@ struct MusicCard: View {
     @ObservedObject var deck: MusicDeck
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
-        VStack(spacing: 14) {
-            HStack {
-                Label("iPad Music", systemImage: "music.note").foregroundStyle(.secondary)
-                Spacer()
-                if deck.canList {
-                    Button { deck.toggleQueue() } label: {
-                        Image(systemName: deck.showingQueue ? "rectangle.stack" : "list.bullet")
-                            .frame(width: 44, height: 44)
-                    }.accessibilityLabel(deck.showingQueue ? cabinText("Show song", "曲を表示") :
-                                                cabinText("Show queue", "再生リストを表示"))
+        GeometryReader { box in
+            let compact = box.size.height < 164
+            VStack(spacing: 6) {
+                if !compact {
+                    HStack {
+                        Label(cabinText("iPad Music", "ミュージック"), systemImage: "music.note")
+                            .lineLimit(1).foregroundStyle(.secondary)
+                        Spacer()
+                        if deck.canList {
+                            Button { deck.toggleQueue() } label: {
+                                Image(systemName: deck.showingQueue ? "rectangle.stack" : "list.bullet")
+                                    .frame(width: 44, height: 44)
+                            }.accessibilityLabel(deck.showingQueue ? cabinText("Show song", "曲を表示") :
+                                                    cabinText("Show queue", "再生リストを表示"))
+                        }
+                    }.font(.subheadline.weight(.semibold))
+                    if deck.showingQueue, deck.canList { queue.transition(.opacity) }
+                    else if box.size.height > 235 { details.transition(.opacity) }
+                    else { shortTitle }
+                } else if box.size.height >= 94 {
+                    shortTitle
                 }
-            }.font(.subheadline.weight(.semibold))
-            if deck.showingQueue, deck.canList { queue.transition(.opacity) }
-            else { details.transition(.opacity) }
-            HStack(spacing: 24) {
-                control("backward.fill", cabinText("Previous song", "前の曲"), "media.previous")
-                Button { deck.touch(deck.playing ? "media.pause" : "media.play") } label: {
-                    Image(systemName: deck.playing ? "pause.fill" : "play.fill")
-                        .font(.title2.bold()).foregroundStyle(.black.opacity(0.82)).frame(width: 54, height: 54)
-                        .background(.white, in: Circle())
-                }
-                .accessibilityLabel(deck.playing ? cabinText("Pause", "一時停止") : cabinText("Play", "再生"))
-                control("forward.fill", cabinText("Next song", "次の曲"), "media.next")
+                HStack(spacing: box.size.width < 184 ? 2 : 10) {
+                    control("backward.fill", cabinText("Previous song", "前の曲"), "media.previous")
+                    Button { deck.touch(deck.playing ? "media.pause" : "media.play") } label: {
+                        Image(systemName: deck.playing ? "pause.fill" : "play.fill")
+                            .font(.title2.bold()).foregroundStyle(.black.opacity(0.82)).frame(width: 54, height: 54)
+                            .background(.white, in: Circle())
+                    }
+                    .accessibilityLabel(deck.playing ? cabinText("Pause", "一時停止") : cabinText("Play", "再生"))
+                    control("forward.fill", cabinText("Next song", "次の曲"), "media.next")
+                }.fixedSize()
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: deck.showingQueue)
-        .foregroundStyle(.white).padding(20)
+        .foregroundStyle(.white).padding(.horizontal, 8)
         .buttonStyle(.plain)
         .simultaneousGesture(TapGesture().onEnded { deck.spotlight(touch: true) })
+    }
+    private var shortTitle: some View {
+        ScrollingSongText(text: deck.title ?? cabinText("Song information unavailable", "曲名を取得できません"))
+            .font(.headline)
     }
     private func control(_ icon: String, _ caption: String, _ command: String) -> some View {
         Button { deck.touch(command) } label: {
@@ -180,7 +195,8 @@ struct MusicCard: View {
                     }
                 }
             }
-            .frame(minHeight: 124, idealHeight: 270, maxHeight: 375)
+            .frame(minHeight: 44, idealHeight: 270, maxHeight: 375)
+            .background(CardScrollRegionReader())
             .onChange(of: deck.current, initial: true) { _, value in
                 if let value { reader.scrollTo(value - 1, anchor: .top) }
             }

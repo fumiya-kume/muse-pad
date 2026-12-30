@@ -4,6 +4,104 @@ import SwiftUI
 @testable import MusePad
 
 final class DisplayPriorityTests: XCTestCase {
+    @MainActor func testOpeningEachSideUsesItsOwnScheduleAndKeepsAnOrdinaryChatAvailable() throws {
+        let room = scheduledRoom()
+        let bus = room.bus
+        bus.player = { AnyView(EmptyView()) }
+        bus.scheduledWidgetsBySide = [.widgets: "clouds", .chat: "agenda"]
+        room.move(to: .center)
+        room.move(to: .widgets)
+        XCTAssertEqual(bus.selectedWidget, "clouds")
+        room.move(to: .center)
+        room.move(to: .chat)
+        XCTAssertTrue(room.rightWidget)
+        XCTAssertEqual(bus.selectedWidget, "agenda")
+        room.move(to: .chat)
+        XCTAssertFalse(room.rightWidget)
+        XCTAssertNil(bus.selectedWidget)
+        bus.scheduledWidgetsBySide = [:]
+        bus.scheduledWidget = nil
+        room.move(to: .widgets)
+        XCTAssertEqual(bus.selectedWidget, "shopping")
+        room.move(to: .chat)
+        XCTAssertFalse(room.rightWidget)
+        XCTAssertNil(bus.selectedWidget)
+    }
+
+    @MainActor func testFullDeckIndicatorsWrapAndInterruptedSwipeLeavesCurrentCardIntact() throws {
+        let room = scheduledRoom()
+        let bus = room.bus
+        room.foreground = true
+        bus.widgets = (0..<12).map { RoomWidget(id: "w\($0)", name: "w\($0)", full: $0.isMultiple(of: 2)) }
+        bus.scheduledWidget = nil
+        bus.player = { AnyView(EmptyView()) }
+        room.open(NativeCard.player)
+        let portrait = CGSize(width: 320, height: 694)
+        let turn = RoomPageDrag(room: room, size: portrait, scrolling: false)
+        turn.finish(room: room, size: CGSize(width: 694, height: 320), movement: .next)
+        XCTAssertEqual(bus.selectedWidget, NativeCard.player)
+        turn.finish(room: room, size: portrait, movement: .next)
+        XCTAssertEqual(bus.selectedWidget, "w0")
+        let entries = CardIndicator.entries(room)
+        XCTAssertEqual(entries.map(\.id), room.nextCards)
+        XCTAssertEqual(entries.count, 16)
+        XCTAssertEqual(entries.filter(\.selected).map(\.id), ["w0"])
+        XCTAssertEqual(entries.filter(\.full).count, 6)
+        XCTAssertGreaterThan(entries[1].height, entries[2].height)
+        for _ in 0..<entries.count { room.swipe(.next) }
+        XCTAssertEqual(bus.selectedWidget, "w0")
+        let old = RoomPageDrag(room: room, size: portrait, scrolling: false)
+        room.overlay = .settings
+        room.overlay = nil
+        old.finish(room: room, size: portrait, movement: .previous)
+        XCTAssertEqual(bus.selectedWidget, "w0")
+        XCTAssertTrue(bus.showWidget("w2", 5))
+        let obsolete = room.closeAction(for: "w2")
+        let firstDeadline = try XCTUnwrap(room.temporaryDeadline)
+        XCTAssertTrue(bus.showWidget("w2", 60))
+        let current = room.temporaryDeadline
+        obsolete()
+        room.restoreDisplay(at: firstDeadline)
+        XCTAssertEqual(room.temporaryDeadline, current)
+        XCTAssertEqual(bus.selectedWidget, "w2")
+        XCTAssertTrue(bus.hideWidget())
+    }
+
+    @MainActor func testDismissedInCallCardCannotReturnWithDataOrAStaleTap() throws {
+        let room = RoomController(installFeatures: { _, _ in })
+        let bus = room.bus
+        bus.widgets = [RoomWidget(id: "agenda", name: "agenda", right: true),
+                       RoomWidget(id: "clouds", name: "clouds"),
+                       RoomWidget(id: "shopping", name: "shopping")]
+        bus.scheduledWidget = "agenda"
+        room.resumeSchedule()
+        bus.media.phase = .listen
+        room.sync()
+        XCTAssertTrue(bus.showWidget("clouds", 30))
+        let close = room.closeAction(for: "clouds")
+        close()
+        XCTAssertNil(room.secondary)
+        XCTAssertTrue(bus.media.inCall)
+        let update = try XCTUnwrap(bus.showWidgetOnUpdate)
+        XCTAssertFalse(update("clouds", 30))
+        XCTAssertTrue(update("shopping", 30))
+        close()
+        XCTAssertEqual(room.secondary, "shopping")
+        XCTAssertTrue(bus.showWidget("clouds", 60))
+        close()
+        XCTAssertEqual(room.secondary, "clouds")
+        room.closeCard()
+        XCTAssertFalse(update("clouds", 30))
+        bus.media.phase = .idle
+        room.finishedActivity(deferred: false)
+        XCTAssertEqual(bus.selectedWidget, "agenda")
+        XCTAssertEqual(bus.widgets.count, 3)
+        bus.media.phase = .listen
+        room.sync()
+        XCTAssertTrue(update("clouds", 30))
+        XCTAssertTrue(bus.hideWidget())
+    }
+
     @MainActor private func scheduledRoom() -> RoomController {
         let room = RoomController()
         room.bus.widgets = [

@@ -194,3 +194,86 @@ final class VoicePolicyTests: XCTestCase {
         XCTAssertEqual(log.lines.map(\.text), ["こちらの", "予定です。"])
     }
 }
+
+extension VoicePolicyTests {
+    func testInvitationOpeningWordsRetainARequestAndIgnoreSoundsInsideWords() {
+        for phrase in ["はい、明日の朝の集合場所と電車の時間をもう一度教えてください。",
+                       "うんどうしたの？", "いいよ、何があったの", "Yes, what time is our meeting?",
+                       "ＯＫ、予定を確認して。"] {
+            XCTAssertEqual(InvitationAnswer.classify(phrase), .yes, phrase)
+        }
+        for phrase in ["はい、ちょっと待って", "ううん", "今はいいよ", "また後で", "いいけど忙しい",
+                       "Yes, but later", "Not now", "No thanks", "はい、今はちょっと",
+                       "はい、やっぱりいらない", "yes, but actually I don't want to"] {
+            XCTAssertEqual(InvitationAnswer.classify(phrase), .no, phrase)
+        }
+        for phrase in ["はいしゃ", "うんどうかい", "はい？", "わからない", "はいとかいいえ",
+                       "yesterday", "yes or no", "yes maybe", "no problem", "not sure", "はい、行けたら"] {
+            XCTAssertEqual(InvitationAnswer.classify(phrase), .unclear, phrase)
+        }
+    }
+
+    func testInvitationWindowWaitsForReadinessAndBoundsSpeechGraceAndRetries() {
+        var window = InvitationWindow()
+        XCTAssertFalse(window.expired(at: 70))
+        window.ready(at: 70)
+        window.speech(at: 82.4)
+        XCTAssertTrue(window.expired(at: 85))
+        window.speech(at: 85.5)
+        XCTAssertTrue(window.expired(at: 85.5))
+        window.ready(at: 90)
+        window.speech(at: 102.5)
+        XCTAssertFalse(window.expired(at: 110.99))
+        window.work(true, at: 110)
+        XCTAssertTrue(window.expired(at: 111))
+        window.ready(at: 120)
+        window.work(true, at: 134.9)
+        window.work(false, at: 136)
+        XCTAssertTrue(window.retry(at: 137))
+        XCTAssertEqual(window.end, 152)
+        XCTAssertTrue(window.retry(at: 140))
+        XCTAssertFalse(window.retry(at: 141))
+        XCTAssertEqual(window.retries, 2)
+    }
+
+    func testInvitationButtonWaitsForOriginalEndAndOpensExactlyOnce() {
+        var handoff = InvitationHandoff(at: 10)
+        XCTAssertEqual(handoff.next(at: 13.5, closing: true), .wait)
+        XCTAssertEqual(handoff.next(at: 17.95, closing: true), .wait)
+        XCTAssertEqual(handoff.next(at: 18, closing: false), .open)
+        XCTAssertEqual(handoff.next(at: 18.1, closing: false), .inactive)
+        var late = InvitationHandoff(at: 30)
+        XCTAssertEqual(late.next(at: 38.3, closing: true), .expired)
+        XCTAssertEqual(late.next(at: 39, closing: false), .inactive)
+    }
+}
+
+extension VoicePolicyTests {
+    func testWakeReloadScheduleUsesShortInitialAndMinuteSubsequentIntervals() {
+        var timer = WakeReloadSchedule()
+        XCTAssertFalse(timer.due(at: 100))
+        timer.failed(at: 100)
+        XCTAssertFalse(timer.due(at: 104.999))
+        XCTAssertTrue(timer.due(at: 105))
+        timer.failed(at: 105)
+        XCTAssertEqual(timer.next, 165)
+        timer.failed(at: 180)
+        XCTAssertEqual(timer.next, 240)
+        timer.clear()
+        XCTAssertFalse(timer.due(at: 300))
+        timer.failed(at: 350)
+        XCTAssertEqual(timer.next, 355)
+    }
+}
+
+extension VoicePolicyTests {
+    func testReplyLeadIsSixtyMillisecondsPerBurstInsteadOfPerChunk() {
+        var lead = ReplyLead()
+        XCTAssertEqual(lead.append(samples: 480, at: 10), 1_440)
+        XCTAssertEqual(lead.append(samples: 480, at: 10.010), 0)
+        XCTAssertEqual(lead.append(samples: 480, at: 10.080), 0)
+        XCTAssertEqual(lead.append(samples: 480, at: 11), 1_440)
+        lead.reset()
+        XCTAssertEqual(lead.append(samples: 480, at: 11.01), 1_440)
+    }
+}

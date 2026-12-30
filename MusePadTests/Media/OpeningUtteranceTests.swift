@@ -168,3 +168,36 @@ final class OpeningUtteranceTests: XCTestCase {
     }
 }
 #endif
+
+#if os(iOS)
+extension OpeningUtteranceTests {
+    @MainActor func testSecondUtteranceCancelsRemoteShortcutEvenBeforeCaption() throws {
+        let room = try TurnRoom(.wake)
+        try room.begin("one")
+        try room.caption("one", "雪の便り")
+        XCTAssertNotNil(room.run.intentUntil)
+        let completion = try XCTUnwrap(room.media.observeRemoteAction("widget.hide", input: [:]))
+        try room.begin("two")
+        XCTAssertNil(room.run.intentUntil)
+        completion(["hidden": true])
+        try room.caption("two", "音量を上げて")
+        XCTAssertTrue(room.media.call === room.run)
+        XCTAssertNil(room.media.observeRemoteAction("widget.hide", input: [:]))
+    }
+
+    @MainActor func testInputLevelCannotDismissWorkOrReclassifyItsLastQuestion() throws {
+        let room = try TurnRoom()
+        room.run.clock.activity(reply: "Anything else?")
+        room.media.event(.pending(true), for: room.run)
+        room.media.event(.thinking(true), for: room.run)
+        for _ in 0..<12 {
+            room.media.microphone([Int16](repeating: 2_000, count: 480), in: room.run)
+        }
+        XCTAssertTrue(room.run.thinking)
+        XCTAssertTrue(room.run.pending)
+        XCTAssertTrue(room.run.clock.question)
+        room.media.event(.thinking(false), for: room.run)
+        XCTAssertTrue(room.run.pending)
+    }
+}
+#endif

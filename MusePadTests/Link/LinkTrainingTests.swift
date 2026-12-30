@@ -165,6 +165,7 @@ final class LinkTrainingTests: XCTestCase {
             XCTAssertFalse(ticket.isCurrent)
             let request = try LinkWire.object(channel.postBytes)
             XCTAssertEqual(request["session_id"] as? String, channel.destination.thread)
+            if main { XCTAssertTrue(request["session_id"] is NSNull) }
             XCTAssertEqual(request["device_id"] as? String, channel.node)
             XCTAssertEqual(request["output_modality"] as? String, "text")
             XCTAssertEqual(request["message"] as? String, ticket.note)

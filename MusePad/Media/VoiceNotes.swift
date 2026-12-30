@@ -197,7 +197,15 @@ extension MuseMedia {
         defer { if speechID == id { stopReply() } }
         do {
             if let clip {
-                try device.playClip(clip)
+                var output = clip
+                if let data, clip.duration <= 180,
+                   let wave = await RecordedSpeech.wave(data, maximumSeconds: 180, allowPrefix: false),
+                   let adjusted = try? AVAudioPlayer(data: wave) {
+                    output = adjusted
+                }
+                guard speechID == id, !Task.isCancelled, volume > 0, canCall, call == nil,
+                      sound == nil, !recordingNote, practice == nil else { return }
+                try device.playClip(output)
                 while device.effectPlaying && speechID == id && !Task.isCancelled {
                     try await Task.sleep(nanoseconds: 50_000_000)
                 }

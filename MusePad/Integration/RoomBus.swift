@@ -51,13 +51,18 @@ struct RoomLinkState: Equatable {
     var deviceName: String?
     var pairingEnds: Date?
     var pairingDetail: String?
+    var suspended = false
+    var unavailableSince: Date?
+    var awaitingCallEnd = false
     var chatNames = ["Main"]
+    var chatDestinations = [LinkDestination.main]
     var chatStorage = LinkChatStorage.State.ready
     var chatCreating = false
     var chatGeneration: UInt64 = 0
     var selection = "Main"
     var selectionID: UUID?
     var activeChat: String?
+    var activeChatID: UUID?
     var greeting = ""
     var sending = false
 }
@@ -70,15 +75,19 @@ struct RoomLine: Identifiable, Equatable {
     var partial = false
 }
 
+enum InvitationPresentation { case normal, clarify, connecting }
+
 struct RoomMediaState: Equatable {
     var phase = RoomPhase.idle
     var wakeEnabled = false
     var wakeListening = false
+    var wakeUnavailable = false
     var capturing = false
     var level = 0.0
     var countdown: Int?
     var invitation: String?
     var invitationDetail: String?
+    var invitationPresentation = InvitationPresentation.normal
     var playerTitle: String?
     var announcement = false
     var deferringCard = false
@@ -104,6 +113,7 @@ struct RoomConditions: Equatable {
     var preserveCall = false
     var holdInput = false
     var pendingDecision = false
+    var preparingConversation = false
     /// A browser approval may complete while the media service is still
     /// holding input. Other simultaneous decisions always take precedence.
     var browserDecisionOnly = false
@@ -118,7 +128,7 @@ struct RoomConditions: Equatable {
     var phase = RoomPhase.idle
 
     func permitsConversation(existing: Bool) -> Bool {
-        guard foreground, !muted, !manualRest, !phoneBusy, presenceAllowed,
+        guard foreground, !muted, !manualRest, !phoneBusy, !preparingConversation, presenceAllowed,
               linked, ready, owner != nil else { return false }
         if modal { return preserveCall && inCall && existing }
         return existing || (!pendingDecision && !holdInput)
@@ -143,6 +153,7 @@ struct RoomWidget: Identifiable, Equatable {
             // Wait for assignment, not the publisher's willSet. Stopping a
             // live audio session can itself clear link.activeChat.
             if link.status != oldValue.status || link.verifiedMediaOwner != oldValue.verifiedMediaOwner ||
+                link.suspended != oldValue.suspended || link.awaitingCallEnd != oldValue.awaitingCallEnd ||
                 link.chatStorage != oldValue.chatStorage || link.chatGeneration != oldValue.chatGeneration ||
                 link.selection != oldValue.selection || link.selectionID != oldValue.selectionID ||
                 link.activeChat != oldValue.activeChat || link.chatCreating != oldValue.chatCreating {
@@ -155,7 +166,13 @@ struct RoomWidget: Identifiable, Equatable {
     }
     /// Name of the owner-scoped chat whose messages or call captions are on screen.
     /// A selection made during a call applies to the next conversation.
-    var lineDestination: String?
+    var lineDestination: String? {
+        didSet {
+            if lineDestination == nil { lineThread = nil }
+            else { lineThread = link.activeChat == nil ? link.selectionID : link.activeChatID }
+        }
+    }
+    private(set) var lineThread: UUID?
     @Published var lines: [RoomLine] = []
     @Published var media = RoomMediaState() {
         didSet {
@@ -202,6 +219,7 @@ struct RoomWidget: Identifiable, Equatable {
             if phoneBusy && !oldValue { holdVoiceInput(); interruptForPhone() }
         }
     }
+    @Published var phoneNoticeIDs = [UUID]()
     @Published var phoneCardVisible = false {
         didSet {
             if phoneCardVisible && !oldValue { holdVoiceInput(); interruptForPhone() }
@@ -247,6 +265,7 @@ struct RoomWidget: Identifiable, Equatable {
     @Published var widgets: [RoomWidget] = []
     @Published var memo = ""
     @Published var scheduledWidget: String?
+    @Published var scheduledWidgetsBySide: [RoomPanel: String] = [:]
     @Published var contentRevision = UUID()
     @Published var customScene = false
     @Published var selectedWidget: String?
@@ -333,6 +352,7 @@ struct RoomWidget: Identifiable, Equatable {
         widgets = []
         memo = ""
         scheduledWidget = nil
+        scheduledWidgetsBySide = [:]
         selectedWidget = nil
         panel = .center
         customScene = false
@@ -351,6 +371,8 @@ struct RoomWidget: Identifiable, Equatable {
     func stopPairing() { pairingAccess.cancel() }
     var unpair: ((LinkRegistrationReview, Bool) throws -> Void)?
     var reconnect: () -> Void = {}
+    var prepareConversation: (() async throws -> Void)?
+    var prepareNotice: ((String, @escaping @MainActor () -> Bool) async -> Void)?
     var finishRemoval: ((UUID) -> Void)?
     func canRetryRemoval(_ ticket: UUID) -> Bool {
         finishRemoval != nil && link.removalTicket == ticket &&
@@ -368,11 +390,15 @@ struct RoomWidget: Identifiable, Equatable {
     /// receiving an already submitted message's text and captions.
     var sendWakeText: ((String, @escaping @MainActor () -> Bool) async throws -> Void)?
     var switchChat: ((String) async throws -> Void)?
+    var switchDestination: ((LinkDestination) async throws -> Void)?
     var reloadChats: (() throws -> Void)?
     var reviewChatRepair: (() async throws -> LinkChatStorage.Review)?
     var repairChats: ((LinkChatStorage.Review, Bool) throws -> Void)?
     var cancelChatRepair: () -> Void = {}
     var createChat: ((String, Bool) async throws -> Void)?
+    var reviewChat: ((String, Bool) throws -> LinkChatStorage.Confirmation)?
+    var approveChat: ((LinkChatStorage.Confirmation) async throws -> Void)?
+    var cancelChat: (LinkChatStorage.Confirmation) -> Void = { _ in }
     var download: ((String, Int) async throws -> Data)?
     var fileTransfer: (() -> AnyView)?
     /// A scheduled message stays bound to its owner, display day and revision.
@@ -428,6 +454,7 @@ struct RoomWidget: Identifiable, Equatable {
     }
     var prepareWidgetAnswer: ((UUID) -> WidgetSpeechReply)?
     var consumeSpokenAnswer: ((String, UUID) -> Bool)?
+    var wakeChoiceSettings: (() -> AnyView)?
     var setWake: ((Bool) -> Void)?
     var voiceNote: (() -> AnyView)?
     var remoteAction: (String, RoomCommand.Object) -> ((RoomCommand.Object) -> Void)? = { _, _ in nil }
@@ -470,6 +497,7 @@ struct RoomWidget: Identifiable, Equatable {
     // Experience
     var notify: (String) -> Void = { _ in }
     var showWidget: (String, Int) -> Bool = { _, _ in false }
+    var showWidgetOnUpdate: ((String, Int) -> Bool)?
     var hideWidget: () -> Bool = { false }
     var showPlayer: () -> Void = {}
     var dismissPlayer: () -> Void = {}

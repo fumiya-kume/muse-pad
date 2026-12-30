@@ -10,7 +10,17 @@ import Security
         var sdk: String?
         var account: LinkAccount?
         var repair: Bool?
+        var continuation: Data?
+
+        var destinations: LinkChatContinuity? {
+            guard account == nil, let continuation else { return nil }
+            return try? JSONDecoder().decode(LinkChatContinuity.self, from: continuation)
+        }
     }
+
+    // A retry of an interrupted erase must not reach into a new owner's room.
+    // The journal invokes the capture step once, before revoking the old scope.
+    var pendingDestinations: LinkChatContinuity?
 
     private var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -175,8 +185,16 @@ import Security
             eraseOwnerData: eraseOwnerData,
             finish: { action in
                 let device = try self.identity(afterRemoval: true)
-                if action == .revoked {
-                    try self.save(.init(installation: device.installation, repair: true))
+                if action.preservesDestinations {
+                    let held = self.pendingDestinations.flatMap { try? JSONEncoder().encode($0) }
+                    do {
+                        try self.save(.init(installation: device.installation, repair: true, continuation: held))
+                    } catch {
+                        // A registration must still be retired even if Keychain
+                        // cannot accommodate a large optional list of names.
+                        guard held != nil else { throw error }
+                        try self.save(.init(installation: device.installation, repair: true))
+                    }
                 }
                 return device
             })
@@ -186,6 +204,23 @@ import Security
 final class LinkRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     let start: URLRequest
     private var hops = 0
+    private let metricsLock = NSLock()
+    private var didNotSend = false
+
+    // Do not infer a safe retry from an offline notification which may have
+    // arrived after submission. Require evidence for the entire redirect chain.
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let records = metrics.transactionMetrics
+        metricsLock.withLock {
+            didNotSend = !records.isEmpty && records.allSatisfy {
+                $0.requestStartDate == nil && $0.countOfRequestBodyBytesSent == 0
+                    && $0.countOfRequestHeaderBytesSent == 0
+            }
+        }
+    }
+
+    var provenUnsent: Bool { metricsLock.withLock { didNotSend } }
 
     init(_ request: URLRequest) { start = request }
 
@@ -270,9 +305,18 @@ struct LinkAPI {
     static func fetch(_ request: URLRequest) async throws -> LinkObject {
         let config = LinkRedirects.configuration()
         config.timeoutIntervalForResource = request.timeoutInterval
-        let session = URLSession(configuration: config, delegate: LinkRedirects(request), delegateQueue: nil)
+        let redirects = LinkRedirects(request)
+        let session = URLSession(configuration: config, delegate: redirects, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let (stream, response) = try await session.bytes(for: request)
+        let stream: URLSession.AsyncBytes
+        let response: URLResponse
+        do { (stream, response) = try await session.bytes(for: request) }
+        catch {
+            if request.url?.path == "/device_token/refresh", redirects.provenUnsent {
+                throw LinkRotationIssue.notSent
+            }
+            throw error
+        }
         guard let http = response as? HTTPURLResponse, let origin = request.url, let url = http.url,
               LinkRules.sameOrigin(url, origin) else { throw LinkFailure.invalidHost }
         guard (200...299).contains(http.statusCode) else { throw LinkRedirects.failure(http) }
@@ -290,6 +334,8 @@ struct LinkAPI {
         return try LinkVM.select(response, preferred: account.preferred, bound: account.boundVM)
     }
 }
+
+enum LinkRotationIssue: Error { case notSent }
 
 /// All callers share one authority for refresh. The marker is durable before the first byte is sent.
 @MainActor final class LinkAuthority {
@@ -347,6 +393,11 @@ struct LinkAPI {
             guard bound == selected.id else { throw LinkFailure.unavailable }
         } else {
             latest.boundVM = selected.id
+            latest.explicitVM = selected.explicitID
+            try commit(latest)
+        }
+        if latest.explicitVM == nil, let explicit = selected.explicitID, latest.boundVM == explicit {
+            latest.explicitVM = explicit
             try commit(latest)
         }
         return selected
@@ -362,29 +413,52 @@ struct LinkAPI {
 
     func rotate() async throws {
         if let existing = refreshTask { return try await existing.value }
-        var current = try account()
+        try Task.checkCancellation()
+        let current = try account()
         guard let sdk = entry.sdk else { throw LinkFailure.authentication }
         if let previous = current.rotation {
             let remaining = 300 - now().timeIntervalSince(previous)
             if remaining > 0 { throw LinkFailure.retryAfter(remaining) }
         }
         let request = try api.request(.rotate(sdk), for: current)
-        current.rotation = now()
-        try commit(current)
         let task = Task { @MainActor [weak self] () throws -> Void in
-            guard let self, self.valid else { throw LinkFailure.closed }
+            guard let self else { throw LinkFailure.closed }
+            try Task.checkCancellation()
+            var paired = try self.account()
+            guard paired.owner == current.owner, paired.refresh == current.refresh else { throw LinkFailure.closed }
+            // If a response arrives but we can no longer write Keychain, the
+            // original durable marker still covers the entire request timeout.
+            paired.rotation = self.now().addingTimeInterval(request.timeoutInterval)
+            try self.commit(paired)
+            let response: LinkObject
+            do { response = try await self.api.send(request) }
+            catch {
+                guard var latest = try? self.account(), latest.owner == current.owner,
+                      latest.refresh == current.refresh else { throw LinkFailure.closed }
+                switch error {
+                case LinkFailure.http(401, _):
+                    self.revoked?()
+                    self.invalidate()
+                    throw LinkFailure.revoked
+                case LinkFailure.http(503, _), LinkRotationIssue.notSent:
+                    latest.rotation = nil
+                default:
+                    latest.rotation = self.now()
+                }
+                try self.commit(latest)
+                throw error
+            }
+            var latest = try self.account()
+            guard latest.owner == current.owner, latest.refresh == current.refresh else { throw LinkFailure.closed }
             do {
-                let response = try await self.api.send(request)
-                var updated = try self.account()
-                try updated.commitRefresh(response, now: self.now())
-                try self.commit(updated)
-            } catch LinkFailure.http(401, _) {
-                if self.valid { self.revoked?() }
-                throw LinkFailure.revoked
+                try latest.commitRefresh(response, now: self.now())
+                try self.commit(latest)
             } catch {
+                // A successful response with unusable data or an unsaved
+                // replacement does not authorize reusing the old pair.
                 if var failed = try? self.account() {
                     failed.rotation = self.now()
-                    try self.commit(failed)
+                    try? self.commit(failed)
                 }
                 throw error
             }

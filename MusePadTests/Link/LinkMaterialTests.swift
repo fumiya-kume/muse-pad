@@ -1,0 +1,109 @@
+import XCTest
+import Foundation
+@testable import MusePad
+
+final class LinkMaterialTests: XCTestCase {
+    func testImportBudgetRejectsExcessBeforeGrowingTheSelection() throws {
+        var batch = LinkRecordingLimits()
+        for _ in 0..<16 { try batch.include(2_097_152) }
+        XCTAssertEqual(batch.remaining, 0)
+        XCTAssertThrowsError(try batch.include(1))
+        XCTAssertEqual(batch.count, 16)
+        var tiny = LinkRecordingLimits()
+        for _ in 0..<128 { try tiny.include(150) }
+        XCTAssertThrowsError(try tiny.include(150))
+        XCTAssertEqual(tiny.count, 128)
+        var single = LinkRecordingLimits()
+        for size in [-1, 0, 2_097_153, Int.max] {
+            XCTAssertThrowsError(try single.include(size))
+        }
+        XCTAssertEqual(single.remaining, 33_554_432)
+        XCTAssertEqual(single.count, 0)
+    }
+
+    private func part(_ n: Int) throws -> LinkRecordingPart {
+        var header = Data("OggS".utf8) + Data([0, 2]) + Data(count: 20)
+        header += Data([1, 19]) + Data("OpusHead".utf8) + Data(count: 11)
+        return try LinkRecordingPart(LinkTransferFile(name: "part-\(n).ogg", mime: "audio/ogg", bytes: header))
+    }
+
+    func testMaterialUsesExplicitNullAndRefusesAmbiguousDestinationOrNegativeReceipt() throws {
+        let file = LinkAttachment(file: "sample.zip", mime: "application/zip", bytes: Data([0, 255]))
+        let main = LinkMaterial(chat: .main, note: "Sample material", attachment: file)
+        let json = try LinkWire.object(main.request(node: "node").body)
+        XCTAssertTrue(json["session_id"] is NSNull)
+        XCTAssertEqual(json["device_id"] as? String, "node")
+        XCTAssertEqual(json["output_modality"] as? String, "text")
+        let items = try XCTUnwrap(json["items"] as? [LinkObject])
+        XCTAssertEqual(items.first?["text"] as? String, json["message"] as? String)
+        XCTAssertEqual(items.last?["type"] as? String, "file")
+        XCTAssertEqual(items.last?["data_base64"] as? String, file.bytes.base64EncodedString())
+        XCTAssertThrowsError(try LinkMaterial(chat: .init(name: "Missing", id: nil), note: "Sample",
+                                              attachment: file).request(node: "node"))
+        try main.check(LinkReply(status: 204, headers: [], body: Data()))
+        try main.check(LinkReply(status: 202, headers: [], body: LinkWire.encode(["ok": true])))
+        let errors: [LinkObject] = [["error": "no"], ["ok": false], ["result": ["ok": false]],
+                                    ["accepted": false], ["result": ["is_thread": true]], ["status": "failed"]]
+        for error in errors {
+            XCTAssertThrowsError(try main.check(LinkReply(status: 202, headers: [], body: LinkWire.encode(error))))
+        }
+        XCTAssertThrowsError(try main.check(LinkReply(status: 500, headers: [], body: Data())))
+        XCTAssertThrowsError(try main.check(LinkReply(status: 200, headers: [], body: Data([0]))))
+    }
+
+    @MainActor func testApprovedOggPartsShareOneDestinationAndNeverAwaitRepliesOrRepeat() async throws {
+        for mode in ["ok", "changed", "lost", "declined", "unapproved"] {
+            let peer = LinkTestService()
+            let client = LinkChatClient(mux: peer.mux, node: "node")
+            let room = LinkDestination(name: "Workshop", id: UUID())
+            var allowed = true
+            let access = LinkTransferAccess { allowed }
+            let request = try LinkRecordingReview(parts: [part(1), part(2), part(3)],
+                date: Date(timeIntervalSince1970: 12), seconds: 210,
+                owner: "test", destination: room, client: client, access: access)
+            var posts = 0
+            peer.handle = { [weak peer] frame in
+                guard let peer, frame.kind == 2 else { return }
+                if frame.path == "/chat/subscribe" {
+                    try peer.send(frame.stream, status: 200)
+                    return
+                }
+                XCTAssertEqual(frame.path, "/chat/stream")
+                posts += 1
+                let body = try LinkWire.object(frame.body)
+                XCTAssertEqual(body["session_id"] as? String, room.thread)
+                XCTAssertEqual(body["output_modality"] as? String, "text")
+                let text = try XCTUnwrap(body["message"] as? String)
+                XCTAssertTrue(text.contains("\(posts)/3"))
+                XCTAssertTrue(text.contains("210"))
+                XCTAssertTrue(text.contains("1970-01-01T00:00:12Z"))
+                let items = try XCTUnwrap(body["items"] as? [LinkObject])
+                XCTAssertEqual(items.first?["text"] as? String, text)
+                XCTAssertEqual(items.last?["mime_type"] as? String, "audio/ogg")
+                XCTAssertEqual(items.last?["filename"] as? String, "part-\(posts).ogg")
+                if posts == 2 && mode == "lost" { throw LinkFailure.closed }
+                let ok = posts != 2 || mode != "declined"
+                try peer.send(frame.stream, status: 202, body: LinkWire.encode(["ok": ok]), end: true)
+            }
+            do {
+                try await request.submit(approved: mode != "unapproved", scope: "test", client: client,
+                                         current: room, authorized: { true }) { progress in
+                    if mode == "changed", progress == 1 { allowed = false }
+                }
+                XCTAssertEqual(mode, "ok")
+            } catch { XCTAssertNotEqual(mode, "ok") }
+            let previous = posts
+            do {
+                try await request.submit(approved: true, scope: "test", client: client,
+                                         current: room, authorized: { true })
+                XCTFail()
+            } catch {}
+            XCTAssertEqual(previous, posts)
+            XCTAssertEqual(request.accepted, mode == "ok" ? 3 : mode == "unapproved" ? 0 : 1)
+            XCTAssertEqual(request.uncertain, mode == "lost" ? 2 : nil)
+            XCTAssertEqual(request.remaining, 3 - request.accepted - (mode == "lost" ? 1 : 0))
+            XCTAssertEqual(posts, mode == "unapproved" ? 0 : mode == "ok" ? 3 : mode == "changed" ? 1 : 2)
+            peer.mux.close()
+        }
+    }
+}

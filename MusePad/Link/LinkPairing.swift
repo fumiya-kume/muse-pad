@@ -446,6 +446,7 @@ struct LinkPeer {
         case .success(let vm):
             var verified = account
             verified.boundVM = vm.id
+            verified.explicitVM = vm.explicitID
             verified.saved = Date()
             do { try commit(verified, vm) }
             catch {

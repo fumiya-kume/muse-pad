@@ -188,7 +188,8 @@ final class LinkCallTests: XCTestCase {
         XCTAssertFalse(queue.paused)
         queue.failed(notice, status: 403)
         XCTAssertNil(queue.next(scope: call.scope, now: notice.end))
-        XCTAssertTrue(queue.paused)
+        XCTAssertFalse(queue.paused)
+        XCTAssertEqual(queue.resolution, .clientRefusal)
         var restored = LinkEndQueue()
         restored.restorePause()
         restored.confirmed(notice)
@@ -209,14 +210,17 @@ final class LinkCallTests: XCTestCase {
             queue.failed(next, status: nil)
         }
         XCTAssertNil(queue.next(scope: call.scope, now: single.end))
-        XCTAssertTrue(queue.paused)
+        XCTAssertFalse(queue.paused)
+        XCTAssertEqual(queue.resolution, .exhausted)
         for _ in 1...5 {
             queue.failed(try LinkEndNotice(call: create(), thread: nil, now: call.start), status: 503)
         }
         XCTAssertEqual(queue.pending.count, 4)
+        XCTAssertEqual(queue.resolution, .evicted)
         queue.expire(at: single.end.addingTimeInterval(600))
         XCTAssertTrue(queue.pending.isEmpty)
-        XCTAssertTrue(queue.paused)
+        XCTAssertFalse(queue.paused)
+        XCTAssertEqual(queue.resolution, .expired)
     }
 
     func testVideoAdmissionAndAnswerBounds() throws {

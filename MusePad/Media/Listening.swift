@@ -191,6 +191,7 @@ extension MuseMedia {
             return
         }
         guard !bus.media.wakeListening, bridge == nil else { return }
+        var startingCapture = false
         do {
             switch choices.method {
             case .paused: return
@@ -215,7 +216,10 @@ extension MuseMedia {
                 try speech.begin(personal: custom) { [weak self] in self?.heard($0, admission: admission) }
                 bus.stopTextListener = { [weak self] in self?.stopStandby() }
             }
+            startingCapture = true
             try capture(duck: false)
+            inputRecovery.reset()
+            if warning == inputUnavailableMessage { warning = nil }
             listeningStarted = now
             bus.media.wakeListening = true
         } catch {
@@ -224,7 +228,12 @@ extension MuseMedia {
             device.stop()
             scanner = nil
             trainedListener = nil
-            recognitionFailed()
+            if startingCapture {
+                inputRecovery.failed(now)
+                warning = inputUnavailableMessage
+            } else {
+                recognitionFailed()
+            }
         }
     }
 

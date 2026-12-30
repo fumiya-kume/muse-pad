@@ -120,13 +120,13 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-private extension LinkTransferFile {
-    nonisolated static func read(_ url: URL) async throws -> LinkTransferFile {
+extension LinkTransferFile {
+    nonisolated static func read(_ url: URL, maximum: Int = 33_554_432) async throws -> LinkTransferFile {
         guard url.isFileURL, url.startAccessingSecurityScopedResource() else { throw LinkFailure.refused }
         defer { url.stopAccessingSecurityScopedResource() }
         let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey, .contentTypeKey])
         guard info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize,
-              (1...33_554_432).contains(size) else { throw LinkFailure.tooLarge }
+              size > 0, size <= maximum else { throw LinkFailure.tooLarge }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var data = Data()
@@ -156,6 +156,12 @@ extension MuseLink {
 
     func review(_ file: LinkTransferFile, target: LinkTransferIntent.Target,
                 in room: RoomController) throws -> LinkTransferIntent {
+        guard let registered, let scope else { throw LinkFailure.closed }
+        let access = try transferAccess(target, in: room)
+        return try LinkTransferIntent(file: file, target: target, scope: scope, channel: registered, access: access)
+    }
+
+    func transferAccess(_ target: LinkTransferIntent.Target, in room: RoomController) throws -> LinkTransferAccess {
         guard let registered, let scope, let bus, room.bus === bus else { throw LinkFailure.closed }
         let recipient: LinkDestination?
         if case .chat(let expected, _) = target { recipient = expected }
@@ -175,7 +181,7 @@ extension MuseLink {
             if let recipient { return (try? self.chats.destination()) == recipient }
             return true
         }
-        return try LinkTransferIntent(file: file, target: target, scope: scope, channel: registered, access: access)
+        return access
     }
 
     func sendSelected(_ request: LinkTransferIntent) async throws {
@@ -219,6 +225,17 @@ extension MuseLink {
     var body: some View {
         Form {
             Section {
+                NavigationLink {
+                    LinkRecordingScreen(bus: bus, link: link)
+                } label: {
+                    Label(cabinText("Share an approved call recording", "許可済みの通話記録を提出"),
+                          systemImage: "waveform.badge.plus")
+                }
+            } footer: {
+                Text(cabinText("For existing Ogg audio only. Choose the files and review the call details and destination separately.",
+                               "お持ちのOgg音声専用です。ファイルを選び、日時・長さと会話先を確認してから送ります。"))
+            }
+            Section {
                 Button {
                     invalidateApproval()
                     selectionOwner = bus.link.owner
@@ -240,7 +257,8 @@ extension MuseLink {
                     Text(cabinText("Workspace", "ワークスペース")).tag(false)
                 }.pickerStyle(.segmented)
                 if chat {
-                    LabeledContent(cabinText("Chat", "チャット"), value: bus.link.selection)
+                    LabeledContent(cabinText("Chat", "チャット"),
+                                   value: LinkDestination(name: bus.link.selection, id: bus.link.selectionID).label)
                     TextField(cabinText("Optional message", "メッセージ（任意）"), text: editing($note), axis: .vertical)
                 } else {
                     Text("workspace/").font(.caption.monospaced())
@@ -327,7 +345,7 @@ extension MuseLink {
         var description = intent.file.name + "\n" + intent.file.mime + " · \(intent.file.bytes.count) bytes\n"
         switch intent.target {
         case .chat(let room, let note):
-            description += cabinText("Chat", "チャット") + " · " + room.name + "\n" + note
+            description += cabinText("Chat", "チャット") + " · " + room.label + "\n" + note
         case .workspace(let path, let replace):
             description += path
             if replace { description += cabinText("\nThis can overwrite an existing file.", "\n同名のファイルを置き換えます。") }

@@ -336,14 +336,157 @@ enum SpokenText {
     }
 
     static func acceptsInvitation(_ source: String) -> Bool {
-        let text = key(source)
-        guard (1...20).contains(text.count) else { return false }
-        let yes = ["はい", "うん", "いいよ", "良いよ", "どうぞ", "おっけー", "おっけい",
-                   "おねがいします", "お願いします", "了解", "大丈夫", "だいじょうぶ",
-                   "yes", "okay", "ok", "sure", "yeah"]
-        let follow = ["", "です", "どうしたの", "どうした", "どうぞ", "なに", "何",
-                      "何ですか", "どうしましたか", "いいよ", "お願いします", "聞かせて",
-                      "whatsup", "goahead", "whatsthematter", "please", "whatisit"]
-        return yes.contains { start in follow.contains { text == start + $0 } }
+        InvitationAnswer.classify(source) == .yes
     }
+}
+
+/// The ready signal opens the answer window. Processing and recent speech
+/// can protect an in-flight reply only up to six seconds past that window.
+struct InvitationWindow {
+    private(set) var due: Double?
+    private(set) var retries = 0
+    private var lastSpeech: Double?
+    private var processing = false
+
+    mutating func ready(at time: Double) {
+        due = time + 15
+        lastSpeech = nil
+        processing = false
+    }
+
+    mutating func speech(at time: Double) {
+        guard let due, time < due else { return }
+        lastSpeech = time
+    }
+
+    mutating func work(_ pending: Bool, at time: Double) {
+        guard let due, time < due else { return }
+        processing = pending
+    }
+
+    var end: Double? {
+        guard let due else { return nil }
+        let recent = lastSpeech.map { due - $0 <= 2.5 } ?? false
+        return due + (recent || processing ? 6 : 0)
+    }
+
+    func expired(at time: Double) -> Bool { end.map { time >= $0 } ?? false }
+
+    mutating func retry(at time: Double) -> Bool {
+        guard retries < 2, !expired(at: time) else { return false }
+        retries += 1
+        ready(at: time)
+        return true
+    }
+}
+
+/// For invitations only. Never grant permissions or dial a number from this result.
+enum InvitationAnswer: Equatable {
+    case yes, no, unclear
+
+    static func classify(_ source: String) -> Self {
+        let text = SpokenText.normalized(source).trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = SpokenText.key(text)
+        guard !key.isEmpty else { return .unclear }
+        let words = text.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        let first = words.first ?? ""
+        if key.contains("はいかいいえ") || key.contains("はいといいえ") || key.contains("はいとかいいえ") ||
+            key.contains("どっち") || key.contains("わからない") || key.contains("分からない") ||
+            key.hasPrefix("うーん") || key.contains("かもしれ") ||
+            key.hasPrefix("noproblem") || key.hasPrefix("notsure") ||
+            (words.contains("yes") && words.contains("or")) { return .unclear }
+
+        let declines = ["ううん", "いいえ", "今はいい", "いまはいい", "今は無理", "今はむり",
+                        "話せない", "あとで", "後で", "あとにして", "また今度", "またこんど",
+                        "待って", "まって", "忙しい", "いそがしい", "やめて", "やめよう",
+                        "むりです", "無理です", "断る", "辞退", "遠慮します", "結構です"]
+        if declines.contains(where: key.hasPrefix) || ["いや", "嫌", "やだ", "だめ", "無理", "むり"].contains(key) ||
+            ["no", "nope", "decline", "later", "wait", "busy"].contains(first) ||
+            ["notnow", "notrightnow", "pleasedont", "maybelater", "icanttalk", "pleasewait",
+             "いいけど忙しい", "また後で", "またあとで", "ちょっと待って"].contains(where: key.hasPrefix) {
+            return .no
+        }
+        if ["yes", "okay", "ok", "sure", "yeah"].contains(first) {
+            let tail = words.dropFirst()
+            if tail.contains(where: { ["later", "busy", "wait", "decline"].contains($0) }) ||
+                key.contains("notnow") || key.contains("canttalk") || key.contains("nothanks") { return .no }
+            if ["dontwant", "donotwant", "rathernot", "ratherwouldnt", "cant", "couldnt",
+                "changedmymind", "nevermind", "nothank", "wouldnt"].contains(where: key.contains) { return .no }
+            if tail.contains(where: { ["maybe", "perhaps", "possibly", "unsure", "or", "if", "no", "not", "never",
+                                       "but", "unless", "doubt", "don", "cannot"].contains($0) }) ||
+                (tail.isEmpty && text.contains("?")) { return .unclear }
+            return .yes
+        }
+
+        let starts = ["おねがいします", "お願いします", "だいじょうぶ", "大丈夫",
+                      "おっけー", "おっけい", "いいよ", "良いよ", "どうぞ", "了解", "はい", "うん"]
+        guard let prefix = starts.first(where: text.hasPrefix) else { return .unclear }
+        let rest = String(text.dropFirst(prefix.count))
+        let tail = SpokenText.key(rest)
+        if tail.isEmpty { return text.contains("?") ? .unclear : .yes }
+        if declines.contains(where: tail.contains) || ["無理", "やだ", "いらない", "要らない", "不要",
+            "やっぱりやめ", "やめます", "やめとく", "しないで", "今はちょっと", "いまはちょっと",
+            "話したくない", "出られない", "できない", "だめ"].contains(where: tail.contains) { return .no }
+        if ["たら", "ならば", "かも", "迷って", "迷う", "良ければ", "よければ", "もしかしたら",
+            "気が向", "まだ決め", "そうだな", "微妙"].contains(where: tail.contains) { return .unclear }
+        if ["かな", "だっけ", "とか", "かどうか", "たぶん", "多分", "でも", "だけど",
+            "けど", "と言", "って", "とは", "ですか", "なら", "じゃない"].contains(where: tail.hasPrefix) {
+            return .unclear
+        }
+        // Without a separator accept common follow-ups and avoid words
+        // such as うんどう or はいしゃ.
+        if rest.first?.isPunctuation == true || rest.first?.isWhitespace == true {
+            return rest.first == "?" ? .unclear : .yes
+        }
+        let follow = ["どうした", "どうしま", "どうぞ", "なに", "何", "教えて", "おしえて",
+                      "いいよ", "お願い", "おねがい", "聞かせて", "きかせて",
+                      "今日", "きょう", "明日", "あした", "今から", "早速"]
+        if tail == "です" || follow.contains(where: tail.hasPrefix) { return .yes }
+        return .unclear
+    }
+}
+
+/// A button press is consumed once and held for Link to release the listener.
+struct InvitationHandoff {
+    enum Step { case wait, open, expired, inactive }
+    private var deadline: Double?
+
+    init(at time: Double) { deadline = time + 8.25 }
+
+    mutating func next(at time: Double, closing: Bool) -> Step {
+        guard let deadline else { return .inactive }
+        if time >= deadline {
+            self.deadline = nil
+            return .expired
+        }
+        guard !closing else { return .wait }
+        self.deadline = nil
+        return .open
+    }
+}
+
+struct WakeReloadSchedule {
+    private(set) var next: Double?
+
+    mutating func failed(at time: Double) {
+        next = time + (next == nil ? 5 : 60)
+    }
+
+    mutating func clear() { next = nil }
+    func due(at time: Double) -> Bool { next.map { time >= $0 } ?? false }
+}
+
+/// Approximate the end of already scheduled PCM on the device clock. Queue
+/// one short lead before a burst, never one before each audio packet.
+struct ReplyLead {
+    private var expectedEnd: Double?
+
+    mutating func append(samples: Int, at time: Double) -> Int {
+        let initial = expectedEnd.map { time - $0 > 0.35 } ?? true
+        let prefix = initial ? 1_440 : 0
+        expectedEnd = max(time, expectedEnd ?? time) + Double(samples + prefix) / 24_000
+        return prefix
+    }
+
+    mutating func reset() { expectedEnd = nil }
 }

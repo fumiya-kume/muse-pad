@@ -134,6 +134,29 @@ final class LinkEndOperationsTests: XCTestCase {
         XCTAssertTrue(archive.paused)
     }
 
+    @MainActor func testRecoveredPauseExpiresWithoutAcknowledgingOrRemovingAnotherCall() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let marker = root.appendingPathComponent("wake-pause")
+        try Data([1]).write(to: marker)
+        let ends = LinkEndOperations(now: { self.wall })
+        let archive = LinkWakeArchive(endings: ends) { _ in root }
+        ends.onChange = { [weak archive] in archive?.clearIfResolved(active: false) }
+        let other = try notice()
+        archive.load(other.scope)
+        let deadline = try XCTUnwrap(archive.restoredDeadline)
+        archive.expireRecovered(at: deadline.addingTimeInterval(-0.1))
+        XCTAssertTrue(archive.paused)
+        XCTAssertTrue(ends.begin(other))
+        ends.finish(other, reply: nil)
+        archive.expireRecovered(at: deadline)
+        XCTAssertEqual(ends.queue.resolution, .expired)
+        XCTAssertEqual(ends.queue.pending, [other])
+        XCTAssertTrue(archive.paused)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+    }
+
     @MainActor func testFourSlowRetriesAndFirstEndUseOneAbsoluteLocalDeadline() async throws {
         let base = ContinuousClock().now
         var instant = base
@@ -285,7 +308,7 @@ final class LinkEndOperationsTests: XCTestCase {
         ends.retry(peer.mux, scope: replacement.scope) { true }
         await fulfillment(of: [sent], timeout: 2)
         ends.explicitResume()
-        XCTAssertFalse(ends.paused)
+        XCTAssertTrue(ends.paused, "A listening choice cannot resolve a retryable end")
         let completed = expectation(description: "failure processed")
         ends.onChange = { completed.fulfill() }
         try peer.send(XCTUnwrap(peer.seen.first).stream, status: 403, end: true)
@@ -324,13 +347,15 @@ final class LinkEndOperationsTests: XCTestCase {
             XCTAssertNil(reply)
             XCTAssertEqual(rejection.status, status)
             ends.finish(original, reply: reply, rejection: rejection)
-            XCTAssertTrue(ends.paused)
+            XCTAssertFalse(ends.paused)
+            XCTAssertEqual(ends.queue.resolution, .clientRefusal)
             XCTAssertFalse(ends.closing)
             XCTAssertTrue(ends.queue.pending.isEmpty)
             try await ends.prepare(restored.mux, scope: original.scope) { true }
             XCTAssertTrue(restored.seen.isEmpty)
             XCTAssertEqual(ends.retryCount, 0)
-            XCTAssertTrue(ends.paused)
+            XCTAssertFalse(ends.paused)
+            XCTAssertEqual(ends.queue.resolution, .clientRefusal)
         }
     }
 
@@ -355,7 +380,8 @@ final class LinkEndOperationsTests: XCTestCase {
         XCTAssertEqual(ends.retryCount, 0)
         XCTAssertTrue(ends.queue.pending.isEmpty)
         try await ends.prepare(restored.mux, scope: original.scope) { true }
-        XCTAssertTrue(ends.paused)
+        XCTAssertFalse(ends.paused)
+        XCTAssertEqual(ends.queue.resolution, .clientRefusal)
         XCTAssertTrue(restored.seen.isEmpty)
         ends.explicitResume()
         XCTAssertFalse(ends.paused)
@@ -399,5 +425,33 @@ final class LinkEndOperationsTests: XCTestCase {
             XCTAssertTrue(ends.queue.pending.isEmpty)
             XCTAssertEqual(restored.seen.filter { $0.kind == 2 }.count, 1)
         }
+    }
+
+    @MainActor func testExpiryNotifiesListenersAndOldResponsesCannotFreeOtherHolds() async throws {
+        var clock = wall
+        let ends = LinkEndOperations(now: { clock })
+        let first = try notice()
+        let second = try LinkEndNotice(
+            call: LinkAdmission(scope: first.scope, node: "unit", destination: .main, now: wall),
+            thread: nil, now: wall.addingTimeInterval(5))
+        ends.load(first.scope, restorePause: false)
+        var changes: [Bool] = []
+        ends.onChange = { [weak ends] in if let ends { changes.append(ends.paused) } }
+        XCTAssertTrue(ends.begin(first))
+        ends.finish(first, reply: nil)
+        XCTAssertFalse(ends.begin(first))
+        XCTAssertTrue(ends.begin(second))
+        ends.finish(second, reply: nil)
+        clock = wall.addingTimeInterval(600)
+        ends.expire()
+        XCTAssertEqual(changes.last, true)
+        XCTAssertEqual(ends.queue.pending, [second])
+        ends.finish(first, reply: try success())
+        XCTAssertTrue(ends.paused)
+        clock.addTimeInterval(5)
+        ends.expire()
+        XCTAssertEqual(changes.last, false)
+        XCTAssertEqual(ends.queue.resolution, .expired)
+        XCTAssertTrue(ends.queue.pending.isEmpty)
     }
 }

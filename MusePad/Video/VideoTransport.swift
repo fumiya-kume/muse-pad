@@ -73,7 +73,14 @@ private final class VideoSocket {
     let path: VideoPath
     let connection: NWConnection
     var ready = false
+    var waiting = false
+    var receiving = false
     var pending = 0
+
+    func mayContinue(after error: NWError) -> Bool {
+        guard case .posix(let code) = error else { return false }
+        return path.canDropDatagram(code)
+    }
     var frames = VideoTCPFrames()
 
     init(_ path: VideoPath, port: NWEndpoint.Port) {
@@ -171,14 +178,16 @@ final class VideoTransport: VideoStream {
                 guard let self, let socket, self.owns(socket) else { return }
                 switch state {
                 case .ready:
-                    guard !socket.ready else { return }
+                    socket.waiting = false
                     socket.ready = true
                     self.consent.ready(socket.path, now: self.now)
                     self.listen(socket)
                     self.poll()
                 case .failed, .cancelled: self.lost(socket)
                 case .waiting:
-                    if socket.ready { self.lost(socket) }
+                    // Network.framework can return to .ready on this
+                    // connection. Neither freshness clock is reset here.
+                    socket.waiting = true
                 default: break
                 }
             }
@@ -205,10 +214,12 @@ final class VideoTransport: VideoStream {
     }
 
     private func listen(_ socket: VideoSocket) {
-        guard owns(socket) else { return }
+        guard owns(socket), !socket.receiving, !socket.waiting else { return }
+        socket.receiving = true
         let next: @Sendable (Data?, NWConnection.ContentContext?, Bool, NWError?) -> Void = {
             [weak self, weak socket] data, _, complete, error in
             guard let self, let socket, self.owns(socket) else { return }
+            socket.receiving = false
             if let data, !data.isEmpty {
                 if socket.path.tcp {
                     do {
@@ -218,7 +229,14 @@ final class VideoTransport: VideoStream {
                     self.route(data, from: socket)
                 }
             }
-            if error != nil || (socket.path.tcp && complete) || data == nil {
+            if let error, socket.mayContinue(after: error) {
+                // Avoid a tight loop on repeated local congestion. The
+                // consent and RTP deadlines remain active while waiting.
+                self.queue.asyncAfter(deadline: .now() + .milliseconds(20)) { [weak self, weak socket] in
+                    guard let self, let socket else { return }
+                    self.listen(socket)
+                }
+            } else if error != nil || (socket.path.tcp && complete) || data == nil {
                 self.lost(socket)
             } else { self.listen(socket) }
         }
@@ -230,11 +248,9 @@ final class VideoTransport: VideoStream {
     }
 
     private func write(_ data: Data, to socket: VideoSocket) {
-        guard owns(socket), socket.ready else { return }
-        guard socket.pending < 12 else {
-            if consent.selected == socket.path { lost(socket) }
-            return
-        }
+        // Discard a whole unsent packet under backpressure. Never split
+        // a TCP frame, delay old speech or infer disconnection from a burst.
+        guard owns(socket), socket.ready, !socket.waiting, socket.pending < 12 else { return }
         let packet: Data
         if socket.path.tcp {
             guard let framed = VideoTCPFrames.wrap(data) else { return }
@@ -244,7 +260,7 @@ final class VideoTransport: VideoStream {
         socket.connection.send(content: packet, completion: .contentProcessed { [weak self, weak socket] error in
             guard let self, let socket, self.owns(socket) else { return }
             socket.pending -= 1
-            if error != nil { self.lost(socket) }
+            if let error, !socket.mayContinue(after: error) { self.lost(socket) }
         })
     }
 

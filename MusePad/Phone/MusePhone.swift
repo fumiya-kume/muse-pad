@@ -67,7 +67,12 @@ private struct PhoneRecipient: Equatable {
     @Published private(set) var loaded = false
     @Published private(set) var damaged = false
     @Published private(set) var calls = ObservedCalls()
-    @Published private(set) var banners = PhoneBannerStack()
+    @Published private(set) var banners = PhoneBannerStack() {
+        didSet {
+            let ids = banners.cards.map(\.id)
+            if ids != bus.phoneNoticeIDs { bus.phoneNoticeIDs = ids }
+        }
+    }
     @Published private(set) var ending: ObservedCalls.Active?
     private(set) var endedAt: Date?
     @Published private(set) var directory = [PhonePerson]()
@@ -338,7 +343,7 @@ private struct PhoneRecipient: Equatable {
             !bus.presenceAllowed || bus.trainingVisible || bus.spokenPromptID != nil {
             if operationID != nil { invalidate() }
         }
-        if state.phoneBusy || state.manualRest || state.autoRest || state.modal {
+        if state.phoneBusy || state.modal {
             if !banners.cards.isEmpty { banners.clear() }
         }
         if !state.authorized && settingsVisible { leaveSettings() }
@@ -739,7 +744,7 @@ extension MusePhone {
             state.history.record(notice, now: time)
         }) else { return false }
         let state = bus.conditions
-        if !calls.busy && !state.modal && !state.manualRest && !state.autoRest &&
+        if !calls.busy && !state.modal && state.foreground &&
             !bus.phoneCardVisible && !bus.phonePromptVisible && !bus.trainingVisible && bus.spokenPromptID == nil {
             banners.show(notice, now: time)
             scheduleBanners()

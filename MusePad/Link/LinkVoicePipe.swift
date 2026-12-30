@@ -199,11 +199,7 @@ struct LinkSupplementRows {
         let oldText = row.completed ? row.text : ""
         let oldBytes = row.text.utf8.count
         let body = event.payload
-        let stamp = body["created_at_ms"] ?? body["timestamp_ms"]
-        let historical = stamp.map { value in
-            guard let ms = LinkWire.integer(value) else { return true }
-            return Double(ms) < startMS
-        } ?? false
+        let historical = event.earliestMS.map { Double($0) < startMS } ?? false
         // Visibility and call-period markers apply even on a late or repeated
         // sequence. Once private, later fragments cannot reopen the message.
         if event.commentary || historical {
@@ -235,8 +231,7 @@ struct LinkSupplementRows {
         }
         guard row.text.utf8.count <= 65_536 else { throw LinkFailure.tooLarge }
         if final && !row.gap {
-            let clean = LinkCaption.clean(row.text).replacingOccurrences(of: "**", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let clean = LinkCaption.readable(row.text)
             row.completed = true
             row.text = String(clean.prefix(600)) + (clean.count > 600 ? "…" : "")
         }

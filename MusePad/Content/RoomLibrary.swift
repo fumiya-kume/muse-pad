@@ -142,7 +142,16 @@ struct RoomLibrary: Codable, Equatable {
     }
 
     func scheduled(at time: RoomMinute) -> String? {
-        panels.filter { $0.window?.contains(time) == true }.map(\.name).min()
+        scheduledBySide(at: time).values.min()
+    }
+
+    func scheduledBySide(at time: RoomMinute) -> [RoomPanel: String] {
+        var result: [RoomPanel: String] = [:]
+        for panel in panels where panel.window?.contains(time) == true {
+            let side: RoomPanel = panel.layout.side == "right" ? .chat : .widgets
+            result[side] = min(panel.name, result[side] ?? panel.name)
+        }
+        return result
     }
 
     mutating func put(_ notice: PanelNotice) throws {

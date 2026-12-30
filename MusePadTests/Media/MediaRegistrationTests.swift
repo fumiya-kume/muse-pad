@@ -301,3 +301,38 @@ extension MediaRegistrationTests {
     }
 }
 #endif
+
+#if os(iOS)
+extension MediaRegistrationTests {
+    @MainActor func testWakeDataRetriesWithoutChangingMethodOrBlockingManualCalls() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let (bus, media, saved) = try room(path)
+        defer { bus.update(RoomConditions()) }
+        let owner = try XCTUnwrap(bus.link.owner)
+        bus.link.vaultAccess = .ready
+        let failed = media.now
+        media.damaged = true
+        let first = try XCTUnwrap(media.wakeReload.next)
+        XCTAssertEqual(first, failed + 5, accuracy: 0.1)
+        XCTAssertTrue(bus.media.wakeUnavailable)
+        XCTAssertTrue(media.canCall)
+        XCTAssertFalse(media.canListen)
+        try media.storage.erase()
+        media.retryWakeData(at: first)
+        XCTAssertEqual(media.wakeReload.next, first + 60)
+        XCTAssertTrue(media.damaged)
+        XCTAssertEqual(media.choices.method, .text)
+        try media.storage.save(saved, owner: owner)
+        media.retryWakeData(at: first + 59.9)
+        XCTAssertTrue(media.damaged)
+        media.retryWakeData(at: first + 60)
+        XCTAssertFalse(media.damaged)
+        XCTAssertNil(media.wakeReload.next)
+        XCTAssertFalse(bus.media.wakeUnavailable)
+        XCTAssertEqual(media.choices, saved)
+        XCTAssertFalse(media.device.capturing)
+        XCTAssertNil(media.call)
+    }
+}
+#endif
