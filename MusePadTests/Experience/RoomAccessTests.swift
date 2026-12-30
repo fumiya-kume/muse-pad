@@ -605,6 +605,176 @@ extension RoomAccessTests {
         }
     }
 
+    @MainActor func testHiddenRecoveryTapCannotAffectCallOrRepostedAdvice() throws {
+        for kind in [RoomAttention.Kind.offline, .service, .suspended] {
+            let room = makeRoom()
+            defer { room.phaseChanged(.background, protectedData: true) }
+            let bus = room.bus
+            var retries = 0, starts = 0
+            bus.reconnect = { retries += 1 }
+            bus.startCall = { starts += 1 }
+            bus.link.status = kind == .offline ? .offline : .serviceUnavailable
+            bus.link.unavailableSince = Date.now.addingTimeInterval(-180)
+            bus.link.suspended = kind == .suspended
+            room.sync()
+            let previous = try XCTUnwrap(room.attention)
+            XCTAssertEqual(previous.kind, kind)
+            let sizes = [CGSize(width: 320, height: 694), CGSize(width: 694, height: 320)]
+            let reminder = "Separate reminder"
+            room.show(reminder)
+            for phase in [RoomPhase.connect, .listen, .speak] {
+                bus.media.phase = phase
+                room.sync()
+                XCTAssertTrue(room.rightOccupied)
+                XCTAssertNil(room.attention)
+                for size in sizes {
+                    XCTAssertNil(RoomPaneLayout(size: size, room: room, largeText: true).attentionTop)
+                }
+                room.performAttention(previous)
+                XCTAssertEqual(room.toast, reminder)
+                XCTAssertEqual(bus.media.phase, phase)
+                XCTAssertEqual(retries, 0)
+                XCTAssertNil(room.overlay)
+            }
+            bus.media.phase = .idle
+            room.sync()
+            room.finishedActivity(deferred: false)
+            let fresh = try XCTUnwrap(room.attention)
+            XCTAssertEqual(fresh.kind, kind)
+            XCTAssertNotEqual(fresh, previous)
+            room.performAttention(previous)
+            XCTAssertEqual(room.toast, reminder)
+            XCTAssertEqual(retries, 0)
+            room.performAttention(fresh)
+            XCTAssertEqual(retries, kind == .suspended ? 0 : 1)
+            XCTAssertNotNil(room.toast)
+            XCTAssertNotEqual(room.toast, reminder)
+            for size in sizes {
+                let top = try XCTUnwrap(RoomPaneLayout(size: size, room: room, largeText: true).attentionTop)
+                let message = try XCTUnwrap(RoomNoticeLayout(size: size, room: room, largeText: true, bold: true).toast)
+                XCTAssertGreaterThanOrEqual(message.minY, top + 44)
+            }
+            room.present(.settings)
+            XCTAssertNil(room.attention)
+            room.closeOverlay()
+            room.show(reminder)
+            room.performAttention(fresh)
+            XCTAssertEqual(room.toast, reminder)
+            XCTAssertEqual(retries, kind == .suspended ? 0 : 1)
+            XCTAssertEqual(starts, 0)
+        }
+    }
+
+    @MainActor func testVisibleRepairStillRequiresUnlockAndNeverStartsPairing() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        bus.link.owner = nil
+        bus.link.status = .damaged
+        bus.passcodeSet = true
+        bus.startPairing = { _ in XCTFail("Repair does not authorize a new registration") }
+        room.sync()
+        let repair = try XCTUnwrap(room.attention)
+        XCTAssertEqual(repair.kind, .registration)
+        bus.phoneCardVisible = true
+        room.performAttention(repair)
+        XCTAssertNil(room.overlay)
+        bus.phoneCardVisible = false
+        room.sync()
+        room.finishedActivity(deferred: false)
+        room.performAttention(repair)
+        XCTAssertNil(room.overlay)
+        room.performAttention(try XCTUnwrap(room.attention))
+        XCTAssertEqual(room.overlay, .unlock)
+        XCTAssertEqual(room.expectedOverlay, .setup)
+        XCTAssertFalse(room.settingsAllowed)
+        XCTAssertEqual(bus.link.status, .damaged)
+    }
+
+    @MainActor func testDeferredConversationRetainsOnlyItsOwnVisibleHelpAction() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        bus.link.status = .serviceUnavailable
+        bus.link.suspended = true
+        bus.link.awaitingCallEnd = true
+        room.sync()
+        let standby = try XCTUnwrap(room.attention)
+        bus.media.deferringCard = true
+        bus.media.phase = .listen
+        room.sync()
+        XCTAssertNotNil(room.deferredConversation)
+        let shown = try XCTUnwrap(room.attention)
+        XCTAssertEqual(shown.kind, .suspended)
+        XCTAssertTrue(shown.alsoEnding)
+        XCTAssertNotNil(RoomPaneLayout(size: CGSize(width: 320, height: 694), room: room,
+                                       largeText: true).attentionTop)
+        room.performAttention(standby)
+        XCTAssertNil(room.toast)
+        room.performAttention(shown)
+        XCTAssertNotNil(room.toast)
+        XCTAssertTrue(bus.media.inCall)
+        bus.media.deferringCard = false
+        room.sync()
+        room.show("Current notice")
+        room.performAttention(shown)
+        XCTAssertEqual(room.toast, "Current notice")
+        XCTAssertTrue(bus.link.awaitingCallEnd)
+        XCTAssertTrue(bus.media.inCall)
+    }
+
+    @MainActor func testOnlyVisibleCancelCanRetireItsExactCallAcrossARecovery() async throws {
+        let suite = "RoomAttention." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let room = RoomController(defaults: defaults, installFeatures: { _, _ in })
+        defer {
+            room.phaseChanged(.background, protectedData: true)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let bus = room.bus
+        bus.link.owner = "owner"
+        bus.link.status = .serviceUnavailable
+        bus.link.vaultAccess = .ready
+        bus.link.unavailableSince = Date.now.addingTimeInterval(-180)
+        room.foreground = true
+        bus.passcodeSet = false
+        var starts = 0
+        bus.startCall = { starts += 1 }
+        bus.prepareConversation = { XCTFail("Both requests must be retired before connecting") }
+        room.sync()
+        room.tapMuse()
+        let first = try XCTUnwrap(room.pendingConversation)
+        let hidden = try XCTUnwrap(room.attention)
+        // The call has taken the strip, even before the scene observer runs.
+        bus.media.phase = .connect
+        room.performAttention(hidden)
+        XCTAssertNotNil(room.pendingConversation)
+        room.sync()
+        XCTAssertNil(room.pendingConversation)
+        await first.value
+        bus.media.phase = .idle
+        room.sync()
+        room.finishedActivity(deferred: false)
+        room.tapMuse()
+        let second = try XCTUnwrap(room.pendingConversation)
+        let cancel = try XCTUnwrap(room.attention)
+        let request = try XCTUnwrap(room.preparingConversation)
+        XCTAssertEqual(cancel.kind, .preparing(request.id))
+        room.performAttention(hidden)
+        XCTAssertEqual(room.preparingConversation?.id, request.id)
+        // The transport may recover between touch-down and touch-up.
+        bus.link.status = .ready
+        bus.link.unavailableSince = nil
+        room.sync()
+        XCTAssertEqual(room.attention?.kind, cancel.kind)
+        room.performAttention(cancel)
+        XCTAssertNil(room.preparingConversation)
+        XCTAssertNil(room.pendingConversation)
+        XCTAssertFalse(bus.conditions.preparingConversation)
+        await second.value
+        XCTAssertEqual(starts, 0)
+    }
+
     @MainActor func testRecoveryNoticesAreBoundToAMomentAndNeverStartACall() throws {
         let room = makeRoom()
         defer { room.phaseChanged(.background) }

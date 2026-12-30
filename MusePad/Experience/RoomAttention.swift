@@ -12,6 +12,19 @@ struct RoomAttention: Equatable {
     let kind: Kind
     let alsoEnding: Bool
     let since: Date?
+    let session: UUID
+    let visit: UUID
+    let inCall: Bool
+
+    func accepts(_ tap: Self) -> Bool {
+        // A pending Talk can become connected before its task resumes.
+        // A changed outage timestamp must not defeat Cancel for that exact
+        // request. A new request always has a different identifier.
+        if case .preparing = kind {
+            return kind == tap.kind && owner == tap.owner && session == tap.session
+        }
+        return self == tap
+    }
 
     var caption: String {
         switch kind {
@@ -42,8 +55,10 @@ extension RoomController {
     var attention: RoomAttention? { attention(at: Date.now) }
 
     func attention(at time: Date) -> RoomAttention? {
+        // The invitation, phone and full conversation occupy this strip.
+        // A short deferred conversation still leaves the strip on screen.
         guard registrationAvailable, overlay == nil, resting == .awake, !deciding, !bus.browserVisible,
-              !bus.phoneBusy, !bus.phoneCardVisible, bus.media.invitation == nil else { return nil }
+              !bus.phoneBusy, !rightOccupied else { return nil }
         let link = bus.link
         let kind: RoomAttention.Kind
         let began = link.unavailableSince ?? outageSince
@@ -56,11 +71,12 @@ extension RoomController {
         else if link.awaitingCallEnd { kind = .ending }
         else { return nil }
         return RoomAttention(owner: link.owner, kind: kind,
-                             alsoEnding: link.awaitingCallEnd && kind != .ending, since: began)
+                             alsoEnding: link.awaitingCallEnd && kind != .ending, since: began,
+                             session: accessSession, visit: cardVisit, inCall: bus.media.inCall)
     }
 
     func performAttention(_ shown: RoomAttention) {
-        guard foreground, shown == attention else { return }
+        guard foreground, attention?.accepts(shown) == true else { return }
         switch shown.kind {
         case .offline, .service:
             showServiceAdvice(cabinText("Reconnecting. Check Wi-Fi in iPad Settings if needed.",
