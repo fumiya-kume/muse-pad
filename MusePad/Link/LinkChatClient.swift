@@ -211,7 +211,8 @@ extension RoomBus {
     func chatPermission() throws -> () -> Bool {
         guard chatAllowed else {
             throw RoomFailure(cabinText("Reconnect the required phone to send messages.",
-                                        "メッセージを送るには、指定したスマートフォンを再接続してください。"))
+                                        "メッセージを送るには、指定したスマートフォンを再接続してください。",
+                      "请重新连接所需的手机再发送消息。", "請重新連線至所需的手機再傳送訊息。"))
         }
         let revision = chatPermissionRevision
         return { [weak self] in self?.chatAllowed == true && self?.chatPermissionRevision == revision }
@@ -252,7 +253,8 @@ extension RoomBus {
     }
 
     private var greeting: String {
-        cabinText("This chat is for conversations on MusePad.", "このチャットはMusePadでの会話に使います。")
+        cabinText("This chat is for conversations on MusePad.", "このチャットはMusePadでの会話に使います。",
+                  "此对话用于在 MusePad 上交流。", "此對話用於在 MusePad 上交談。")
     }
 
     func install(_ owner: MuseLink, bus: RoomBus) {
@@ -455,7 +457,8 @@ extension RoomBus {
         guard let storage, scope != nil, scope == owner?.scope else { throw LinkFailure.closed }
         do { return try storage.active() }
         catch {
-            throw RoomFailure(cabinText("Check the chat destination in Settings.", "設定で会話の保存先を確認してください。"))
+            throw RoomFailure(cabinText("Check the chat destination in Settings.", "設定で会話の保存先を確認してください。",
+                      "请在“设置”中核对对话目标。", "請在「設定」中核對對話對象。"))
         }
     }
 
@@ -495,7 +498,7 @@ extension RoomBus {
         next.chatCreating = store.creating
         next.chatDestinations = store.book?.all ?? []
         next.chatNames = next.chatDestinations.map(\.name)
-        next.selection = active?.name ?? cabinText("Check chat settings", "保存先を確認")
+        next.selection = active?.name ?? cabinText("Check chat settings", "保存先を確認", "检查对话设置", "檢查對話設定")
         next.selectionID = active?.id
         if next != bus.link { bus.link = next }
         bus.reconcileChatLines()
@@ -685,7 +688,7 @@ extension RoomBus {
         defer { channel.stream.cancel() }
         try check(epoch, api)
         let turn = replay.turn(room, receipt: receipt)
-        let subject = text.isEmpty ? (attachment?.file == "voice_note.wav" ? cabinText("Voice note", "音声メモ") : attachment?.file ?? "") : text
+        let subject = text.isEmpty ? (attachment?.file == "voice_note.wav" ? cabinText("Voice note", "音声メモ", "语音备忘录", "語音備忘錄") : attachment?.file ?? "") : text
         let prior = bus.priorLines(in: room.name)
         func display(_ value: LinkTurn) throws {
             try check(epoch, api)
@@ -705,7 +708,8 @@ extension RoomBus {
         catch {
             try check(epoch, api)
             bus.notify(cabinText("The message was sent. The reply couldn’t be confirmed.",
-                                 "送信済みです。返信を確認できませんでした。"))
+                                 "送信済みです。返信を確認できませんでした。",
+                      "消息已发送，无法确认回复。", "訊息已傳送，無法確認回覆。"))
             return
         }
         try check(epoch, api)

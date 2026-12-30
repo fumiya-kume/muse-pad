@@ -18,9 +18,9 @@ struct LinkDestination: Codable, Equatable {
     var valid: Bool { self == .main || (id != nil && Self.validLocalName(name)) }
 
     var label: String {
-        guard valid else { return cabinText("Check chat settings", "保存先を確認") }
-        guard id != nil else { return cabinText("Main", "メイン") }
-        if Self.isMain(name) { return name + cabinText(" (separate chat)", "（別の会話）") }
+        guard valid else { return cabinText("Check chat settings", "保存先を確認", "检查对话设置", "檢查對話設定") }
+        guard id != nil else { return cabinText("Main", "メイン", "主对话", "主對話") }
+        if Self.isMain(name) { return name + cabinText(" (separate chat)", "（別の会話）", "（独立对话）", "（獨立對話）") }
         return name
     }
 }

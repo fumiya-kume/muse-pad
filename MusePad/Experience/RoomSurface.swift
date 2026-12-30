@@ -77,7 +77,8 @@ private struct CabinArt: View {
                 if bus.media.video {
                     CabinPaint.pine
                     if let stream = bus.videoSurface { stream() }
-                    else { ProgressView().tint(.white).accessibilityLabel(cabinText("Waiting for video", "映像を待っています")) }
+                    else { ProgressView().tint(.white).accessibilityLabel(cabinText("Waiting for video", "映像を待っています",
+                            "正在等待视频", "正在等待視訊")) }
                 } else if bus.customScene, let scene = bus.scene {
                     scene(size, bus.panel, bus.conditions.phase, room.isNight)
                 } else if room.local {
@@ -135,7 +136,7 @@ private struct CabinArt: View {
             }.clipShape(Circle())
             .overlay(Circle().stroke(.white.opacity(0.3), lineWidth: 1.5))
             if bus.panel == .center {
-                Text(cabinText("Ask Muse to design your room", "Museに部屋のデザインを頼んでみましょう"))
+                Text(cabinText("Ask Muse to design your room", "Museに部屋のデザインを頼んでみましょう", "请 Muse 帮你设计房间", "請 Muse 幫你設計房間"))
                     .font(.headline).multilineTextAlignment(.center).foregroundStyle(.white)
             }
         }
@@ -226,7 +227,7 @@ private struct DeferredConversationBar: View {
                     .font(.title2.bold().monospacedDigit())
                     .foregroundStyle(CabinPaint.honey)
                     .fixedSize()
-                    .accessibilityLabel(cabinText("Seconds until the call ends", "会話終了までの秒数"))
+                    .accessibilityLabel(cabinText("Seconds until the call ends", "会話終了までの秒数", "通话结束前的剩余秒数", "通話結束前的剩餘秒數"))
                     .accessibilityValue(String(remaining))
                     .accessibilityIdentifier("wake.countdown")
             }
@@ -236,7 +237,7 @@ private struct DeferredConversationBar: View {
             .buttonStyle(CabinPill(warning: true))
             .fixedSize()
             .layoutPriority(2)
-            .accessibilityLabel(cabinText("End conversation", "会話を終了"))
+            .accessibilityLabel(cabinText("End conversation", "会話を終了", "结束对话", "結束對話"))
             .accessibilityIdentifier("wake.end")
             .keyboardShortcut(.cancelAction)
         }
@@ -275,13 +276,13 @@ struct RoomWelcomeActions: View {
         let afterCall = bus.phoneBusy || bus.phoneCardVisible
         RoomActionPair {
             Button { room.present(.setup) } label: {
-                Label(cabinText("Pair Muse", "Museと接続"), systemImage: "iphone.gen3.radiowaves.left.and.right")
+                Label(cabinText("Pair Muse", "Museと接続", "配对 Muse", "配對 Muse"), systemImage: "iphone.gen3.radiowaves.left.and.right")
             }
             .buttonStyle(CabinPill())
             .accessibilityIdentifier("room.pair")
             Button { begin?() } label: {
-                Text(afterCall ? cabinText("Tour after the call", "通話後に体験できます")
-                               : cabinText("Take a tour", "試してみる"))
+                Text(afterCall ? cabinText("Tour after the call", "通話後に体験できます", "通话后查看导览", "通話後查看導覽")
+                               : cabinText("Take a tour", "試してみる", "查看导览", "查看導覽"))
             }
             .buttonStyle(CabinPill(primary: false))
             .disabled(begin == nil)
@@ -390,7 +391,7 @@ struct RoomLiveStrips: View {
                     .cabinGlass(radius: 23)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(cabinText("Open player", "プレーヤーを開く") + " " + title)
+                .accessibilityLabel(cabinText("Open player", "プレーヤーを開く", "打开播放器", "開啟播放器") + " " + title)
                 .accessibilityIdentifier("player.strip")
             }
         }
@@ -499,7 +500,7 @@ private struct RoomSettingsButton: View {
         }
         .buttonStyle(CabinOrb(size: size))
         .overlay(alignment: .bottomTrailing) { statusDot }
-        .accessibilityLabel(cabinText("Settings", "設定"))
+        .accessibilityLabel(cabinText("Settings", "設定", "设置", "設定"))
         .accessibilityValue(statusText)
         .accessibilityIdentifier("room.settings")
         .keyboardShortcut(",", modifiers: .command)
@@ -531,7 +532,7 @@ private struct RoomSettingsButton: View {
     }
 
     private var statusText: String {
-        if room.muted { return cabinText("Microphone locked", "マイクをロック中") }
+        if room.muted { return cabinText("Microphone locked", "マイクをロック中", "麦克风已锁定", "麥克風已鎖定") }
         return bus.link.status.caption
     }
 }
@@ -550,7 +551,7 @@ struct RoomPanelActions: View {
             }
             Button(action: close) { Image(systemName: "xmark") }
                 .buttonStyle(CabinOrb(size: 44))
-                .accessibilityLabel(cabinText("Close", "閉じる"))
+                .accessibilityLabel(cabinText("Close", "閉じる", "关闭", "關閉"))
                 .accessibilityIdentifier(closeID)
         }
         .fixedSize()
@@ -682,7 +683,7 @@ struct RoomSurface: View {
                     HStack(spacing: 8) {
                         if !room.compactSecondary {
                             Button { room.compactSecondary = true } label: {
-                                Label(cabinText("Show widget", "ウィジェットを表示"), systemImage: "rectangle.stack")
+                                Label(cabinText("Show widget", "ウィジェットを表示", "显示小组件", "顯示小工具"), systemImage: "rectangle.stack")
                                     .lineLimit(1).frame(minHeight: 44)
                             }.buttonStyle(.plain)
                         } else if item == NativeCard.player, let player = bus.player {
@@ -692,7 +693,7 @@ struct RoomSurface: View {
                         }
                         Button(action: close) { Image(systemName: "xmark") }
                             .buttonStyle(CabinOrb(size: 44))
-                            .accessibilityLabel(cabinText("Close widget", "ウィジェットを閉じる"))
+                            .accessibilityLabel(cabinText("Close widget", "ウィジェットを閉じる", "关闭小组件", "關閉小工具"))
                             .accessibilityIdentifier("widgets.close")
                     }
                     .padding(.horizontal, 10)
@@ -716,8 +717,8 @@ struct RoomSurface: View {
                     Color.clear.frame(width: centerWidth, height: size.height * 0.64).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(room.local ? cabinText("Pair with Muse", "Museとペアリング") :
-                                     cabinText("Talk to Muse", "Museと話す"))
+                .accessibilityLabel(room.local ? cabinText("Pair with Muse", "Museとペアリング", "与 Muse 配对", "與 Muse 配對") :
+                                     cabinText("Talk to Muse", "Museと話す", "与 Muse 交谈", "與 Muse 交談"))
                 .accessibilityIdentifier("room.avatar")
                 sideTarget(panel: .chat, width: (size.width - centerWidth) * 0.5)
             }
@@ -728,8 +729,8 @@ struct RoomSurface: View {
             } label: {
                 Color.clear.contentShape(Rectangle())
             }.buttonStyle(.plain)
-            .accessibilityLabel(room.rightOccupied ? cabinText("Interrupt response", "応答を中断") :
-                                 cabinText("Return to the room", "部屋に戻る"))
+            .accessibilityLabel(room.rightOccupied ? cabinText("Interrupt response", "応答を中断", "打断回答", "打斷回答") :
+                                 cabinText("Return to the room", "部屋に戻る", "返回房间", "返回房間"))
             .accessibilityIdentifier("room.return")
             // The visible Close button already returns from an ordinary pane.
             // Keep the separate interrupt action available during a call.
@@ -752,7 +753,7 @@ struct RoomSurface: View {
             .frame(width: width).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(left ? cabinText("Widgets", "ウィジェット") : cabinText("Conversation", "会話"))
+        .accessibilityLabel(left ? cabinText("Widgets", "ウィジェット", "小组件", "小工具") : cabinText("Conversation", "会話", "对话", "對話"))
         .accessibilityIdentifier(left ? "room.widgets" : "room.chat")
         .keyboardShortcut(left ? .leftArrow : .rightArrow, modifiers: [.command])
     }
@@ -779,7 +780,7 @@ struct RoomSurface: View {
         } else if !bus.media.inCall {
             HStack(spacing: 12) {
                 Button(action: room.tapMuse) {
-                    Label(room.muted ? cabinText("Mic locked", "ロック中") : cabinText("Talk", "話しかける"),
+                    Label(room.muted ? cabinText("Mic locked", "ロック中", "麦克风已锁定", "麥克風已鎖定") : cabinText("Talk", "話しかける", "交谈", "交談"),
                           systemImage: room.muted ? "mic.slash.fill" : "waveform")
                 }.buttonStyle(CabinPill())
                 Image(systemName: "moon.fill")
@@ -795,12 +796,13 @@ struct RoomSurface: View {
                         case .second: room.sleep(manual: true)
                         }
                     })
-                    .accessibilityLabel(cabinText("Rest", "休止"))
+                    .accessibilityLabel(cabinText("Rest", "休止", "休息", "休息"))
                     .accessibilityHint(cabinText("Tap to rest. Hold to toggle the microphone lock.",
-                                                 "タップで休止します。長押しでマイクロックを切り替えます。"))
+                                                 "タップで休止します。長押しでマイクロックを切り替えます。", "轻点进入休息模式。长按可锁定或解锁麦克风。", "點一下進入休息模式。長按可鎖定或解鎖麥克風。"))
                     .accessibilityIdentifier("room.rest")
                     .accessibilityAction { room.sleep(manual: true) }
-                    .accessibilityAction(named: Text(cabinText("Toggle microphone lock", "マイクロックの切り替え"))) { room.toggleMute() }
+                    .accessibilityAction(named: Text(cabinText("Toggle microphone lock", "マイクロックの切り替え",
+                            "锁定或解锁麦克风", "鎖定或解鎖麥克風"))) { room.toggleMute() }
             }
         }
     }
@@ -860,7 +862,7 @@ private struct UpdateBadge: View {
             Button { RoomStandbyAction.updates.perform(in: room, releases: releases) } label: {
                 Image(systemName: "arrow.down.circle")
             }.buttonStyle(CabinOrb(size: 44))
-            .accessibilityLabel(cabinText("New MusePad version", "MusePadの新しいバージョン"))
+            .accessibilityLabel(cabinText("New MusePad version", "MusePadの新しいバージョン", "MusePad 有新版本", "MusePad 有新版本"))
             .accessibilityIdentifier("room.update")
         }
     }
@@ -869,9 +871,9 @@ private struct UpdateBadge: View {
 extension RoomPanel {
     var caption: String {
         switch self {
-        case .widgets: return cabinText("Widgets", "ウィジェット")
-        case .center: return cabinText("Room", "部屋")
-        case .chat: return cabinText("Conversation", "会話")
+        case .widgets: return cabinText("Widgets", "ウィジェット", "小组件", "小工具")
+        case .center: return cabinText("Room", "部屋", "房间", "房間")
+        case .chat: return cabinText("Conversation", "会話", "对话", "對話")
         }
     }
 }
@@ -879,14 +881,14 @@ extension RoomPanel {
 extension LinkStatus {
     var caption: String {
         switch self {
-        case .unpaired: return cabinText("On this iPad", "このiPadのみ")
-        case .enrolling: return cabinText("Pairing", "ペアリング中")
-        case .reconnecting: return cabinText("Reconnecting", "再接続中")
-        case .offline: return cabinText("No network", "ネットワークに未接続")
-        case .serviceUnavailable: return cabinText("Muse unavailable", "Museに接続できません")
-        case .unavailable: return cabinText("Check registration", "登録情報を確認してください")
-        case .ready: return cabinText("Connected", "接続済み")
-        case .damaged: return cabinText("Pair again", "再ペアリングが必要です")
+        case .unpaired: return cabinText("On this iPad", "このiPadのみ", "这台 iPad 上", "這部 iPad 上")
+        case .enrolling: return cabinText("Pairing", "ペアリング中", "配对中", "配對中")
+        case .reconnecting: return cabinText("Reconnecting", "再接続中", "正在重新连接", "正在重新連線")
+        case .offline: return cabinText("No network", "ネットワークに未接続", "无网络", "無網路")
+        case .serviceUnavailable: return cabinText("Muse unavailable", "Museに接続できません", "无法连接 Muse", "無法連線至 Muse")
+        case .unavailable: return cabinText("Check registration", "登録情報を確認してください", "检查注册信息", "檢查註冊資訊")
+        case .ready: return cabinText("Connected", "接続済み", "已连接", "已連線")
+        case .damaged: return cabinText("Pair again", "再ペアリングが必要です", "重新配对", "重新配對")
         }
     }
 }

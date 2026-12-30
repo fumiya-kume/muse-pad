@@ -42,12 +42,14 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private struct ChatAvailability: Equatable {
         let owner: String?
         let generation: UInt64
+        let connected: Bool
         let available: Bool
 
         init(_ value: RoomLinkState) {
             owner = value.verifiedMediaOwner
             generation = value.chatGeneration
-            available = value.status == .ready && !value.suspended && !value.awaitingCallEnd &&
+            connected = value.status == .ready && !value.suspended
+            available = connected && !value.awaitingCallEnd &&
                 !value.closingCall && value.chatStorage == .ready &&
                 !value.chatCreating && !value.sending && value.activeChat == nil
         }
@@ -79,14 +81,16 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     var message: String {
         switch state {
-        case .initial: return cabinText("Not checked yet", "未確認")
-        case .checking: return cabinText("Checking published releases…", "公開版を確認中…")
-        case .cancelled: return cabinText("Check interrupted. Try again.", "確認を中断しました。もう一度お試しください。")
+        case .initial: return cabinText("Not checked yet", "未確認", "尚未检查", "尚未檢查")
+        case .checking: return cabinText("Checking published releases…", "公開版を確認中…", "正在检查公开版本…", "正在檢查公開版本…")
+        case .cancelled: return cabinText("Check interrupted. Try again.", "確認を中断しました。もう一度お試しください。", "检查已中断，请重试。", "檢查已中斷，請再試一次。")
         case .unavailable: return cabinText("Couldn’t check releases. Try again when online.",
-                                            "公開版を確認できません。オンライン時に再試行してください。")
-        case .current: return cabinText("You have the latest published version.", "最新の公開版です。")
-        case .unpublished: return cabinText("This build is not listed in published releases.", "公開版にこのビルドはありません。")
-        case .newer: return cabinText("New release", "新しい公開版") + " " + (result?.available?.id ?? "")
+                                            "公開版を確認できません。オンライン時に再試行してください。",
+                  "无法检查公开版本。请联网后重试。", "無法檢查公開版本。請連上網路後再試一次。")
+        case .current: return cabinText("You have the latest published version.", "最新の公開版です。", "已安装最新的公开版本。", "已安裝最新的公開版本。")
+        case .unpublished: return cabinText("This build is not listed in published releases.", "公開版にこのビルドはありません。",
+                  "这个版本未列入公开版本列表。", "這個版本未列入公開版本列表。")
+        case .newer: return cabinText("New release", "新しい公開版", "有新版本", "有新版本") + " " + (result?.available?.id ?? "")
         }
     }
 
@@ -128,6 +132,9 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     private func chatChanged(_ next: ChatAvailability) {
         cancelRefresh()
+        // A fast disconnect and reconnect can be coalesced into one
+        // RoomConditions observation. Ordinary chat activity is not a retry.
+        if !next.connected { retryOnReconnect = false }
         guard next.available, next.owner != nil else { return }
         chatRecovery = Task { @MainActor [weak self] in
             guard !Task.isCancelled, let self, let bus = self.bus,
@@ -349,11 +356,13 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         case .idle: return ""
         case .waiting:
             return cabinText("Waiting for calls, recording, speech and approvals to finish. Stay on this screen to open the release page.",
-                             "通話、録音、読み上げ、確認操作が終了するのを待っています。この画面のままお待ちください。")
-        case .opening: return cabinText("Opening the release page…", "公開版ページを開いています…")
-        case .opened: return cabinText("Release page opened. No installation was started.", "公開版ページを開きました。インストールは開始していません。")
-        case .failed: return cabinText("The release page could not be opened.", "公開版ページを開けませんでした。")
-        case .cancelled: return cabinText("Opening the page was cancelled.", "公開版ページへの移動を取り消しました。")
+                             "通話、録音、読み上げ、確認操作が終了するのを待っています。この画面のままお待ちください。",
+                      "正在等待通话、录音、朗读和确认操作结束。请留在本页以便打开发布页面。", "正在等候通話、錄音、朗讀和確認操作結束。請停留在本頁以便開啟發佈頁面。")
+        case .opening: return cabinText("Opening the release page…", "公開版ページを開いています…", "正在打开发布页面…", "正在開啟發佈頁面…")
+        case .opened: return cabinText("The system accepted the request to open the release page. No installation was started.", "システムが公開版ページを開く要求を受け付けました。インストールは開始していません。",
+                  "系统已接受打开发布页面的请求，尚未开始安装。", "系統已接受開啟發佈頁面的要求，尚未開始安裝。")
+        case .failed: return cabinText("The release page could not be opened.", "公開版ページを開けませんでした。", "无法打开发布页面。", "無法開啟發佈頁面。")
+        case .cancelled: return cabinText("Opening the page was cancelled.", "公開版ページへの移動を取り消しました。", "已取消打开发布页面。", "已取消開啟發佈頁面。")
         }
     }
 
@@ -474,7 +483,8 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     var cleanupMessage: String {
         cabinText("Sharing is off. The saved conversation setting couldn’t be removed. Retry deletion before sharing again.",
-                  "共有はオフです。保存した会話の設定を削除できませんでした。再び共有する前に削除を再試行してください。")
+                  "共有はオフです。保存した会話の設定を削除できませんでした。再び共有する前に削除を再試行してください。",
+                  "分享已关闭，但未能移除保存的对话设置。再次分享前，请重试删除。", "分享已關閉，但無法移除已儲存的對話設定。再次分享前，請重試刪除。")
     }
 
     func optIn(_ enable: Bool) {
@@ -494,7 +504,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         } catch {
             // Even the backup exclusion step can fail after writing the grant.
             do { try eraseConsent() } catch { bus?.notify(cleanupMessage); return }
-            bus?.notify(cabinText("Couldn’t save update preferences.", "更新の設定を保存できませんでした。"))
+            bus?.notify(cabinText("Couldn’t save update preferences.", "更新の設定を保存できませんでした。", "无法保存更新设置。", "無法儲存更新設定。"))
         }
     }
 
@@ -554,9 +564,15 @@ struct VersionPage: View {
     @EnvironmentObject var bus: RoomBus
     @EnvironmentObject private var room: RoomController
     @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
     @State private var criterion = Filter.all
     @State private var selectedVersion = ""
     private enum Filter { case all, exact, newer }
+
+    private var inSettings: Bool {
+        guard let route = room.overlay else { return false }
+        return room.destination(for: route) == .settings
+    }
 
     private var history: [PublishedBuild] {
         guard criterion != .all else { return releases.catalog }
@@ -579,24 +595,24 @@ struct VersionPage: View {
         Form {
             Section {
                 LabeledContent("MusePad", value: releases.current)
-                LabeledContent(cabinText("Release date", "公開日"),
-                               value: releases.installedDate ?? cabinText("Not published or unknown", "未公開または未確認"))
+                LabeledContent(cabinText("Release date", "公開日", "发布日期", "發佈日期"),
+                               value: releases.installedDate.map { ReleaseCatalog.displayedDate($0) } ?? cabinText("Not published or unknown", "未公開または未確認", "未发布或尚未确认", "未發佈或尚未確認"))
                 Text(releases.message)
                 if releases.state == .checking {
-                    Button(cabinText("Cancel check", "確認をキャンセル"), role: .cancel) {
+                    Button(cabinText("Cancel check", "確認をキャンセル", "取消检查", "取消檢查"), role: .cancel) {
                         releases.cancelLookup()
                     }.accessibilityIdentifier("releases.cancel")
                 } else {
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
                         VStack(alignment: .leading) {
-                            Button(cabinText("Check for updates", "アップデートを確認")) {
+                            Button(cabinText("Check for updates", "アップデートを確認", "检查更新", "檢查更新")) {
                                 Task { await releases.lookup() }
                             }
                             .disabled(bus.media.inCall || bus.phoneBusy || releases.nextCheck != nil)
                             .accessibilityIdentifier("releases.check")
                             if let next = releases.nextCheck {
                                 HStack {
-                                    Text(cabinText("Check again in", "再確認まで"))
+                                    Text(cabinText("Check again in", "再確認まで", "距下次检查还有", "距離下次檢查還有"))
                                     Text(next, style: .timer).monospacedDigit()
                                 }.font(.caption).foregroundStyle(.secondary)
                             }
@@ -604,68 +620,85 @@ struct VersionPage: View {
                     }
                 }
             } footer: {
-                Text(cabinText("Release checks contact GitHub without credentials.", "公開版の確認では認証情報を使わずにGitHubに接続します。"))
+                Text(cabinText("Release checks contact GitHub without credentials.", "公開版の確認では認証情報を使わずにGitHubに接続します。",
+                          "检查公开版本时将连接 GitHub，不会发送凭据。", "檢查公開版本時會連線至 GitHub，不會傳送憑證。"))
             }
             Section {
-                LabeledContent(cabinText("Automatic installation", "自動インストール"),
-                               value: cabinText("Unavailable", "利用不可"))
+                LabeledContent(cabinText("Automatic installation", "自動インストール", "自动安装", "自動安裝"),
+                               value: cabinText("Unavailable", "利用不可", "不可用", "無法使用"))
                 if releases.pageState == .waiting {
-                    Button(cabinText("Cancel opening the release page", "公開版ページへの移動を取り消す"), role: .cancel) {
+                    Button(cabinText("Cancel opening the release page", "公開版ページへの移動を取り消す", "取消打开发布页面", "取消開啟發佈頁面"), role: .cancel) {
                         releases.cancelPage()
                     }.accessibilityIdentifier("releases.cancelOpen")
                 } else {
-                    Button(cabinText("Open MusePad releases in browser", "ブラウザでMusePadの公開版を見る"), action: openPage)
+                    Button(cabinText("Open MusePad releases in browser", "ブラウザでMusePadの公開版を見る",
+                              "在浏览器中查看 MusePad 公开版本", "在瀏覽器中查看 MusePad 公開版本"), action: openPage)
                         .disabled(releases.pageState == .opening)
                         .accessibilityIdentifier("releases.open")
                 }
                 if !releases.pageMessage.isEmpty { Text(releases.pageMessage) }
             } header: {
-                Text(cabinText("Installation options", "更新方法"))
+                Text(cabinText("Installation options", "更新方法", "更新方式", "更新方式"))
             } footer: {
                 Text(cabinText("This build cannot install or schedule updates. Obtain a signed build from your distributor or build with Xcode. Opening release notes only shows information.",
-                               "このビルドではインストールや時刻指定はできません。配布元から署名済みアプリを導入するか、Xcodeでビルドしてください。公開版ページでは情報を確認できます。"))
+                               "このビルドではインストールや時刻指定はできません。配布元から署名済みアプリを導入するか、Xcodeでビルドしてください。公開版ページでは情報を確認できます。",
+                          "此版本无法安装更新或安排更新时间。请通过分发方获取已签名的版本，或使用 Xcode 构建。发布页面仅提供信息。", "此版本無法安裝更新或排定更新時間。請透過發行者取得已簽署的版本，或使用 Xcode 建置。發佈頁面僅提供資訊。"))
             }
             if bus.link.verifiedMediaOwner != nil {
                 Section {
-                    Toggle(cabinText("Share new version with Muse", "新しいバージョンをMuseに知らせる"),
+                    Toggle(cabinText("Share new version with Muse", "新しいバージョンをMuseに知らせる",
+                              "向 Muse 分享新版本信息", "與 Muse 分享新版本資訊"),
                            isOn: Binding(get: { releases.refreshOptIn }, set: releases.optIn))
                         .disabled(releases.cleanupPending)
                     if releases.cleanupPending {
                         Text(releases.cleanupMessage)
-                        Button(cabinText("Retry deletion", "削除を再試行")) { releases.optIn(false) }
+                        Button(cabinText("Retry deletion", "削除を再試行", "重试删除", "重試刪除")) { releases.optIn(false) }
                             .accessibilityIdentifier("releases.retryDeletion")
                     }
                 } footer: {
                     Text(cabinText("After a version change, send the app name and previous and current versions once to a dedicated device conversation. Ask Muse to check supported features again.",
-                                   "版が変わると、端末専用の会話にアプリ名と変更前後の版を一度だけ送り、対応機能の再確認をMuseに依頼します。"))
+                                   "版が変わると、端末専用の会話にアプリ名と変更前後の版を一度だけ送り、対応機能の再確認をMuseに依頼します。",
+                              "版本变更后，将应用名称和变更前后的版本号发送到设备专用对话，请 Muse 重新确认支持的功能。每个新版本仅发送一次。", "版本變更後，將 App 名稱和變更前後的版本號碼傳送至裝置專用對話，請 Muse 重新確認支援的功能。每個新版本僅傳送一次。"))
                 }
             }
-            Section(cabinText("Release history", "更新履歴")) {
+            Section(cabinText("Release history", "更新履歴", "版本历史", "版本記錄")) {
                 if releases.catalog.isEmpty {
-                    Text(cabinText("No published changes loaded.", "公開済みの変更は読み込まれていません。"))
+                    Text(cabinText("No published changes loaded.", "公開済みの変更は読み込まれていません。",
+                              "尚未载入已发布的更新说明。", "尚未載入已發佈的更新說明。"))
                         .foregroundStyle(.secondary)
                 }
                 if !releases.catalog.isEmpty {
-                    Picker(cabinText("Show", "表示範囲"), selection: $criterion) {
-                        Text(cabinText("All releases", "すべての公開版")).tag(Filter.all)
-                        Text(cabinText("One version", "指定した版のみ")).tag(Filter.exact)
-                        Text(cabinText("Newer versions", "指定した版より新しいもの")).tag(Filter.newer)
+                    Picker(cabinText("Show", "表示範囲", "显示范围", "顯示範圍"), selection: $criterion) {
+                        Text(cabinText("All releases", "すべての公開版", "所有公开版本", "所有公開版本")).tag(Filter.all)
+                        Text(cabinText("One version", "指定した版のみ", "仅指定版本", "僅指定版本")).tag(Filter.exact)
+                        Text(cabinText("Newer versions", "指定した版より新しいもの", "比指定版本更新的版本", "比指定版本更新的版本")).tag(Filter.newer)
                     }
                     if criterion != .all {
-                        Picker(cabinText("Version", "版"), selection: $selectedVersion) {
+                        Picker(cabinText("Version", "版", "版本", "版本"), selection: $selectedVersion) {
                             ForEach(releases.catalog) { version in Text(version.id).tag(version.id) }
                         }
                     }
-                    if history.isEmpty { Text(cabinText("No matching releases.", "該当する公開版はありません。")) }
+                    if history.isEmpty { Text(cabinText("No matching releases.", "該当する公開版はありません。", "没有匹配的公开版本。", "沒有符合的公開版本。")) }
                 }
                 ForEach(history) { release in
-                    DisclosureGroup(release.id + "  ·  " + release.date) {
+                    DisclosureGroup(release.id + "  ·  " + ReleaseCatalog.displayedDate(release.date)) {
                         ForEach(release.changes.indices, id: \.self) { row in Text(release.changes[row]) }
                     }
                 }
             }
         }
-        .navigationTitle(cabinText("Versions and updates", "バージョンと更新"))
+        .navigationTitle(cabinText("Versions and updates", "バージョンと更新", "版本和更新", "版本與更新"))
+        .navigationBarBackButtonHidden(inSettings)
+        .toolbar {
+            if inSettings {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { dismiss() } label: {
+                        Label(cabinText("Back to Settings", "設定に戻る", "返回设置", "返回設定"), systemImage: "chevron.backward")
+                    }
+                    .accessibilityIdentifier("releases.return")
+                }
+            }
+        }
         .onChange(of: releases.catalog, initial: true) { _, versions in
             if !versions.contains(where: { $0.id == selectedVersion }) { selectedVersion = versions.first?.id ?? "" }
         }

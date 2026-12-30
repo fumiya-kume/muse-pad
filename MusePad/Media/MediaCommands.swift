@@ -65,7 +65,8 @@ extension MuseMedia {
             device.stopEffect()
         }
         if feedback {
-            bus.notify(cabinText("MusePad volume \(volume)%", "MusePad の音量 \(volume)%"))
+            bus.notify(cabinText("MusePad volume \(volume)%", "MusePad の音量 \(volume)%",
+                 "MusePad 音量 \(volume)%", "MusePad 音量 \(volume)%"))
         }
     }
 
@@ -85,13 +86,13 @@ extension MuseMedia {
         if let actual = bus.resolveWidget?(name), widgets.contains(where: { $0.name == actual }) { return actual }
         if let explicit = widgets.last(where: { SpokenText.key($0.name) == name }) { return explicit.name }
         let topics: [[String]] = [
-            ["天気", "天気予報", "weather", "forecast"], ["にゅーす", "news"],
-            ["かれんだー", "予定", "すけじゅーる", "calendar", "schedule"],
-            ["時計", "時刻", "clock", "time"], ["株価", "株", "stocks", "stock"],
-            ["為替", "為替れーと", "exchange", "currency"], ["電車", "電車の時間", "train", "transit"],
-            ["ごみ", "ごみの日", "りさいくる", "trash", "garbage", "recycling"],
-            ["献立", "れしぴ", "めにゅー", "menu", "recipe", "recipes"],
-            ["めも", "やること", "notes", "memo", "todo"]
+            ["天気", "天気予報", "weather", "forecast", "天气", "天氣", "天气预报", "天氣預報"], ["にゅーす", "news", "新闻", "新聞"],
+            ["かれんだー", "予定", "すけじゅーる", "calendar", "schedule", "日历", "日曆", "行程", "行事曆"],
+            ["時計", "時刻", "clock", "time", "时钟", "時鐘", "时间", "時間"], ["株価", "株", "stocks", "stock", "股票", "股价", "股價"],
+            ["為替", "為替れーと", "exchange", "currency", "汇率", "匯率"], ["電車", "電車の時間", "train", "transit", "列车", "列車", "火车", "火車", "交通"],
+            ["ごみ", "ごみの日", "りさいくる", "trash", "garbage", "recycling", "垃圾", "回收"],
+            ["献立", "れしぴ", "めにゅー", "menu", "recipe", "recipes", "食谱", "食譜", "菜单", "菜單"],
+            ["めも", "やること", "notes", "memo", "todo", "备忘录", "備忘錄", "笔记", "筆記", "待办", "待辦"]
         ]
         guard let matches = topics.first(where: { $0.contains(name) }) else { return nil }
         return widgets.last(where: { entry in
@@ -136,7 +137,8 @@ extension MuseMedia {
                 live?.intentUntil = nil
                 if saved {
                     bus.notify(cabinText("Shortcut unavailable. Check access and display settings.",
-                                         "操作できません。アクセス権と表示設定を確認してください。"))
+                                         "操作できません。アクセス権と表示設定を確認してください。",
+                 "快捷操作不可用。请检查权限和显示设置。", "快捷操作無法使用。請檢查權限和顯示設定。"))
                 }
                 return false
             }
@@ -162,7 +164,8 @@ extension MuseMedia {
                 catch {
                     if active() {
                         self.bus.notify(cabinText("Shortcut stopped. Review the action and permissions.",
-                                                  "ショートカットを停止しました。操作と権限を確認してください。"))
+                                                  "ショートカットを停止しました。操作と権限を確認してください。",
+                 "快捷操作已停止。请检查操作和权限。", "快捷操作已停止。請檢查操作和權限。"))
                     }
                     return
                 }

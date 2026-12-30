@@ -15,28 +15,29 @@ struct AccessGate: View {
             let delay = room.protection.remaining(at: clock.date)
             Form {
                 Section {
-                    Label(cabinText("Enter your settings passcode", "設定のパスコードを入力してください"),
+                    Label(cabinText("Enter your settings passcode", "設定のパスコードを入力してください", "请输入设置密码", "請輸入設定密碼"),
                           systemImage: "lock.shield")
                         .font(.headline)
-                    SecureField(cabinText("Passcode", "パスコード"), text: $input)
+                    SecureField(cabinText("Passcode", "パスコード", "密码", "密碼"), text: $input)
                         .keyboardType(.numberPad)
                         .textContentType(.password)
                         .focused($focused)
                         .onSubmit { verify(target) }
                         .accessibilityIdentifier("access.input")
-                    Button(cabinText("Unlock", "ロック解除")) { verify(target) }
+                    Button(cabinText("Unlock", "ロック解除", "解锁", "解鎖")) { verify(target) }
                         .disabled(target == nil || !AttemptDelay.validPIN(input) || waiting || delay > 0)
                         .accessibilityIdentifier("access.verify")
                 } footer: {
                     if delay > 0 {
-                        Text(cabinText("Try again in \(delay) seconds.", "\(delay)秒後にもう一度お試しください。"))
+                        Text(cabinText("Try again in \(delay) seconds.", "\(delay)秒後にもう一度お試しください。",
+                                "请在 \(delay) 秒后重试。", "請在 \(delay) 秒後重試。"))
                     } else if let warning {
                         Text(warning).foregroundStyle(.red)
                     }
                 }
                 if room.overlay != .consent && !bus.media.inCall {
                     Section {
-                        Button(cabinText("Forgot passcode?", "パスコードを忘れた場合")) {
+                        Button(cabinText("Forgot passcode?", "パスコードを忘れた場合", "忘记密码？", "忘記密碼？")) {
                             guard let target, target == room.unlockTarget, target.request == nil else { return }
                             waiting = true
                             focused = false
@@ -46,19 +47,21 @@ struct AccessGate: View {
                                     focused = false
                                 } else {
                                     warning = cabinText("iPad owner verification is unavailable or was canceled.",
-                                                        "iPadの所有者確認ができないか、キャンセルされました。")
+                                                        "iPadの所有者確認ができないか、キャンセルされました。",
+                                                        "无法验证 iPad 所有者，或验证已取消。", "無法驗證 iPad 擁有者，或驗證已取消。")
                                 }
                             }
                         }
                         .disabled(waiting)
                     } footer: {
                         Text(cabinText("Verify with this iPad to open Settings and change your passcode.",
-                                       "iPadで本人確認を行うと、設定を開いてパスコードを変更できます。"))
+                                       "iPadで本人確認を行うと、設定を開いてパスコードを変更できます。",
+                                       "请使用这台 iPad 验证身份，以打开设置并更改密码。", "請使用這部 iPad 驗證身分，以開啟設定並更改密碼。"))
                     }
                 }
             }
         }
-        .navigationTitle(cabinText("Protected settings", "設定の保護"))
+        .navigationTitle(cabinText("Protected settings", "設定の保護", "受保护的设置", "受保護的設定"))
         .onAppear { focused = true }
         .onChange(of: room.foreground) { _, active in
             if !active { input = ""; focused = false }
@@ -80,9 +83,9 @@ struct AccessGate: View {
                 guard room.acceptUnlock(target) else { return }
                 focused = false
             case .denied, .wait:
-                warning = cabinText("Incorrect passcode.", "パスコードが違います。")
+                warning = cabinText("Incorrect passcode.", "パスコードが違います。", "密码错误。", "密碼錯誤。")
             case .unavailable:
-                warning = cabinText("Unlock this iPad and retry.", "iPadのロックを解除して再試行してください。")
+                warning = cabinText("Unlock this iPad and retry.", "iPadのロックを解除して再試行してください。", "请解锁这台 iPad 后重试。", "請解鎖這部 iPad 後重試。")
             }
         }
     }
@@ -103,13 +106,14 @@ struct PasscodeEditor: View {
     var body: some View {
         Form {
             Section {
-                SecureField(cabinText("4–8 digits", "4〜8桁の数字"), text: $code)
+                SecureField(cabinText("4–8 digits", "4〜8桁の数字", "4 至 8 位数字", "4 至 8 位數字"), text: $code)
                     .accessibilityIdentifier("access.new")
-                SecureField(cabinText("Enter again", "もう一度入力"), text: $repeated)
+                SecureField(cabinText("Enter again", "もう一度入力", "再次输入", "再次輸入"), text: $repeated)
                     .accessibilityIdentifier("access.repeat")
-                Button(cabinText("Save passcode", "パスコードを保存")) {
+                Button(cabinText("Save passcode", "パスコードを保存", "保存密码", "儲存密碼")) {
                     guard AttemptDelay.validPIN(code), code == repeated else {
-                        error = cabinText("Enter the same 4–8 digits twice.", "同じ4〜8桁の数字を2回入力してください。")
+                        error = cabinText("Enter the same 4–8 digits twice.", "同じ4〜8桁の数字を2回入力してください。",
+                                "请两次输入相同的 4 至 8 位数字。", "請兩次輸入相同的 4 至 8 位數字。")
                         return
                     }
                     removing = false
@@ -122,23 +126,24 @@ struct PasscodeEditor: View {
                 if let error { Text(error).foregroundStyle(.red) }
                 else {
                     Text(cabinText("Five incorrect attempts lock Settings for 30 seconds. Each further failure extends the wait.",
-                                   "5回間違えると設定を30秒間ロックし、以降は間違えるたびに待ち時間が延びます。"))
+                                   "5回間違えると設定を30秒間ロックし、以降は間違えるたびに待ち時間が延びます。",
+                                   "输错五次会将设置锁定 30 秒。之后每次输入错误都会延长等待时间。", "輸錯五次會將設定鎖定 30 秒。之後每次輸入錯誤都會延長等候時間。"))
                 }
             }
             .keyboardType(.numberPad)
             .textContentType(.newPassword)
             if bus.passcodeSet {
-                Button(cabinText("Remove passcode", "パスコードを削除"), role: .destructive) {
+                Button(cabinText("Remove passcode", "パスコードを削除", "移除密码", "移除密碼"), role: .destructive) {
                     removing = true
                     confirm = true
                 }.disabled(working).accessibilityIdentifier("access.remove")
             }
         }
-        .navigationTitle(cabinText("Settings passcode", "設定のパスコード"))
-        .alert(removing ? cabinText("Allow anyone to change settings?", "誰でも設定を変更できるようにしますか？")
-                        : cabinText("Change your passcode?", "パスコードを変更しますか？"), isPresented: $confirm) {
-            Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
-            Button(removing ? cabinText("Remove", "削除") : cabinText("Change", "変更"),
+        .navigationTitle(cabinText("Settings passcode", "設定のパスコード", "设置密码", "設定密碼"))
+        .alert(removing ? cabinText("Allow anyone to change settings?", "誰でも設定を変更できるようにしますか？", "允许任何人更改设置吗？", "允許任何人更改設定嗎？")
+                        : cabinText("Change your passcode?", "パスコードを変更しますか？", "要更改密码吗？", "要更改密碼嗎？"), isPresented: $confirm) {
+            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {}
+            Button(removing ? cabinText("Remove", "削除", "移除", "移除") : cabinText("Change", "変更", "更改", "更改"),
                    role: removing ? .destructive : nil) { commit() }
         }
         .onDisappear {
@@ -164,7 +169,7 @@ struct PasscodeEditor: View {
                 dismiss()
             } catch {
                 self.error = cabinText("Couldn’t change this passcode. Check the device lock and retry.",
-                                  "パスコードを変更できませんでした。端末のロック状態を確認してください。")
+                                  "パスコードを変更できませんでした。端末のロック状態を確認してください。", "无法更改密码。请检查设备锁定状态后重试。", "無法更改密碼。請檢查裝置鎖定狀態後重試。")
             }
         }
     }

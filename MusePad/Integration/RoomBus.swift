@@ -507,6 +507,7 @@ struct RoomWidget: Identifiable, Equatable {
     var hideWidget: () -> Bool = { false }
     var showPlayer: () -> Void = {}
     var dismissPlayer: () -> Void = {}
+    var dismissPausedPlayer: (() -> Void)?
     var openPlayer: (() -> Void)?
     var setBrightness: ((Int) throws -> Int)?
     var brightnessPercent: () -> Int = { 0 }

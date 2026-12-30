@@ -40,22 +40,24 @@ enum SpokenAction: String, Codable, CaseIterable {
         return max(screen ? 1 : 0, min(100, current + (rising ? change : -change)))
     }
 
-    var example: String {
+    var example: String { example(in: .current) }
+
+    func example(in language: CabinLanguage) -> String {
         switch self {
-        case .next: return cabinText("Skip this song", "次の曲にして")
-        case .previous: return cabinText("Go back a track", "前の曲にして")
-        case .play: return cabinText("Resume music", "曲をかけて")
-        case .pause: return cabinText("Pause the music", "音楽を止めて")
-        case .restart: return cabinText("Start over", "最初から")
-        case .queue: return cabinText("Open the playlist", "再生リストを見せて")
-        case .show: return cabinText("Show my widget", "ウィジェットを開いて")
-        case .hide: return cabinText("Hide the widget", "ウィジェットをしまって")
-        case .louder: return cabinText("Turn the volume up", "ボリュームを上げて")
-        case .quieter: return cabinText("Turn the volume down", "音量を下げて")
-        case .brighter: return cabinText("Brighten the screen", "画面を明るくして")
-        case .dimmer: return cabinText("Dim the screen", "画面を暗くして")
-        case .volume: return cabinText("Set MusePad volume", "MusePad の音量を指定")
-        case .brightness: return cabinText("Set brightness", "画面の明るさを指定")
+        case .next: return language.select("Skip this song", "次の曲にして", "下一首", "下一首")
+        case .previous: return language.select("Go back a track", "前の曲にして", "上一首", "上一首")
+        case .play: return language.select("Resume music", "曲をかけて", "播放音乐", "播放音樂")
+        case .pause: return language.select("Pause the music", "音楽を止めて", "暂停音乐", "暫停音樂")
+        case .restart: return language.select("Start over", "最初から", "从头播放", "從頭播放")
+        case .queue: return language.select("Open the playlist", "再生リストを見せて", "显示播放列表", "顯示播放佇列")
+        case .show: return language.select("Show my widget", "ウィジェットを開いて", "显示卡片", "顯示卡片")
+        case .hide: return language.select("Hide the widget", "ウィジェットをしまって", "收起卡片", "收起卡片")
+        case .louder: return language.select("Turn the volume up", "ボリュームを上げて", "调高音量", "調高音量")
+        case .quieter: return language.select("Turn the volume down", "音量を下げて", "调低音量", "調低音量")
+        case .brighter: return language.select("Brighten the screen", "画面を明るくして", "调高屏幕亮度", "調高螢幕亮度")
+        case .dimmer: return language.select("Dim the screen", "画面を暗くして", "调低屏幕亮度", "調低螢幕亮度")
+        case .volume: return language.select("Set MusePad volume", "MusePad の音量を指定", "设置 MusePad 音量", "設定 MusePad 音量")
+        case .brightness: return language.select("Set brightness", "画面の明るさを指定", "设置屏幕亮度", "設定螢幕亮度")
         }
     }
 }
@@ -170,6 +172,16 @@ struct QuickBook: Codable, Equatable {
         }
         guard key.count <= 24, !SpokenText.question(phrase) else { return nil }
         var body = key
+        for prefix in ["你好缪斯", "你好繆斯", "嘿缪斯", "嘿繆斯", "你好muse", "嘿muse"]
+            where body.hasPrefix(prefix) {
+            body.removeFirst(prefix.count)
+            break
+        }
+        if body.hasPrefix("请") || body.hasPrefix("請") { body.removeFirst() }
+        if let result = chineseAction(body) {
+            guard !disabled.contains(result.action) else { return nil }
+            return [result]
+        }
         let soft = ["少し", "ちょっと", "すこし", "alittle", "abit"]
         let small = soft.contains { key.contains($0) }
         for filler in soft + ["一旦", "いったん"] {
@@ -199,12 +211,13 @@ struct QuickBook: Codable, Equatable {
 
         func resolve(_ subject: String) -> String? {
             if let result = widget(subject) { return result }
-            if ["音楽", "みゅーじっく", "music", "musicplayer"].contains(subject) { return "music_player" }
+            if ["音楽", "みゅーじっく", "music", "musicplayer", "音乐", "音樂", "音乐播放器", "音樂播放器"].contains(subject) { return "music_player" }
             return nil
         }
         for action in [SpokenAction.show, .hide] where !disabled.contains(action) {
             let endings = action == .show ? ["見せて", "出して", "開いて", "表示して"] : ["しまって", "閉じて", "消して", "隠して"]
-            let starts = action == .show ? ["show", "open"] : ["hide", "close"]
+            let starts = action == .show ? ["show", "open", "显示", "顯示", "打开", "打開", "展示", "查看"] :
+                ["hide", "close", "收起", "隐藏", "隱藏", "关闭", "關閉"]
             var subject: String
             if let end = endings.first(where: { body.hasSuffix($0) }) {
                 subject = String(body.dropLast(end.count))
@@ -216,11 +229,51 @@ struct QuickBook: Codable, Equatable {
                 if subject.hasPrefix("the") { subject.removeFirst(3) }
             } else { continue }
             guard !subject.isEmpty else { continue }
-            let generic = ["うぃじぇっと", "widget", "widgets"].contains(subject)
+            let generic = ["うぃじぇっと", "widget", "widgets", "卡片", "小组件", "小工具", "小元件"].contains(subject)
             if generic && action == .hide { return [QuickStep(action: .hide)] }
             guard let target = resolve(generic ? "" : subject), !disabledWidgets.contains(target) else { continue }
             return [action == .hide ? QuickStep(action: .hide) : QuickStep(action: .show, name: target, seconds: 60)]
         }
         return nil
+    }
+}
+
+private extension QuickBook {
+    func chineseAction(_ text: String) -> QuickStep? {
+        switch text {
+        case "播放", "播放音乐", "播放音樂", "继续播放", "繼續播放", "恢复播放", "恢復播放", "放音乐", "放音樂":
+            return QuickStep(action: .play)
+        case "暂停", "暫停", "暂停音乐", "暫停音樂", "暂停播放", "暫停播放", "停止音乐", "停止音樂":
+            return QuickStep(action: .pause)
+        case "下一首", "下一首歌", "跳过这首歌", "跳過這首歌", "播放下一首": return QuickStep(action: .next)
+        case "上一首", "上一首歌", "前一首", "播放上一首": return QuickStep(action: .previous)
+        case "从头播放", "從頭播放", "重新播放", "从头开始", "從頭開始", "从头再播", "從頭再播":
+            return QuickStep(action: .restart)
+        case "播放队列", "播放佇列", "显示播放列表", "顯示播放清單", "顯示播放列表", "显示播放队列",
+             "顯示播放佇列", "打开播放列表", "打開播放清單", "打開播放佇列", "打开播放队列",
+             "查看播放队列", "查看播放佇列", "显示待播列表", "顯示待播清單":
+            return QuickStep(action: .queue)
+        default: break
+        }
+        var body = text
+        for prefix in ["把", "将", "將"] where body.hasPrefix(prefix) {
+            body.removeFirst()
+            break
+        }
+        let soft = ["一点点", "一點點", "一点", "一點", "稍微", "稍稍", "稍微地"]
+        let small = soft.contains(where: body.contains)
+        for token in soft { body = body.replacingOccurrences(of: token, with: "") }
+        let groups: [(SpokenAction, [String])] = [
+            (.louder, ["调高音量", "調高音量", "提高音量", "增大音量", "加大音量", "调大音量", "調大音量",
+                       "音量调大", "音量調大", "音量调高", "音量調高", "声音大", "聲音大", "大声", "大聲"]),
+            (.quieter, ["调低音量", "調低音量", "降低音量", "减小音量", "減小音量", "调小音量", "調小音量",
+                        "音量调低", "音量調低", "音量调小", "音量調小", "声音小", "聲音小", "小声", "小聲"]),
+            (.brighter, ["调高屏幕亮度", "調高螢幕亮度", "提高亮度", "调高亮度", "調高亮度", "调亮屏幕", "調亮螢幕",
+                         "屏幕调亮", "螢幕調亮", "亮度调高", "亮度調高", "屏幕亮", "螢幕亮"]),
+            (.dimmer, ["调低屏幕亮度", "調低螢幕亮度", "降低亮度", "调低亮度", "調低亮度", "调暗屏幕", "調暗螢幕",
+                       "屏幕调暗", "螢幕調暗", "亮度调低", "亮度調低", "屏幕暗", "螢幕暗"])
+        ]
+        guard let action = groups.first(where: { $0.1.contains(body) })?.0 else { return nil }
+        return QuickStep(action: action, small: small ? true : nil)
     }
 }

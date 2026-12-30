@@ -327,3 +327,34 @@ extension PhoneVoiceTests {
         }
     }
 }
+
+extension PhoneVoiceTests {
+    func testBothChineseScriptsRequireAnUnqualifiedStandaloneDecisionForEachPurpose() {
+        func phone(_ text: String, _ count: Int = 1) -> PhoneVoiceWord? {
+            PhoneVoiceWord.recognize(text, alternatives: [], final: true, segments: count,
+                                     duration: 0.6, confidence: 0.93)
+        }
+        func widget(_ text: String) -> WidgetVoiceWord? {
+            WidgetVoiceWord.recognize(text, alternatives: [], final: true, segments: 2,
+                                      duration: 0.7, confidence: 0.91)
+        }
+        XCTAssertEqual(phone("是"), .yes)
+        XCTAssertEqual(phone("是的", 2), .yes)
+        XCTAssertEqual(phone("否"), .no)
+        XCTAssertEqual(phone("不是", 2), .no)
+        for text in ["允许", "允許", "只允许一次", "僅此一次"] {
+            XCTAssertNil(phone(text))
+            XCTAssertEqual(widget(text), .once)
+        }
+        for text in ["一律允許", "始终允许", "總是允許"] {
+            XCTAssertNil(phone(text))
+            XCTAssertEqual(widget(text), .remember)
+        }
+        for text in ["拒绝", "拒絕", "不允许", "不允許"] { XCTAssertEqual(widget(text), .decline) }
+        for text in ["是吗", "是嗎", "『是』", "是，等等", "是不是", "好像是", "是的，不过别打",
+                     "如果是", "始终允许吗", "如果允許", "不一定允许", "允许然后打电话", "好", "结束通话"] {
+            XCTAssertNil(phone(text), text)
+            XCTAssertNil(widget(text), text)
+        }
+    }
+}

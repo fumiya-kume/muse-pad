@@ -74,7 +74,7 @@ final class BrowserCallStatusTests: XCTestCase {
         media.level = .nan
         let live = try XCTUnwrap(BrowserCallStatus(media, held: false))
         XCTAssertEqual(live.level, 0)
-        XCTAssertTrue(live.spoken.contains(cabinText("Video call", "ビデオ通話")))
+        XCTAssertTrue(live.spoken.contains(cabinText("Video call", "ビデオ通話", "视频通话", "視訊通話")))
         let paused = try XCTUnwrap(BrowserCallStatus(media, held: true))
         XCTAssertFalse(paused.microphone)
         XCTAssertNotEqual(paused.input, live.input)

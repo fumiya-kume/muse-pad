@@ -498,10 +498,12 @@ private struct PhoneRecipient: Equatable {
         guard archiveStore.needsRetry else { return nil }
         if archiveStore.recorded {
             return cabinText("A privacy change is pending. Phone sharing and iPhone verification are paused. Unlock this iPad, make space if needed and retry in Phone settings.",
-                             "プライバシー設定の変更が保留中です。電話データの共有とiPhoneの確認を停止しました。iPadのロックを解除し、必要なら空き容量を増やして「スマートフォン」で再試行してください。")
+                             "プライバシー設定の変更が保留中です。電話データの共有とiPhoneの確認を停止しました。iPadのロックを解除し、必要なら空き容量を増やして「スマートフォン」で再試行してください。",
+                      "隐私更改待处理。手机分享和 iPhone 验证已暂停。请解锁此 iPad，必要时腾出空间，然后在“手机”设置中重试。", "隱私權變更待處理。手機分享和 iPhone 驗證已暫停。請解鎖此 iPad，必要時騰出空間，然後在「手機」設定中再試一次。")
         }
         return cabinText("This iPad could not save the change. Phone sharing and iPhone verification are paused. Keep MusePad open, free up space and retry now in Phone settings.",
-                         "変更を保存できません。電話データの共有とiPhoneの確認を停止しました。MusePadを開いたまま空き容量を増やし、すぐに「スマートフォン」で再試行してください。")
+                         "変更を保存できません。電話データの共有とiPhoneの確認を停止しました。MusePadを開いたまま空き容量を増やし、すぐに「スマートフォン」で再試行してください。",
+                  "这台 iPad 无法保存更改。手机分享和 iPhone 验证已暂停。请保持 MusePad 打开，腾出空间并立即在“手机”设置中重试。", "這部 iPad 無法儲存變更。手機分享和 iPhone 驗證已暫停。請保持 MusePad 開啟，騰出空間並立即在「手機」設定中再試一次。")
     }
 
     private func storageFailure() {
@@ -524,7 +526,8 @@ private struct PhoneRecipient: Equatable {
             if !settingsVisible { bus.notify(message) }
         } else {
             feedback = cabinText("Phone data is unavailable. Recent changes may not have been saved. Unlock the iPad, retry and check your settings, or reset Phone.",
-                                 "電話データにアクセスできません。変更が保存されていない可能性があります。iPadのロックを解除して再試行し、設定を確認するか、電話データをリセットしてください。")
+                                 "電話データにアクセスできません。変更が保存されていない可能性があります。iPadのロックを解除して再試行し、設定を確認するか、電話データをリセットしてください。",
+                      "手机数据不可用。最近的更改可能尚未保存。请解锁 iPad，重试并检查设置，或重置手机数据。", "手機資料無法使用。最近的變更可能尚未儲存。請解鎖 iPad，再試一次並檢查設定，或重置手機資料。")
         }
     }
 
@@ -532,7 +535,8 @@ private struct PhoneRecipient: Equatable {
         guard active, settingsVisible, bus.conditions.authorized, !callInProgress, !bus.phoneCardVisible else { return }
         guard registrationAvailable else {
             feedback = cabinText("Unlock the iPad and restore the account before retrying.",
-                                 "iPadのロックを解除し、アカウントを復旧してから再試行してください。")
+                                 "iPadのロックを解除し、アカウントを復旧してから再試行してください。",
+                      "请先解锁 iPad 并恢复账户再重试。", "請先解鎖 iPad 並復原帳號，再試一次。")
             return
         }
         if erase && !reset() { return }
@@ -540,7 +544,7 @@ private struct PhoneRecipient: Equatable {
         feedback = nil
         restore(for: bus.link.owner)
         if usable && retrying {
-            feedback = cabinText("Privacy changes saved.", "プライバシー設定の変更を保存しました。")
+            feedback = cabinText("Privacy changes saved.", "プライバシー設定の変更を保存しました。", "隐私更改已保存。", "隱私權變更已儲存。")
             refreshDirectory()
         }
     }
@@ -716,7 +720,8 @@ extension MusePhone {
         invalidate()
         if archive.preferences.requiresPhone {
             bus.notify(cabinText("Conversation paused. Reconnect your trusted iPhone or change Phone settings.",
-                                 "会話を停止しました。登録したiPhoneに再接続するか、設定で制限を変更してください。"))
+                                 "会話を停止しました。登録したiPhoneに再接続するか、設定で制限を変更してください。",
+                      "对话已暂停。请重新连接受信任的 iPhone 或更改“手机”设置。", "對話已暫停。請重新連線至受信任的 iPhone，或更改「手機」設定。"))
         }
         publishAccess()
         updateGuide()
@@ -850,8 +855,7 @@ extension MusePhone {
         case .accept: break
         }
         if archive.history.notices.contains(where: { $0.id == note.id }) { return true }
-        let notice = PhoneNotice(id: note.id, time: time, title: cabinText("Note from iPhone", "iPhoneからのメモ"),
-                                 message: note.text, bundleID: note.source)
+        let notice = PhoneNotice(companion: note, time: time)
         guard commit({ state in
             state.preferences.knownSources.insert(note.source)
             state.history.record(notice, now: time)
@@ -1050,7 +1054,8 @@ extension MusePhone {
             } catch {
                 guard let self, self.directoryGeneration == revision, !Task.isCancelled else { return }
                 self.directory.removeAll()
-                self.feedback = cabinText("Check access to your selected contacts.", "選んだ連絡先へのアクセスを確認してください。")
+                self.feedback = cabinText("Check access to your selected contacts.", "選んだ連絡先へのアクセスを確認してください。",
+                          "请检查是否可访问所选联系人。", "請檢查是否可取用所選聯絡人。")
             }
         }
     }
@@ -1071,7 +1076,8 @@ extension MusePhone {
                       self.archive.preferences.selectedContacts.count < 32 else { return }
                 guard self.device.contacts().canLookUp, match?.first?.identifier == person.identifier else {
                     self.feedback = cabinText("This person is outside your permitted contacts. Only a one-time call is available.",
-                                              "この人は許可した連絡先に含まれません。今回だけの発信は利用できます。")
+                                              "この人は許可した連絡先に含まれません。今回だけの発信は利用できます。",
+                              "此人不在允许访问的联系人中。仅可进行一次性拨号。", "此人不在允許取用的聯絡人中。僅可進行一次性撥號。")
                     return
                 }
                 _ = self.commit { $0.preferences.selectContact(person.identifier) }

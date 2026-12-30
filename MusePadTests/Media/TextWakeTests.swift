@@ -289,3 +289,46 @@ extension TextWakeTests {
     }
 }
 #endif
+
+#if os(iOS) && DEBUG
+extension TextWakeTests {
+    @MainActor func testBothFreshAndDelayedWakeCallbacksAreBlockedWhileSuspendedOrAwaitingEnd() {
+        for suspended in [true, false] {
+            let f = TextWakeRoom()
+            defer { f.close() }
+            f.bus.widgets = [RoomWidget(id: "sky", name: "Weather")]
+            let previous = f.arm()
+            XCTAssertTrue(previous.permits(f.media))
+            if suspended { f.bus.link.suspended = true }
+            else { f.bus.link.awaitingCallEnd = true }
+            let during = f.arm()
+            XCTAssertFalse(previous.permits(f.media))
+            XCTAssertFalse(during.permits(f.media))
+            f.recognize("show weather", admission: during)
+            XCTAssertNil(f.bus.selectedWidget)
+            XCTAssertNil(f.media.pendingAction)
+            XCTAssertEqual(f.attempts, 0)
+            f.bus.link.suspended = false
+            f.bus.link.awaitingCallEnd = false
+            XCTAssertFalse(previous.permits(f.media))
+            XCTAssertFalse(during.permits(f.media))
+            XCTAssertTrue(f.arm().permits(f.media))
+        }
+    }
+
+    @MainActor func testAOneBreathRequestCannotInheritLastTurnsMusicReceipt() {
+        let f = TextWakeRoom()
+        defer { f.close() }
+        f.bus.widgets = [RoomWidget(id: "sky", name: "Weather")]
+        var echoes = MusicEchoes()
+        let before = f.media.music.scope(f.media)
+        echoes.dispatchedLocally(.next, scope: before, now: 1)
+        f.recognize("show weather")
+        let current = f.media.music.scope(f.media)
+        XCTAssertNotEqual(current.conversation, before.conversation)
+        XCTAssertFalse(echoes.consume(.next, scope: current, now: 1.1))
+        XCTAssertNil(f.media.call)
+        XCTAssertEqual(f.bus.selectedWidget, "sky")
+    }
+}
+#endif

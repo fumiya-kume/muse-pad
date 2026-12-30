@@ -49,7 +49,8 @@ extension MuseMedia {
         } catch {
             device.stop()
             run.hint = cabinText("Waiting for the microphone. Check your input device.",
-                                 "マイクが空くのを待っています。接続を確認してください。")
+                                 "マイクが空くのを待っています。接続を確認してください。",
+                 "正在等待麦克风。请检查输入设备。", "正在等候麥克風。請檢查輸入裝置。")
             run.nextTry = now + 3
             return
         }
@@ -64,7 +65,8 @@ extension MuseMedia {
         let length = enrollmentCue()
         let start = now
         run.enter(.recording, until: start + 90)
-        run.hint = cabinText("A moment of quiet…", "少し静かにしてください…")
+        run.hint = cabinText("A moment of quiet…", "少し静かにしてください…",
+                 "请安静片刻…", "請安靜片刻…")
         run.capture = EnrollmentCapture(now: start, cueLength: length)
         bus.media.capturing = true
         bus.activity()
@@ -83,7 +85,8 @@ extension MuseMedia {
         let length = enrollmentCue()
         run.capture?.moved(now: now + 5, cueLength: length)
         run.moving = false
-        run.hint = cabinText("Step back now. Wait for the microphone symbol.", "離れてからマイクの表示をお待ちください。")
+        run.hint = cabinText("Step back now. Wait for the microphone symbol.", "離れてからマイクの表示をお待ちください。",
+                 "请退后，等到麦克风图标出现。", "請退後，等到麥克風圖示出現。")
         bus.activity()
     }
 
@@ -103,14 +106,18 @@ extension MuseMedia {
         case .speaking:
             if !run.listening {
                 run.listening = true
-                run.hint = cabinText("Speak now", "話してください")
+                run.hint = cabinText("Speak now", "話してください",
+                 "现在请说话", "現在請說話")
             }
         case .retry(let problem):
             run.listening = false
             switch problem {
-            case .short: run.hint = cabinText("Too short. Say the whole line.", "短すぎます。最後まで話してください。")
-            case .long: run.hint = cabinText("Too long. Pause when you finish.", "長すぎます。言い終えたら少し間を空けてください。")
-            case .clipped: run.hint = cabinText("Too loud. Move back a little.", "音が大きすぎます。少し離れてください。")
+            case .short: run.hint = cabinText("Too short. Say the whole line.", "短すぎます。最後まで話してください。",
+                 "太短了。请说完整句话。", "太短了。請說完整句話。")
+            case .long: run.hint = cabinText("Too long. Pause when you finish.", "長すぎます。言い終えたら少し間を空けてください。",
+                 "太长了。说完后请停顿。", "太長了。說完後請停頓。")
+            case .clipped: run.hint = cabinText("Too loud. Move back a little.", "音が大きすぎます。少し離れてください。",
+                 "声音太大。请离远一点。", "聲音太大。請離遠一點。")
             }
         case .accepted, .changeDistance:
             let length = enrollmentCue()
@@ -119,7 +126,8 @@ extension MuseMedia {
             run.progress = run.capture?.count ?? run.progress
             run.listening = false
             run.moving = event == .changeDistance
-            run.hint = cabinText("Recorded", "録音できました")
+            run.hint = cabinText("Recorded", "録音できました",
+                 "已录制", "已錄製")
             bus.activity()
         case .completed:
             finishEnrollment(run)

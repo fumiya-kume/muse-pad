@@ -113,12 +113,13 @@ extension LinkReconnectTests {
         XCTAssertTrue(bus.presenceAllowed)
         XCTAssertFalse(bus.conditions.ready)
         XCTAssertEqual(bus.conditions.phase, .sleep)
-        XCTAssertEqual(bus.link.status.caption, cabinText("Muse unavailable", "Museに接続できません"))
+        XCTAssertEqual(bus.link.status.caption, cabinText("Muse unavailable", "Museに接続できません", "无法连接 Muse", "無法連線至 Muse"))
         room.tapMuse()
         XCTAssertEqual(retries, 1)
         XCTAssertEqual(starts, 0)
         XCTAssertEqual(room.toast, cabinText("Reconnecting. Tap again when ready.",
-                                            "再接続中です。接続後にもう一度タップしてください。"))
+                                            "再接続中です。接続後にもう一度タップしてください。",
+                  "正在重新连接，请在连接后再次点按。", "正在重新連線，請在連線後再點一次。"))
         room.present(.settings)
         XCTAssertEqual(room.overlay, .settings)
         let settings = room.accessSession

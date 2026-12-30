@@ -83,3 +83,26 @@ final class PlayerPresentationTests: XCTestCase {
     }
 }
 #endif
+
+#if os(iOS)
+extension PlayerPresentationTests {
+    @MainActor func testVoicePauseClosesOnlyTheDirectlyOpenedPlayerAndAnIdleTimeoutDoesNot() {
+        let room = RoomController()
+        let bus = room.bus
+        bus.link.vaultAccess = .ready
+        bus.player = { AnyView(EmptyView()) }
+        room.open(NativeCard.player)
+        XCTAssertEqual(bus.selectedWidget, NativeCard.player)
+        XCTAssertNil(room.temporary)
+        bus.dismissPlayer()
+        XCTAssertEqual(bus.selectedWidget, NativeCard.player)
+        bus.dismissPausedPlayer?()
+        XCTAssertEqual(bus.panel, .center)
+        XCTAssertNil(bus.selectedWidget)
+        room.open(NativeCard.today)
+        bus.dismissPausedPlayer?()
+        XCTAssertEqual(bus.selectedWidget, NativeCard.today)
+        XCTAssertEqual(bus.panel, .widgets)
+    }
+}
+#endif

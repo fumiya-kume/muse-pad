@@ -70,7 +70,7 @@ extension RoomController {
               !bus.browserVisible else { throw RoomFailure("Display unavailable") }
         let actual = displayBrightness.apply(percent)
         showRestore = true
-        show(cabinText("Brightness", "明るさ") + "  " + String(actual) + "%", seconds: 1.6)
+        show(cabinText("Brightness", "明るさ", "亮度", "亮度") + "  " + String(actual) + "%", seconds: 1.6)
         return actual
     }
 
@@ -97,7 +97,7 @@ struct BrightnessRecoveryButton: View {
             room.restoreBrightness()
             room.touch()
         } label: {
-            Label(cabinText("Restore brightness", "明るさを元に戻す"), systemImage: "sun.max.fill")
+            Label(cabinText("Restore brightness", "明るさを元に戻す", "恢复亮度", "恢復亮度"), systemImage: "sun.max.fill")
                 .font(.headline).lineLimit(2).minimumScaleFactor(0.7)
                 .padding(.horizontal, 18)
                 .frame(maxWidth: .infinity, minHeight: 48)

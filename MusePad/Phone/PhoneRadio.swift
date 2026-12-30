@@ -139,7 +139,8 @@ enum MeasurementLink: Equatable {
         self.saved = saved
         accepted = saved != nil
         needsSettings = false
-        status = cabinText("Looking for MusePad on iPhone…", "iPhoneのMusePadを探しています…")
+        status = cabinText("Looking for MusePad on iPhone…", "iPhoneのMusePadを探しています…",
+                  "正在查找 iPhone 上的 MusePad…", "正在尋找 iPhone 上的 MusePad…")
         let seconds = automatic ? 15 : 120
         permittedUntil = ContinuousClock.now.advanced(by: .seconds(seconds))
         deadline = Date.now.addingTimeInterval(Double(seconds))
@@ -192,14 +193,14 @@ enum MeasurementLink: Equatable {
         requestedScope = nil
         permittedUntil = nil
         deadline = nil
-        status = reason ?? cabinText("Disconnected", "未接続")
+        status = reason ?? cabinText("Disconnected", "未接続", "已断开连接", "已中斷連線")
         if wasRunning { stopped() }
     }
 
     func select(_ id: UUID) {
         guard valid, let radio = manager, let peer = nearby[id], candidate == nil,
               radio.state == .poweredOn else { return }
-        status = cabinText("Checking the iPhone…", "iPhoneを確認中…")
+        status = cabinText("Checking the iPhone…", "iPhoneを確認中…", "正在检查 iPhone…", "正在檢查 iPhone…")
         radio.stopScan()
         options.removeAll()
         candidate = peer
@@ -210,19 +211,22 @@ enum MeasurementLink: Equatable {
     func confirm(_ code: String) {
         guard valid, saved == nil, comparison == code, session?.comparison == code else { return }
         accepted = true
-        status = cabinText("Waiting for confirmation on iPhone…", "iPhoneの確認を待っています…")
+        status = cabinText("Waiting for confirmation on iPhone…", "iPhoneの確認を待っています…",
+                  "正在等待 iPhone 确认…", "正在等候 iPhone 確認…")
     }
 
     private func checkExpiry() {
         if running && !valid {
             stop(cabinText("Verification expired. Open MusePad on iPhone and reconnect.",
-                           "確認期限が切れました。iPhoneのMusePadを開いて再接続してください。"))
+                           "確認期限が切れました。iPhoneのMusePadを開いて再接続してください。",
+                      "验证已过期。请在 iPhone 上打开 MusePad 并重新连接。", "驗證已過期。請在 iPhone 上開啟 MusePad 並重新連線。"))
         }
     }
 
     private func fail() {
         stop(cabinText("Couldn’t verify the selected iPhone. Check both devices and try again.",
-                       "登録したiPhoneを確認できません。両方の端末を確認して再試行してください。"))
+                       "登録したiPhoneを確認できません。両方の端末を確認して再試行してください。",
+                  "无法验证所选的 iPhone。请检查两台设备后重试。", "無法驗證所選的 iPhone。請檢查兩部裝置後再試一次。"))
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -232,15 +236,16 @@ enum MeasurementLink: Equatable {
             rangeUnsupported = false
             if candidate == nil { central.scanForPeripherals(withServices: [serviceID], options: nil) }
         case .poweredOff:
-            stop(cabinText("Turn on Bluetooth and reconnect.", "Bluetoothをオンにして再接続してください。"))
+            stop(cabinText("Turn on Bluetooth and reconnect.", "Bluetoothをオンにして再接続してください。", "请打开蓝牙并重新连接。", "請開啟藍牙並重新連線。"))
         case .unauthorized:
             needsSettings = true
-            stop(cabinText("Allow Bluetooth in iPad Settings.", "iPadの設定でBluetoothを許可してください。"))
+            stop(cabinText("Allow Bluetooth in iPad Settings.", "iPadの設定でBluetoothを許可してください。",
+                      "请在 iPad 设置中允许使用蓝牙。", "請在 iPad 設定中允許使用藍牙。"))
         case .unsupported:
             rangeUnsupported = true
-            stop(cabinText("This device does not provide Bluetooth LE.", "この端末ではBluetooth LEを使えません。"))
+            stop(cabinText("This device does not provide Bluetooth LE.", "この端末ではBluetooth LEを使えません。", "此设备不支持低功耗蓝牙。", "此裝置不支援低耗電藍牙。"))
         case .unknown, .resetting:
-            if candidate != nil { stop(cabinText("Bluetooth interrupted.", "Bluetoothが中断されました。")) }
+            if candidate != nil { stop(cabinText("Bluetooth interrupted.", "Bluetoothが中断されました。", "蓝牙已中断。", "藍牙已中斷。")) }
         @unknown default: fail()
         }
     }
@@ -261,7 +266,7 @@ enum MeasurementLink: Equatable {
                hint.dropFirst(3).allSatisfy({ $0.isHexDigit }) {
                 name = hint
             } else {
-                name = cabinText("Nearby session", "近くのセッション") + " " + String(id.uuidString.prefix(4))
+                name = cabinText("Nearby session", "近くのセッション", "附近的配对会话", "附近的配對工作階段") + " " + String(id.uuidString.prefix(4))
             }
             options.append(Option(id: id, name: name))
         }
@@ -278,7 +283,8 @@ enum MeasurementLink: Equatable {
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         if central === manager && peripheral === candidate {
-            stop(cabinText("iPhone disconnected. Keep both apps open.", "iPhoneとの接続が切れました。両方のアプリを開いてください。"))
+            stop(cabinText("iPhone disconnected. Keep both apps open.", "iPhoneとの接続が切れました。両方のアプリを開いてください。",
+                      "iPhone 已断开连接，请保持两个应用打开。", "iPhone 已中斷連線，請保持兩個 App 開啟。"))
         }
     }
 
@@ -345,7 +351,8 @@ enum MeasurementLink: Equatable {
                 self.handshake = nil
                 if saved == nil {
                     comparison = channel.comparison
-                    status = cabinText("Compare all five groups with the iPhone.", "iPhoneと5組すべてを照合してください。")
+                    status = cabinText("Compare all five groups with the iPhone.", "iPhoneと5組すべてを照合してください。",
+                              "请对照 iPhone 核对全部五组代码。", "請比對 iPhone 上的全部五組代碼。")
                 }
                 try poll()
                 return
@@ -362,7 +369,8 @@ enum MeasurementLink: Equatable {
                     comparison = nil
                     deadline = nil
                     permittedUntil = nil
-                    status = cabinText("Verified iPhone nearby", "登録したiPhoneを確認済み")
+                    status = cabinText("Verified iPhone nearby", "登録したiPhoneを確認済み",
+                              "已确认 iPhone 在附近", "已確認 iPhone 在附近")
                 }
                 live = true
                 lastSeen = proof.lastProof

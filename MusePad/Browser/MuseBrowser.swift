@@ -174,10 +174,12 @@ struct BrowserSiteClear: Equatable {
         } catch is BrowserStoreFailure {
             bus.notify(cabinText(
                 "Site sessions are unavailable. To sign out and try again, choose Clear website data in Settings › Shared browser.",
-                "サイトのセッションを利用できません。設定の「共有ブラウザ」で「サイトデータを消去」を選び、ログアウトしてから再度お試しください。"))
+                "サイトのセッションを利用できません。設定の「共有ブラウザ」で「サイトデータを消去」を選び、ログアウトしてから再度お試しください。",
+                      "无法使用网站登录信息。要退出登录并重试，请前往“设置” › “共享浏览器”，选择“清除网站数据”。", "無法使用網站登入資訊。若要登出並重試，請前往「設定」 › 「共享瀏覽器」，選擇「清除網站資料」。"))
         } catch {
             bus.notify(cabinText("The browser is unavailable. Unlock your iPad and try again.",
-                                 "ブラウザを使用できません。iPadのロックを解除してからお試しください。"))
+                                 "ブラウザを使用できません。iPadのロックを解除してからお試しください。",
+                      "浏览器不可用。请解锁 iPad 后重试。", "瀏覽器無法使用。請解鎖 iPad 後再試一次。"))
         }
     }
 
@@ -453,7 +455,8 @@ struct BrowserSiteClear: Equatable {
         case .takeBack:
             endSessionSharing(keepPermission: true, now: now)
             message = cabinText("You have control after 45 seconds. Muse can still request actions and reads.",
-                                "45秒間操作がなかったため、操作をあなたに戻しました。Museの操作と読み取りの許可は残っています。")
+                                "45秒間操作がなかったため、操作をあなたに戻しました。Museの操作と読み取りの許可は残っています。",
+                      "45 秒已过，你可以操作页面了。Muse 仍可请求操作和读取。", "45 秒已過，你可以操作頁面了。Muse 仍可要求操作和讀取。")
         }
     }
 
@@ -465,14 +468,17 @@ struct BrowserSiteClear: Equatable {
         delivery = nil
         latest = nil
         showDecision(BrowserDecision(
-            title: cabinText("Allow Muse to use this browser?", "Museにブラウザの利用を許可しますか？"),
+            title: cabinText("Allow Muse to use this browser?", "Museにブラウザの利用を許可しますか？",
+                      "允许 Muse 使用此浏览器吗？", "允許 Muse 使用此瀏覽器嗎？"),
             explanation: cabinText(
                 "You can touch the page until Muse acts. Muse can scroll. Review every click, text entry and excerpt.",
-                "Museが操作を始めるまでページに触れられます。Museはスクロールできます。クリック、入力、共有内容は毎回確認します。"),
+                "Museが操作を始めるまでページに触れられます。Museはスクロールできます。クリック、入力、共有内容は毎回確認します。",
+                      "Muse 开始操作前，你仍可触控页面。Muse 可以滚动页面。请逐次核对点击、文字输入和摘录。", "Muse 開始操作前，你仍可觸控頁面。Muse 可以捲動頁面。請逐次核對點選、文字輸入和摘錄。"),
             detail: cabinText(
                 "Taking back control also stops reads. You can restart sharing from this bar.",
-                "操作を取り戻すと読み取りも止まります。共有はこのバーから再開できます。"),
-            action: cabinText("Allow sharing", "共有を許可"), offersControl: true))
+                "操作を取り戻すと読み取りも止まります。共有はこのバーから再開できます。",
+                      "收回控制权也会停止读取。你可以从此工具栏重新开启分享。", "收回控制權也會停止讀取。你可以從此工具列重新開啟分享。"),
+            action: cabinText("Allow sharing", "共有を許可", "允许分享", "允許分享"), offersControl: true))
     }
 
     func grant(control: Bool) {
@@ -481,7 +487,8 @@ struct BrowserSiteClear: Equatable {
             do { try stores.setRequestsPaused(false) }
             catch {
                 message = cabinText("Couldn’t resume sharing. Unlock your iPad and try again.",
-                                    "共有を再開できませんでした。iPadのロックを解除して再度お試しください。")
+                                    "共有を再開できませんでした。iPadのロックを解除して再度お試しください。",
+                          "无法恢复分享。请解锁 iPad 后重试。", "無法恢復分享。請解鎖 iPad 後再試一次。")
                 return
             }
             requestsPaused = false
@@ -512,10 +519,12 @@ struct BrowserSiteClear: Equatable {
         do {
             try stores.setRequestsPaused(true)
             message = cabinText("Sharing stopped. Use the sharing switch to allow Muse again.",
-                                "共有を停止しました。共有スイッチでMuseの利用を再び許可できます。")
+                                "共有を停止しました。共有スイッチでMuseの利用を再び許可できます。",
+                      "分享已停止。使用分享开关可再次允许 Muse 操作。", "分享已停止。使用分享開關可再次允許 Muse 操作。")
         } catch {
             message = cabinText("Sharing stopped. The choice couldn’t be saved for the next launch.",
-                                "共有を停止しました。次回起動時の設定を保存できませんでした。")
+                                "共有を停止しました。次回起動時の設定を保存できませんでした。",
+                      "分享已停止。无法保存此次选择，下次启动时请重新确认。", "分享已停止。無法儲存此次選擇，下次啟動時請重新確認。")
         }
     }
 
@@ -561,7 +570,8 @@ struct BrowserSiteClear: Equatable {
         guard editing, !controlled, decision == nil else { return }
         guard let url = BrowserAddress.destination(draft) else {
             message = cabinText("Check the address. Only web pages can open here.",
-                                "アドレスを確認してください。ここで開けるのはウェブページだけです。")
+                                "アドレスを確認してください。ここで開けるのはウェブページだけです。",
+                      "请检查网址。这里只能打开网页。", "請檢查網址。這裡只能開啟網頁。")
             return
         }
         if access.sharing { endSessionSharing() }

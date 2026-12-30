@@ -50,7 +50,8 @@ import CryptoKit
 
     static var stopped: String {
         cabinText("Pairing stopped. Start again to connect. Your offline room is unchanged.",
-                  "ペアリングを中止しました。接続するには、もう一度開始してください。オフラインの内容は残っています。")
+                  "ペアリングを中止しました。接続するには、もう一度開始してください。オフラインの内容は残っています。",
+                  "配对已停止。请重新开始连接。离线房间保持不变。", "配對已停止。請重新開始連線。離線房間維持不變。")
     }
 
     func cancel(_ reason: String? = nil) {
@@ -65,7 +66,8 @@ import CryptoKit
     func interrupt(permissionUntil deadline: Date?, now: Date = Date()) {
         guard let active, let deadline, deadline > now, page != nil else {
             cancel(cabinText("Pairing was interrupted. Return to setup and start again.",
-                             "ペアリングが中断されました。接続画面でもう一度開始してください。"))
+                             "ペアリングが中断されました。接続画面でもう一度開始してください。",
+                      "配对已中断，请返回设置步骤重新开始。", "配對已中斷，請返回設定步驟重新開始。"))
             return
         }
         revision = UUID()

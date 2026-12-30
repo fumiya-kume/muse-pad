@@ -30,7 +30,9 @@ private enum PhoneAction: Identifiable {
                   "保留在此观察到的通话记录吗？", "保留在此觀察到的通話記錄嗎？")
         case .voice: return cabinText("Allow spoken decisions during voice conversations?", "音声での会話中に声での確認を許可しますか？",
                   "允许在语音对话中用语音确认吗？", "允許在語音對話中用語音確認嗎？")
-        case .remove(let scope): return cabinText("Delete ", "削除しますか？　", "删除", "刪除") + scope.title
+        case .remove(let scope):
+            return cabinText("Delete \(scope.title)?", "「\(scope.title)」を削除しますか？",
+                             "要删除“\(scope.title)”吗？", "要刪除「\(scope.title)」嗎？")
         case .reset: return cabinText("Reset all phone data?", "電話データをリセットしますか？", "要重置所有手机数据吗？", "要重置所有手機資料嗎？")
         }
     }
@@ -417,7 +419,7 @@ struct PhoneSettings: View {
                 DisclosureGroup(cabinText("Note history", "メモの履歴", "备忘录记录", "備忘錄記錄") + " (\(history.notices.count))") {
                     ForEach(history.notices) { note in
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(verbatim: note.title).font(.headline)
+                            Text(verbatim: note.heading()).font(.headline)
                             Text(verbatim: note.message)
                             Text(note.time, format: .dateTime.month().day().hour().minute()).font(.footnote)
                         }.padding(.vertical, 6)
@@ -585,9 +587,11 @@ struct PhoneSettings: View {
     private var limits: some View {
         Section {
             Label(cabinText("Call recording is off and unavailable", "通話録音はオフ・利用不可", "通话录音已关闭且不可用", "通話錄音已關閉且無法使用"), systemImage: "mic.slash")
-            Text(cabinText("Use the call provider to answer, decline, end, mute or transfer calls. MusePad cannot access system call audio, record a call, start a private aside or send a recording to Muse.",
-                           "応答、拒否、終了、消音、転送は通話アプリで行ってください。MusePadではシステムの通話音声の取得、録音、通話中の非公開会話、Museへの録音送信はできません。",
-                      "请通过通话服务接听、拒绝、结束、静音或转接电话。MusePad 不能访问系统通话音频、录制电话、开启私密旁白或直接发送系统通话录音。", "請透過通話服務接聽、拒絕、結束、靜音或轉接電話。MusePad 無法取用系統通話音訊、錄製電話、開啟私人旁白或直接傳送系統通話錄音。"))
+            Text(cabinText(
+                "Use the calling app to answer, decline, end, mute or transfer calls. MusePad cannot access system call audio, record calls or start a private aside. You can choose existing audio you have permission to share under Send a file.",
+                "応答、拒否、終了、消音、転送は通話アプリで行ってください。MusePadではシステムの通話音声の取得、録音、通話中の非公開会話はできません。共有許可のある既存の音声は「ファイルを送る」で別途選べます。",
+                "请使用通话应用接听、拒绝、结束、静音或转接电话。MusePad 无法访问系统通话音频、录制电话或在通话中进行私下交流。可以在“发送文件”中单独选择已有且已获分享许可的音频。",
+                "請使用通話 App 接聽、拒絕、結束、靜音或轉接電話。MusePad 無法取用系統通話音訊、錄製電話或在通話中私下交談。可以在「傳送檔案」中另行選擇已有且已獲分享許可的音訊。"))
                 .foregroundStyle(.secondary)
         } header: {
             Text(cabinText("System controls", "システム側の操作", "系统控制", "系統控制"))

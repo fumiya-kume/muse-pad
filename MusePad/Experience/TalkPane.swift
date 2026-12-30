@@ -9,16 +9,16 @@ struct TalkPane: View {
         VStack(alignment: .leading, spacing: bus.media.inCall ? 6 : 12) {
             HStack(spacing: 10) {
                 if room.local && room.tour == .sample {
-                    Label(cabinText("Sample chat", "サンプル会話"), systemImage: "sparkles")
+                    Label(cabinText("Sample chat", "サンプル会話", "示例对话", "範例對話"), systemImage: "sparkles")
                         .font(.headline).foregroundStyle(CabinPaint.honey)
                         .lineLimit(1).minimumScaleFactor(0.65)
                 } else {
-                    Text(room.local ? cabinText("Conversation", "会話") : bus.link.name)
+                    Text(room.local ? cabinText("Conversation", "会話", "对话", "對話") : bus.link.name)
                         .font(.title2.bold()).lineLimit(1)
                 }
                 Spacer()
                 if bus.media.inCall {
-                    Label(bus.media.video ? cabinText("Video", "映像通話") : cabinText("Voice", "音声通話"),
+                    Label(bus.media.video ? cabinText("Video", "映像通話", "视频", "視訊") : cabinText("Voice", "音声通話", "语音", "語音"),
                           systemImage: bus.media.video ? "video.fill" : "phone.fill")
                         .font(.subheadline.bold())
                         .lineLimit(1)
@@ -32,7 +32,7 @@ struct TalkPane: View {
                         Image(systemName: "bubble.left.and.bubble.right")
                     }
                     .buttonStyle(CabinOrb(size: 44))
-                    .accessibilityLabel(cabinText("Next chat", "次のチャット"))
+                    .accessibilityLabel(cabinText("Next chat", "次のチャット", "下次对话", "下次對話"))
                 }
                 if !room.rightOccupied {
                     RoomPanelActions(showSettings: showSettings, closeID: "chat.close") {
@@ -41,7 +41,7 @@ struct TalkPane: View {
                 }
             }
             if bus.link.awaitingCallEnd, bus.media.inCall {
-                Label(cabinText("Call end pending · Listening paused", "終話確認中・待受停止"),
+                Label(cabinText("Call end pending · Listening paused", "終話確認中・待受停止", "正在确认通话是否结束 · 暂停聆听", "正在確認通話是否結束 · 暫停聆聽"),
                       systemImage: "phone.down.fill")
                     .font(.callout.bold()).foregroundStyle(CabinPaint.honey)
                     .accessibilityIdentifier("chat.pendingEnd")
@@ -56,13 +56,13 @@ struct TalkPane: View {
                 if bus.media.inCall { ConversationControls() }
                 else if bus.link.chatStorage != .ready {
                     Text(cabinText("Check Chat destination in Settings before sending or calling.",
-                                   "送信や通話の前に、設定で会話の保存先を確認してください。"))
+                                   "送信や通話の前に、設定で会話の保存先を確認してください。", "发送消息或通话前，请在设置中检查对话目标。", "傳送訊息或通話前，請在設定中檢查對話目標。"))
                         .font(.callout)
                 } else if let destination = room.draftDestination {
                     TextTurn(destination: destination).id(destination)
                 } else if !bus.chatAllowed {
                     Text(cabinText("Reconnect the required phone to send messages.",
-                                   "メッセージを送るには、指定したスマートフォンを再接続してください。"))
+                                   "メッセージを送るには、指定したスマートフォンを再接続してください。", "请重新连接所需的手机以发送消息。", "請重新連接所需的手機以傳送訊息。"))
                         .font(.callout)
                 }
             }
@@ -77,15 +77,15 @@ struct TalkPane: View {
                 Image(systemName: "bubble.left.and.bubble.right")
                     .font(.system(size: 38, weight: .light)).foregroundStyle(CabinPaint.honey)
                 Text(cabinText("Your latest conversation will appear here.",
-                               "直近の会話をここに表示します。")).font(.title2.bold())
+                               "直近の会話をここに表示します。", "最近的对话会显示在这里。", "最近的對話會顯示在這裡。")).font(.title2.bold())
                 Text(cabinText("Pair your Muse to talk, or explore a short example without a microphone.",
-                               "Museを接続して話すか、マイクを使わずに短いサンプルを試せます。"))
+                               "Museを接続して話すか、マイクを使わずに短いサンプルを試せます。", "配对 Muse 即可交谈，或先试试无需麦克风的简短示例。", "配對 Muse 即可交談，或先試試不用麥克風的簡短範例。"))
                     .font(.body).foregroundStyle(.white.opacity(0.86))
                 Button(action: room.sample) {
-                    Text(cabinText("Try a sample", "サンプルを試す"))
+                    Text(cabinText("Try a sample", "サンプルを試す", "试用示例", "試用範例"))
                 }.buttonStyle(CabinPill()).accessibilityIdentifier("chat.sample")
                 Button { room.present(.setup) } label: {
-                    Text(cabinText("Pair Muse", "Museと接続"))
+                    Text(cabinText("Pair Muse", "Museと接続", "配对 Muse", "配對 Muse"))
                 }.buttonStyle(CabinPill(primary: false))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -100,13 +100,13 @@ struct ConversationControls: View {
         HStack(spacing: 10) {
             Image(systemName: bus.media.capturing ? "mic.fill" : "mic.slash")
                 .font(.system(size: 20, weight: .semibold))
-                .accessibilityLabel(bus.media.capturing ? cabinText("Microphone on", "マイク使用中") :
-                                         cabinText("Microphone off", "マイク停止中"))
+                .accessibilityLabel(bus.media.capturing ? cabinText("Microphone on", "マイク使用中", "麦克风已开启", "麥克風已開啟") :
+                                         cabinText("Microphone off", "マイク停止中", "麦克风已关闭", "麥克風已關閉"))
             VStack(alignment: .leading, spacing: 6) {
                 Text(bus.media.phase.title).font(.headline).lineLimit(2).minimumScaleFactor(0.62)
                 if bus.media.capturing {
                     ProgressView(value: min(1, max(0, bus.media.level)))
-                        .accessibilityLabel(cabinText("Microphone level", "マイクレベル"))
+                        .accessibilityLabel(cabinText("Microphone level", "マイクレベル", "麦克风音量", "麥克風音量"))
                 }
             }
             Spacer(minLength: 0)
@@ -119,7 +119,7 @@ struct ConversationControls: View {
             .buttonStyle(CabinPill(warning: true))
             .fixedSize()
             .layoutPriority(2)
-            .accessibilityLabel(cabinText("End conversation", "会話を終了"))
+            .accessibilityLabel(cabinText("End conversation", "会話を終了", "结束对话", "結束對話"))
             .accessibilityIdentifier("chat.end")
             .keyboardShortcut(.cancelAction)
         }
@@ -129,17 +129,17 @@ struct ConversationControls: View {
 private struct SampleDialogue: View {
     @EnvironmentObject var room: RoomController
     private var samples: [(String, String)] {[
-        (cabinText("What can I pack for the beach?", "海へ行くときの持ち物は？"),
+        (cabinText("What can I pack for the beach?", "海へ行くときの持ち物は？", "去海边可以带些什么？", "去海邊可以帶些什麼？"),
          cabinText("A towel, a hat and a bottle of water. Leave a little room for a book, too.",
-                   "タオル、帽子、水筒がおすすめ。本を一冊入れる余裕も残してね。")),
-        (cabinText("Give me a moment to unwind.", "ちょっとひと休みしたいな。"),
+                   "タオル、帽子、水筒がおすすめ。本を一冊入れる余裕も残してね。", "带条毛巾、一顶帽子和一瓶水。别忘了留点地方放本书。", "帶條毛巾、一頂帽子和一瓶水。別忘了留點空間放本書。")),
+        (cabinText("Give me a moment to unwind.", "ちょっとひと休みしたいな。", "我想放松一下。", "我想放鬆一下。"),
          cabinText("Let your shoulders drop. Find the furthest boat on the horizon and take three slow breaths.",
-                   "肩の力を抜いてみて。水平線のいちばん遠くにいる船を見つけて、ゆっくり3回深呼吸しましょう。"))
+                   "肩の力を抜いてみて。水平線のいちばん遠くにいる船を見つけて、ゆっくり3回深呼吸しましょう。", "放松双肩，看看海平线上最远的那艘船，慢慢深呼吸三次。", "放鬆雙肩，看看海平線上最遠的那艘船，慢慢深呼吸三次。"))
     ]}
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 17) {
-                Label(cabinText("Offline · microphone off", "オフライン・マイク不使用"), systemImage: "mic.slash")
+                Label(cabinText("Offline · microphone off", "オフライン・マイク不使用", "离线 · 麦克风已关闭", "離線 · 麥克風已關閉"), systemImage: "mic.slash")
                     .font(.subheadline).foregroundStyle(.white.opacity(0.8))
                 if let index = room.sampleAnswer, samples.indices.contains(index) {
                     Text(samples[index].0).font(.body)
@@ -147,10 +147,10 @@ private struct SampleDialogue: View {
                         .accessibilityIdentifier("sample.prompt")
                     Text(samples[index].1).font(.title2.weight(.medium)).lineSpacing(4)
                         .accessibilityIdentifier("sample.answer")
-                    Button(cabinText("Try another", "ほかの例を見る")) { room.sampleAnswer = nil }
+                    Button(cabinText("Try another", "ほかの例を見る", "换一个", "換一個")) { room.sampleAnswer = nil }
                         .buttonStyle(CabinPill(primary: false))
                 } else {
-                    Text(cabinText("Pick a question to see a sample reply.", "質問を選んで応答例を見てみましょう。"))
+                    Text(cabinText("Pick a question to see a sample reply.", "質問を選んで応答例を見てみましょう。", "选择一个问题，看看示例回答。", "選擇一個問題，看看範例回答。"))
                         .font(.title3.weight(.medium))
                     ForEach(samples.indices, id: \.self) { index in
                         Button { room.sampleAnswer = index } label: {
@@ -168,7 +168,7 @@ private struct SampleDialogue: View {
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }.scrollBounceBehavior(.basedOnSize)
-        Button(cabinText("Finish tour", "体験を終える")) { room.move(to: .center) }
+        Button(cabinText("Finish tour", "体験を終える", "结束导览", "結束導覽")) { room.move(to: .center) }
             .buttonStyle(CabinPill()).accessibilityIdentifier("sample.finish")
     }
 }
@@ -208,13 +208,13 @@ private struct InviteCard: View {
         }
         if presentation == .connecting {
             ProgressView().tint(.white).frame(maxWidth: .infinity, minHeight: 49)
-                .accessibilityLabel(cabinText("Connecting", "接続中"))
+                .accessibilityLabel(cabinText("Connecting", "接続中", "连接中", "連線中"))
         } else {
             RoomActionPair {
-                Button(cabinText("Decline", "辞退")) { answer?(false) }
+                Button(cabinText("Decline", "辞退", "拒绝", "拒絕")) { answer?(false) }
                     .buttonStyle(CabinPill(warning: true))
                     .accessibilityIdentifier("invitation.decline")
-                Button(cabinText("Answer", "応答")) { answer?(true) }
+                Button(cabinText("Answer", "応答", "接听", "接聽")) { answer?(true) }
                     .font(.headline).padding(.horizontal, 20).frame(minHeight: 49)
                     .foregroundStyle(.white).background(Color(red: 0.01, green: 0.47, blue: 0.31), in: Capsule())
                     .buttonStyle(.plain)
@@ -261,7 +261,7 @@ private struct Transcript: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 15) {
                     if bus.lines.isEmpty {
-                        Text(cabinText("Tap to start talking.", "タップして会話を始めましょう。"))
+                        Text(cabinText("Tap to start talking.", "タップして会話を始めましょう。", "轻点开始交谈。", "點一下開始交談。"))
                             .font(.title3).foregroundStyle(.white.opacity(0.82))
                     }
                     ForEach(bus.lines) { line in
@@ -273,7 +273,7 @@ private struct Transcript: View {
                             .foregroundStyle(.white.opacity(owner ? 0.82 : 1))
                             .multilineTextAlignment(owner ? .trailing : .leading)
                             .frame(maxWidth: .infinity, alignment: owner ? .trailing : .leading)
-                            .accessibilityLabel((owner ? cabinText("You", "あなた") : bus.link.name) + " " + line.text)
+                            .accessibilityLabel((owner ? cabinText("You", "あなた", "你", "你") : bus.link.name) + " " + line.text)
                     }
                     Color.clear.frame(height: 1).id("bottom")
                         .background(GeometryReader { edge in
@@ -304,7 +304,7 @@ private struct Transcript: View {
                     position.latest()
                     proxy.scrollTo("bottom", anchor: .bottom)
                 } label: {
-                    Label(cabinText("Latest", "最新へ"), systemImage: "arrow.down.circle.fill")
+                    Label(cabinText("Latest", "最新へ", "最新", "最新"), systemImage: "arrow.down.circle.fill")
                         .font(.headline).foregroundStyle(CabinPaint.pine)
                         .padding(.horizontal, 18).frame(minHeight: 44)
                         .background(CabinPaint.cream, in: Capsule())
@@ -349,7 +349,7 @@ private struct TextTurn: View {
             if input == .idle {
                 Button(action: room.tapMuse) { Image(systemName: "mic.fill") }
                     .buttonStyle(CabinOrb(size: 44))
-                    .accessibilityLabel(cabinText("Talk", "話しかける"))
+                    .accessibilityLabel(cabinText("Talk", "話しかける", "交谈", "交談"))
             }
             // Preserve the same controls across permission and recording.
             // An in-flight focus change must never hide Discard or Send.
@@ -370,10 +370,10 @@ private struct TextTurn: View {
         if focus {
             Button { focus = false } label: { Image(systemName: "keyboard.chevron.compact.down") }
                 .buttonStyle(CabinOrb(size: 44))
-                .accessibilityLabel(cabinText("Finish editing", "入力を終了"))
+                .accessibilityLabel(cabinText("Finish editing", "入力を終了", "完成编辑", "完成編輯"))
                 .keyboardShortcut(.cancelAction)
         }
-        TextField(cabinText("Message", "メッセージ"), text: Binding(
+        TextField(cabinText("Message", "メッセージ", "消息", "訊息"), text: Binding(
             get: { draft },
             set: { if !bus.media.noteRecording { room.editDraft($0, for: destination) } }
         ), axis: .vertical)
@@ -387,7 +387,7 @@ private struct TextTurn: View {
         .disabled(waiting || !bus.chatAllowed || bus.link.chatCreating || bus.media.noteRecording ||
                   bus.link.sending || bus.link.status != .ready ||
                   draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        .accessibilityLabel(cabinText("Send", "送信"))
+        .accessibilityLabel(cabinText("Send", "送信", "发送", "傳送"))
         .accessibilityIdentifier("chat.send")
     }
 
@@ -407,7 +407,7 @@ private struct TextTurn: View {
             } catch {
                 guard room.draftDestination == destination else { return }
                 room.show(cabinText("Couldn’t confirm delivery. Check the conversation before retrying.",
-                                    "送信を確認できません。再送する前に会話を確認してください。"))
+                                    "送信を確認できません。再送する前に会話を確認してください。", "无法确认是否送达。请先查看对话再重试。", "無法確認是否送達。請先查看對話再重試。"))
             }
         }
     }
@@ -416,15 +416,15 @@ private struct TextTurn: View {
 extension RoomPhase {
     var title: String {
         switch self {
-        case .connect: return cabinText("Connecting", "接続中")
-        case .listen: return cabinText("Listening", "聞いています")
-        case .think: return cabinText("Thinking", "考えています")
-        case .speak: return cabinText("Speaking", "話しています")
-        case .wait: return cabinText("Waiting", "待機中")
-        case .incoming: return cabinText("Incoming", "着信")
-        case .music: return cabinText("Playing", "再生中")
-        case .sleep: return cabinText("Resting", "休止中")
-        case .idle: return cabinText("Ready", "待機中")
+        case .connect: return cabinText("Connecting", "接続中", "连接中", "連線中")
+        case .listen: return cabinText("Listening", "聞いています", "正在聆听", "正在聆聽")
+        case .think: return cabinText("Thinking", "考えています", "正在思考", "正在思考")
+        case .speak: return cabinText("Speaking", "話しています", "正在说话", "正在說話")
+        case .wait: return cabinText("Waiting", "待機中", "正在等待", "正在等待")
+        case .incoming: return cabinText("Incoming", "着信", "来电", "來電")
+        case .music: return cabinText("Playing", "再生中", "正在播放", "正在播放")
+        case .sleep: return cabinText("Resting", "休止中", "休息中", "休息中")
+        case .idle: return cabinText("Ready", "待機中", "准备就绪", "準備就緒")
         }
     }
 }

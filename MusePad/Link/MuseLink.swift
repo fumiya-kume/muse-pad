@@ -142,7 +142,8 @@ import CoreBluetooth
                         bus.pairingAccess.cancel()
                         bus.link.pairingDetail = CBManager.authorization == .denied || CBManager.authorization == .restricted
                             ? cabinText("Allow Bluetooth for MusePad in Settings, then start again.",
-                                        "設定でMusePadのBluetooth使用を許可し、もう一度開始してください。")
+                                        "設定でMusePadのBluetooth使用を許可し、もう一度開始してください。",
+                                   "请在“设置”中允许 MusePad 使用蓝牙，然后重新开始。", "請在「設定」中允許 MusePad 使用藍牙，然後重新開始。")
                             : LinkPairingAccess.stopped
                     }
                 }
@@ -387,9 +388,11 @@ import CoreBluetooth
         blocked.tokenSuffix = nil
         blocked.pairingDetail = access == .corrupt
             ? cabinText("The saved registration is damaged. Review recovery in Settings.",
-                        "保存された登録情報が破損しています。設定で復旧方法を確認してください。")
+                        "保存された登録情報が破損しています。設定で復旧方法を確認してください。",
+                      "已保存的注册信息损坏。请在“设置”中查看恢复方法。", "已儲存的註冊資訊損毀。請在「設定」中查看復原方法。")
             : cabinText("Unlock the iPad and retry to access saved settings.",
-                        "iPadのロックを解除してから再度お試しください。")
+                        "iPadのロックを解除してから再度お試しください。",
+                      "请解锁 iPad 后重试，以访问保存的设置。", "請解鎖 iPad 後再試一次，以取用已儲存的設定。")
         bus.link = blocked
     }
 
@@ -653,12 +656,15 @@ import CoreBluetooth
         catch {
             blockRegistration(.locked)
             bus?.notify(cabinText("Removal pending. Unlock this iPad, free up storage, then retry in Settings.",
-                                  "登録解除の処理中です。iPadのロックを解除し、空き容量を確保して設定で再試行してください。"))
+                                  "登録解除の処理中です。iPadのロックを解除し、空き容量を確保して設定で再試行してください。",
+                      "解除配对尚未完成。请解锁这台 iPad 并腾出存储空间，然后在“设置”中重试。", "解除配對尚未完成。請解鎖這部 iPad 並騰出儲存空間，然後在「設定」中再試一次。"))
             return
         }
         bus?.notify(repair ?
-            cabinText("Muse needs a new pairing. Open Settings to reconnect.", "再ペアリングが必要です。設定から接続してください。") :
-            cabinText("This iPad was removed from Muse.", "このiPadのペアリングが解除されました。"))
+            cabinText("Muse needs a new pairing. Open Settings to reconnect.", "再ペアリングが必要です。設定から接続してください。",
+                      "Muse 需要重新配对，请打开“设置”重新连接。", "Muse 需要重新配對，請開啟「設定」重新連線。") :
+            cabinText("This iPad was removed from Muse.", "このiPadのペアリングが解除されました。",
+                      "此 iPad 已从 Muse 移除。", "此 iPad 已從 Muse 移除。"))
     }
 
     private func disconnect() {

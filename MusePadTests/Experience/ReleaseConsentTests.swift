@@ -328,6 +328,44 @@ final class ReleaseConsentTests: XCTestCase {
 
 #if os(iOS)
 extension ReleaseConsentTests {
+    @MainActor func testUnsubmittedNoticeRetriesAfterFastReconnectButNotOrdinaryChatActivity() async throws {
+        let store = try ConsentSandbox()
+        defer { store.dispose() }
+        try store.grantOriginalVersion()
+        let original = try store.thread()
+        let upgrade = store.launch("1.1", connected: false)
+        let bus = upgrade.bus
+        let refused = expectation(description: "Disconnected before submission")
+        let sent = expectation(description: "Retry after fast reconnect")
+        var attempts = 0
+        bus.postUpdate = { _, thread, authorized, submitted in
+            attempts += 1
+            XCTAssertTrue(authorized())
+            XCTAssertEqual(thread.uuidString, original)
+            if attempts == 1 {
+                refused.fulfill()
+                throw URLError(.notConnectedToInternet)
+            }
+            XCTAssertEqual(attempts, 2)
+            try submitted()
+            sent.fulfill()
+        }
+        store.connect(bus)
+        await fulfillment(of: [refused], timeout: 2)
+        let conditions = bus.conditions
+        bus.link.sending = true
+        bus.link.sending = false
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(try store.lastVersion(), "1.0")
+        bus.link.status = .reconnecting
+        bus.link.status = .ready
+        await fulfillment(of: [sent], timeout: 2)
+        XCTAssertEqual(bus.conditions, conditions)
+        XCTAssertEqual(try store.lastVersion(), "1.1")
+        bus.update(RoomConditions())
+    }
+
     @MainActor func testExplicitThreadRefusalRotatesOnlyTheDedicatedThreadOnReconnect() async throws {
         for previouslySubmitted in [true, false] {
             let store = try ConsentSandbox()

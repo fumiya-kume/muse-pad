@@ -91,3 +91,49 @@ extension ShortcutTests {
         XCTAssertEqual(book.match("next", widget: { _ in nil })?.first?.action, .next)
     }
 }
+
+extension ShortcutTests {
+    func testEveryLocalizedSettingExampleExecutesItsOwnSingleOperationOnlyWhenEnabled() {
+        for language in CabinLanguage.allCases {
+            for action: SpokenAction in [.next, .previous, .play, .pause, .restart, .queue, .show, .hide,
+                                         .louder, .quieter, .brighter, .dimmer] {
+                var book = QuickBook()
+                let example = action.example(in: language)
+                XCTAssertEqual(book.match(example, widget: { $0.isEmpty ? "Morning" : nil })?.map(\.action),
+                               [action], example)
+                book.disabled.insert(action)
+                XCTAssertNil(book.match(example, widget: { _ in "Morning" }), example)
+            }
+        }
+    }
+
+    func testChineseRequestsPreserveOwnerNamesAndRejectAmbiguousDirections() {
+        let book = QuickBook()
+        for request in ["显示天气", "顯示天氣"] {
+            let name = String(request.dropFirst(2))
+            let match = book.match(request, widget: { $0 == name ? "Widget 原名 " + name : nil })
+            XCTAssertEqual(match?.first?.name, "Widget 原名 " + name)
+        }
+        for request in ["请把音量调低一点", "請把音量調低一點"] {
+            let match = book.match(request, widget: { _ in nil })
+            XCTAssertEqual(match?.first?.action, .quieter)
+            XCTAssertEqual(match?.first?.small, true)
+        }
+        for request in ["为什么调高音量", "播放音乐还是暂停", "下一首再上一首", "調低亮度嗎", "暫停然後播放"] {
+            XCTAssertNil(book.match(request, widget: { _ in nil }), request)
+        }
+    }
+
+    func testOnDeviceLanguageAndTrainingConstraintsDoNotRewriteCustomNames() throws {
+        let locales = CabinLanguage.allCases.map(\.speechIdentifier)
+        XCTAssertEqual(locales, ["en-US", "ja-JP", "zh-CN", "zh-TW"])
+        let name = "早安星空"
+        XCTAssertEqual(CabinLanguage.simplified.recognitionLanguage(for: name), .simplified)
+        XCTAssertEqual(CabinLanguage.traditional.recognitionLanguage(for: name), .traditional)
+        XCTAssertEqual(CabinLanguage.simplified.recognitionLanguage(for: "こんにちは"), .japanese)
+        XCTAssertEqual(CabinLanguage.traditional.recognitionLanguage(for: "Morning star"), .english)
+        XCTAssertEqual(try XCTUnwrap(WakeLabel(name, reading: "あさのほし")).phrase, name)
+        XCTAssertNil(WakeLabel(name, reading: name))
+        XCTAssertNil(WakeLabel(name, reading: "あさ"))
+    }
+}

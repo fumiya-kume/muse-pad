@@ -8,8 +8,28 @@ struct PhoneNotice: Codable, Identifiable, Equatable, Sendable {
     let title: String
     let message: String
     let bundleID: String
+    private var generatedTitle: Bool?
+
+    private static func companionHeading(_ language: CabinLanguage) -> String {
+        language.select("Note from iPhone", "iPhoneからのメモ", "来自 iPhone 的备忘录", "來自 iPhone 的備忘錄")
+    }
+
+    /// The companion supplies a body only. A switch of the app language
+    /// changes the generated caption, never the text or the saved identity.
+    init(companion note: NearbyNote, time: Date) {
+        self.init(id: note.id, time: time, title: Self.companionHeading(.current),
+                  message: note.text, bundleID: note.source)
+        generatedTitle = true
+    }
+
+    func heading(in language: CabinLanguage = .current) -> String {
+        // Prior companion notes carried a fixed local heading and no flag.
+        let generated = generatedTitle ?? CabinLanguage.allCases.contains { Self.companionHeading($0) == title }
+        return generated ? Self.companionHeading(language) : title
+    }
 
     init(id: UUID, time: Date, title: String, message: String, bundleID: String) {
+        generatedTitle = false
         self.id = id
         self.time = time
         self.title = PhoneText.capped(title, bytes: 160)

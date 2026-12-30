@@ -591,10 +591,10 @@ extension MuseContent {
         let proof = bus.trainingPhoneRevision
         let presence = bus.chatPermissionRevision
         let request = OwnerQuestion(id: question.id, kind: .widget,
-            title: cabinText("Widget network access", "ウィジェットの通信許可"),
+            title: cabinText("Widget network access", "ウィジェットの通信許可", "小组件网络访问", "小工具網路存取"),
             message: question.name + "\n\n" + question.host,
-            action: decision == .remember ? cabinText("Always allow", "常に許可")
-                                         : cabinText("Allow this version", "この版だけ許可")) { [weak self, weak bus] in
+            action: decision == .remember ? cabinText("Always allow", "常に許可", "始终允许", "始終允許")
+                                         : cabinText("Allow this version", "この版だけ許可", "允许此版本", "允許此版本")) { [weak self, weak bus] in
                 guard let self, let bus, self.waitingForVerification == question.id, self.valid(question),
                       bus.trainingPolicyRevision == policy, bus.trainingPhoneRevision == proof,
                       bus.chatPermissionRevision == presence, bus.passcodeSet else { return false }
@@ -633,7 +633,7 @@ extension MuseContent {
                 }
             }
         } catch {
-            bus?.notify(cabinText("Couldn’t save that decision.", "許可の設定を保存できませんでした。"))
+            bus?.notify(cabinText("Couldn’t save that decision.", "許可の設定を保存できませんでした。", "无法保存此决定。", "無法儲存此決定。"))
             clearPrompt()
             updatePrompt()
         }

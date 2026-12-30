@@ -83,6 +83,25 @@ enum ReleaseCatalog {
     static let page = "https://github.com/" + repository + "/releases"
     static let endpoint = "https://api.github.com/repos/" + repository + "/releases?per_page=100"
 
+    /// The publisher supplies a calendar date. Format that day for the
+    /// viewer without applying a time zone offset or changing wire fields.
+    static func displayedDate(_ published: String, locale: Locale = .current) -> String {
+        let fields = published.split(separator: "-", omittingEmptySubsequences: false)
+        guard fields.map({ $0.count }) == [4, 2, 2], let year = Int(fields[0]),
+              let month = Int(fields[1]), let day = Int(fields[2]),
+              let utc = TimeZone(secondsFromGMT: 0) else { return published }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utc
+        let components = DateComponents(year: year, month: month, day: day)
+        guard components.isValidDate(in: calendar), let date = calendar.date(from: components) else { return published }
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = utc
+        formatter.dateStyle = .long
+        formatter.timeStyle = .none
+        return formatter.string(from: date)
+    }
+
     private struct Entry: Decodable {
         let tag_name: String
         let draft: Bool

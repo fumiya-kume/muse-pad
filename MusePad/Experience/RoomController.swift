@@ -356,9 +356,10 @@ enum NativeCard {
             if self.verifiedOwner { return true }
             if self.bus.passcodeSet {
                 return await self.requestApproval(
-                    title: cabinText("Confirm access", "アクセスの確認"),
-                    message: cabinText("Allow the pending request on this iPad?", "このiPadで保留中の操作を許可しますか？"),
-                    action: cabinText("Allow once", "今回のみ許可"))
+                    title: cabinText("Confirm access", "アクセスの確認", "确认访问权限", "確認存取權限"),
+                    message: cabinText("Allow the pending request on this iPad?", "このiPadで保留中の操作を許可しますか？",
+                            "要允许这台 iPad 上待处理的请求吗？", "要允許這部 iPad 上待處理的要求嗎？"),
+                    action: cabinText("Allow once", "今回のみ許可", "仅允许一次", "只允許一次"))
             }
             return await self.verifyDeviceOwner()
         }
@@ -389,19 +390,19 @@ enum NativeCard {
             // before dismissal, even if a phone also connects during review.
             var access: TrainingReviewAccess?
             let accepted = await self.requestApproval(
-                title: cabinText("Review wake training", "呼びかけ学習を確認"),
+                title: cabinText("Review wake training", "呼びかけ学習を確認", "查看唤醒词训练", "檢視喚醒詞訓練"),
                 message: cabinText("Unlock to review this step. You will decide separately before any action.",
-                                   "ロックを解除して内容を確認します。操作ごとに別の確認があります。"),
-                action: cabinText("Review", "確認する"), forTraining: true, trainingAccess: { access = $0 })
+                                   "ロックを解除して内容を確認します。操作ごとに別の確認があります。", "请解锁以查看此步骤。执行操作前会另行确认。", "請解鎖以檢視此步驟。執行操作前會另外確認。"),
+                action: cabinText("Review", "確認する", "查看", "檢視"), forTraining: true, trainingAccess: { access = $0 })
             return accepted ? access : nil
         }
         bus.confirmChat = { [weak self] name, greeting in
             guard let self else { return false }
             return await self.requestApproval(
-                title: cabinText("Create a chat?", "会話を作成しますか？"),
-                message: cabinText("Chat name", "会話名") + "  " + name + "\n\n" +
-                    cabinText("The first message will be", "最初に送信するメッセージ") + "\n" + greeting,
-                action: cabinText("Send and create", "送信して作成"), presentOverRest: true)
+                title: cabinText("Create a chat?", "会話を作成しますか？", "要创建新对话吗？", "要建立新對話嗎？"),
+                message: cabinText("Chat name", "会話名", "对话名称", "對話名稱") + "  " + name + "\n\n" +
+                    cabinText("The first message will be", "最初に送信するメッセージ", "即将发送的首条消息", "即將傳送的首則訊息") + "\n" + greeting,
+                action: cabinText("Send and create", "送信して作成", "发送并创建", "傳送並建立"), presentOverRest: true)
         }
         bus.notify = { [weak self] in self?.show($0) }
         bus.activity = { [weak self] in self?.touch() }
@@ -435,6 +436,18 @@ enum NativeCard {
         bus.dismissPlayer = { [weak self] in
             guard let self, self.temporary == NativeCard.player || self.secondary == NativeCard.player else { return }
             _ = self.hideSpotlight()
+        }
+        bus.dismissPausedPlayer = { [weak self] in
+            guard let self else { return }
+            if self.temporary == NativeCard.player || self.secondary == NativeCard.player {
+                self.bus.dismissPlayer()
+            } else if self.temporary == nil, self.secondary == nil, self.bus.panel == .widgets,
+                      self.bus.selectedWidget == NativeCard.player, self.overlay == nil,
+                      !self.rightOccupied, !self.deciding, !self.bus.browserVisible {
+                // A voice pause also closes a player opened by swiping.
+                // A focus timeout must leave manually opened cards alone.
+                self.closeCard()
+            }
         }
         bus.spotlightMusic = { [weak self] seconds in
             if seconds > 0 { _ = self?.spotlight(NativeCard.player, seconds: seconds, automated: true) }
@@ -1019,8 +1032,8 @@ enum NativeCard {
     func toggleMute() {
         muted.toggle()
         if muted { bus.endCall() }
-        show(muted ? cabinText("Microphone locked", "マイクをロックしました")
-             : cabinText("Microphone unlocked", "マイクのロックを解除しました"), seconds: 1.5)
+        show(muted ? cabinText("Microphone locked", "マイクをロックしました", "麦克风已锁定", "麥克風已鎖定")
+             : cabinText("Microphone unlocked", "マイクのロックを解除しました", "麦克风已解锁", "麥克風已解鎖"), seconds: 1.5)
     }
 
     func present(_ value: RoomOverlay) {
@@ -1057,11 +1070,11 @@ enum NativeCard {
         if local { present(.setup); return }
         guard !muted else {
             show(cabinText("Hold the moon to unlock the mic, or use Settings.",
-                           "月を長押しするか、設定からマイクのロックを解除してください。"))
+                           "月を長押しするか、設定からマイクのロックを解除してください。", "长按月亮图标或前往设置解锁麦克风。", "長按月亮圖示或前往設定解鎖麥克風。"))
             return
         }
         guard bus.presenceAllowed, !bus.phoneBusy else {
-            show(cabinText("Check your phone connection.", "スマートフォンとの接続を確認してください。"))
+            show(cabinText("Check your phone connection.", "スマートフォンとの接続を確認してください。", "请检查手机连接。", "請檢查手機連線。"))
             return
         }
         if bus.link.status == .offline {
@@ -1071,11 +1084,12 @@ enum NativeCard {
         } else if bus.link.waitingForService {
             // Without a scoped connection service, this tap can only reconnect.
             bus.reconnect()
-            show(cabinText("Reconnecting. Tap again when ready.", "再接続中です。接続後にもう一度タップしてください。"), seconds: 1.5)
+            show(cabinText("Reconnecting. Tap again when ready.", "再接続中です。接続後にもう一度タップしてください。",
+                    "正在重新连接，请在连接后再次点按。", "正在重新連線，請在連線後再點一次。"), seconds: 1.5)
         } else if bus.link.status == .ready, let start = bus.startCall {
             start()
         } else {
-            show(cabinText("Voice is unavailable.", "音声での会話は利用できません。"))
+            show(cabinText("Voice is unavailable.", "音声での会話は利用できません。", "语音暂不可用。", "語音暫時無法使用。"))
         }
     }
 
@@ -1136,7 +1150,7 @@ enum NativeCard {
               (bus.panel == .widgets && tour == .widgets) || (bus.panel == .chat && tour == .off) else { return }
         // The local chat introduction can still open during a hidden call.
         guard !bus.phoneBusy else {
-            show(cabinText("Try the sample after the call.", "通話後にサンプルを試せます。"), seconds: 2)
+            show(cabinText("Try the sample after the call.", "通話後にサンプルを試せます。", "请在通话结束后试用示例。", "請在通話結束後試用範例。"), seconds: 2)
             return
         }
         move(to: .chat)

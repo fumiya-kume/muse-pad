@@ -14,7 +14,8 @@ final class LinkChatPermissionTests: XCTestCase {
         let create = try XCTUnwrap(bus.createChat)
         let note = try XCTUnwrap(bus.linkAudio.sendNote)
         let expected = cabinText("Reconnect the required phone to send messages.",
-                                 "メッセージを送るには、指定したスマートフォンを再接続してください。")
+                                 "メッセージを送るには、指定したスマートフォンを再接続してください。",
+                  "请重新连接所需的手机再发送消息。", "請重新連線至所需的手機再傳送訊息。")
         do { try await send("Hello"); XCTFail() }
         catch let reason as RoomFailure { XCTAssertEqual(reason.reason, expected) }
         do { try await wake("Question", { false }); XCTFail() }

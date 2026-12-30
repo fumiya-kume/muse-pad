@@ -40,12 +40,17 @@ import Speech
         }
     }
 
-    private static func recognizer(personal: String?) -> SFSpeechRecognizer? {
-        let english = personal.map { $0.allSatisfy(\.isASCII) } ?? (cabinText("en", "ja") == "en")
-        let language = Locale(identifier: english ? "en-US" : "ja-JP")
-        guard let service = SFSpeechRecognizer(locale: language),
-              service.supportsOnDeviceRecognition, service.isAvailable else { return nil }
+    static func onDevice(for language: CabinLanguage) -> SFSpeechRecognizer? {
+        let locale = Locale(identifier: language.speechIdentifier)
+        guard let service = SFSpeechRecognizer(locale: locale), service.isAvailable,
+              service.supportsOnDeviceRecognition,
+              service.locale.language.languageCode == locale.language.languageCode,
+              CabinLanguage.resolve(service.locale.identifier) == language else { return nil }
         return service
+    }
+
+    private static func recognizer(personal: String?) -> SFSpeechRecognizer? {
+        onDevice(for: CabinLanguage.current.recognitionLanguage(for: personal))
     }
     static func supported(personal: String? = nil) -> Bool {
         authorized && recognizer(personal: personal) != nil
@@ -56,7 +61,7 @@ import Speech
         guard Self.authorized, let recognizer = Self.recognizer(personal: personal), format != nil else {
             throw RoomFailure("On-device speech is unavailable for this language.")
         }
-        let phrases = personal.map { [$0] } ?? ["Hey Muse", "ねえミューズ", "ヘイミューズ", "ヘイ Muse", "ねえ Muse"]
+        let phrases = personal.map { [$0] } ?? CabinLanguage.current.defaultWakePhrases
         let stream = SFSpeechAudioBufferRecognitionRequest()
         stream.requiresOnDeviceRecognition = true
         stream.shouldReportPartialResults = true

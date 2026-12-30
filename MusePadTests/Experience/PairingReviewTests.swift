@@ -144,15 +144,18 @@ final class PairingReviewTests: XCTestCase {
             XCTAssertEqual(review.warning.isEmpty, contents == .empty)
             let messages = contents == .empty ? [notice] : [notice, review.warning]
             for message in messages {
-                XCTAssertTrue(message.contains(cabinText("room changes owners when this iPad saves", "登録を保存すると、部屋の所有者")))
-                XCTAssertTrue(message.contains(cabinText("before your phone confirms pairing or Muse reconnects", "完了表示や通信の復旧より前")))
-                XCTAssertTrue(message.contains(cabinText("cancellation or failure before that save", "登録を保存する前だけ")))
+                XCTAssertTrue(message.contains(cabinText("room changes owners when this iPad saves", "登録を保存すると、部屋の所有者",
+                        "保存 Muse 注册信息时会更换房间所有者", "儲存 Muse 註冊資訊時會更換房間擁有者")))
+                XCTAssertTrue(message.contains(cabinText("before your phone confirms pairing or Muse reconnects", "完了表示や通信の復旧より前",
+                        "手机确认配对或 Muse 重新连接之前", "手機確認配對或 Muse 重新連線之前")))
+                XCTAssertTrue(message.contains(cabinText("cancellation or failure before that save", "登録を保存する前だけ",
+                        "只有在保存前取消或失败", "只有在儲存前取消或失敗")))
             }
-            XCTAssertEqual(review.warning.contains(cabinText("copy the memo", "メモを控える")),
+            XCTAssertEqual(review.warning.contains(cabinText("copy the memo", "メモを控える", "复制备忘", "拷貝備忘")),
                            contents == .memo || contents == .memoAndMedia || contents == .unknown)
-            XCTAssertEqual(review.warning.contains(cabinText("Original files", "元のファイル")),
+            XCTAssertEqual(review.warning.contains(cabinText("Original files", "元のファイル", "原始文件", "原始檔案")),
                            contents == .media || contents == .memoAndMedia || contents == .unknown)
-            XCTAssertEqual(review.warning.contains(cabinText("couldn’t verify", "保存内容を確認できません")),
+            XCTAssertEqual(review.warning.contains(cabinText("couldn’t verify", "保存内容を確認できません", "无法核实", "無法確認")),
                            contents == .unknown)
             review.cancel()
         }

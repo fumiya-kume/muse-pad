@@ -33,6 +33,8 @@ struct MusicRequestScope: Equatable {
     let queue: UUID
     let conversation: UUID
     let chat: String
+    var thread: UUID? = nil
+    var chatGeneration: UInt64 = 0
 }
 
 /// Each local dispatch can account for at most one remote echo. A repeated

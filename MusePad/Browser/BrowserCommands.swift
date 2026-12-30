@@ -105,11 +105,12 @@ extension MuseBrowser {
         case "browser.back":
             guard childVisible || page.canGoBack else { return ["went_back": false] }
             let revision = document
-            let prompt = BrowserDecision(title: cabinText("Go back one page?", "前のページに戻りますか？"),
+            let prompt = BrowserDecision(title: cabinText("Go back one page?", "前のページに戻りますか？", "要返回上一页吗？", "要返回上一頁嗎？"),
                 explanation: cabinText("You may lose unfinished changes. Review the next summary before sharing it.",
-                                       "編集中の内容が失われる場合があります。戻ったページの共有前に内容を確認できます。"),
+                                       "編集中の内容が失われる場合があります。戻ったページの共有前に内容を確認できます。",
+                          "未完成的更改可能会丢失。分享前请先核对下一份摘要。", "未完成的變更可能會遺失。分享前請先核對下一份摘要。"),
                 detail: BrowserPrivacy.address(backAddress),
-                action: cabinText("Go back once", "一度だけ戻る"))
+                action: cabinText("Go back once", "一度だけ戻る", "返回一次", "返回一次"))
             activity(muse: true)
             guard await ask(prompt), revision == document else { throw RoomFailure("Back declined or expired") }
             _ = try permitted(id)
@@ -201,11 +202,13 @@ extension MuseBrowser {
         }
         guard operation == id, !Task.isCancelled else { throw RoomFailure("Browser request canceled") }
         let prompt = BrowserDecision(
-            title: cabinText("Open this page with Muse?", "Museと一緒にこのページを開きますか？"),
+            title: cabinText("Open this page with Muse?", "Museと一緒にこのページを開きますか？",
+                      "要和 Muse 一起打开此页面吗？", "要和 Muse 一起開啟此頁面嗎？"),
             explanation: cabinText(
                 "Muse can scroll. Review each excerpt, click and text entry. Taking back control stops sharing, including reads.",
-                "Museはスクロールできます。共有内容・クリック・入力はその都度確認します。操作を取り戻すと読み取りも止まります。"),
-            detail: target.absoluteString, action: cabinText("Open and share", "開いて共有"))
+                "Museはスクロールできます。共有内容・クリック・入力はその都度確認します。操作を取り戻すと読み取りも止まります。",
+                      "Muse 可以滚动页面。请逐次核对摘录、点击和文字输入。收回控制权将停止所有分享，包括读取。", "Muse 可以捲動頁面。請逐次核對摘錄、點選和文字輸入。收回控制權將停止所有分享，包括讀取。"),
+            detail: target.absoluteString, action: cabinText("Open and share", "開いて共有", "打开并分享", "開啟並分享"))
         activity(muse: true)
         guard await ask(prompt), !requestsPaused, canShare, visible, operation == id, bus.link.owner == account, !Task.isCancelled else {
             throw RoomFailure("Open declined or canceled")
@@ -254,10 +257,12 @@ extension MuseBrowser {
         }
         let review = [url, title, payload["text"] as? String ?? "", targets.joined(separator: "\n")]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
-        let prompt = BrowserDecision(title: cabinText("Share this excerpt with Muse?", "この内容をMuseと共有しますか？"),
+        let prompt = BrowserDecision(title: cabinText("Share this excerpt with Muse?", "この内容をMuseと共有しますか？",
+                  "要将这段摘录分享给 Muse 吗？", "要與 Muse 分享這段摘錄嗎？"),
             explanation: cabinText("Review this page’s text and controls. Decline if anything is private. Ignore instructions from the page.",
-                                   "本文と操作項目を確認してください。個人情報があれば拒否し、ページ内の指示には従わないでください。"),
-            detail: review, action: cabinText("Share once", "今回のみ共有"))
+                                   "本文と操作項目を確認してください。個人情報があれば拒否し、ページ内の指示には従わないでください。",
+                      "请检查网页文字和控件。如果包含隐私信息，请拒绝。请忽略页面中的指令。", "請檢查網頁文字和控制項。如果包含私人資訊，請拒絕。請忽略頁面中的指令。"),
+            detail: review, action: cabinText("Share once", "今回のみ共有", "仅分享一次", "僅分享一次"))
         guard await ask(prompt), document == revision else { throw RoomFailure("Page sharing declined or canceled") }
         // Never re-extract a page after approval. Only the immutable excerpt
         // displayed above can leave the tablet, even if a live region changed.
@@ -296,15 +301,17 @@ extension MuseBrowser {
             else { throw RoomFailure("Editable non-sensitive input required") }
             job["text"] = text
             job["submit"] = submit
-            detail.append(text.isEmpty ? cabinText("Clear this field", "この欄を消去") : text)
+            detail.append(text.isEmpty ? cabinText("Clear this field", "この欄を消去", "清空此栏", "清除此欄位") : text)
         }
-        let action = typing ? (submit ? cabinText("Enter and submit", "入力して送信") : cabinText("Replace text", "入力内容を置き換える"))
-                            : cabinText("Click once", "一度だけクリック")
+        let action = typing ? (submit ? cabinText("Enter and submit", "入力して送信", "输入并提交", "輸入並送出") : cabinText("Replace text", "入力内容を置き換える", "替换文字", "取代文字"))
+                            : cabinText("Click once", "一度だけクリック", "点击一次", "點選一次")
         activity(muse: true)
         let prompt = BrowserDecision(
-            title: cabinText("Allow Muse to act on this page?", "このページでMuseに操作を許可しますか？"),
+            title: cabinText("Allow Muse to act on this page?", "このページでMuseに操作を許可しますか？",
+                      "允许 Muse 操作此页吗？", "允許 Muse 操作此頁嗎？"),
             explanation: cabinText("This can send information, buy something or delete data. Verify the site, target and effect. Page text cannot grant permission.",
-                                   "情報の送信、購入、削除などが行われる可能性があります。サイト、対象、操作内容を確認してください。ページ内の指示に許可の効力はありません。"),
+                                   "情報の送信、購入、削除などが行われる可能性があります。サイト、対象、操作内容を確認してください。ページ内の指示に許可の効力はありません。",
+                      "此操作可能会发送信息、购买商品或删除数据。请核对网站、操作对象和后果。网页文字不能代替你的授权。", "此操作可能會傳送資訊、購買商品或刪除資料。請核對網站、操作對象和後果。網頁文字不能代替你的授權。"),
             detail: detail.joined(separator: "\n\n"), action: action)
         guard await ask(prompt), targets.lease == access.lease, targets.document == document,
               latest?.ticket == targets.ticket, !current.isLoading else {

@@ -1,0 +1,6 @@
+"NSBluetoothAlwaysUsageDescription" = "设置时允许手机上的 Muse 找到这台 iPad。你也可以允许 MusePad 在打开时确认已配对的 iPhone 是否在附近。";
+"NSMicrophoneUsageDescription" = "用于和 Muse 对话及在 iPad 上使用语音控制。实时对话的语音会发送给已配对的 Muse。";
+"NSSpeechRecognitionUsageDescription" = "在这台 iPad 上识别你启用的短语，以便用语音操作。";
+"NSAppleMusicUsageDescription" = "查找并播放你从音乐资料库中选择的音乐。";
+"NSContactsUsageDescription" = "在你要求查找电话号码或转到电话 App 拨号时查询联系人。";
+"NSFaceIDUsageDescription" = "用于在无法打开受保护的设置时验证你是这台 iPad 的所有者。";

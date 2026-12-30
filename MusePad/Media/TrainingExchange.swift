@@ -64,7 +64,8 @@ extension MuseMedia {
         guard save(update) else { cancelTraining(run, error: .storage); return }
         endTraining(run, result: .failure(TrainingProblem.declined.failure),
                     message: cabinText("Declined. Local training recordings erased. Remove remote copies separately.",
-                                       "辞退しました。端末内の学習用録音は消去しました。送信済みのコピーは別途消去してください。"))
+                                       "辞退しました。端末内の学習用録音は消去しました。送信済みのコピーは別途消去してください。",
+                 "已拒绝，设备上的训练录音已清除。请另行删除远程副本。", "已拒絕，裝置上的訓練錄音已清除。請另行刪除遠端副本。"))
     }
 
     func approveTransfer(_ run: TrainingFlow, decision: UUID, manual: Bool, checkedChat: Bool) {
@@ -102,7 +103,8 @@ extension MuseMedia {
                     "result": "sent",
                     "note": "Wait for training. When ready invite the owner before Change. Leave a message if absent. Remove copies after use."
                 ]), message: cabinText("Sent to the selected chat. The current wake setting is unchanged.",
-                                       "選択したチャットに送信しました。現在の呼びかけ設定は変わりません。"))
+                                       "選択したチャットに送信しました。現在の呼びかけ設定は変わりません。",
+                 "已发送到所选聊天。当前唤醒设置未更改。", "已傳送至所選聊天。目前的喚醒設定未更改。"))
             } catch {
                 self.cancelTraining(run, error: .uncertain)
             }
@@ -191,7 +193,8 @@ extension MuseMedia {
             "result": "in use", "wake_word": candidate.label.phrase,
             "note": "Local enrollment erased. Remove the ZIP, recordings and temporary model from the trainer and chat."
         ]), message: cabinText("Wake phrase changed. Remove the ZIP, samples and temporary model from the trainer and chat.",
-                               "呼びかけを変更しました。学習先とチャットのZIP、録音、一時モデルを消去してください。"))
+                               "呼びかけを変更しました。学習先とチャットのZIP、録音、一時モデルを消去してください。",
+                 "唤醒短语已更改。请从训练设备和聊天中删除 ZIP、样本及临时模型。", "喚醒詞已更改。請從訓練裝置和聊天中刪除 ZIP、樣本及暫存模型。"))
     }
 }
 #endif

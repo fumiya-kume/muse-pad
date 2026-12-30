@@ -15,13 +15,13 @@ struct RoomAttention: Equatable {
 
     var caption: String {
         switch kind {
-        case .offline: return cabinText("Offline · Retry", "回線不通・再接続")
-        case .service: return cabinText("Muse unavailable · Retry", "Museに届きません・再接続")
-        case .suspended: return cabinText("Muse asleep · Help", "接続先が休止中・復帰方法")
-        case .registration: return cabinText("Check pairing", "登録を確認")
-        case .wake: return cabinText("Can’t listen · Choose phrase", "待受不可・合言葉を選択")
-        case .ending: return cabinText("Call end pending · Listening paused", "終話確認中・待受停止")
-        case .preparing: return cabinText("Connecting · Cancel", "接続中・取り消す")
+        case .offline: return cabinText("Offline · Retry", "回線不通・再接続", "已离线 · 重试", "已離線 · 重試")
+        case .service: return cabinText("Muse unavailable · Retry", "Museに届きません・再接続", "无法连接 Muse · 重试", "無法連線至 Muse · 重試")
+        case .suspended: return cabinText("Muse asleep · Help", "接続先が休止中・復帰方法", "Muse 休眠中 · 帮助", "Muse 休眠中 · 說明")
+        case .registration: return cabinText("Check pairing", "登録を確認", "检查配对", "檢查配對")
+        case .wake: return cabinText("Can’t listen · Choose phrase", "待受不可・合言葉を選択", "无法聆听 · 选择唤醒词", "無法聆聽 · 選擇喚醒詞")
+        case .ending: return cabinText("Call end pending · Listening paused", "終話確認中・待受停止", "正在确认通话是否结束 · 暂停聆听", "正在確認通話是否結束 · 暫停聆聽")
+        case .preparing: return cabinText("Connecting · Cancel", "接続中・取り消す", "连接中 · 取消", "連線中 · 取消")
         }
     }
 
@@ -65,15 +65,16 @@ extension RoomController {
         case .offline, .service:
             bus.reconnect()
             show(cabinText("Reconnecting. Check Wi-Fi in iPad Settings if needed.",
-                           "再接続しています。必要に応じて、iPadの設定でWi-Fiを確認してください。"))
+                           "再接続しています。必要に応じて、iPadの設定でWi-Fiを確認してください。",
+                           "正在重新连接。必要时请在 iPad 设置中检查无线局域网。", "正在重新連線。如有需要，請在 iPad 設定中檢查 Wi-Fi。"))
         case .suspended:
             show(cabinText("Open Muse on your other device to wake the service.",
-                           "別の端末でMuseを開いて、接続先の復帰をお試しください。"))
+                           "別の端末でMuseを開いて、接続先の復帰をお試しください。", "请在另一台设备上打开 Muse 以唤醒服务。", "請在另一部裝置上開啟 Muse 以喚醒服務。"))
         case .registration: present(.setup)
         case .wake: present(.wakeSettings)
         case .ending:
             show(cabinText("Automatic listening is paused while MusePad checks whether the call ended.",
-                           "終話の確認が済むまで自動待受を停止しています。"))
+                           "終話の確認が済むまで自動待受を停止しています。", "MusePad 正在确认通话是否已结束，自动聆听已暂停。", "MusePad 正在確認通話是否已結束，自動聆聽已暫停。"))
         case .preparing:
             cancelPreparedConversation()
             sync()
@@ -100,7 +101,8 @@ struct RoomAttentionStrip: View {
                         Text(item.caption).font(.subheadline.weight(.semibold))
                             .lineLimit(item.alsoEnding ? 1 : 2)
                         if item.alsoEnding {
-                            Text(cabinText("Call end pending · Listening paused", "終話確認中・待受停止"))
+                            Text(cabinText("Call end pending · Listening paused", "終話確認中・待受停止",
+                                    "正在确认通话是否结束 · 暂停聆听", "正在確認通話是否結束 · 暫停聆聽"))
                                 .font(.caption.weight(.medium)).lineLimit(1)
                         }
                     }
@@ -175,7 +177,7 @@ extension RoomController {
             guard connected, self.bus.link.status == .ready, !self.bus.link.suspended,
                   self.currentConditions().permitsConversation(existing: false) else {
                 self.show(cabinText("Couldn't connect. Check Muse and tap Talk again.",
-                                    "接続できません。Museを確認し、もう一度「話しかける」を押してください。"))
+                                    "接続できません。Museを確認し、もう一度「話しかける」を押してください。", "无法连接。请检查 Muse 并再次轻点“交谈”。", "無法連線。請檢查 Muse 並再次點一下「交談」。"))
                 return
             }
             self.bus.startCall?()

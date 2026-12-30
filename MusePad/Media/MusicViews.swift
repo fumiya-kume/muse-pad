@@ -14,53 +14,68 @@ struct MusicSettings: View {
         Form {
             Section {
                 Text(cabinText("Connect the Music app on this iPad to see the current track and control playback here. Choose separately what Muse can read and change.",
-                               "このiPadのミュージックと接続し、再生中の曲の表示や操作ができます。Museに許可する情報と操作は別々に選べます。"))
+                               "このiPadのミュージックと接続し、再生中の曲の表示や操作ができます。Museに許可する情報と操作は別々に選べます。",
+                 "连接此 iPad 的“音乐”App 后，即可在这里查看当前曲目并控制播放。请分别选择允许 Muse 读取和更改的内容。", "連接此 iPad 的「音樂」App 後，即可在這裡查看目前的歌曲並控制播放。請分別選擇允許 Muse 讀取和更改的內容。"))
                 if media.choices.musicConnected {
-                    Toggle(cabinText("Share song and queue details with Muse", "曲と再生リストの情報をMuseに共有"),
+                    Toggle(cabinText("Share song and queue details with Muse", "曲と再生リストの情報をMuseに共有",
+                 "与 Muse 共享歌曲和播放队列详情", "與 Muse 分享歌曲和播放佇列詳細資訊"),
                            isOn: Binding(get: { media.choices.shareMusic }, set: { value in media.edit { $0.shareMusic = value } }))
-                    Toggle(cabinText("Allow Muse and voice shortcuts to control playback", "Museと音声ショートカットによる再生操作を許可"),
+                    Toggle(cabinText("Allow Muse and voice shortcuts to control playback", "Museと音声ショートカットによる再生操作を許可",
+                 "允许 Muse 和语音快捷操作控制播放", "允許 Muse 和語音快捷操作控制播放"),
                            isOn: Binding(get: { media.choices.controlMusic }, set: { value in media.edit { $0.controlMusic = value } }))
-                    Button(cabinText("Choose tracks on this iPad", "このiPadの曲を選択")) {
+                    Button(cabinText("Choose tracks on this iPad", "このiPadの曲を選択",
+                 "选择此 iPad 上的歌曲", "選擇此 iPad 上的歌曲")) {
                         scope = media.generation
                         picker = true
                     }
                     .disabled(!deck.libraryPermitted)
-                    Button(cabinText("Disconnect Music", "ミュージックの接続を解除"), role: .destructive) { deck.disconnect() }
+                    Button(cabinText("Disconnect Music", "ミュージックの接続を解除",
+                 "断开音乐连接", "中斷音樂連線"), role: .destructive) { deck.disconnect() }
                 } else {
-                    Button(cabinText("Connect Music", "ミュージックに接続")) { deck.connect() }
+                    Button(cabinText("Connect Music", "ミュージックに接続",
+                 "连接音乐", "連接音樂")) { deck.connect() }
                         .disabled(deck.ownerBusy || media.owner == nil)
-                    if media.owner == nil { Text(cabinText("Pair Muse first.", "先にMuseを接続してください。")) }
+                    if media.owner == nil { Text(cabinText("Pair Muse first.", "先にMuseを接続してください。",
+                 "请先配对 Muse。", "請先配對 Muse。")) }
                 }
                 if let message = deck.accessProblem {
                     Text(message).foregroundStyle(.secondary)
                     if let url = URL(string: UIApplication.openSettingsURLString) {
-                        Button(cabinText("Open iPad Settings", "iPadの設定を開く")) { openURL(url) }
+                        Button(cabinText("Open iPad Settings", "iPadの設定を開く",
+                 "打开 iPad 设置", "開啟 iPad 設定")) { openURL(url) }
                     }
                 }
             } header: {
-                Label(cabinText("Music on iPad", "iPadのミュージック"), systemImage: "music.note")
+                Label(cabinText("Music on iPad", "iPadのミュージック",
+                 "iPad 上的音乐", "iPad 上的音樂"), systemImage: "music.note")
             } footer: {
                 Text(cabinText("Connecting does not start music. MusePad can show the current song and a queue you choose here. It cannot inspect other apps’ queues or receive a phone’s Bluetooth audio. Disconnecting leaves Music playing.",
-                               "接続しても再生は始まりません。現在の曲と、ここで選択した曲順を表示できます。他のアプリの再生リストの取得やスマートフォンからのBluetooth受信はできません。接続を解除しても再生は続きます。"))
+                               "接続しても再生は始まりません。現在の曲と、ここで選択した曲順を表示できます。他のアプリの再生リストの取得やスマートフォンからのBluetooth受信はできません。接続を解除しても再生は続きます。",
+                 "连接不会开始播放。MusePad 可以显示当前歌曲和你在这里选择的队列，无法查看其他 App 的播放队列或接收手机的蓝牙音频。断开连接不会停止音乐。", "連接不會開始播放。MusePad 可以顯示目前的歌曲和你在這裡選擇的佇列，無法查看其他 App 的播放佇列或接收手機的藍牙音訊。中斷連線不會停止音樂。"))
             }
         }
-        .navigationTitle(cabinText("Music", "ミュージック"))
+        .navigationTitle(cabinText("Music", "ミュージック",
+                 "音乐", "音樂"))
         .sheet(isPresented: $picker, onDismiss: { replacing = selection != nil && media.generation == scope }) {
             LibraryPicker { picked in
                 if media.generation == scope { selection = picked }
                 picker = false
             }
         }
-        .alert(cabinText("Replace the Music queue?", "再生リストを置き換えますか？"),
+        .alert(cabinText("Replace the Music queue?", "再生リストを置き換えますか？",
+                 "替换音乐播放队列？", "要取代音樂播放佇列嗎？"),
                isPresented: $replacing) {
-            Button(cabinText("Replace and play", "置き換えて再生")) {
+            Button(cabinText("Replace and play", "置き換えて再生",
+                 "替换并播放", "取代並播放")) {
                 if let selection { deck.replace(with: selection, owner: scope) }
                 selection = nil
             }
-            Button(cabinText("Cancel", "キャンセル"), role: .cancel) { selection = nil }
+            Button(cabinText("Cancel", "キャンセル",
+                 "取消", "取消"), role: .cancel) { selection = nil }
         } message: {
             Text(cabinText("Play the \(selection?.count ?? 0) selected songs in the Music app.",
-                           "選択した\(selection?.count ?? 0)曲をミュージックで再生します。"))
+                           "選択した\(selection?.count ?? 0)曲をミュージックで再生します。",
+                 "在“音乐”App 中播放选中的 \(selection?.count ?? 0) 首歌曲。", "在「音樂」App 中播放所選的 \(selection?.count ?? 0) 首歌曲。"))
         }
         .onChange(of: media.owner) { _, _ in selection = nil; replacing = false; picker = false }
     }
@@ -74,7 +89,8 @@ private struct LibraryPicker: UIViewControllerRepresentable {
         picker.allowsPickingMultipleItems = true
         picker.showsCloudItems = false
         picker.delegate = context.coordinator
-        picker.prompt = cabinText("Choose music available on this iPad", "このiPadにある曲を選んでください")
+        picker.prompt = cabinText("Choose music available on this iPad", "このiPadにある曲を選んでください",
+                 "选择此 iPad 上可用的音乐", "選擇此 iPad 上可用的音樂")
         return picker
     }
     func updateUIViewController(_ controller: MPMediaPickerController, context: Context) {}
@@ -104,15 +120,18 @@ struct MusicCard: View {
                 VStack(spacing: 6) {
                     if !compact {
                         HStack {
-                            Label(cabinText("iPad Music", "ミュージック"), systemImage: "music.note")
+                            Label(cabinText("iPad Music", "ミュージック",
+                 "iPad 音乐", "iPad 音樂"), systemImage: "music.note")
                                 .lineLimit(1).foregroundStyle(.secondary)
                             Spacer()
                             if deck.canList {
                                 Button { deck.toggleQueue() } label: {
                                     Image(systemName: deck.showingQueue ? "rectangle.stack" : "list.bullet")
                                         .frame(width: 44, height: 44)
-                                }.accessibilityLabel(deck.showingQueue ? cabinText("Show song", "曲を表示") :
-                                                        cabinText("Show queue", "再生リストを表示"))
+                                }.accessibilityLabel(deck.showingQueue ? cabinText("Show song", "曲を表示",
+                 "显示歌曲", "顯示歌曲") :
+                                                        cabinText("Show queue", "再生リストを表示",
+                 "显示播放队列", "顯示播放佇列"))
                             }
                         }.font(.subheadline.weight(.semibold))
                         if deck.showingQueue, deck.canList { queue.transition(.opacity) }
@@ -122,14 +141,18 @@ struct MusicCard: View {
                         shortTitle
                     }
                     HStack(spacing: box.size.width < 184 ? 2 : 10) {
-                        control("backward.fill", cabinText("Previous song", "前の曲"), "media.previous")
+                        control("backward.fill", cabinText("Previous song", "前の曲",
+                 "上一首", "上一首"), "media.previous")
                         Button { deck.touch(deck.playing ? "media.pause" : "media.play") } label: {
                             Image(systemName: deck.playing ? "pause.fill" : "play.fill")
                                 .font(.title2.bold()).foregroundStyle(.black.opacity(0.82)).frame(width: 54, height: 54)
                                 .background(.white, in: Circle())
                         }
-                        .accessibilityLabel(deck.playing ? cabinText("Pause", "一時停止") : cabinText("Play", "再生"))
-                        control("forward.fill", cabinText("Next song", "次の曲"), "media.next")
+                        .accessibilityLabel(deck.playing ? cabinText("Pause", "一時停止",
+                 "暂停", "暫停") : cabinText("Play", "再生",
+                 "播放", "播放"))
+                        control("forward.fill", cabinText("Next song", "次の曲",
+                 "下一首", "下一首"), "media.next")
                     }.fixedSize()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -194,7 +217,8 @@ struct MusicCard: View {
                                 if deck.current == index + 1 { Image(systemName: "speaker.wave.2.fill") }
                                 else { Text("\(index + 1)").font(.caption.monospacedDigit()) }
                                 VStack(alignment: .leading) {
-                                    Text(song.title ?? cabinText("Unknown title", "曲名なし")).lineLimit(1)
+                                    Text(song.title ?? cabinText("Unknown title", "曲名なし",
+                 "未知曲名", "未知曲名")).lineLimit(1)
                                     if let artist = song.artist, !artist.isEmpty {
                                         Text(artist).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                     }

@@ -194,7 +194,7 @@ struct PhoneResults {
             item["app"] = "MusePad"
             item["bundle_id"] = note.bundleID
             item["category"] = "other"
-            item["title"] = note.title
+            item["title"] = note.heading()
             item["subtitle"] = ""
             item["message"] = note.message
             return item

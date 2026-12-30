@@ -188,6 +188,37 @@ final class PhoneDomainTests: XCTestCase {
         XCTAssertTrue(history.notices.isEmpty)
     }
 
+    func testSwitchingLanguageChangesOnlyGeneratedNoteHeadingsEvenAfterRestart() throws {
+        let body = "書架 / 书架 · Note from iPhone"
+        let source = NearbyNote(id: UUID(), text: body, source: "test.helper")
+        let original = PhoneNotice(companion: source, time: start)
+        let bytes = try JSONEncoder().encode(original)
+        let restored = try JSONDecoder().decode(PhoneNotice.self, from: bytes)
+        var legacyFields = try LinkWire.object(bytes)
+        legacyFields.removeValue(forKey: "generatedTitle")
+        legacyFields["title"] = "iPhoneからのメモ"
+        let oldBytes = try JSONSerialization.data(withJSONObject: legacyFields)
+        let old = try JSONDecoder().decode(PhoneNotice.self, from: oldBytes)
+        let custom = PhoneNotice(id: UUID(), time: start, title: "Note from iPhone",
+                                 message: body, bundleID: "test.custom")
+        for note in [original, restored, old] {
+            XCTAssertEqual(note.heading(in: .english), "Note from iPhone")
+            XCTAssertEqual(note.heading(in: .japanese), "iPhoneからのメモ")
+            XCTAssertEqual(note.heading(in: .simplified), "来自 iPhone 的备忘录")
+            XCTAssertEqual(note.heading(in: .traditional), "來自 iPhone 的備忘錄")
+            XCTAssertEqual(note.id, source.id)
+            XCTAssertEqual(note.bundleID, source.source)
+            XCTAssertEqual(note.message, body)
+            let response = PhoneResults(now: start).notifications([note], limit: 1)
+            let entry = try XCTUnwrap((response["items"] as? [RoomCommand.Object])?.first)
+            XCTAssertEqual(entry["title"] as? String, note.heading())
+            XCTAssertEqual(entry["message"] as? String, body)
+        }
+        for language in CabinLanguage.allCases {
+            XCTAssertEqual(custom.heading(in: language), custom.title)
+        }
+    }
+
     func testPermissionAndDisplayAreIndependent() {
         var choices = PhonePreferences()
         XCTAssertFalse(choices.accepts("test"))

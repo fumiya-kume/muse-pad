@@ -277,3 +277,29 @@ extension VoicePolicyTests {
         XCTAssertEqual(lead.append(samples: 480, at: 11.01), 1_440)
     }
 }
+
+extension VoicePolicyTests {
+    func testChineseInvitationsAllowAClearLeadWithARequestAndNeverTurnHesitationIntoConsent() {
+        for input in ["是的", "好，告诉我今天的天气", "好的，請問有什麼事？", "可以请说", "好啊，我在聽"] {
+            XCTAssertEqual(InvitationAnswer.classify(input), .yes, input)
+        }
+        for input in ["不了", "晚点再说", "好的，但是我没空", "好，現在不方便", "等一下", "稍後再說"] {
+            XCTAssertEqual(InvitationAnswer.classify(input), .no, input)
+        }
+        for input in ["好像", "好朋友", "是吗", "是嗎", "好的话", "可以，如果有空", "好，還是先想想",
+                      "可以嗎？", "好，可能吧", "好，等一會", "嗯，不一定", "「好」", "是，否"] {
+            XCTAssertEqual(InvitationAnswer.classify(input), .unclear, input)
+        }
+    }
+
+    func testChineseGoodbyeIsAnEntireUtteranceAndNotPermissionOrAQuestion() {
+        for input in ["结束通话", "請掛斷", "再见", "再見", "拜拜"] {
+            XCTAssertTrue(SpokenText.goodbye(input, first: false), input)
+        }
+        for input in ["请解释结束通话", "怎样挂断电话？", "「再見」", "拜拜是什么意思", "是", "允許", "请别挂断"] {
+            XCTAssertFalse(SpokenText.goodbye(input, first: true), input)
+        }
+        XCTAssertTrue(SpokenText.questionEnding("还要继续吗？"))
+        XCTAssertTrue(SpokenText.questionEnding("需要我幫忙嗎"))
+    }
+}

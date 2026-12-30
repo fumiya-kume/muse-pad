@@ -200,3 +200,28 @@ extension ReplyPlaybackTests {
     }
 }
 #endif
+
+#if os(iOS)
+extension ReplyPlaybackTests {
+    @MainActor func testNoPrivateDecisionDuringCuesSentenceGapsOrSilentQueuedTail() throws {
+        let p = ReplyPlayback()
+        p.call.gate.inputLatency = 0
+        p.call.gate.outputLatency = 0
+        p.call.cueEnds = 5
+        XCTAssertFalse(p.call.permitsDecision(at: 4.99))
+        XCTAssertTrue(p.call.permitsDecision(at: 5))
+        p.call.cueEnds = 0
+        p.receive(480)
+        XCTAssertFalse(p.call.permitsDecision(at: .greatestFiniteMagnitude))
+        try XCTUnwrap(p.done.first)()
+        let gap = p.call.replyGapUntil
+        XCTAssertTrue(p.call.gate.permits(gap - 0.1))
+        XCTAssertFalse(p.call.permitsDecision(at: gap - 0.1))
+        XCTAssertTrue(p.call.permitsDecision(at: gap))
+        p.receive(480, level: 0)
+        XCTAssertFalse(p.call.permitsDecision(at: gap))
+        try XCTUnwrap(p.done.last)()
+        XCTAssertTrue(p.call.permitsDecision(at: gap))
+    }
+}
+#endif

@@ -307,25 +307,30 @@ enum SpokenText {
         let endings = CharacterSet(charactersIn: ".。!！、,⋯…’'”\"」』）)】]>〉》")
             .union(.whitespacesAndNewlines)
         let text = source.trimmingCharacters(in: endings)
-        return ["？", "?", "ですか", "ますか", "しょうか"].contains { text.hasSuffix($0) }
+        return ["？", "?", "ですか", "ますか", "しょうか", "吗", "嗎", "呢", "好不好", "是不是"].contains { text.hasSuffix($0) }
     }
     static func question(_ source: String) -> Bool {
         let folded = normalized(source)
         let words = folded.split { !$0.isLetter }
-        return ["?", "何", "教えて", "について", "いつ", "なぜ", "誰", "どうして", "どこ", "説明"]
+        return ["?", "何", "教えて", "について", "いつ", "なぜ", "誰", "どうして", "どこ", "説明", "什么", "什麼", "为什么", "為什麼",
+                "怎么", "怎麼", "哪些", "哪个", "哪個", "如何", "是否", "告诉我", "告訴我", "吗", "嗎"]
             .contains { folded.contains($0) } ||
             words.contains { ["why", "tell", "about", "what", "where", "how", "when", "who"].contains(String($0)) }
     }
 
     static func goodbye(_ source: String, first: Bool) -> Bool {
         let body = key(source).replacingOccurrences(of: "ー", with: "")
-        guard !body.isEmpty, body.count <= 28, !source.contains("?"), !source.contains("？") else { return false }
+        guard !body.isEmpty, body.count <= 28, !source.contains("?"), !source.contains("？"),
+              source.rangeOfCharacter(from: CharacterSet(charactersIn: "「」『』“”\"")) == nil else { return false }
         var terms = ["終わり", "おわり", "終了して", "通話終了", "おしまい", "切って", "きって",
                      "ばいばい", "さようなら", "さよなら", "じゃあね", "じゃね", "またね",
-                     "bye", "goodbye", "hangup", "endcall", "thatsall"]
+                     "bye", "goodbye", "hangup", "endcall", "thatsall", "endthecall",
+                     "再见", "再見", "拜拜", "结束通话", "結束通話", "挂断", "掛斷", "挂电话", "掛電話",
+                     "挂断电话", "掛斷電話", "请挂断", "請掛斷", "请结束通话", "請結束通話",
+                     "结束对话", "結束對話", "结束聊天", "結束聊天", "下次聊", "先这样", "先這樣"]
         if first {
             terms += ["もういい", "大丈夫", "だいじょうぶ", "何でもない", "なんでもない",
-                      "きゃんせる", "やめて", "間違えた", "cancel", "nevermind", "nothing", "stop"]
+                      "きゃんせる", "やめて", "間違えた", "cancel", "nevermind", "nothing", "stop", "算了", "没事", "沒事", "取消", "不用了"]
         }
         for term in terms {
             for suffix in ["", "ください", "です", "ね", "くださいね", "please"] {
@@ -387,7 +392,8 @@ enum InvitationAnswer: Equatable {
     static func classify(_ source: String) -> Self {
         let text = SpokenText.normalized(source).trimmingCharacters(in: .whitespacesAndNewlines)
         let key = SpokenText.key(text)
-        guard !key.isEmpty else { return .unclear }
+        guard !key.isEmpty, text.first?.isLetter == true else { return .unclear }
+        if let answer = chinese(text, key: key) { return answer }
         let words = text.split { !$0.isLetter && !$0.isNumber }.map(String.init)
         let first = words.first ?? ""
         if key.contains("はいかいいえ") || key.contains("はいといいえ") || key.contains("はいとかいいえ") ||
@@ -489,4 +495,37 @@ struct ReplyLead {
     }
 
     mutating func reset() { expectedEnd = nil }
+}
+
+private extension InvitationAnswer {
+    static func chinese(_ text: String, key: String) -> Self? {
+        let declines = ["不行", "不要", "不用", "不了", "没空", "沒空", "不接", "不方便", "不想",
+                        "没有时间", "沒有時間", "我很忙", "我在忙", "现在忙", "現在忙", "现在不", "現在不",
+                        "拒绝", "拒絕", "等一下", "等一等", "等会", "等會", "待会", "待會", "晚点", "晚點",
+                        "以后再", "以後再", "稍后", "稍後", "下次", "改天", "先等等", "先别", "先別"]
+        if ["不", "否", "算了", "等等"].contains(key) || declines.contains(where: key.hasPrefix) { return .no }
+        let starts = ["没问题", "沒問題", "我愿意", "我願意", "我接受", "可以的", "可以", "好的",
+                      "好啊", "好呀", "好吧", "好", "是的", "是", "行啊", "行", "嗯嗯", "嗯", "接听", "接聽"]
+        guard let start = starts.first(where: text.hasPrefix) else { return nil }
+        let rest = String(text.dropFirst(start.count))
+        let tail = SpokenText.key(rest)
+        if tail.isEmpty { return text.contains("?") ? .unclear : .yes }
+        if ["吗", "嗎", "么", "麼", "呢", "的意思", "还是", "還是", "或者", "是指", "不确定", "不確定",
+            "不知道", "不一定", "说不准", "說不準", "想想", "可以吗", "可以嗎", "好不好", "不可以吗",
+            "不可以嗎", "再想想"].contains(where: tail.hasPrefix) || rest.first == "?" {
+            return .unclear
+        }
+        if declines.contains(where: tail.contains) || ["我不", "不可以", "算了", "别打", "別打", "别接", "別接"].contains(where: tail.contains) {
+            return .no
+        }
+        if ["的话", "的話", "和不", "或不", "是不是", "好像", "也许", "也許", "可能", "假如", "如果", "但是",
+            "可是", "不过", "不過", "看情况", "看情況", "先看看", "考虑", "考慮", "再说", "再說", "maybe",
+            "notnow", "いいえ", "やっぱり", "保留", "等一会", "等一會", "改主意"].contains(where: tail.contains) ||
+            ["不", "否", "看", "no", "wait", "later"].contains(tail) || tail.hasPrefix("但") { return .unclear }
+        if rest.first?.isWhitespace == true || rest.first?.isPunctuation == true { return .yes }
+        let follow = ["怎么", "怎麼", "什么", "什麼", "请", "請", "说吧", "說吧", "告诉我", "告訴我",
+                      "今天", "明天", "现在开始", "現在開始", "开始吧", "開始吧", "你说", "你說",
+                      "有什么", "有什麼", "帮我", "幫我", "我想", "我在听", "我在聽"]
+        return follow.contains(where: tail.hasPrefix) ? .yes : .unclear
+    }
 }

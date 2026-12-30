@@ -40,6 +40,7 @@ import Foundation
               media.canCall, media.call == nil, media.sound == nil, media.practice == nil,
               !media.testing, !media.recordingNote, !media.permissionWaiting,
               !media.damaged, !media.cleanupPending, !media.waitingForClose,
+              !bus.link.suspended, !bus.link.awaitingCallEnd, media.inputRecovery.permits(media.now),
               media.noteTask == nil, media.speechID == nil, media.choices.enabled, bus.media.wakeEnabled,
               media.choices.method == .standard || media.choices.method == .text,
               bus.link.chatStorage == .ready, !bus.link.chatCreating, bus.link.activeChat == nil,
@@ -76,7 +77,8 @@ extension MuseMedia {
                 guard permissionID == ticket, self.owner == scope, self.hasCurrentOwner else { return }
                 guard granted else {
                     self.permissionError(cabinText("Allow Microphone in iPad Settings. You can still type.",
-                                                   "iPadの設定でマイクを許可してください。文字での会話は利用できます。"))
+                                                   "iPadの設定でマイクを許可してください。文字での会話は利用できます。",
+                 "请在 iPad 设置中允许使用麦克风。你仍可打字。", "請在 iPad 設定中允許使用麥克風。你仍可打字。"))
                     return
                 }
             }
@@ -85,7 +87,8 @@ extension MuseMedia {
                 guard permissionID == ticket, self.owner == scope, self.hasCurrentOwner else { return }
                 guard granted else {
                     self.permissionError(cabinText("Allow Speech Recognition in Settings or try local practice.",
-                                                   "設定で音声認識を許可するか、このiPadだけで練習できます。"))
+                                                   "設定で音声認識を許可するか、このiPadだけで練習できます。",
+                 "请在设置中允许语音识别，或在设备上练习。", "請在設定中允許語音辨識，或在裝置上練習。"))
                     return
                 }
             }
@@ -121,7 +124,8 @@ extension MuseMedia {
             return
         }
         guard !damaged, choices.method != .paused else {
-            warning = cabinText("Choose a working wake method first.", "呼びかけ方法を選択してください。")
+            warning = cabinText("Choose a working wake method first.", "呼びかけ方法を選択してください。",
+                 "请先选择可用的唤醒方式。", "請先選擇可用的喚醒方式。")
             return
         }
         let local = choices.method == .practice || choices.method == .trained
@@ -138,7 +142,8 @@ extension MuseMedia {
                 let custom = self.choices.method == .text ? self.choices.personalText : nil
                 guard AppleListener.supported(personal: custom) else {
                     self.permissionError(cabinText("On-device recognition unavailable. Tap to talk or use local practice.",
-                                                   "端末内の音声認識を利用できません。タップか端末内の練習をご利用ください。"))
+                                                   "端末内の音声認識を利用できません。タップか端末内の練習をご利用ください。",
+                 "设备端识别不可用。请轻点发起对话，或在设备上练习。", "裝置端辨識無法使用。請點一下開始對話，或在裝置上練習。"))
                     return
                 }
             }
@@ -153,7 +158,8 @@ extension MuseMedia {
         if let name {
             guard (1...20).contains(name.count), !SpokenText.key(name).isEmpty,
                   name.rangeOfCharacter(from: .controlCharacters.union(.init(charactersIn: "<>|"))) == nil else {
-                warning = cabinText("Choose a phrase of 1–20 characters.", "1〜20文字の言葉を選んでください。")
+                warning = cabinText("Choose a phrase of 1–20 characters.", "1〜20文字の言葉を選んでください。",
+                 "请选择 1 至 20 个字符的短语。", "請選擇 1 至 20 個字元的詞語。")
                 return
             }
         }
@@ -161,7 +167,8 @@ extension MuseMedia {
             guard let self, self.conditions.authorized else { return }
             guard AppleListener.supported(personal: name) else {
                 self.warning = cabinText("On-device recognition unavailable. Tap to talk or try local practice.",
-                                         "端末内の音声認識が利用できません。タップか端末内の練習をご利用ください。")
+                                         "端末内の音声認識が利用できません。タップか端末内の練習をご利用ください。",
+                 "设备端识别不可用。请轻点发起对话，或在设备上练习。", "裝置端辨識無法使用。請點一下開始對話，或在裝置上練習。")
                 return
             }
             var replacement = self.choices
@@ -209,7 +216,8 @@ extension MuseMedia {
                 guard AppleListener.supported(personal: custom) else {
                     recognitionFailures = 5
                     warning = cabinText("On-device speech unavailable. Tap to talk or practice a phrase.",
-                                        "音声認識が利用できません。タップか端末内の練習をご利用ください。")
+                                        "音声認識が利用できません。タップか端末内の練習をご利用ください。",
+                 "设备端语音识别不可用。请轻点发起对话，或练习唤醒短语。", "裝置端語音辨識無法使用。請點一下開始對話，或練習喚醒詞。")
                     return
                 }
                 let admission = TextWakeAdmission(self)
@@ -256,7 +264,8 @@ extension MuseMedia {
         blockedUntil = now + min(60, pow(2.0, Double(recognitionFailures)))
         if recognitionFailures >= 5 {
             permissionError(cabinText("Listening paused. Check permissions and microphone, then retry.",
-                                      "待ち受けを停止しました。マイクと権限を確認して再試行してください。"))
+                                      "待ち受けを停止しました。マイクと権限を確認して再試行してください。",
+                 "聆听已暂停。请检查权限和麦克风后重试。", "聆聽已暫停。請檢查權限和麥克風後重試。"))
         }
     }
 
@@ -292,6 +301,9 @@ extension MuseMedia {
             guard let self else { return false }
             return !Task.isCancelled && admission.permits(self) && self.bus.wakeRoomActive()
         }
+        // A one-breath request never constructs LiveAudioCall. Retire
+        // old music receipts at this admission boundary as well.
+        music.newConversation()
         // A successful music stop takes precedence over the word “stop”.
         if tryShortcut(text, live: nil, wakeAllowed: allowed) { return }
         guard !SpokenText.goodbye(text, first: true), let send = bus.sendWakeText,
@@ -330,7 +342,8 @@ extension MuseMedia {
                     self.bus.panel == .chat && self.bus.selectedWidget == nil
                 guard self.pendingAction == action, !action.isCancelled, writing() || disconnected else { return }
                 self.bus.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
-                                          "送信を確認できません。再試行前にチャットを確認してください。"))
+                                          "送信を確認できません。再試行前にチャットを確認してください。",
+                 "无法确认是否已送达。再次发送前请检查聊天。", "無法確認是否已送達。再次傳送前請檢查聊天。"))
             }
         }
     }
@@ -357,7 +370,8 @@ extension MuseMedia {
     func startPractice(_ label: WakeLabel) {
         guard canPractice, !practicing, call == nil, !recordingNote, !testing else {
             practiceHint = cabinText("Unlock the microphone and return to Settings.",
-                                     "マイクのロックを解除して設定に戻ってください。")
+                                     "マイクのロックを解除して設定に戻ってください。",
+                 "请解锁麦克风，然后返回设置。", "請解鎖麥克風，然後返回設定。")
             return
         }
         requestAccess(microphone: true, transcription: false) { [weak self] in
@@ -366,7 +380,8 @@ extension MuseMedia {
             self.practice = LocalPractice(label: label)
             self.practiceDeadline = self.now + 90
             self.practiceHint = cabinText("When ready, record one example at a time.",
-                                          "準備ができたら、1回ずつ録音してください。")
+                                          "準備ができたら、1回ずつ録音してください。",
+                 "准备好后，每次录制一个样本。", "準備好後，每次錄製一個樣本。")
         }
     }
 
@@ -378,10 +393,12 @@ extension MuseMedia {
             try capture(.standby)
             practicing = true
             sampleStarts = now + 0.55
-            practiceHint = cabinText("A moment of quiet…", "少し静かにしてください…")
+            practiceHint = cabinText("A moment of quiet…", "少し静かにしてください…",
+                 "请安静片刻…", "請安靜片刻…")
         } catch {
             device.stop()
-            practiceHint = cabinText("Check your microphone and try again.", "マイクを確認して再試行してください。")
+            practiceHint = cabinText("Check your microphone and try again.", "マイクを確認して再試行してください。",
+                 "请检查麦克风后重试。", "請檢查麥克風後重試。")
         }
     }
     func processPractice(_ block: [Int16]) {
@@ -391,7 +408,8 @@ extension MuseMedia {
             return
         }
         if sampleStarts > 0 {
-            practiceHint = cabinText("Speak now", "話してください")
+            practiceHint = cabinText("Speak now", "話してください",
+                 "现在请说话", "現在請說話")
             sampleStarts = 0
         }
         let outcome = practiceSample.append(block)
@@ -403,18 +421,24 @@ extension MuseMedia {
         case .waiting: break
         case .rejected(let reason):
             switch reason {
-            case .short: practiceHint = cabinText("Too short. Say the full phrase naturally.", "短すぎます。最後まで自然に話してください。")
-            case .long: practiceHint = cabinText("Too long. Pause after the phrase.", "長すぎます。言葉のあとに間を空けてください。")
-            case .clipped: practiceHint = cabinText("Too loud. Move back a little.", "音が大きすぎます。少し離れてください。")
+            case .short: practiceHint = cabinText("Too short. Say the full phrase naturally.", "短すぎます。最後まで自然に話してください。",
+                 "太短了。请自然地说完整个短语。", "太短了。請自然地說完整個詞語。")
+            case .long: practiceHint = cabinText("Too long. Pause after the phrase.", "長すぎます。言葉のあとに間を空けてください。",
+                 "太长了。说完短语后请停顿。", "太長了。說完詞語後請停頓。")
+            case .clipped: practiceHint = cabinText("Too loud. Move back a little.", "音が大きすぎます。少し離れてください。",
+                 "声音太大。请离远一点。", "聲音太大。請離遠一點。")
             }
         case .accepted(let samples):
             practice?.submitRecording(samples, sensitivity: sensitivity)
             practiceDeadline = now + 90
             if let correct = practice?.lastCorrect {
-                practiceHint = correct ? cabinText("Correct result", "正しく判定しました")
-                                       : cabinText("Unexpected match or miss", "誤反応または聞き逃し")
+                practiceHint = correct ? cabinText("Correct result", "正しく判定しました",
+                 "结果正确", "結果正確")
+                                       : cabinText("Unexpected match or miss", "誤反応または聞き逃し",
+                 "误触发或未识别", "誤觸發或未辨識")
             } else {
-                practiceHint = cabinText("Example accepted", "録音できました")
+                practiceHint = cabinText("Example accepted", "録音できました",
+                 "已接受样本", "已接受樣本")
             }
         }
     }
@@ -439,11 +463,13 @@ extension MuseMedia {
                 try self.capture(.standby)
                 self.testing = true
                 self.testDeadline = self.now + 15
-                self.practiceHint = cabinText("Testing locally. Say your phrase.", "端末内でテスト中です。呼びかけてください。")
+                self.practiceHint = cabinText("Testing locally. Say your phrase.", "端末内でテスト中です。呼びかけてください。",
+                 "正在设备上测试。请说出唤醒短语。", "正在裝置上測試。請說出喚醒詞。")
             } catch {
                 self.scanner = nil
                 self.device.stop()
-                self.practiceHint = cabinText("Microphone unavailable", "マイクを利用できません")
+                self.practiceHint = cabinText("Microphone unavailable", "マイクを利用できません",
+                 "麦克风不可用", "麥克風無法使用")
             }
         }
     }
@@ -452,8 +478,10 @@ extension MuseMedia {
             device.stop()
             scanner = nil
             testing = false
-            practiceHint = matched ? cabinText("Matched locally", "端末内で一致しました")
-                                   : cabinText("No match", "一致しませんでした")
+            practiceHint = matched ? cabinText("Matched locally", "端末内で一致しました",
+                 "已在设备上匹配", "已在裝置上比對成功")
+                                   : cabinText("No match", "一致しませんでした",
+                 "未匹配", "未符合")
         }
     }
 

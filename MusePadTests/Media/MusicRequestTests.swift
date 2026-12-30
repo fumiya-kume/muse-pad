@@ -67,3 +67,16 @@ final class MusicRequestTests: XCTestCase {
         XCTAssertFalse(echoes.consume(.next, scope: context, now: 9))
     }
 }
+
+extension MusicRequestTests {
+    func testSameNameInSeparateChatThreadsCannotConsumeAReceipt() {
+        var echoes = MusicEchoes()
+        var thread = context
+        thread.thread = UUID()
+        echoes.dispatchedLocally(.next, scope: context, now: 1)
+        XCTAssertFalse(echoes.consume(.next, scope: thread, now: 1.5))
+        echoes.dispatchedLocally(.next, scope: thread, now: 2)
+        thread.chatGeneration &+= 1
+        XCTAssertFalse(echoes.consume(.next, scope: thread, now: 2.5))
+    }
+}

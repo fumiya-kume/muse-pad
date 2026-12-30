@@ -91,7 +91,8 @@ extension MuseMedia {
         guard let owner, canCall, !recordingNote, call == nil, sound == nil, speechID == nil,
               !permissionWaiting, noteTask == nil, bus.linkAudio.sendNote != nil else {
             bus.notify(cabinText("Voice notes unavailable. Check your connection and microphone.",
-                                 "音声メモを使えません。接続とマイクを確認してください。"))
+                                 "音声メモを使えません。接続とマイクを確認してください。",
+                 "语音留言不可用。请检查连接和麦克风。", "語音留言無法使用。請檢查連線和麥克風。"))
             return
         }
         let target = VoiceNoteDestination(owner: owner, bus: bus, generation: generation, composer: composer)
@@ -109,7 +110,8 @@ extension MuseMedia {
               !recordingNote, call == nil, sound == nil, speechID == nil,
               noteTask == nil, bus.linkAudio.sendNote != nil else { return }
         guard canCall else {
-            bus.notify(cabinText("Tap again after the connection returns.", "接続後にもう一度タップしてください。"))
+            bus.notify(cabinText("Tap again after the connection returns.", "接続後にもう一度タップしてください。",
+                 "连接恢复后请再次轻点。", "連線恢復後請再點一下。"))
             return
         }
         stopStandby()
@@ -124,7 +126,8 @@ extension MuseMedia {
             bus.activity()
         } catch {
             device.stop()
-            bus.notify(cabinText("Microphone unavailable.", "マイクを利用できません。"))
+            bus.notify(cabinText("Microphone unavailable.", "マイクを利用できません。",
+                 "麦克风不可用。", "麥克風無法使用。"))
         }
     }
 
@@ -153,11 +156,13 @@ extension MuseMedia {
         noteTarget = nil
         guard send, canCall, let deliver = bus.linkAudio.sendNote else { return }
         guard let original, original.matches(bus, generation: generation) else {
-            bus.notify(cabinText("Chat changed. Recording discarded.", "チャットが変わったため録音を破棄しました。"))
+            bus.notify(cabinText("Chat changed. Recording discarded.", "チャットが変わったため録音を破棄しました。",
+                 "聊天已切换。录音已丢弃。", "聊天已切換。錄音已捨棄。"))
             return
         }
         guard capture.spoke else {
-            bus.notify(cabinText("No speech detected. Nothing sent.", "声を検出できなかったため送信しませんでした。"))
+            bus.notify(cabinText("No speech detected. Nothing sent.", "声を検出できなかったため送信しませんでした。",
+                 "未检测到语音。未发送任何内容。", "未偵測到語音。未傳送任何內容。"))
             return
         }
         let current = generation
@@ -176,7 +181,8 @@ extension MuseMedia {
             } catch {
                 if !Task.isCancelled && self.generation == current {
                     self.bus.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
-                                              "送信を確認できません。再試行前にチャットを確認してください。"))
+                                              "送信を確認できません。再試行前にチャットを確認してください。",
+                 "无法确认是否已送达。再次发送前请检查聊天。", "無法確認是否已送達。再次傳送前請檢查聊天。"))
                 }
             }
         }
@@ -187,7 +193,8 @@ extension MuseMedia {
               speechID == nil, practice == nil else { return }
         let clip = data.flatMap { $0.count <= 8_388_608 ? Self.mp3($0) : nil }
         guard clip != nil || (choices.syntheticBackup && !text.isEmpty) else {
-            bus.notify(cabinText("Spoken reply unavailable. Read the caption.", "音声を再生できません。字幕をご覧ください。"))
+            bus.notify(cabinText("Spoken reply unavailable. Read the caption.", "音声を再生できません。字幕をご覧ください。",
+                 "无法播放语音回复。请查看字幕。", "無法播放語音回覆。請查看字幕。"))
             return
         }
         stopStandby()
@@ -211,12 +218,13 @@ extension MuseMedia {
                 }
             } else {
                 localRead = true
-                bus.notify(cabinText("Reading aloud with the iPad voice.", "iPadの合成音声で読み上げます。"))
+                bus.notify(cabinText("Reading aloud with the iPad voice.", "iPadの合成音声で読み上げます。",
+                 "正在使用 iPad 的合成语音朗读。", "正在使用 iPad 的合成語音朗讀。"))
                 try device.prepareSpeech()
                 let message = AVSpeechUtterance(string: String(text.prefix(4_000)))
                 message.volume = device.gain
-                let japanese = text.unicodeScalars.contains { (0x3040...0x9fff).contains($0.value) }
-                message.voice = AVSpeechSynthesisVoice(language: japanese ? "ja-JP" : "en-US")
+                let language = CabinLanguage.current.recognitionLanguage(for: text)
+                message.voice = AVSpeechSynthesisVoice(language: language.speechIdentifier)
                 synthesizer.speak(message)
                 repeat { try await Task.sleep(nanoseconds: 50_000_000) }
                 while synthesizer.isSpeaking && speechID == id && !Task.isCancelled
@@ -224,7 +232,8 @@ extension MuseMedia {
         } catch {
             if !Task.isCancelled && speechID == id {
                 bus.notify(cabinText("Could not play audio. The message is still visible.",
-                                     "音声を再生できません。メッセージは表示されています。"))
+                                     "音声を再生できません。メッセージは表示されています。",
+                 "无法播放音频。仍可查看文字消息。", "無法播放音訊。仍可查看文字訊息。"))
             }
         }
     }
@@ -256,7 +265,8 @@ struct VoiceNoteActions: View {
                     .minimumScaleFactor(0.45)
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(cabinText("Recording voice note", "音声メモを録音中"))
+            .accessibilityLabel(cabinText("Recording voice note", "音声メモを録音中",
+                 "正在录制语音留言", "正在錄製語音留言"))
             .accessibilityValue(Duration.seconds(seconds).formatted(.units(allowed: [.seconds])))
             .accessibilityIdentifier("note.duration")
             .accessibilityFocused($recordingFocused)
@@ -265,7 +275,8 @@ struct VoiceNoteActions: View {
                 Image(systemName: "xmark.circle").font(.system(size: 24, weight: .medium))
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
-            .accessibilityLabel(cabinText("Discard recording", "録音を破棄"))
+            .accessibilityLabel(cabinText("Discard recording", "録音を破棄",
+                 "丢弃录音", "捨棄錄音"))
             .accessibilityIdentifier("note.discard")
             .keyboardShortcut(.cancelAction)
             Button(action: send) {
@@ -273,7 +284,8 @@ struct VoiceNoteActions: View {
                     .foregroundStyle(CabinPaint.honey)
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
-            .accessibilityLabel(cabinText("Send voice note", "音声メモを送る"))
+            .accessibilityLabel(cabinText("Send voice note", "音声メモを送る",
+                 "发送语音留言", "傳送語音留言"))
             .accessibilityIdentifier("note.send")
         }
         .buttonStyle(.plain)
@@ -300,7 +312,8 @@ struct NoteButtons: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(media.permissionWaiting)
-                .accessibilityLabel(cabinText("Record voice note", "音声メモを録音"))
+                .accessibilityLabel(cabinText("Record voice note", "音声メモを録音",
+                 "录制语音留言", "錄製語音留言"))
                 .accessibilityIdentifier("note.record")
             }
         }
@@ -310,15 +323,19 @@ struct NoteButtons: View {
             composer = nil
             review = false
         }
-        .confirmationDialog(cabinText("Record a voice note?", "音声メモを録音しますか？"),
+        .confirmationDialog(cabinText("Record a voice note?", "音声メモを録音しますか？",
+                 "录制语音留言？", "要錄製語音留言嗎？"),
                             isPresented: $review, titleVisibility: .visible) {
-            Button(cabinText("Start recording", "録音を開始")) {
+            Button(cabinText("Start recording", "録音を開始",
+                 "开始录音", "開始錄音")) {
                 if let composer { media.beginNote(from: composer) }
             }
-            Button(cabinText("Cancel", "キャンセル"), role: .cancel) {}
+            Button(cabinText("Cancel", "キャンセル",
+                 "取消", "取消"), role: .cancel) {}
         } message: {
             Text(cabinText("Sends one recording to the selected chat after 1 second of silence or 55 seconds. Tap × to discard.",
-                           "話したあと1秒間の無音、または55秒で選択中のチャットへ送信します。×で破棄できます。"))
+                           "話したあと1秒間の無音、または55秒で選択中のチャットへ送信します。×で破棄できます。",
+                 "静音 1 秒或录满 55 秒后，会向选中的聊天发送一条录音。轻点 × 即可丢弃。", "靜默 1 秒或錄滿 55 秒後，會將一則錄音傳送至所選聊天。點一下 × 即可捨棄。"))
         }
     }
 }

@@ -20,6 +20,9 @@ import UIKit
     func acceptsInput(at time: Double) -> Bool {
         !speaking(at: time) && gate.permits(time)
     }
+    func permitsDecision(at time: Double) -> Bool {
+        time >= cueEnds && acceptsInput(at: time) && gate.queuedSamples == 0
+    }
     var pacer = FramePacer()
     var log = ConversationLog()
     var clock: CallClock
@@ -88,7 +91,8 @@ extension MuseMedia {
         guard canCall else {
             reconnectForTap()
             bus.notify(cabinText("Check the microphone and connection, then tap again.",
-                                 "マイクと接続を確認し、もう一度タップしてください。"))
+                                 "マイクと接続を確認し、もう一度タップしてください。",
+                 "请检查麦克风和连接，然后再次轻点。", "請檢查麥克風和連線，然後再點一下。"))
             return
         }
         let destination = bus.link.selection
@@ -100,7 +104,8 @@ extension MuseMedia {
             guard self.canCall else {
                 self.reconnectForTap()
                 self.bus.notify(cabinText("Voice is not ready yet. Tap again when connected.",
-                                          "接続を確認しています。接続後にもう一度タップしてください。"))
+                                          "接続を確認しています。接続後にもう一度タップしてください。",
+                 "语音尚未就绪。连接后请再次轻点。", "語音尚未就緒。連線後請再點一下。"))
                 return
             }
             self.startCall(.tap, cue: true)
@@ -111,7 +116,8 @@ extension MuseMedia {
         guard canCall, DeviceAudio.microphoneGranted, call == nil, !recordingNote,
               !testing, practice == nil, !bus.link.sending else {
             if origin == .tap && bus.link.sending {
-                bus.notify(cabinText("Wait for the current message to finish.", "今のメッセージが完了してからお試しください。"))
+                bus.notify(cabinText("Wait for the current message to finish.", "今のメッセージが完了してからお試しください。",
+                 "请等待当前消息发送完毕。", "請等待目前的訊息傳送完畢。"))
             }
             if origin == .answer { settleInvitation(.missed) }
             if call == nil && !recordingNote && !practicing && !testing { device.stop() }
@@ -175,7 +181,8 @@ extension MuseMedia {
         } catch {
             if video { reportVideoFailure() }
             else { bus.notify(cabinText("Could not open voice. Check your chat and connection.",
-                                        "通話を開始できません。チャットと接続を確認してください。")) }
+                                        "通話を開始できません。チャットと接続を確認してください。",
+                 "无法开始语音对话。请检查聊天和连接。", "無法開始語音對話。請檢查聊天和連線。")) }
             finishCall(cue: false)
         }
     }
@@ -183,7 +190,8 @@ extension MuseMedia {
     func reportVideoFailure() {
         bus.browserVideoFailure?()
         bus.notify(cabinText("Video unavailable. Choose Voice in Conversation settings.",
-                             "ビデオを利用できません。会話の設定で音声を選択してください。"))
+                             "ビデオを利用できません。会話の設定で音声を選択してください。",
+                 "视频不可用。请在“对话”设置中选择“语音”。", "視訊無法使用。請在「對話」設定中選擇「語音」。"))
     }
 
     func event(_ event: LinkVoiceEvent, for run: LiveAudioCall) {
@@ -227,7 +235,8 @@ extension MuseMedia {
             do { try capture(.conversation) }
             catch {
                 bus.notify(cabinText("Microphone unavailable. You can still type.",
-                                     "マイクを利用できません。文字で会話できます。"))
+                                     "マイクを利用できません。文字で会話できます。",
+                 "麦克风不可用。你仍可打字。", "麥克風無法使用。你仍可打字。"))
                 finishCall(cue: false)
                 return
             }
@@ -239,7 +248,8 @@ extension MuseMedia {
             run.ready = true
             if run.waitingAnswer {
                 sound?.window.ready(at: now)
-                bus.media.invitationDetail = cabinText("Listening for your answer", "お返事を聞いています")
+                bus.media.invitationDetail = cabinText("Listening for your answer", "お返事を聞いています",
+                 "正在聆听回复", "正在聆聽回覆")
             }
         case .audio(let data):
             guard run.ready else { finishCall(cue: false); return }
@@ -304,7 +314,8 @@ extension MuseMedia {
             else {
                 if run.video { reportVideoFailure() }
                 else if !run.waitingAnswer {
-                    bus.notify(cabinText("Voice disconnected. Tap to try again.", "通話が切れました。タップして再試行できます。"))
+                    bus.notify(cabinText("Voice disconnected. Tap to try again.", "通話が切れました。タップして再試行できます。",
+                 "语音连接已断开。轻点即可重试。", "語音連線已中斷。點一下即可重試。"))
                 }
                 finishCall(cue: false)
             }
@@ -336,7 +347,7 @@ extension MuseMedia {
                   self.bus.link.activeChat == run.chat, self.bus.link.activeChatID == run.thread else { return .blocked }
             let instant = self.now
             guard self.conditions.pendingDecision, self.conditions.holdInput, run.privacyHeld,
-                  instant >= run.cueEnds, run.gate.permits(instant), run.gate.queuedSamples == 0,
+                  run.permitsDecision(at: instant),
                   !self.bus.media.playing, self.bus.media.phase != .speak,
                   !self.device.effectPlaying else { return .waiting }
             return .ready
@@ -367,8 +378,7 @@ extension MuseMedia {
                   !self.bus.trainingVisible, !self.bus.browserVisible, !self.bus.phoneCardVisible,
                   self.bus.media.invitation == nil, !self.conditions.modal, !self.conditions.holdInput
             else { return .blocked }
-            guard self.conditions.pendingDecision, run.privacyHeld, self.now >= run.cueEnds,
-                  run.acceptsInput(at: self.now), run.gate.queuedSamples == 0,
+            guard self.conditions.pendingDecision, run.privacyHeld, run.permitsDecision(at: self.now),
                   !self.bus.media.playing, self.bus.media.phase != .speak, !self.device.effectPlaying
             else { return .waiting }
             return .ready
@@ -525,7 +535,8 @@ extension MuseMedia {
             }
         } catch {
             bus.notify(cabinText("Voice output unavailable. Check your audio route.",
-                                 "音声を再生できません。接続先を確認してください。"))
+                                 "音声を再生できません。接続先を確認してください。",
+                 "无法播放语音。请检查音频输出设备。", "無法播放語音。請檢查音訊輸出裝置。"))
             finishCall(cue: false)
         }
     }
@@ -613,7 +624,8 @@ extension MuseMedia {
                 bus.media.invitationPresentation = .clarify
                 bus.media.invitationDetail = cabinText(
                     "I couldn’t tell. Say “yes” or “no”, or use the buttons. Try \(op.window.retries + 1) of 3.",
-                    "お返事がわかりませんでした。「はい」「いいえ」と話すか、ボタンを選んでください（\(op.window.retries + 1)/3回目）。")
+                    "お返事がわかりませんでした。「はい」「いいえ」と話すか、ボタンを選んでください（\(op.window.retries + 1)/3回目）。",
+                 "我没听清。请说“是”或“否”，或使用按钮。第 \(op.window.retries + 1) 次，共 3 次。", "我沒聽清楚。請說「是」或「否」，或使用按鈕。第 \(op.window.retries + 1) 次，共 3 次。")
                 return
             case .yes: break
             }

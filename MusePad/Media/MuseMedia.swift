@@ -69,7 +69,8 @@ import UIKit
     private var nextMuteCheck = 0.0
     var inputUnavailableMessage: String {
         cabinText("Microphone unavailable. Listening will retry when the input is available.",
-                  "マイクを使用できません。利用可能になったら待ち受けを再確認します。")
+                  "マイクを使用できません。利用可能になったら待ち受けを再確認します。",
+                 "麦克风不可用。输入恢复后将重试监听。", "麥克風無法使用。輸入恢復後將重試聆聽。")
     }
     var blockedUntil = 0.0
     var listeningStarted = 0.0
@@ -167,7 +168,8 @@ import UIKit
             if pending {
                 self.stopStandby()
                 self.bus.notify(cabinText("Call end unconfirmed. Review listening in Settings.",
-                                          "通話終了を確認できません。設定で待ち受けを確認してください。"))
+                                          "通話終了を確認できません。設定で待ち受けを確認してください。",
+                 "尚未确认通话结束。请在设置中检查待机聆听。", "尚未確認通話結束。請在設定中檢查待機聆聽。"))
             }
             self.refreshStandby()
         }
@@ -256,7 +258,8 @@ import UIKit
         blockedUntil = now + 1
         if active && conditions.foreground {
             bus.notify(cabinText("Audio stopped. Check the microphone and output, then start again.",
-                                 "音声を停止しました。マイクと出力先を確認してから再開してください。"))
+                                 "音声を停止しました。マイクと出力先を確認してから再開してください。",
+                 "音频已停止。请检查麦克风和输出设备，然后重新开始。", "音訊已停止。請檢查麥克風和輸出裝置，然後重新開始。"))
         }
     }
 
@@ -362,7 +365,8 @@ import UIKit
                 choices.method = .paused
                 damaged = true
                 warning = cabinText("Listening data is damaged. Choose a recovery option.",
-                                    "呼びかけの設定を読み込めません。復旧方法を選んでください。")
+                                    "呼びかけの設定を読み込めません。復旧方法を選んでください。",
+                 "唤醒数据已损坏。请选择恢复方式。", "喚醒資料已損毀。請選擇復原方式。")
             }
             bus.media.wakeEnabled = choices.enabled
         }
@@ -448,7 +452,8 @@ import UIKit
             bus.media.wakeEnabled = updated.enabled
             return true
         } catch {
-            warning = cabinText("Unable to save audio settings on this iPad.", "このiPadに音声の設定を保存できません。")
+            warning = cabinText("Unable to save audio settings on this iPad.", "このiPadに音声の設定を保存できません。",
+                 "无法在此 iPad 上保存音频设置。", "無法在此 iPad 上儲存音訊設定。")
             return false
         }
     }
@@ -521,7 +526,8 @@ import UIKit
         if practice != nil && time >= practiceDeadline {
             cancelPractice()
             practiceHint = cabinText("Practice expired. Partial examples were erased.",
-                                     "練習時間が終了し、途中の記録を消去しました。")
+                                     "練習時間が終了し、途中の記録を消去しました。",
+                 "练习已超时，未完成的样本已清除。", "練習已逾時，未完成的樣本已清除。")
         }
         if testing && time >= testDeadline {
             endTest(matched: false)

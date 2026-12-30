@@ -22,12 +22,14 @@
         680B00000000000000000007 = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
         680B00000000000000000008 = {
             isa = PBXVariantGroup;
-            children = (680B00000000000000000009, 680B00000000000000000010,);
+            children = (680B00000000000000000009, 680B00000000000000000010, 680B00000000000000000013, 680B00000000000000000014,);
             name = InfoPlist.strings;
             sourceTree = "<group>";
         };
         680B00000000000000000009 = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
         680B00000000000000000010 = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = ja.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+        680B00000000000000000013 = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+        680B00000000000000000014 = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
         680B00000000000000000011 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
         680B00000000000000000012 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MusePadPhone.app; sourceTree = BUILT_PRODUCTS_DIR; };
 
@@ -88,7 +90,7 @@
             compatibilityVersion = "Xcode 14.0";
             developmentRegion = en;
             hasScannedForEncodings = 0;
-            knownRegions = (en, ja, Base,);
+            knownRegions = (en, ja, "zh-Hans", "zh-Hant", Base,);
             mainGroup = 680C00000000000000000001;
             productRefGroup = 680C00000000000000000002;
             projectDirPath = "";

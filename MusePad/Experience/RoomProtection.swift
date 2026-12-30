@@ -169,7 +169,7 @@ import Security
             if context === check { context = nil }
         }
         let reason = cabinText("Confirm access to protected MusePad settings.",
-                               "MusePadの保護された設定を開くために本人確認を行います。")
+                               "MusePadの保護された設定を開くために本人確認を行います。", "请确认访问受保护的 MusePad 设置。", "請確認存取受保護的 MusePad 設定。")
         let accepted = (try? await check.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) ?? false
         return accepted && revision == id && !Task.isCancelled
     }

@@ -42,6 +42,10 @@ func cabinText(_ english: String, _ japanese: String, _ simplified: String, _ tr
     CabinLanguage.current.select(english, japanese, simplified, traditional)
 }
 
-func cabinText(_ english: String, _ japanese: String) -> String {
-    CabinLanguage.current == .japanese ? japanese : english
+extension CabinLanguage {
+    func byteCount(_ count: Int) -> String {
+        let number = count.formatted()
+        return select(number + (count == 1 ? " byte" : " bytes"), number + "バイト",
+                      number + " 字节", number + " 位元組")
+    }
 }

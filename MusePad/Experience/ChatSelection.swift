@@ -26,11 +26,11 @@ struct ChatSelection: View {
             }
             if let issue { Text(issue).foregroundStyle(.red) }
         }
-        .navigationTitle(cabinText("Chat destination", "会話の保存先"))
+        .navigationTitle(cabinText("Chat destination", "会話の保存先", "对话目标", "對話目標"))
         .alert(item: $confirm) { item in
-            Alert(title: Text(cabinText("Send this first message?", "この挨拶を送信しますか？")),
+            Alert(title: Text(cabinText("Send this first message?", "この挨拶を送信しますか？", "要发送首条消息吗？", "要傳送首則訊息嗎？")),
                   message: Text(item.request.room.name + "\n\n" + item.greeting),
-                  primaryButton: .default(Text(cabinText("Send and create", "送信して作成"))) {
+                  primaryButton: .default(Text(cabinText("Send and create", "送信して作成", "发送并创建", "傳送並建立"))) {
                 perform {
                     guard let approve = bus.approveChat else { throw LinkChatIssue.unpaired }
                     try await approve(item)
@@ -60,7 +60,7 @@ struct ChatSelection: View {
         Section {
             if let current = bus.link.activeChat {
                 let admitted = LinkDestination(name: current, id: bus.link.activeChatID)
-                LabeledContent(cabinText("In progress", "会話中"), value: admitted.label)
+                LabeledContent(cabinText("In progress", "会話中", "进行中", "進行中"), value: admitted.label)
             }
             ForEach(bus.link.chatDestinations, id: \.id) { chat in
                 let selected = bus.link.selectionID == chat.id && bus.link.selection == chat.name
@@ -84,18 +84,18 @@ struct ChatSelection: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         } header: {
-            Text(cabinText("Next conversation", "次の会話"))
+            Text(cabinText("Next conversation", "次の会話", "下次对话", "下次對話"))
         } footer: {
             Text(cabinText("A call already in progress stays in its original chat.",
-                           "進行中の会話は元のチャットで続きます。"))
+                           "進行中の会話は元のチャットで続きます。", "正在进行的通话会留在原来的对话中。", "進行中的通話會留在原來的對話中。"))
         }
         Section {
-            TextField(cabinText("Chat name", "チャット名"), text: $name)
+            TextField(cabinText("Chat name", "チャット名", "对话名称", "對話名稱"), text: $name)
                 .autocorrectionDisabled()
                 .accessibilityIdentifier("chat.name")
-            Toggle(cabinText("Use for next conversation", "次の会話で使う"), isOn: $choice)
+            Toggle(cabinText("Use for next conversation", "次の会話で使う", "用于下次对话", "用於下次對話"), isOn: $choice)
             Text(bus.link.greeting).italic()
-            Button(cabinText("Review first message", "最初のメッセージを確認")) {
+            Button(cabinText("Review first message", "最初のメッセージを確認", "查看首条消息", "檢視首則訊息")) {
                 guard let review = bus.reviewChat else { return }
                 issue = nil
                 do { confirm = try review(trimmed, choice) }
@@ -103,17 +103,19 @@ struct ChatSelection: View {
             }
             .disabled(!valid || working || !bus.chatAllowed || bus.reviewChat == nil || bus.approveChat == nil || bus.link.chatCreating ||
                       bus.link.status != .ready || bus.link.greeting.isEmpty || bus.link.sending)
-        } header: { Text(cabinText("New chat", "新しいチャット")) }
+        } header: { Text(cabinText("New chat", "新しいチャット", "新对话", "新增對話")) }
         footer: {
             if !bus.chatAllowed {
                 Text(cabinText("Reconnect the required phone before sending a first message.",
-                               "最初のメッセージを送るには、指定したスマートフォンを再接続してください。"))
+                               "最初のメッセージを送るには、指定したスマートフォンを再接続してください。", "发送首条消息前，请重新连接所需的手机。", "傳送首則訊息前，請重新連接所需的手機。"))
             } else if !trimmed.isEmpty && !valid {
                 Text(cabinText("Use a unique name of 1–32 characters, other than Main.",
-                               "メイン以外で、重複しない1〜32文字の名前を入力してください。"))
+                               "メイン以外で、重複しない1〜32文字の名前を入力してください。",
+                               "请使用 1 至 32 个字符的唯一名称，不可使用主对话的名称。", "請使用 1 至 32 個字元的唯一名稱，不可使用主對話的名稱。"))
             } else {
                 Text(cabinText("The greeting above creates the chat. Its name stays on this iPad.",
-                               "上記の挨拶を送信して作成します。名前はこのiPadだけに保存します。"))
+                               "上記の挨拶を送信して作成します。名前はこのiPadだけに保存します。",
+                               "发送上方的问候后将创建对话。名称只保存在这台 iPad 上。", "傳送上方的問候後會建立對話。名稱只儲存在這部 iPad 上。"))
             }
         }
     }
@@ -141,26 +143,28 @@ private struct ChatRecovery: View {
     private var reason: String {
         switch bus.link.chatStorage {
         case .missing:
-            return cabinText("The chat list is missing from this iPad.", "このiPadに会話の保存先一覧が見つかりません。")
+            return cabinText("The chat list is missing from this iPad.", "このiPadに会話の保存先一覧が見つかりません。",
+                    "这台 iPad 上找不到对话列表。", "這部 iPad 上找不到對話列表。")
         case .damaged:
-            return cabinText("The saved chat list is damaged.", "保存していた会話の一覧が破損しています。")
+            return cabinText("The saved chat list is damaged.", "保存していた会話の一覧が破損しています。", "保存的对话列表已损坏。", "已儲存的對話列表已損壞。")
         case .unknownSelection:
-            return cabinText("The selected chat is missing from the saved list.", "選択した会話が保存先一覧にありません。")
+            return cabinText("The selected chat is missing from the saved list.", "選択した会話が保存先一覧にありません。",
+                    "保存的列表中没有所选的对话。", "已儲存的列表中沒有選取的對話。")
         default:
             return cabinText("Unlock your iPad and try reading the chat list again.",
-                             "iPadのロックを解除して保存先を再読み込みしてください。")
+                             "iPadのロックを解除して保存先を再読み込みしてください。", "请解锁 iPad 并重新读取对话列表。", "請解鎖 iPad 並重新讀取對話列表。")
         }
     }
 
     var body: some View {
         Section {
             Text(reason)
-            Button(cabinText("Read again", "再読み込み")) {
+            Button(cabinText("Read again", "再読み込み", "重新读取", "重新讀取")) {
                 do { try bus.reloadChats?(); failed = false }
                 catch { failed = true }
             }.disabled(working || bus.reloadChats == nil)
             if bus.link.chatStorage.canRepair {
-                Button(cabinText("Review recovery", "復旧方法を確認")) {
+                Button(cabinText("Review recovery", "復旧方法を確認", "查看恢复选项", "檢視復原選項")) {
                     guard let check = bus.reviewChatRepair else { return }
                     working = true
                     failed = false
@@ -172,27 +176,29 @@ private struct ChatRecovery: View {
                 }
                 .disabled(working || bus.link.activeChat != nil || bus.reviewChatRepair == nil)
                 if bus.link.activeChat != nil {
-                    Text(cabinText("End the current call before recovery.", "復旧するには、通話を終了してください。"))
+                    Text(cabinText("End the current call before recovery.", "復旧するには、通話を終了してください。", "请先结束当前通话再恢复。", "請先結束目前的通話再復原。"))
                 }
             }
             if failed {
                 Text(cabinText("Recovery was not confirmed. Read the list again.",
-                               "復旧を確認できませんでした。一覧を再読み込みしてください。"))
+                               "復旧を確認できませんでした。一覧を再読み込みしてください。", "无法确认是否已恢复。请重新读取列表。", "無法確認是否已復原。請重新讀取列表。"))
                     .foregroundStyle(.red)
             }
         } footer: {
             Text(cabinText("New conversations are paused until the destination is confirmed.",
-                           "保存先を確認するまで、新しい会話を開始できません。"))
+                           "保存先を確認するまで、新しい会話を開始できません。", "在确认目标之前，暂时无法开始新对话。", "在確認目標之前，暫時無法開始新對話。"))
         }
         .alert(item: $review) { item in
             let message: String = item.state == .unknownSelection
                 ? cabinText("Keep saved chat names and use Main for the next conversation. No message will be sent.",
-                            "保存先一覧を残して、次の会話をメインに戻します。メッセージは送信されません。")
+                            "保存先一覧を残して、次の会話をメインに戻します。メッセージは送信されません。", "保留所有已保存的对话名称，下次使用主对话。不会发送消息。", "保留所有已儲存的對話名稱，下次使用主對話。不會傳送訊息。")
                 : cabinText("Replace the local list with Main only. You may lose access to other chats from this iPad. Remote messages will stay on the service. Nothing will be sent.",
-                            "このiPadの一覧をメインだけに作り直します。ほかの会話にはこのiPadから戻れなくなる可能性があります。サービス上の履歴は消えず、メッセージも送信されません。")
-            return Alert(title: Text(cabinText("Use Main?", "メインに戻しますか？")),
+                            "このiPadの一覧をメインだけに作り直します。ほかの会話にはこのiPadから戻れなくなる可能性があります。サービス上の履歴は消えず、メッセージも送信されません。",
+                            "本机列表将只保留主对话。你可能无法再从这台 iPad 打开其他对话。服务端的消息会保留，不会发送消息。",
+                            "本機列表只會保留主對話。你可能無法再從這部 iPad 開啟其他對話。伺服器上的訊息會保留，不會傳送訊息。")
+            return Alert(title: Text(cabinText("Use Main?", "メインに戻しますか？", "要使用主对话吗？", "要使用主對話嗎？")),
                          message: Text(message),
-                         primaryButton: .destructive(Text(cabinText("Use Main", "メインに戻す"))) {
+                         primaryButton: .destructive(Text(cabinText("Use Main", "メインに戻す", "使用主对话", "使用主對話"))) {
                 guard let repair = bus.repairChats else { return }
                 do { try repair(item, true) }
                 catch { failed = true }

@@ -16,6 +16,14 @@ final class CabinLanguageTests: XCTestCase {
         }
     }
 
+    func testExactSizeLabelsUseTheSelectedScript() {
+        XCTAssertEqual(CabinLanguage.english.byteCount(1), "1 byte")
+        XCTAssertEqual(CabinLanguage.english.byteCount(2), "2 bytes")
+        XCTAssertEqual(CabinLanguage.japanese.byteCount(2), "2バイト")
+        XCTAssertEqual(CabinLanguage.simplified.byteCount(2), "2 字节")
+        XCTAssertEqual(CabinLanguage.traditional.byteCount(2), "2 位元組")
+    }
+
     func testSelectionChangesOnlyTheLabelAndPreservesNamesVerbatim() {
         let name = "書架 / 书架 # A"
         for language in CabinLanguage.allCases {

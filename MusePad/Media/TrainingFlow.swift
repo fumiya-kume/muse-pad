@@ -26,28 +26,43 @@ enum TrainingProblem {
     }
     var message: String {
         switch self {
-        case .busy: return cabinText("Finish the current call or decision first.", "現在の通話や確認を終了してください。")
+        case .busy: return cabinText("Finish the current call or decision first.", "現在の通話や確認を終了してください。",
+                 "请先结束当前通话或完成确认。", "請先結束目前通話或完成確認。")
         case .unavailable: return cabinText("Check the trainer and microphone in Conversation settings.",
-                                            "会話の設定で学習先とマイクを確認してください。")
-        case .missing: return cabinText("A complete set of recordings is required.", "25件の録音を完了してください。")
-        case .expired: return cabinText("Run the compatibility check again.", "学習環境を再確認してください。")
+                                            "会話の設定で学習先とマイクを確認してください。",
+                 "请在“对话”设置中检查训练设备和麦克风。", "請在「對話」設定中檢查訓練裝置和麥克風。")
+        case .missing: return cabinText("A complete set of recordings is required.", "25件の録音を完了してください。",
+                 "请完成全部 25 条录音。", "請完成全部 25 則錄音。")
+        case .expired: return cabinText("Run the compatibility check again.", "学習環境を再確認してください。",
+                 "请重新检查兼容性。", "請重新檢查相容性。")
         case .changed: return cabinText("The session or chat changed. Nothing else will be sent.",
-                                        "接続先またはチャットが変わったため、処理を停止しました。")
+                                        "接続先またはチャットが変わったため、処理を停止しました。",
+                 "会话或聊天已更改。不会再发送任何内容。", "工作階段或聊天已更改。不會再傳送任何內容。")
         case .interrupted: return cabinText("Stopped. Unfinished recordings were erased.",
-                                            "中止しました。途中の録音を消去しました。")
-        case .declined: return cabinText("Declined. Your wake setting is unchanged.", "辞退しました。呼びかけの設定は変わりません。")
+                                            "中止しました。途中の録音を消去しました。",
+                 "已停止。未完成的录音已清除。", "已停止。未完成的錄音已清除。")
+        case .declined: return cabinText("Declined. Your wake setting is unchanged.", "辞退しました。呼びかけの設定は変わりません。",
+                 "已拒绝。唤醒设置保持不变。", "已拒絕。喚醒設定保持不變。")
         case .timeout: return cabinText("Time expired. A completed set stays on this iPad.",
-                                        "時間切れです。完了済みの録音はこのiPadに残ります。")
-        case .budget: return cabinText("The file is too large. Try shorter phrases.", "容量が上限を超えました。短めに録り直してください。")
+                                        "時間切れです。完了済みの録音はこのiPadに残ります。",
+                 "已超时。完整的录音组会保留在此 iPad 上。", "已逾時。完整的錄音組會保留在此 iPad 上。")
+        case .budget: return cabinText("The file is too large. Try shorter phrases.", "容量が上限を超えました。短めに録り直してください。",
+                 "文件太大。请尝试录制较短的语句。", "檔案太大。請嘗試錄製較短的語句。")
         case .invalid: return cabinText("The result did not pass local checks. Your current wake setting is unchanged.",
-                                        "学習結果を確認できません。現在の設定は変わりません。")
-        case .download: return cabinText("Could not download the training result.", "学習結果を取得できません。")
+                                        "学習結果を確認できません。現在の設定は変わりません。",
+                 "结果未通过设备端检查。当前唤醒设置保持不变。", "結果未通過裝置端檢查。目前的喚醒設定保持不變。")
+        case .download: return cabinText("Could not download the training result.", "学習結果を取得できません。",
+                 "无法下载训练结果。", "無法下載訓練結果。")
         case .uncertain: return cabinText("The file may already be in the chat. Check before sending again.",
-                                          "すでに届いている可能性があります。再送前にチャットを確認してください。")
-        case .storage: return cabinText("Unable to update protected storage.", "保護されたデータを更新できません。")
+                                          "すでに届いている可能性があります。再送前にチャットを確認してください。",
+                 "文件可能已在聊天中。再次发送前请先检查。", "檔案可能已在聊天中。再次傳送前請先檢查。")
+        case .storage: return cabinText("Unable to update protected storage.", "保護されたデータを更新できません。",
+                 "无法更新受保护的存储。", "無法更新受保護的儲存空間。")
         case .mismatch: return cabinText("This result belongs to another phrase or recording set.",
-                                         "呼びかけの言葉または録音セットが一致しません。")
-        case .unsupported: return cabinText("The trainer version is incompatible.", "学習ツールのバージョンが一致しません。")
+                                         "呼びかけの言葉または録音セットが一致しません。",
+                 "此结果对应其他短语或录音组。", "此結果對應其他詞語或錄音組。")
+        case .unsupported: return cabinText("The trainer version is incompatible.", "学習ツールのバージョンが一致しません。",
+                 "训练工具版本不兼容。", "訓練工具版本不相容。")
         }
     }
 }
@@ -159,12 +174,14 @@ extension MuseMedia {
             approvedTrainer = ApprovedTrainer(receipt: check, owner: owner, generation: generation,
                                                manual: destination == .ownerComputer && manual)
             trainingNotice = cabinText("Compatibility checked. Recording still needs your approval.",
-                                       "学習環境を確認しました。録音には別の承認が必要です。")
+                                       "学習環境を確認しました。録音には別の承認が必要です。",
+                 "已检查兼容性。录音仍需你另行同意。", "已檢查相容性。錄音仍需你另行同意。")
         } catch TrainerIssue.expired {
             trainingNotice = TrainingProblem.expired.message
         } catch {
             trainingNotice = cabinText("Check the destination, version, available space and self-test result.",
-                                       "学習先、バージョン、空き容量と動作テストの結果を確認してください。")
+                                       "学習先、バージョン、空き容量と動作テストの結果を確認してください。",
+                 "请检查目标设备、版本、可用空间和自检结果。", "請檢查目標裝置、版本、可用空間和自我測試結果。")
         }
     }
 
@@ -172,7 +189,8 @@ extension MuseMedia {
         stopStandby()
         damaged = true
         warning = cabinText("This trained detector is unavailable. Choose another method or remove it.",
-                            "学習した検出方法を利用できません。別の方法を選ぶか削除してください。")
+                            "学習した検出方法を利用できません。別の方法を選ぶか削除してください。",
+                 "此训练完成的检测器不可用。请改用其他方式或移除它。", "此訓練完成的偵測器無法使用。請改用其他方式或移除它。")
     }
 
     func selectTrained() {

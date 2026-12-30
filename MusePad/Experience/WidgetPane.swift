@@ -56,11 +56,11 @@ struct WidgetPane: View {
     var key: String { item ?? room.chosen }
     private var title: String {
         switch key {
-        case NativeCard.memo: return cabinText("Memo", "メモ")
-        case NativeCard.timer: return cabinText("Timer", "タイマー")
-        case NativeCard.player: return cabinText("Now playing", "再生中")
-        case NativeCard.today: return cabinText("Today", "今日")
-        default: return bus.widgets.first { $0.id == key }?.name ?? cabinText("Widget", "ウィジェット")
+        case NativeCard.memo: return cabinText("Memo", "メモ", "备忘", "備忘")
+        case NativeCard.timer: return cabinText("Timer", "タイマー", "计时器", "計時器")
+        case NativeCard.player: return cabinText("Now playing", "再生中", "正在播放", "正在播放")
+        case NativeCard.today: return cabinText("Today", "今日", "今天", "今天")
+        default: return bus.widgets.first { $0.id == key }?.name ?? cabinText("Widget", "ウィジェット", "小组件", "小工具")
         }
     }
 
@@ -72,9 +72,9 @@ struct WidgetPane: View {
                     if typography.isAccessibilitySize {
                         Image(systemName: "sparkles").font(.system(size: 20, weight: .medium))
                             .foregroundStyle(CabinPaint.honey)
-                            .accessibilityLabel(cabinText("Tour", "体験中"))
+                            .accessibilityLabel(cabinText("Tour", "体験中", "导览", "導覽"))
                     } else {
-                        Text(cabinText("Tour", "体験中")).font(.subheadline.bold()).foregroundStyle(CabinPaint.honey)
+                        Text(cabinText("Tour", "体験中", "导览", "導覽")).font(.subheadline.bold()).foregroundStyle(CabinPaint.honey)
                     }
                 }
                 Spacer(minLength: 1)
@@ -110,15 +110,16 @@ struct WidgetPane: View {
         let dots = CardIndicator.entries(room)
         let position = (dots.firstIndex(where: \.selected) ?? 0) + 1
         let ideal = dots.reduce(CGFloat(0)) { $0 + $1.height + 5 }
-        let size = room.fullCard(key) ? cabinText("Tall", "縦長") : cabinText("Short", "標準")
-        let value = cabinText("\(position) of \(dots.count), \(size)", "\(dots.count)枚中\(position)枚目、\(size)")
+        let size = room.fullCard(key) ? cabinText("Tall", "縦長", "高卡片", "高卡片") : cabinText("Short", "標準", "矮卡片", "矮卡片")
+        let value = cabinText("\(position) of \(dots.count), \(size)", "\(dots.count)枚中\(position)枚目、\(size)",
+                "第 \(position) 个，共 \(dots.count) 个，\(size)", "第 \(position) 個，共 \(dots.count) 個，\(size)")
         return VStack(spacing: 0) {
             Button { room.changeCard(.previous) } label: {
                 Image(systemName: "chevron.up").font(.system(size: 19, weight: .semibold))
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .accessibilityIdentifier("widgets.previous")
-            .accessibilityLabel(cabinText("Previous widget", "前のウィジェット"))
+            .accessibilityLabel(cabinText("Previous widget", "前のウィジェット", "上一个小组件", "上一個小工具"))
             .accessibilityValue(value)
             GeometryReader { box in
                 let scale = min(1, max(0, box.size.height) / max(1, ideal))
@@ -138,7 +139,7 @@ struct WidgetPane: View {
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .accessibilityIdentifier("widgets.next")
-            .accessibilityLabel(cabinText("Next widget", "次のウィジェット"))
+            .accessibilityLabel(cabinText("Next widget", "次のウィジェット", "下一个小组件", "下一個小工具"))
             .accessibilityValue(value)
         }
         .font(.headline)
@@ -152,9 +153,9 @@ struct WidgetQuickActions: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            shortcut(NativeCard.today, "calendar", cabinText("Today", "今日"))
-            shortcut(NativeCard.timer, "timer", cabinText("Timer", "タイマー"))
-            shortcut(NativeCard.memo, "square.and.pencil", cabinText("Memo", "メモ"))
+            shortcut(NativeCard.today, "calendar", cabinText("Today", "今日", "今天", "今天"))
+            shortcut(NativeCard.timer, "timer", cabinText("Timer", "タイマー", "计时器", "計時器"))
+            shortcut(NativeCard.memo, "square.and.pencil", cabinText("Memo", "メモ", "备忘", "備忘"))
             if room.tour == .widgets {
                 Button(action: room.sample) {
                     Image(systemName: "bubble.left.and.bubble.right.fill")
@@ -164,7 +165,7 @@ struct WidgetQuickActions: View {
                         .background(Circle().fill(CabinPaint.honey))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(cabinText("Try a sample conversation", "サンプル会話を試す"))
+                .accessibilityLabel(cabinText("Try a sample conversation", "サンプル会話を試す", "试用示例对话", "試用範例對話"))
                 .accessibilityIdentifier("widgets.sample")
             }
         }
@@ -219,15 +220,17 @@ private struct TodayCard: View {
                 }
                 if room.tour == .widgets {
                     Text(cabinText("Try a timer or save a memo on this iPad. The speech bubbles open a sample chat.",
-                                   "タイマーやメモはこのiPadで使えます。吹き出しをタップするとサンプル会話を開けます。"))
+                                   "タイマーやメモはこのiPadで使えます。吹き出しをタップするとサンプル会話を開けます。",
+                                   "试试计时器，或在这台 iPad 上保存备忘。轻点对话气泡可打开示例对话。", "試試計時器，或在這部 iPad 上儲存備忘。點一下對話泡泡可開啟範例對話。"))
                         .font(.callout).foregroundStyle(.white.opacity(0.87))
                 } else if room.local {
                     Text(cabinText("Swipe up for more. Pair Muse to add your own daily panels.",
-                                   "上にスワイプして切り替え。Museと接続すると、毎日の予定などを追加できます。"))
+                                   "上にスワイプして切り替え。Museと接続すると、毎日の予定などを追加できます。",
+                                   "向上轻扫查看更多。配对 Muse 后即可添加自己的每日卡片。", "向上滑動檢視更多。配對 Muse 後即可加入自己的每日卡片。"))
                         .font(.callout).foregroundStyle(.white.opacity(0.87))
                 } else {
                     Text(cabinText("Ask Muse for a morning forecast, an evening agenda or a shopping reminder.",
-                                   "朝の天気予報や夕方の予定、買い物リストをMuseに頼んでみましょう。"))
+                                   "朝の天気予報や夕方の予定、買い物リストをMuseに頼んでみましょう。", "请 Muse 提供早间天气预报、晚间日程或购物提醒。", "請 Muse 提供早晨天氣預報、晚間行程或購物提醒。"))
                         .font(.callout).foregroundStyle(.white.opacity(0.87))
                 }
             }
@@ -262,7 +265,7 @@ struct TimerStrip: View {
         Button { room.open(NativeCard.timer) } label: {
             HStack(spacing: 8) {
                 Image(systemName: room.expired ? "bell.fill" : "timer").foregroundStyle(CabinPaint.honey)
-                if room.expired { Text(cabinText("Time’s up", "時間になりました")) }
+                if room.expired { Text(cabinText("Time’s up", "時間になりました", "时间到", "時間到")) }
                 else { TimerReadout(timer: room.timer) }
             }
             .font(.headline)
@@ -281,7 +284,7 @@ private struct TimerFace: View {
         CardScrollView {
             VStack(spacing: 12) {
                 if room.expired {
-                    Label(cabinText("Time’s up", "時間になりました"), systemImage: "bell.fill")
+                    Label(cabinText("Time’s up", "時間になりました", "时间到", "時間到"), systemImage: "bell.fill")
                         .font(.title2.bold()).foregroundStyle(CabinPaint.honey)
                 } else {
                     HStack(spacing: 7) {
@@ -294,26 +297,26 @@ private struct TimerFace: View {
                 }
                 if !room.timer.started {
                     Button { room.timer.start(at: Date()) } label: {
-                        Label(cabinText("Start", "開始"), systemImage: "play.fill")
+                        Label(cabinText("Start", "開始", "开始", "開始"), systemImage: "play.fill")
                     }.buttonStyle(CabinPill()).accessibilityIdentifier("timer.start")
                 } else {
                     RoomActionPair {
                         if room.expired {
-                            Button(cabinText("Restart", "もう一度")) {
+                            Button(cabinText("Restart", "もう一度", "重新开始", "重新開始")) {
                                 room.timer.reset()
                                 room.timer.start(at: Date())
                             }.buttonStyle(CabinPill())
                         } else if room.timer.running {
-                            Button(cabinText("Pause", "一時停止")) { room.timer.pause(at: .now) }
+                            Button(cabinText("Pause", "一時停止", "暂停", "暫停")) { room.timer.pause(at: .now) }
                                 .buttonStyle(CabinPill()).accessibilityIdentifier("timer.pause")
                         } else {
-                            Button(cabinText("Resume", "再開")) { room.timer.start(at: Date()) }
+                            Button(cabinText("Resume", "再開", "继续", "繼續")) { room.timer.start(at: Date()) }
                                 .buttonStyle(CabinPill()).accessibilityIdentifier("timer.resume")
                         }
-                        Button(cabinText("Reset", "リセット")) { room.timer.reset() }
+                        Button(cabinText("Reset", "リセット", "重置", "重設")) { room.timer.reset() }
                             .buttonStyle(CabinPill(primary: false)).accessibilityIdentifier("timer.reset")
                     }
-                    Button(cabinText("Cancel timer", "タイマーを取り消す")) { room.timer.cancel() }
+                    Button(cabinText("Cancel timer", "タイマーを取り消す", "取消计时器", "取消計時器")) { room.timer.cancel() }
                         .frame(minHeight: 44).accessibilityIdentifier("timer.cancel")
                 }
             }.frame(maxWidth: .infinity)
@@ -326,7 +329,9 @@ private struct TimerFace: View {
         }
         .buttonStyle(CabinOrb(size: 44))
         .buttonRepeatBehavior(.enabled)
-        .accessibilityLabel(step > 0 ? cabinText("Add one minute", "1分増やす") : cabinText("Subtract one minute", "1分減らす"))
+        .accessibilityLabel(step > 0 ? cabinText("Add one minute", "1分増やす",
+                "增加一分钟", "增加一分鐘") : cabinText("Subtract one minute", "1分減らす",
+                "减少一分钟", "減少一分鐘"))
         .accessibilityIdentifier(step > 0 ? "timer.plus" : "timer.minus")
     }
 }
@@ -337,13 +342,13 @@ private struct MemoFace: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             CardScrollView {
-                Text(bus.memo.isEmpty ? cabinText("Keep a short note here.", "ここに短いメモを残せます。") : bus.memo)
+                Text(bus.memo.isEmpty ? cabinText("Keep a short note here.", "ここに短いメモを残せます。", "在这里记下简短的备忘。", "在這裡記下簡短的備忘。") : bus.memo)
                     .font(.title3).lineSpacing(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("memo.text")
             }
             Button { room.present(.memo) } label: {
-                Label(bus.memo.isEmpty ? cabinText("Write a memo", "メモを書く") : cabinText("Edit", "編集"),
+                Label(bus.memo.isEmpty ? cabinText("Write a memo", "メモを書く", "写备忘", "寫備忘") : cabinText("Edit", "編集", "编辑", "編輯"),
                       systemImage: "pencil")
             }.buttonStyle(CabinPill()).accessibilityIdentifier("memo.edit")
         }
@@ -364,20 +369,21 @@ struct MemoEditor: View {
                 TextEditor(text: $draft)
                     .frame(minHeight: 140)
                     .focused($focus)
-                    .accessibilityLabel(cabinText("Memo", "メモ"))
+                    .accessibilityLabel(cabinText("Memo", "メモ", "备忘", "備忘"))
                     .accessibilityIdentifier("memo.input")
                 HStack {
-                    Button(cabinText("Clear", "消去"), role: .destructive) { draft = "" }
+                    Button(cabinText("Clear", "消去", "清除", "清除"), role: .destructive) { draft = "" }
                         .accessibilityIdentifier("memo.clear")
                     Spacer()
                     Text("\(draft.count) / 200").foregroundStyle(.secondary).monospacedDigit()
                 }
             } footer: {
-                Text(cabinText("Saved on this iPad and visible in the room.", "このiPadに保存して部屋に表示します。"))
+                Text(cabinText("Saved on this iPad and visible in the room.", "このiPadに保存して部屋に表示します。",
+                        "保存在这台 iPad 上，房间里的人都能看到。", "儲存在這部 iPad 上，房間裡的人都能看到。"))
             }
             if failure {
                 Text(cabinText("Couldn’t save this memo. Check storage and retry.",
-                               "保存できませんでした。空き容量を確認して、もう一度お試しください。"))
+                               "保存できませんでした。空き容量を確認して、もう一度お試しください。", "无法保存备忘。请检查储存空间后重试。", "無法儲存備忘。請檢查儲存空間後重試。"))
                     .foregroundStyle(.red)
             }
         }
@@ -393,10 +399,10 @@ struct MemoEditor: View {
         .onChange(of: draft) { _, latest in
             if latest.count > 200 { draft = String(latest.prefix(200)) }
         }
-        .navigationTitle(cabinText("Memo", "メモ"))
+        .navigationTitle(cabinText("Memo", "メモ", "备忘", "備忘"))
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button(cabinText("Save", "保存")) {
+                Button(cabinText("Save", "保存", "保存", "儲存")) {
                     guard let access, access == room.memoAccess else { return }
                     saving = true
                     let text = draft

@@ -117,9 +117,12 @@ struct MusicPauseReceipt {
         echoes = MusicEchoes()
     }
 
-    private func scope(_ media: MuseMedia) -> MusicRequestScope {
-        MusicRequestScope(generation: media.generation, queue: revision, conversation: conversation,
-                          chat: media.bus.link.activeChat ?? media.bus.link.selection)
+    func scope(_ media: MuseMedia) -> MusicRequestScope {
+        let link = media.bus.link
+        return MusicRequestScope(generation: media.generation, queue: revision, conversation: conversation,
+                                 chat: link.activeChat ?? link.selection,
+                                 thread: link.activeChat == nil ? link.selectionID : link.activeChatID,
+                                 chatGeneration: link.chatGeneration)
     }
 
     func registerCommands() {
@@ -157,7 +160,8 @@ struct MusicPauseReceipt {
                 guard self.hasCurrentOwner, media.owner == owner, media.generation == epoch else { return }
                 guard answer == .authorized else {
                     self.accessProblem = cabinText("Allow Media & Apple Music in iPad Settings.",
-                                                   "iPadの設定でメディアとApple Musicへのアクセスを許可してください。")
+                                                   "iPadの設定でメディアとApple Musicへのアクセスを許可してください。",
+                 "请在 iPad 设置中允许访问“媒体与 Apple Music”。", "請在 iPad 設定中允許取用「媒體與 Apple Music」。")
                     return
                 }
                 self.accessProblem = nil
@@ -180,7 +184,8 @@ struct MusicPauseReceipt {
             if player != nil { clear() }
             if hasCurrentOwner && media.choices.musicConnected && !libraryPermitted {
                 accessProblem = cabinText("Music access revoked. Reconnect in Settings.",
-                                          "ミュージックの許可が取り消されました。設定で再接続してください。")
+                                          "ミュージックの許可が取り消されました。設定で再接続してください。",
+                 "音乐访问权限已撤销。请在设置中重新连接。", "音樂取用權限已撤銷。請在設定中重新連線。")
                 media.edit { $0.musicConnected = false; $0.shareMusic = false; $0.controlMusic = false }
             }
             return
@@ -292,7 +297,8 @@ struct MusicPauseReceipt {
               media.generation == owner, let player,
               media.conditions.authorized, !collection.items.isEmpty,
               collection.items.allSatisfy({ !$0.isCloudItem && $0.mediaType.contains(.music) }) else {
-            accessProblem = cabinText("Choose music available on this iPad.", "このiPadで利用できる曲を選んでください。")
+            accessProblem = cabinText("Choose music available on this iPad.", "このiPadで利用できる曲を選んでください。",
+                 "请选择此 iPad 上可用的音乐。", "請選擇此 iPad 上可用的音樂。")
             return
         }
         discardQueue()
@@ -433,7 +439,8 @@ struct MusicPauseReceipt {
             do { _ = try await self.perform(command, input: index.map { ["index": $0] } ?? [:], origin: .touch) }
             catch {
                 self.media?.bus.notify(cabinText("Music control unavailable. Check the queue.",
-                                                "ミュージックを操作できません。再生リストを確認してください。"))
+                                                "ミュージックを操作できません。再生リストを確認してください。",
+                 "无法控制音乐。请检查播放队列。", "無法控制音樂。請檢查播放佇列。"))
             }
         }
     }
@@ -559,8 +566,9 @@ struct MusicPauseReceipt {
         if origin != .remote && dispatch.outcome == .sent {
             echoes.dispatchedLocally(action, scope: context, now: media.now)
         }
-        if command == "media.pause" && origin != .touch { media.bus.dismissPlayer() }
-        else { spotlight(touch: origin == .touch) }
+        if command == "media.pause" && origin != .touch {
+            (media.bus.dismissPausedPlayer ?? media.bus.dismissPlayer)()
+        } else { spotlight(touch: origin == .touch) }
         if dispatch.changesItem && origin != .touch {
             let pending = PendingChange(request: action, scope: context, remote: origin == .remote)
             switching = pending

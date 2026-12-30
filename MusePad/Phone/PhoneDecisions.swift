@@ -338,11 +338,12 @@ extension MusePhone {
         let policy = bus.trainingPolicyRevision
         let proof = bus.trainingPhoneRevision
         let access = readState
-        let title = question.operation?.readScope?.title ?? cabinText("Review number", "発信先を確認")
+        let title = question.operation?.readScope?.title ?? cabinText("Review number", "発信先を確認", "核对号码", "核對號碼")
         let request = OwnerQuestion(id: id, kind: .phone, title: title,
             message: cabinText("Review this request on the iPad. Choose whether to proceed on the next screen.",
-                               "このiPadで依頼内容を確認します。実行するかは次の画面で選べます。"),
-            action: cabinText("Review request", "依頼内容を確認")) { [weak self] in
+                               "このiPadで依頼内容を確認します。実行するかは次の画面で選べます。",
+                      "请在 iPad 上查看此请求，并在下一个画面决定是否继续。", "請在 iPad 上查看此要求，並在下一個畫面決定是否繼續。"),
+            action: cabinText("Review request", "依頼内容を確認", "查看请求", "查看要求")) { [weak self] in
                 guard let self, self.admitted, self.verificationPending, self.operationID == ticket,
                       self.bus.phonePromptVisible, self.bus.trainingPolicyRevision == policy,
                       self.bus.trainingPhoneRevision == proof, self.bus.passcodeSet,
@@ -381,8 +382,10 @@ extension MusePhone {
                     let opened = try await self.open(choice)
                     guard self.epoch == ticket else { return }
                     self.feedback = opened
-                        ? cabinText("The system opened the handoff. No call is confirmed.", "システムに引き継ぎました。発信したかは確認できません。")
-                        : cabinText("Handoff cancelled or unavailable.", "引き継ぎがキャンセルされたか、利用できません。")
+                        ? cabinText("The system opened the handoff. No call is confirmed.", "システムに引き継ぎました。発信したかは確認できません。",
+                                  "系统已打开拨号界面。尚未确认电话是否已拨出。", "系統已開啟撥號畫面。尚未確認電話是否已撥出。")
+                        : cabinText("Handoff cancelled or unavailable.", "引き継ぎがキャンセルされたか、利用できません。",
+                                  "操作已取消或无法转交系统处理。", "操作已取消或無法交給系統處理。")
                 } catch {
                     guard self.epoch == ticket else { return }
                     self.feedback = self.handoffUnavailable
@@ -418,7 +421,8 @@ extension MusePhone {
                 deniedDestinations[PhoneText.nameKey(query)] = ContinuousClock.now.advanced(by: .seconds(120))
             }
             if question.local, result == .timeout {
-                feedback = cabinText("Confirmation expired. Nothing was opened.", "確認期限が切れました。発信画面は開いていません。")
+                feedback = cabinText("Confirmation expired. Nothing was opened.", "確認期限が切れました。発信画面は開いていません。",
+                          "确认已过期，未打开任何内容。", "確認已過期，未開啟任何內容。")
             }
         }
         pending?.resume(returning: result)
@@ -429,7 +433,8 @@ extension MusePhone {
         guard canConfigure else { return }
         guard let destination = PhoneDestination(text) else {
             feedback = cabinText("Use 3–15 digits, an optional leading + and up to 40 characters in all. Check the separators. Emergency and service numbers are blocked.",
-                                 "数字3〜15桁、先頭の＋と区切りを含めて40文字以内です。区切り方を確認してください。緊急通報や特殊番号は扱えません。")
+                                 "数字3〜15桁、先頭の＋と区切りを含めて40文字以内です。区切り方を確認してください。緊急通報や特殊番号は扱えません。",
+                      "请输入 3 到 15 位数字，可在开头加上 +。总长度不超过 40 个字符。请检查分隔符。紧急号码和服务号码不可用。", "請輸入 3 到 15 位數字，開頭可加上 +。總長度不超過 40 個字元。請檢查分隔符號。緊急號碼和服務號碼無法使用。")
             return
         }
         localChoices([PhoneChoice(destination: destination)])
@@ -440,10 +445,12 @@ extension MusePhone {
         feedback = nil
         if choices.isEmpty {
             feedback = cabinText("No eligible numbers. Emergency, special and malformed numbers are blocked.",
-                                 "使える番号がありません。緊急通報、特殊番号、不正な番号は扱えません。")
+                                 "使える番号がありません。緊急通報、特殊番号、不正な番号は扱えません。",
+                      "没有可用号码。紧急号码、特殊号码和格式错误的号码不可用。", "沒有可用號碼。緊急號碼、特殊號碼和格式錯誤的號碼無法使用。")
         } else if choices.count > 8 {
             feedback = cabinText("More than eight numbers. Type the intended number instead.",
-                                 "候補が8件を超えています。使う番号を直接入力してください。")
+                                 "候補が8件を超えています。使う番号を直接入力してください。",
+                      "超过 8 个号码。请直接输入要拨打的号码。", "超過 8 個號碼。請直接輸入要撥打的號碼。")
         } else {
             present(PhoneReview(operation: nil, choices: choices, locked: false))
         }
@@ -451,7 +458,8 @@ extension MusePhone {
 
     var handoffUnavailable: String {
         cabinText("No system dialer is available. Check your calling app or Calls on Other Devices. You can still select a contact.",
-                  "発信画面を開けません。通話アプリまたは「ほかのデバイスでの通話」を確認してください。連絡先の選択は利用できます。")
+                  "発信画面を開けません。通話アプリまたは「ほかのデバイスでの通話」を確認してください。連絡先の選択は利用できます。",
+                  "系统拨号功能不可用。请检查通话应用或“在其他设备上通话”设置。你仍可选择联系人。", "系統撥號功能無法使用。請檢查通話 App 或「在其他裝置上通話」設定。你仍可選擇聯絡人。")
     }
 
     func available(_ choice: PhoneChoice) -> Bool {

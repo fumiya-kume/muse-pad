@@ -7,10 +7,10 @@ struct BrowserSurface: View {
     @ObservedObject var browser: MuseBrowser
     private let mint = Color(red: 0.53, green: 0.94, blue: 0.80)
     private var backLabel: String {
-        if browser.controlled { return cabinText("Take back control", "操作を取り戻す") }
-        if browser.editing || browser.decision != nil { return cabinText("Cancel", "キャンセル") }
-        if browser.childVisible { return cabinText("Close this page and return", "このページを閉じて戻る") }
-        return cabinText("Back", "戻る")
+        if browser.controlled { return cabinText("Take back control", "操作を取り戻す", "收回控制权", "收回控制權") }
+        if browser.editing || browser.decision != nil { return cabinText("Cancel", "キャンセル", "取消", "取消") }
+        if browser.childVisible { return cabinText("Close this page and return", "このページを閉じて戻る", "关闭此页并返回", "關閉此頁並返回") }
+        return cabinText("Back", "戻る", "返回", "返回")
     }
 
     var body: some View {
@@ -22,15 +22,15 @@ struct BrowserSurface: View {
                     if browser.childVisible && !browser.editing {
                         Label(String(browser.parents.pages.count), systemImage: "square.on.square")
                             .font(.caption.weight(.semibold))
-                            .accessibilityLabel(cabinText("Open child pages", "開いている子画面"))
+                            .accessibilityLabel(cabinText("Open child pages", "開いている子画面", "已打开的子页面", "已開啟的子頁面"))
                             .accessibilityValue(String(browser.parents.pages.count))
                     }
                     address
-                    icon("xmark", cabinText("Close browser", "ブラウザを閉じる"), id: "close", action: browser.close)
+                    icon("xmark", cabinText("Close browser", "ブラウザを閉じる", "关闭浏览器", "關閉瀏覽器"), id: "close", action: browser.close)
                         .keyboardShortcut("w", modifiers: .command)
                         .accessibilityHint(bus.media.inCall
-                            ? cabinText("Return to the conversation without ending it.", "通話を続けたまま会話画面に戻ります。")
-                            : cabinText("Return to the room.", "部屋に戻ります。"))
+                            ? cabinText("Return to the conversation without ending it.", "通話を続けたまま会話画面に戻ります。", "返回对话并保持通话。", "返回對話並保持通話。")
+                            : cabinText("Return to the room.", "部屋に戻ります。", "返回房间。", "返回房間。"))
                 }
                 management
                 if browser.videoRecovery {
@@ -47,7 +47,7 @@ struct BrowserSurface: View {
                             Spacer()
                             Image(systemName: "xmark.circle")
                         }.frame(minHeight: 44)
-                    }.accessibilityHint(cabinText("Dismiss", "閉じる"))
+                    }.accessibilityHint(cabinText("Dismiss", "閉じる", "关闭", "關閉"))
                 }
             }
             .padding(.horizontal, 10)
@@ -55,15 +55,16 @@ struct BrowserSurface: View {
             .background(.ultraThinMaterial)
             if browser.loading {
                 ProgressView(value: browser.progress).tint(mint)
-                    .accessibilityLabel(cabinText("Loading page", "読み込み中"))
+                    .accessibilityLabel(cabinText("Loading page", "読み込み中", "正在载入页面", "正在載入頁面"))
             }
             ZStack {
                 if browser.recovering {
                     ContentUnavailableView {
-                        Label(cabinText("Returning home", "ホームに戻ります"), systemImage: "safari")
+                        Label(cabinText("Returning home", "ホームに戻ります", "正在返回主页", "正在返回首頁"), systemImage: "safari")
                     } description: {
                         Text(cabinText("The page stopped. Sharing ended and your last action won’t be repeated. You can close the browser at any time.",
-                                       "ページの表示が停止したため、共有を終了しました。直前の操作は繰り返しません。ブラウザはいつでも閉じられます。"))
+                                       "ページの表示が停止したため、共有を終了しました。直前の操作は繰り返しません。ブラウザはいつでも閉じられます。",
+                                  "页面已停止。分享已结束，不会重复上一次操作。你可以随时关闭浏览器。", "頁面已停止。分享已結束，不會重複上一次操作。你可以隨時關閉瀏覽器。"))
                     }
                     .accessibilityIdentifier("browser.recovery")
                 } else if let web = browser.web {
@@ -125,7 +126,7 @@ struct BrowserSurface: View {
     }
 
     private var permission: some View {
-        let title = cabinText("Share with Muse", "Museと共有")
+        let title = cabinText("Share with Muse", "Museと共有", "与 Muse 分享", "與 Muse 分享")
         return Toggle(title, isOn: Binding(get: { browser.access.sharing }, set: { allow in
             if allow { browser.offerControl() } else { browser.takeBack() }
         }))
@@ -133,7 +134,8 @@ struct BrowserSurface: View {
         .labelsHidden()
         .accessibilityLabel(title)
         .accessibilityHint(cabinText("Turn off to block reading, actions and requests to open pages.",
-                                     "オフにすると読み取り、操作、ページを開く要求が止まります。"))
+                                     "オフにすると読み取り、操作、ページを開く要求が止まります。",
+                  "关闭后将阻止读取、操作和打开页面的请求。", "關閉後將阻止讀取、操作和開啟頁面的要求。"))
         .accessibilityIdentifier("browser.permission")
         .disabled(browser.recovering || (!browser.access.sharing && (!browser.canShare || browser.editing || browser.decision != nil)))
         .frame(minHeight: 44)
@@ -142,7 +144,7 @@ struct BrowserSurface: View {
     }
 
     private var endCall: some View {
-        icon("phone.down.fill", cabinText("End conversation", "会話を終了"), id: "endCall", action: bus.endCall)
+        icon("phone.down.fill", cabinText("End conversation", "会話を終了", "结束对话", "結束對話"), id: "endCall", action: bus.endCall)
             .background(Color(red: 0.77, green: 0.12, blue: 0.18), in: Circle())
             .keyboardShortcut("e", modifiers: [.command, .shift])
             .layoutPriority(2)
@@ -169,13 +171,13 @@ struct BrowserSurface: View {
             if browser.editing {
                 BrowserAddressField(value: $browser.draft, submit: browser.submitAddress)
                     .frame(minWidth: 64, maxWidth: .infinity, minHeight: 44)
-                icon("arrow.forward.circle.fill", cabinText("Go", "移動"), id: "go", action: browser.submitAddress)
+                icon("arrow.forward.circle.fill", cabinText("Go", "移動", "前往", "前往"), id: "go", action: browser.submitAddress)
             } else {
                 Button(action: browser.edit) {
                     HStack(spacing: 6) {
                         Image(systemName: browser.location?.scheme == "https" ? "lock.fill" : "globe")
                             .font(.system(size: 13))
-                        Text(verbatim: browser.location?.host ?? cabinText("Address or search", "アドレスまたは検索"))
+                        Text(verbatim: browser.location?.host ?? cabinText("Address or search", "アドレスまたは検索", "网址或搜索", "網址或搜尋"))
                             .font(.body).lineLimit(1).truncationMode(.middle)
                         Spacer(minLength: 0)
                     }
@@ -187,13 +189,13 @@ struct BrowserSurface: View {
                 .disabled(browser.recovering || browser.controlled || browser.decision != nil)
                 if !browser.controlled && browser.decision == nil {
                     if browser.loading {
-                        icon("stop.fill", cabinText("Stop loading", "読み込みを停止"), id: "stop") {
+                        icon("stop.fill", cabinText("Stop loading", "読み込みを停止", "停止载入", "停止載入"), id: "stop") {
                             browser.web?.stopLoading()
                             browser.loading = false
                             browser.activity()
                         }
                     } else if browser.location != nil {
-                        icon("arrow.clockwise", cabinText("Reload", "再読み込み"), id: "reload") {
+                        icon("arrow.clockwise", cabinText("Reload", "再読み込み", "重新载入", "重新載入"), id: "reload") {
                             browser.activity()
                             browser.web?.reload()
                         }.keyboardShortcut("r", modifiers: .command)
@@ -208,7 +210,8 @@ struct BrowserSurface: View {
     @ViewBuilder private var controller: some View {
         if browser.controlled {
             Button { browser.takeBack() } label: {
-                let title = cabinText("Muse · Take back control", "Museが操作中・取り戻す")
+                let title = cabinText("Muse · Take back control", "Museが操作中・取り戻す",
+                          "Muse 控制中 · 收回控制权", "Muse 控制中 · 收回控制權")
                 ViewThatFits(in: .horizontal) {
                     Label(title, systemImage: "hand.raised.fill").fixedSize()
                     Label("Muse", systemImage: "hand.raised.fill")
@@ -216,32 +219,33 @@ struct BrowserSurface: View {
                 .font(.subheadline.bold()).foregroundStyle(mint)
                 .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 .accessibilityLabel(title)
-                .accessibilityHint(cabinText("Also stops all sharing.", "読み取りを含むすべての共有を停止します。"))
+                .accessibilityHint(cabinText("Also stops all sharing.", "読み取りを含むすべての共有を停止します。", "同时停止所有分享。", "同時停止所有分享。"))
             }.accessibilityIdentifier("browser.takeBack")
         } else {
-            let title = browser.access.allowsChanges ? cabinText("You · Sharing", "あなたが操作中・共有中") :
-                browser.access.sharing ? cabinText("You · Reviewed reads", "あなたが操作中・読み取りのみ") :
-                                         cabinText("You · Private", "あなたが操作中・非共有")
+            let title = browser.access.allowsChanges ? cabinText("You · Sharing", "あなたが操作中・共有中", "你在控制 · 正在分享", "你在控制 · 正在分享") :
+                browser.access.sharing ? cabinText("You · Reviewed reads", "あなたが操作中・読み取りのみ", "你在控制 · 确认后读取", "你在控制 · 確認後讀取") :
+                                         cabinText("You · Private", "あなたが操作中・非共有", "你在控制 · 私密", "你在控制 · 私人")
             Menu {
                 if browser.canShare {
                     if !browser.access.sharing || browser.access.allowsChanges {
-                        Button(cabinText("Allow reviewed reads", "確認後の読み取りを許可")) { browser.grant(control: false) }
+                        Button(cabinText("Allow reviewed reads", "確認後の読み取りを許可", "允许确认后读取", "允許確認後讀取")) { browser.grant(control: false) }
                     }
                     if !browser.access.allowsChanges {
-                        Button(cabinText("Allow Muse to operate…", "Museの操作を許可…")) { browser.offerControl() }
+                        Button(cabinText("Allow Muse to operate…", "Museの操作を許可…", "允许 Muse 操作…", "允許 Muse 操作…")) { browser.offerControl() }
                     }
                     if browser.access.sharing {
-                        Button(cabinText("Stop sharing", "共有を停止")) { browser.takeBack() }
+                        Button(cabinText("Stop sharing", "共有を停止", "停止分享", "停止分享")) { browser.takeBack() }
                             .accessibilityIdentifier("browser.stopSharing")
                     }
                 } else {
-                    Text(cabinText("Connect to Muse to share.", "共有するにはMuseと接続してください。"))
+                    Text(cabinText("Connect to Muse to share.", "共有するにはMuseと接続してください。",
+                              "请连接 Muse 后再分享。", "請連線至 Muse 後再分享。"))
                 }
             } label: {
                 adaptiveLabel(title, symbol: browser.access.sharing ? "person.wave.2.fill" : "person.crop.circle")
             }
             .disabled(browser.recovering || browser.editing || browser.decision != nil)
-            .accessibilityHint(cabinText("Sharing options", "共有オプション"))
+            .accessibilityHint(cabinText("Sharing options", "共有オプション", "分享选项", "分享選項"))
             .accessibilityIdentifier("browser.sharing")
         }
     }
@@ -298,12 +302,12 @@ private struct BrowserApproval: View {
 
     @ViewBuilder private var actions: some View {
         HStack {
-            Button(cabinText("Decline", "拒否")) { answer(false) }
+            Button(cabinText("Decline", "拒否", "拒绝", "拒絕")) { answer(false) }
                 .frame(minWidth: 44, minHeight: 44).accessibilityIdentifier("browser.deny")
             Spacer()
             Text(timerInterval: Date.now...max(Date.now, request.expires), countsDown: true)
                 .monospacedDigit().font(.caption).fixedSize()
-                .accessibilityLabel(cabinText("Time remaining", "残り時間"))
+                .accessibilityLabel(cabinText("Time remaining", "残り時間", "剩余时间", "剩餘時間"))
         }
         Button { answer(true) } label: {
             Text(verbatim: request.action).font(.headline).multilineTextAlignment(.center)
@@ -338,7 +342,7 @@ private struct BrowserAddressField: UIViewRepresentable {
         field.adjustsFontForContentSizeCategory = true
         field.textColor = .white
         field.accessibilityIdentifier = "browser.input"
-        field.accessibilityLabel = cabinText("Address or search", "アドレスまたは検索")
+        field.accessibilityLabel = cabinText("Address or search", "アドレスまたは検索", "网址或搜索", "網址或搜尋")
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.delegate = context.coordinator
         field.text = value
@@ -381,28 +385,33 @@ struct BrowserSettings: View {
                     room.sync()
                     bus.openBrowser?()
                 } label: {
-                    Label(cabinText("Open browser", "ブラウザを開く"), systemImage: "safari")
+                    Label(cabinText("Open browser", "ブラウザを開く", "打开浏览器", "開啟瀏覽器"), systemImage: "safari")
                         .frame(minHeight: 44)
                 }.accessibilityIdentifier("browser.open")
                 Text(cabinText("Web addresses and links open over HTTPS only. Other search text goes to Google. Browsing starts private.",
-                               "アドレスやリンクはHTTPSでのみ開き、その他の検索語はGoogleに送ります。最初は非共有です。"))
+                               "アドレスやリンクはHTTPSでのみ開き、その他の検索語はGoogleに送ります。最初は非共有です。",
+                          "仅通过 HTTPS 打开网址和链接。其他搜索内容会发送给 Google。浏览器默认不分享。", "僅透過 HTTPS 開啟網址和連結。其他搜尋內容會傳送給 Google。瀏覽器預設不分享。"))
                 Text(cabinText("Use Back to close a child page. The browser keeps up to three above the original. It closes after 15 idle minutes without playback.",
-                               "子画面は「戻る」で閉じられます。元のページの上に最大3枚残ります。再生や操作がない状態が15分続くとブラウザは閉じます。"))
+                               "子画面は「戻る」で閉じられます。元のページの上に最大3枚残ります。再生や操作がない状態が15分続くとブラウザは閉じます。",
+                          "点按“返回”可关闭子页面。原页面上方最多保留三个子页面。无内容播放且 15 分钟未操作时，浏览器会关闭。", "點選「返回」可關閉子頁面。原頁面上方最多保留三個子頁面。未播放內容且 15 分鐘未操作時，瀏覽器會關閉。"))
             }
             Section {
-                Label(browser.canShare ? cabinText("Muse is connected", "Museと接続中")
-                                       : cabinText("Connect to Muse to share", "共有するにはMuseと接続してください"),
+                Label(browser.canShare ? cabinText("Muse is connected", "Museと接続中", "已连接 Muse", "已連線至 Muse")
+                                       : cabinText("Connect to Muse to share", "共有するにはMuseと接続してください",
+                                   "连接 Muse 后即可分享", "連線至 Muse 後即可分享"),
                       systemImage: browser.canShare ? "checkmark.circle" : "link")
                 if browser.requestsPaused {
                     Label(cabinText("Sharing stopped. Reopen the browser and turn on sharing to allow Muse again.",
-                                    "共有は停止中です。ブラウザを開いて共有スイッチをオンにすると再開できます。"),
+                                    "共有は停止中です。ブラウザを開いて共有スイッチをオンにすると再開できます。",
+                              "分享已停止。如需再次允许 Muse 操作，请重新打开浏览器并开启分享。", "分享已停止。如要再次允許 Muse 操作，請重新開啟瀏覽器並開啟分享。"),
                           systemImage: "eye.slash")
                 }
                 Text(cabinText("Use the sharing switch to allow Muse to operate, or the person menu for reviewed reads only. Keep personal details and login codes private. Taking back control stops sharing. After 45 idle seconds you can touch the page again. Muse can still request actions and reads.",
-                               "共有スイッチでMuseの操作を許可できます。読み取りのみの許可は人のアイコンから選べます。個人情報や認証コードは共有しないでください。操作を取り戻すと共有が止まります。45秒間無操作の場合は操作があなたに戻り、Museの操作と読み取りの許可は残ります。"))
+                               "共有スイッチでMuseの操作を許可できます。読み取りのみの許可は人のアイコンから選べます。個人情報や認証コードは共有しないでください。操作を取り戻すと共有が止まります。45秒間無操作の場合は操作があなたに戻り、Museの操作と読み取りの許可は残ります。",
+                          "用分享开关允许 Muse 操作，或通过人像菜单仅允许确认后读取。请勿透露个人信息和登录验证码。收回控制权会停止分享。Muse 45 秒没有操作后，你就能再次触控页面。此时 Muse 仍可请求操作和读取。", "用分享開關允許 Muse 操作，或透過人像選單僅允許確認後讀取。請勿透露個人資訊和登入驗證碼。收回控制權會停止分享。Muse 45 秒沒有操作後，你就能再次觸控頁面。此時 Muse 仍可要求操作和讀取。"))
             }
             Section {
-                Button(cabinText("Clear website data", "サイトデータを消去"), role: .destructive) {
+                Button(cabinText("Clear website data", "サイトデータを消去", "清除网站数据", "清除網站資料"), role: .destructive) {
                     result = nil
                     review = browser.reviewSiteClear(session: room.accessSession)
                     clearing = review != nil
@@ -412,13 +421,14 @@ struct BrowserSettings: View {
                 if let result { Text(verbatim: result) }
             } footer: {
                 Text(cabinText("Site sessions stay separate from widgets and are removed when you unpair.",
-                               "サイトのセッションはウィジェットと分けて保存し、ペアリング解除時に削除します。"))
+                               "サイトのセッションはウィジェットと分けて保存し、ペアリング解除時に削除します。",
+                          "网站登录状态与小组件相互独立。解除配对时会清除网站登录状态。", "網站登入狀態與小工具彼此獨立。解除配對時會清除網站登入狀態。"))
             }
         }
-        .navigationTitle(cabinText("Shared browser", "共有ブラウザ"))
-        .confirmationDialog(cabinText("Clear saved website data?", "保存したサイトデータを消去しますか？"),
+        .navigationTitle(cabinText("Shared browser", "共有ブラウザ", "共享浏览器", "共享瀏覽器"))
+        .confirmationDialog(cabinText("Clear saved website data?", "保存したサイトデータを消去しますか？", "要清除保存的网站数据吗？", "要清除已儲存的網站資料嗎？"),
                             isPresented: $clearing, titleVisibility: .visible, presenting: review) { value in
-            Button(cabinText("Clear and sign out", "消去してログアウト"), role: .destructive) {
+            Button(cabinText("Clear and sign out", "消去してログアウト", "清除并退出登录", "清除並登出"), role: .destructive) {
                 defer { browser.cancelSiteClear(value); review = nil }
                 guard room.foreground, room.settingsAllowed, let route = room.overlay,
                       room.destination(for: route) == .settings else {
@@ -428,20 +438,23 @@ struct BrowserSettings: View {
                 do {
                     try browser.forgetSites(value, session: room.accessSession)
                     result = cabinText("Sites have been disconnected. Stored data is being removed.",
-                                       "サイトの接続を解除しました。保存データを削除中です。")
+                                       "サイトの接続を解除しました。保存データを削除中です。",
+                              "已断开网站连接，正在移除已保存的数据。", "已中斷網站連線，正在移除已儲存的資料。")
                 } catch BrowserStoreFailure.unverifiable {
                     result = cabinText(
                         "MusePad couldn’t verify which site data to remove. Retry after unlocking. If this continues, contact support.",
-                        "削除するサイトデータを確認できません。ロック解除後に再試行し、解消しない場合はサポートにご相談ください。")
+                        "削除するサイトデータを確認できません。ロック解除後に再試行し、解消しない場合はサポートにご相談ください。",
+                              "MusePad 无法确定要移除哪些网站数据。请解锁后重试。如问题持续，请联系支持人员。", "MusePad 無法確定要移除哪些網站資料。請解鎖後再試一次。如問題持續，請聯絡支援人員。")
                 } catch { result = unavailable }
             }
-            Button(cabinText("Cancel", "キャンセル"), role: .cancel) {
+            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {
                 browser.cancelSiteClear(value)
                 review = nil
             }
         } message: { _ in
             Text(cabinText("You’ll be signed out of sites in MusePad. Widget permissions are unchanged.",
-                           "MusePadで開いたサイトからログアウトします。ウィジェットの権限は変わりません。"))
+                           "MusePadで開いたサイトからログアウトします。ウィジェットの権限は変わりません。",
+                      "你将在 MusePad 中退出所有网站。小组件权限不会更改。", "你將在 MusePad 中登出所有網站。小工具權限不會變更。"))
         }
         .onChange(of: room.accessSession) { _, _ in endReview() }
         .onDisappear { endReview() }
@@ -456,7 +469,8 @@ struct BrowserSettings: View {
 
     private var unavailable: String {
         cabinText("Couldn’t confirm removal. Unlock the iPad, check free storage and try again.",
-                  "消去を確認できません。ロックの解除と空き容量を確認して再度お試しください。")
+                  "消去を確認できません。ロックの解除と空き容量を確認して再度お試しください。",
+                  "无法确认是否已移除。请解锁 iPad，检查可用存储空间后重试。", "無法確認是否已移除。請解鎖 iPad，檢查可用儲存空間後再試一次。")
     }
 }
 #endif

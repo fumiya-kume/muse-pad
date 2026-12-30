@@ -118,7 +118,8 @@ extension MuseMedia {
             }
             bus.media.invitationPresentation = .normal
             bus.media.invitation = String(topic.prefix(40))
-            bus.media.invitationDetail = cabinText("Preparing invitation", "お誘いを準備中")
+            bus.media.invitationDetail = cabinText("Preparing invitation", "お誘いを準備中",
+                 "正在准备邀请", "正在準備邀請")
             bus.panel = .chat
             bus.activity()
         }
@@ -172,7 +173,8 @@ extension MuseMedia {
         op.phase = .playing
         op.playsUntil = now + length
         if op.invitation {
-            bus.media.invitationDetail = cabinText("Playing invitation · microphone off", "お誘いを再生中・マイクはオフ")
+            bus.media.invitationDetail = cabinText("Playing invitation · microphone off", "お誘いを再生中・マイクはオフ",
+                 "正在播放邀请 · 麦克风已关闭", "正在播放邀請 · 麥克風已關閉")
         } else {
             if op.announcement { announce(true) }
             op.resolve(.success(["queued": true, "bytes": data.count,
@@ -218,10 +220,12 @@ extension MuseMedia {
             }
             op.phase = .answering
             if choices.handsFree && DeviceAudio.microphoneGranted {
-                bus.media.invitationDetail = cabinText("Connecting for your answer", "お返事を聞くために接続中")
+                bus.media.invitationDetail = cabinText("Connecting for your answer", "お返事を聞くために接続中",
+                 "正在连接以听取回复", "正在連線以聆聽回覆")
                 startCall(.answer, cue: false)
             } else {
-                bus.media.invitationDetail = cabinText("Use the buttons · microphone off", "ボタンでお返事ください・マイクはオフ")
+                bus.media.invitationDetail = cabinText("Use the buttons · microphone off", "ボタンでお返事ください・マイクはオフ",
+                 "请使用按钮回复 · 麦克风已关闭", "請使用按鈕回覆 · 麥克風已關閉")
                 op.window.ready(at: instant)
             }
         case .answering:
@@ -246,7 +250,8 @@ extension MuseMedia {
         op.task = nil
         bus.answer = nil
         bus.media.invitationPresentation = .connecting
-        bus.media.invitationDetail = cabinText("Connecting · microphone off", "接続中・マイクはオフ")
+        bus.media.invitationDetail = cabinText("Connecting · microphone off", "接続中・マイクはオフ",
+                 "正在连接 · 麦克风已关闭", "正在連線 · 麥克風已關閉")
         if let run = call, run.waitingAnswer {
             // Consume the button before close() can deliver callbacks.
             run.waitingAnswer = false

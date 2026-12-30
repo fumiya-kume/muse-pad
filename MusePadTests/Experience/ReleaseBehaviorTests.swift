@@ -26,6 +26,22 @@ final class ReleaseBehaviorTests: XCTestCase {
         XCTAssertThrowsError(try ReleaseCatalog.history(builds, exact: nil, since: "2.0"))
     }
 
+    func testReleaseDisplayPreservesThePublishersDayAcrossLanguagesAndLeavesProtocolDatesAlone() throws {
+        let published = "2024-02-29"
+        let build = PublishedBuild(version: try XCTUnwrap(CabinVersion("1")), date: published, changes: [])
+        let report = ReleaseReport(current: "1", catalog: [build])
+        for language in ["en_US", "ja_JP", "zh_Hans_CN", "zh_Hant_TW"] {
+            let label = ReleaseCatalog.displayedDate(published, locale: Locale(identifier: language))
+            XCTAssertTrue(label.contains("29"), language)
+            XCTAssertTrue(label.contains("2024"), language)
+            XCTAssertNotEqual(label, published, language)
+            XCTAssertEqual(report.update["current_date"] as? String, published)
+        }
+        for invalid in ["", "2026-02-29", "2025-12", "unavailable"] {
+            XCTAssertEqual(ReleaseCatalog.displayedDate(invalid), invalid)
+        }
+    }
+
     func testRejectsMalformedReleaseDataWithoutReportingCurrent() {
         for invalid in ["", "v", "1.2.", "-1", "1.0+test", "0.1.2.3", "1.0002", "１.２"] {
             XCTAssertNil(CabinVersion(invalid))

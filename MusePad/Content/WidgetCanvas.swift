@@ -70,9 +70,9 @@ struct WidgetCanvas: View {
             let scale = max(0, min(box.size.width / width, box.size.height / height))
             ZStack {
                 if failed {
-                    Label(cabinText("Widget unavailable", "表示できません"), systemImage: "exclamationmark.circle")
+                    Label(cabinText("Widget unavailable", "表示できません", "小组件暂不可用", "小工具暫時無法使用"), systemImage: "exclamationmark.circle")
                 } else if waiting {
-                    Label(cabinText("Trying again shortly", "しばらくして再表示します"), systemImage: "arrow.clockwise")
+                    Label(cabinText("Trying again shortly", "しばらくして再表示します", "即将重试", "即將重試"), systemImage: "arrow.clockwise")
                 } else if let image {
                     Image(decorative: image, scale: 1).resizable().scaledToFill()
                         .frame(width: width, height: height)
