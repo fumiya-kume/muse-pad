@@ -59,7 +59,8 @@ struct LinkRecordingPart: Identifiable {
 /// New approval is required even after a refusal on the first part.
 @MainActor final class LinkRecordingReview: Identifiable {
     let id = UUID()
-    let documents: [LinkMaterial]
+    private(set) var documents: [LinkMaterial]
+    let count: Int
     let owner: String
     let destination: LinkDestination
     let access: LinkTransferAccess
@@ -68,7 +69,7 @@ struct LinkRecordingPart: Identifiable {
     private var consumed = false
     private(set) var accepted = 0
     private(set) var uncertain: Int?
-    var remaining: Int { documents.count - accepted - (uncertain == nil ? 0 : 1) }
+    var remaining: Int { count - accepted - (uncertain == nil ? 0 : 1) }
 
     init(parts: [LinkRecordingPart], date: Date, seconds: Int, owner: String, destination: LinkDestination,
          client: LinkChatClient, access: LinkTransferAccess) throws {
@@ -83,6 +84,7 @@ struct LinkRecordingPart: Identifiable {
         self.node = client.node
         self.session = client.mux
         let when = ISO8601DateFormatter().string(from: date)
+        count = parts.count
         self.documents = parts.enumerated().map { index, part in
             let position = "\(index + 1)/\(parts.count)"
             let note = cabinText(
@@ -95,7 +97,10 @@ struct LinkRecordingPart: Identifiable {
         }
     }
 
-    func revoke() { access.invalidate() }
+    func revoke() {
+        access.invalidate()
+        documents.removeAll()
+    }
 
     func submit(approved: Bool, scope: String, client: LinkChatClient, current: LinkDestination,
                 authorized: @escaping () -> Bool, progress: (Int) -> Void = { _ in }) async throws {
@@ -107,10 +112,12 @@ struct LinkRecordingPart: Identifiable {
             guard let self else { return false }
             return self.access.permits() && authorized() && self.session === client.mux && !client.mux.closed
         }
-        for document in documents {
+        // An array iterator would keep every file alive across a suspension.
+        // Discard all unsubmitted bytes as soon as consent is withdrawn.
+        for index in 0..<count {
             try Task.checkCancellation()
-            guard permitted() else { throw LinkFailure.refused }
-            do { try await client.deliver(document, authorized: permitted) }
+            guard permitted(), documents.indices.contains(index) else { throw LinkFailure.refused }
+            do { try await client.deliver(documents[index], authorized: permitted) }
             catch LinkFailure.uncertain {
                 uncertain = accepted + 1
                 throw LinkFailure.uncertain

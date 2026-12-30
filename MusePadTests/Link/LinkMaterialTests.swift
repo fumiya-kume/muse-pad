@@ -1,5 +1,8 @@
 import XCTest
 import Foundation
+#if os(iOS)
+import SwiftUI
+#endif
 @testable import MusePad
 
 final class LinkMaterialTests: XCTestCase {
@@ -236,8 +239,215 @@ final class LinkMaterialTests: XCTestCase {
             XCTAssertEqual(request.accepted, mode == "ok" ? 3 : mode == "unapproved" ? 0 : 1)
             XCTAssertEqual(request.uncertain, ambiguous ? 2 : nil)
             XCTAssertEqual(request.remaining, 3 - request.accepted - (ambiguous ? 1 : 0))
+            XCTAssertTrue(request.documents.isEmpty, "A completed or revoked review cannot retain audio")
             XCTAssertEqual(posts, mode == "unapproved" ? 0 : mode == "ok" ? 3 : mode == "changed" ? 1 : 2)
             peer.mux.close()
         }
     }
 }
+
+#if os(iOS)
+extension LinkMaterialTests {
+    /// Exercise the real settings session and its permission observers with
+    /// synthetic Opus parts and the in-memory chat service.
+    @MainActor private func recordingRoom() throws -> RoomController {
+        let suite = "LinkMaterialTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let room = RoomController(defaults: defaults, installFeatures: { _, _ in })
+        room.foreground = true
+        room.bus.link.owner = "recording-fixture"
+        room.bus.link.status = .ready
+        room.bus.link.vaultAccess = .ready
+        room.bus.passcodeSet = true
+        room.bus.presenceAllowed = true
+        room.sync()
+        try openRecordingSettings(room)
+        return room
+    }
+
+    @MainActor private func openRecordingSettings(_ room: RoomController) throws {
+        room.present(.settings)
+        XCTAssertEqual(room.overlay, .unlock)
+        XCTAssertNil(LinkRecordingNotice.current(in: room))
+        let target = try XCTUnwrap(room.unlockTarget)
+        XCTAssertTrue(room.acceptUnlock(target))
+        room.sync()
+        XCTAssertTrue(room.bus.conditions.authorized)
+        XCTAssertEqual(room.destination(for: .unlock), .settings)
+    }
+
+    @MainActor private func recordingReview(in room: RoomController, client: LinkChatClient) throws -> LinkRecordingReview {
+        let owner = try XCTUnwrap(room.bus.link.verifiedMediaOwner)
+        let entry = room.accessSession
+        let settings = LinkTransferAccess.Settings(
+            foreground: room.$foreground, overlay: room.$overlay, entry: room.overlay,
+            destination: { [weak room] in room?.destination(for: $0) },
+            unlocked: room.$unlocked, verifiedLocally: room.unlocked)
+        let access = try LinkTransferAccess.review(in: room.bus, settings: settings, owner: owner,
+            target: .chat(.main, ""), notifications: NotificationCenter()) { [weak room] in
+                room?.accessSession == entry
+            }
+        return try LinkRecordingReview(parts: [part(1), part(2), part(3)], date: Date(timeIntervalSince1970: 12),
+            seconds: 210, owner: owner, destination: .main, client: client, access: access)
+    }
+
+    @MainActor func testInterruptedRecordingReportSurvivesPermissionLossAndAReopenedSettingsSession() async throws {
+        for secondPostStarted in [false, true] {
+            let room = try recordingRoom()
+            let bus = room.bus
+            let peer = LinkTestService()
+            defer { room.phaseChanged(.background); peer.mux.close() }
+            let client = LinkChatClient(mux: peer.mux, node: "node")
+            let item = try recordingReview(in: room, client: client)
+            var task: Task<Void, Never>?
+            var posts = 0
+            @MainActor func losePermission() {
+                bus.presenceAllowed = false
+                room.sync()
+                XCTAssertTrue(room.settingsAllowed)
+                XCTAssertFalse(item.access.permits())
+                XCTAssertNil(LinkRecordingNotice.current(in: room))
+                // Same effects as clearing a still-open sheet on permission loss.
+                item.revoke()
+                task?.cancel()
+                XCTAssertTrue(item.documents.isEmpty)
+            }
+            peer.handle = { [weak peer] frame in
+                guard let peer, frame.kind == 2 else { return }
+                if frame.path == "/chat/subscribe" {
+                    try peer.send(frame.stream, status: 200)
+                    return
+                }
+                XCTAssertEqual(frame.path, "/chat/stream")
+                posts += 1
+                if posts == 2 && secondPostStarted { losePermission() }
+                try peer.send(frame.stream, status: 202, end: true)
+            }
+            task = LinkRecordingNotice.submit(item, in: bus, send: { progress in
+                try await item.submit(approved: true, scope: item.owner, client: client,
+                                      current: .main, authorized: { bus.chatAllowed }) { accepted in
+                    progress(accepted)
+                    XCTAssertEqual(LinkRecordingNotice.current(in: room)?.accepted, accepted)
+                    if accepted == 1 && !secondPostStarted { losePermission() }
+                }
+            })
+            let started = try XCTUnwrap(task)
+            XCTAssertFalse(try XCTUnwrap(LinkRecordingNotice.current(in: room)).finished)
+            await started.value
+            XCTAssertTrue(started.isCancelled)
+            XCTAssertTrue(item.documents.isEmpty)
+            XCTAssertNil(LinkRecordingNotice.current(in: room))
+            room.closeOverlay()
+            bus.presenceAllowed = true
+            room.sync()
+            XCTAssertNil(LinkRecordingNotice.current(in: room))
+            try openRecordingSettings(room)
+            let result = try XCTUnwrap(LinkRecordingNotice.current(in: room))
+            XCTAssertTrue(result.finished)
+            XCTAssertEqual(result.id, item.id)
+            XCTAssertEqual(result.total, 3)
+            XCTAssertEqual(result.accepted, 1)
+            XCTAssertEqual(result.uncertain, secondPostStarted ? 2 : nil)
+            XCTAssertEqual(result.remaining, secondPostStarted ? 1 : 2)
+            for language in CabinLanguage.allCases {
+                let message = result.message(in: language)
+                XCTAssertEqual(message.contains("Muse"), secondPostStarted)
+                XCTAssertFalse(message.contains("part-"))
+                XCTAssertFalse(message.contains(item.owner))
+                XCTAssertFalse(message.contains("1970"))
+                XCTAssertFalse(message.contains(language.select("All 3", "すべて", "全部", "全部")))
+            }
+            XCTAssertFalse(item.access.permits())
+            XCTAssertNil(LinkRecordingNotice.submit(item, in: bus, send: { _ in XCTFail("Replayed a submission") }))
+            result.dismiss(in: room)
+            XCTAssertNil(bus.recordingNotice)
+            XCTAssertEqual(posts, secondPostStarted ? 2 : 1)
+        }
+    }
+
+    @MainActor func testRecordingReportCannotCrossRegistrationEvenIfTheSameOwnerReturns() async throws {
+        for erase in [false, true] {
+            let room = try recordingRoom()
+            let bus = room.bus
+            let peer = LinkTestService()
+            defer { room.phaseChanged(.background); peer.mux.close() }
+            let client = LinkChatClient(mux: peer.mux, node: "node")
+            let item = try recordingReview(in: room, client: client)
+            peer.handle = { [weak peer] frame in
+                guard let peer, frame.kind == 2 else { return }
+                try peer.send(frame.stream, status: 200, end: frame.path == "/chat/stream")
+            }
+            let pending = try XCTUnwrap(LinkRecordingNotice.submit(item, in: bus, send: { progress in
+                try await item.submit(approved: true, scope: item.owner, client: client,
+                                      current: .main, authorized: { true }) { accepted in
+                    progress(accepted)
+                    XCTAssertEqual(accepted, 1)
+                    XCTAssertEqual(bus.recordingNotice?.accepted, 1)
+                    if erase {
+                        bus.discardOwner()
+                        XCTAssertNil(bus.recordingNotice)
+                        bus.link = RoomLinkState()
+                    } else { bus.link.owner = "another-registration" }
+                    XCTAssertNil(bus.recordingNotice)
+                    bus.link.owner = item.owner
+                    bus.link.status = .ready
+                    bus.link.vaultAccess = .ready
+                }
+            }))
+            await pending.value
+            XCTAssertNil(bus.recordingNotice)
+            XCTAssertTrue(item.documents.isEmpty)
+            XCTAssertEqual(peer.seen.filter { $0.path == "/chat/stream" }.count, 1)
+        }
+    }
+
+    @MainActor func testRecordingReceiptShowsAllOnlyAfterAllRepliesAndAStaleDismissCannotHideANewerOne() async throws {
+        let room = try recordingRoom()
+        let bus = room.bus
+        let peer = LinkTestService()
+        defer { room.phaseChanged(.background); peer.mux.close() }
+        let client = LinkChatClient(mux: peer.mux, node: "node")
+        peer.handle = { [weak peer] frame in
+            guard let peer, frame.kind == 2 else { return }
+            try peer.send(frame.stream, status: 200, end: frame.path == "/chat/stream")
+        }
+        var previous: LinkRecordingNotice?
+        for _ in 0..<2 {
+            let item = try recordingReview(in: room, client: client)
+            let pending = try XCTUnwrap(LinkRecordingNotice.submit(item, in: bus, send: { progress in
+                try await item.submit(approved: true, scope: item.owner, client: client,
+                                      current: .main, authorized: { true }, progress: progress)
+            }))
+            XCTAssertNil(LinkRecordingNotice.submit(item, in: bus, send: { _ in XCTFail("Duplicate send") }))
+            let waiting = try XCTUnwrap(LinkRecordingNotice.current(in: room))
+            waiting.dismiss(in: room)
+            XCTAssertEqual(LinkRecordingNotice.current(in: room), waiting)
+            await pending.value
+            let result = try XCTUnwrap(LinkRecordingNotice.current(in: room))
+            XCTAssertTrue(result.finished)
+            XCTAssertEqual(result.accepted, 3)
+            XCTAssertEqual(result.remaining, 0)
+            XCTAssertNil(result.uncertain)
+            XCTAssertTrue(result.message(in: .english).contains("Later processing is unconfirmed"))
+            XCTAssertTrue(item.documents.isEmpty)
+            previous?.dismiss(in: room)
+            XCTAssertEqual(bus.recordingNotice, result)
+            previous = result
+        }
+        XCTAssertEqual(peer.seen.filter { $0.path == "/chat/stream" }.count, 6)
+        bus.link.vaultAccess = .locked
+        room.sync()
+        XCTAssertNil(room.overlay)
+        XCTAssertNil(LinkRecordingNotice.current(in: room))
+        previous?.dismiss(in: room)
+        XCTAssertEqual(bus.recordingNotice, previous)
+        bus.link.vaultAccess = .ready
+        room.sync()
+        try openRecordingSettings(room)
+        XCTAssertEqual(LinkRecordingNotice.current(in: room), previous)
+        bus.discardOwner()
+        XCTAssertNil(bus.recordingNotice)
+    }
+}
+#endif

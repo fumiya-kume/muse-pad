@@ -2,6 +2,100 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// A submission can outlive its settings sheet. Keep only counts and the
+/// registration and request keys in the room, never files or send authority.
+struct LinkRecordingNotice: Equatable {
+    let id: UUID
+    private let owner: String
+    let total: Int
+    let accepted: Int
+    let uncertain: Int?
+    let remaining: Int
+    let finished: Bool
+
+    @MainActor private init(_ item: LinkRecordingReview, finished: Bool) {
+        id = item.id
+        owner = item.owner
+        total = item.count
+        accepted = item.accepted
+        uncertain = item.uncertain
+        remaining = item.remaining
+        self.finished = finished
+    }
+
+    @MainActor static func submit(
+        _ item: LinkRecordingReview, in bus: RoomBus,
+        send: @escaping @MainActor (_ progress: (Int) -> Void) async throws -> Void,
+        completion: @escaping @MainActor () -> Void = {}
+    ) -> Task<Void, Never>? {
+        guard bus.recordingNotice?.finished != false, bus.link.verifiedMediaOwner == item.owner,
+              !bus.link.sending, bus.chatAllowed, item.access.permits(), item.documents.count == item.count
+        else { return nil }
+        bus.recordingNotice = Self(item, finished: false)
+        return Task { @MainActor in
+            defer {
+                // Even cancellation after a partial transfer owes a result.
+                item.revoke()
+                update(item, finished: true, in: bus)
+                completion()
+            }
+            guard !Task.isCancelled, bus.recordingNotice?.id == item.id, item.access.permits() else { return }
+            // The review tracks confirmed, uncertain and undelivered parts
+            // separately, including when the transfer throws or is canceled.
+            try? await send { _ in update(item, finished: false, in: bus) }
+        }
+    }
+
+    @MainActor private static func update(_ item: LinkRecordingReview, finished: Bool, in bus: RoomBus) {
+        // The view or phone permission may already be gone. A late completion
+        // cannot restore a discarded registration or replace a newer result.
+        guard let prior = bus.recordingNotice, !prior.finished, prior.id == item.id,
+              prior.owner == bus.link.owner else { return }
+        bus.recordingNotice = Self(item, finished: finished)
+    }
+
+    @MainActor static func current(in room: RoomController) -> Self? {
+        let bus = room.bus
+        guard let notice = bus.recordingNotice, notice.owner == bus.link.verifiedMediaOwner,
+              bus.conditions.owner == notice.owner, room.foreground, room.settingsAllowed,
+              let overlay = room.overlay, room.destination(for: overlay) == .settings,
+              bus.conditions.foreground, bus.conditions.authorized, bus.conditions.modal, bus.chatAllowed,
+              !bus.conditions.phoneBusy, !bus.phoneBusy, !bus.phoneCardVisible, !bus.phonePromptVisible,
+              !bus.browserVisible, !bus.trainingVisible, bus.spokenPromptID == nil else { return nil }
+        return notice
+    }
+
+    @MainActor func dismiss(in room: RoomController) {
+        guard finished, Self.current(in: room) == self else { return }
+        room.bus.recordingNotice = nil
+    }
+
+    func message(in language: CabinLanguage = .current) -> String {
+        let parts = total == 1 ? "1 part" : "\(total) parts"
+        if !finished {
+            return language.select("Received \(accepted) of \(parts).", "全\(total)件中\(accepted)件を受領しました。",
+                                   "已接收 \(accepted)/\(total) 个片段。", "已接收 \(accepted)/\(total) 個片段。")
+        }
+        if accepted == total && uncertain == nil {
+            let received = total == 1 ? "1 part received." : "All \(total) parts received."
+            return language.select(received + " Later processing is unconfirmed.",
+                                   "\(total)件すべて受領されました。受領後の処理は未確認です。",
+                                   "全部 \(total) 个片段均已接收。后续处理尚未确认。", "全部 \(total) 個片段均已接收。後續處理尚未確認。")
+        }
+        let counts = language.select(
+            "Received \(accepted) of \(parts). \(remaining) did not arrive.",
+            "全\(total)件のうち、受領\(accepted)件、未達\(remaining)件です。",
+            "共 \(total) 个片段，已接收 \(accepted) 个，未送达 \(remaining) 个。",
+            "共 \(total) 個片段，已接收 \(accepted) 個，未送達 \(remaining) 個。")
+        guard let uncertain else { return counts }
+        return counts + language.select(
+            " Receipt of part \(uncertain) is unknown. Check Muse before sharing again.",
+            "\(uncertain)件目の受領は不明です。再提出の前にMuseで確認してください。",
+            "第 \(uncertain) 个片段是否已接收尚不确定。再次分享前请先到 Muse 核对。",
+            "第 \(uncertain) 個片段是否已接收尚未確定。再次分享前請先到 Muse 核對。")
+    }
+}
+
 @MainActor struct LinkRecordingScreen: View {
     @ObservedObject var bus: RoomBus
     let link: MuseLink
@@ -17,14 +111,51 @@ import UniformTypeIdentifiers
     @State private var status = ""
     @State private var attempt = UUID()
 
+    // Keep file bytes out of retained rows after a selection is revoked.
+    private struct Row: Identifiable {
+        let id: UUID
+        let index: Int
+        let name: String
+        let detail: String
+    }
+
+    private var rows: [Row] {
+        parts.enumerated().map { index, part in
+            Row(id: part.id, index: index, name: part.source.name,
+                detail: part.length + " · " + CabinLanguage.current.byteCount(part.source.bytes.count))
+        }
+    }
+
+    private var selectionVisible: Bool {
+        guard let owner else { return true }
+        return owner == bus.link.verifiedMediaOwner && owner == bus.conditions.owner &&
+            room.foreground && room.settingsAllowed && bus.chatAllowed && !bus.phoneBusy && !bus.phoneCardVisible
+    }
+
     var body: some View {
         Form {
-            if let review { contents(review) }
-            else { editing.disabled(operation != nil) }
-            if !status.isEmpty { Text(status) }
-            if operation != nil { ProgressView() }
-            if review == nil && (operation != nil || !parts.isEmpty) {
-                Button(cabinText("Cancel and discard selection", "取消して選択を破棄", "取消并清除所选文件", "取消並清除所選檔案"), role: .cancel) { clear() }
+            if let notice = LinkRecordingNotice.current(in: room) {
+                Section {
+                    Text(verbatim: notice.message()).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("recording.receipt")
+                    if notice.finished {
+                        Button(cabinText("Dismiss", "閉じる", "关闭", "關閉")) { notice.dismiss(in: room) }
+                            .accessibilityIdentifier("recording.dismissReceipt")
+                    }
+                } header: {
+                    Text(notice.finished
+                         ? cabinText("Last submission", "直近の提出結果", "上次提交结果", "最近一次提交結果")
+                         : cabinText("Submission status", "提出状況", "提交状态", "提交狀態"))
+                }
+            }
+            if selectionVisible {
+                if let review { contents(review) }
+                else { editing.disabled(operation != nil || bus.recordingNotice?.finished == false) }
+                if !status.isEmpty { Text(status) }
+                if operation != nil { ProgressView() }
+                if review == nil && (operation != nil || !parts.isEmpty) {
+                    Button(cabinText("Cancel and discard selection", "取消して選択を破棄", "取消并清除所选文件", "取消並清除所選檔案"), role: .cancel) { clear() }
+                }
             }
         }
         .navigationTitle(cabinText("Call recording", "通話記録の提出", "提交通话录音", "提交通話錄音"))
@@ -37,6 +168,9 @@ import UniformTypeIdentifiers
         .onChange(of: duration) { _, _ in permitted = false }
         .onChange(of: start) { _, _ in permitted = false }
         .onChange(of: bus.link.owner) { _, _ in clear() }
+        .onChange(of: bus.link.verifiedMediaOwner) { _, current in
+            if let owner, owner != current { clear() }
+        }
         .onChange(of: bus.conditions.foreground) { _, active in if !active && owner != nil { clear() } }
         .onChange(of: bus.conditions.authorized) { _, active in if !active && owner != nil { clear() } }
         .onChange(of: bus.chatPermissionRevision) { _, _ in clear() }
@@ -62,18 +196,21 @@ import UniformTypeIdentifiers
         Section {
             Button(cabinText("Verify and choose files", "本人確認してファイルを選ぶ", "验证身份并选择文件", "驗證身分並選擇檔案"), action: choose)
                 .disabled(!bus.chatAllowed || !room.settingsAllowed || bus.link.status != .ready)
-            ForEach(Array(parts.enumerated()), id: \.element.id) { index, part in
+            ForEach(rows) { row in
                 HStack {
                     VStack(alignment: .leading) {
-                        Text("\(index + 1). " + part.source.name)
-                        Text(part.length + " · " + CabinLanguage.current.byteCount(part.source.bytes.count)).font(.caption.monospacedDigit())
+                        Text(verbatim: "\(row.index + 1). " + row.name)
+                        Text(verbatim: row.detail).font(.caption.monospacedDigit())
                     }
                     Spacer()
-                    if index > 0 {
-                        Button { parts.swapAt(index - 1, index) } label: { Image(systemName: "arrow.up") }
+                    if row.index > 0 {
+                        Button {
+                            guard parts.indices.contains(row.index), parts[row.index].id == row.id else { return }
+                            parts.swapAt(row.index - 1, row.index)
+                        } label: { Image(systemName: "arrow.up") }
                             .accessibilityLabel(cabinText("Move up", "上へ移動", "上移", "上移")).buttonStyle(.borderless)
                     }
-                    Button(role: .destructive) { parts.removeAll { $0.id == part.id } } label: {
+                    Button(role: .destructive) { parts.removeAll { $0.id == row.id } } label: {
                         Image(systemName: "minus.circle")
                     }.buttonStyle(.borderless).accessibilityLabel(cabinText("Remove", "一覧から外す", "移除", "移除"))
                 }
@@ -113,11 +250,16 @@ import UniformTypeIdentifiers
                            "檔案會在此對話中分享，並請求接收者在使用後刪除副本。無法保證遠端刪除，摘要也可能保留。接收檔案並不代表能完成轉錄。"))
         } header: { Text(cabinText("Review before sending", "送信前の確認", "发送前核对", "傳送前核對")) }
         ForEach(item.documents.indices, id: \.self) { index in
-            let document = item.documents[index]
-            Section {
-                Text(document.attachment.file ?? "").font(.headline)
-                Text(CabinLanguage.current.byteCount(document.attachment.bytes.count) + " · audio/ogg").font(.caption.monospacedDigit())
-                Text(document.note)
+            // A deferred row may be evaluated after the review was revoked.
+            if item.documents.indices.contains(index) {
+                let name = item.documents[index].attachment.file ?? ""
+                let size = item.documents[index].attachment.bytes.count
+                let note = item.documents[index].note
+                Section {
+                    Text(verbatim: name).font(.headline)
+                    Text(CabinLanguage.current.byteCount(size) + " · audio/ogg").font(.caption.monospacedDigit())
+                    Text(verbatim: note)
+                }
             }
         }
         Section {
@@ -180,6 +322,8 @@ import UniformTypeIdentifiers
             let access = try link.transferAccess(.chat(chat, ""), in: room)
             review = try LinkRecordingReview(parts: parts, date: start, seconds: seconds, owner: owner,
                                              destination: chat, client: link.chats.client(), access: access)
+            // The review is now the sole owner of the selected files.
+            parts.removeAll()
             status = ""
         } catch { status = cabinText("Check the connection and chat.", "接続と会話先を確認してください。", "请检查连接和目标对话。", "請檢查連線和目標對話。") }
     }
@@ -187,45 +331,22 @@ import UniformTypeIdentifiers
     private func submit(_ item: LinkRecordingReview) {
         guard item === review, operation == nil else { return }
         let id = attempt
-        operation = Task { @MainActor in
-            defer {
-                if attempt == id {
-                    operation = nil
-                    review = nil
-                    permitted = false
-                    parts.removeAll()
-                    duration = ""
-                }
-            }
-            do {
-                try await link.chats.shareRecording(item) { accepted in
-                    if attempt == id { status = cabinText("Received \(accepted)/\(item.documents.count)", "受領 \(accepted)/\(item.documents.count)件",
-                              "已接收 \(accepted)/\(item.documents.count) 个片段", "已接收 \(accepted)/\(item.documents.count) 個片段") }
-                }
-                if attempt == id {
-                    status = cabinText("All \(item.accepted) parts received. Later processing is unconfirmed.",
-                                       "\(item.accepted)件すべて受領されました。受領後の処理は未確認です。",
-                              "全部 \(item.accepted) 个片段均已接收。后续处理尚未确认。", "全部 \(item.accepted) 個片段均已接收。後續處理尚未確認。")
-                }
-            } catch {
-                guard attempt == id else { return }
-                let pending = item.uncertain.map {
-                    cabinText(" Part \($0) is unconfirmed. Check Muse before sharing again.",
-                              " \($0)件目の受領は不明です。再提出の前にMuseで確認してください。",
-                              "第 \($0) 个片段是否已接收尚不确定。再次分享前请先到 Muse 核对。", "第 \($0) 個片段是否已接收尚未確定。再次分享前請先到 Muse 核對。")
-                } ?? ""
-                status = cabinText("Received \(item.accepted). Not delivered \(item.remaining).",
-                                   "受領 \(item.accepted)件、未達 \(item.remaining)件。",
-                          "已接收 \(item.accepted) 个，未送达 \(item.remaining) 个。", "已接收 \(item.accepted) 個，未送達 \(item.remaining) 個。") + pending
-            }
-        }
+        operation = LinkRecordingNotice.submit(item, in: bus, send: { progress in
+            try await link.chats.shareRecording(item, progress: progress)
+        }, completion: {
+            guard attempt == id else { return }
+            operation = nil
+            review = nil
+            owner = nil
+            permitted = false
+            duration = ""
+            start = .now
+        })
+        if operation == nil { clear() }
     }
 
     private func revokeReview() {
-        guard let review else { return }
-        review.revoke()
-        if operation != nil { operation?.cancel() }
-        else { clear() }
+        if review != nil { clear() }
     }
 
     private func clear() {
@@ -239,6 +360,7 @@ import UniformTypeIdentifiers
         permitted = false
         choosing = false
         duration = ""
+        start = .now
         status = ""
     }
 }

@@ -156,8 +156,10 @@ struct RoomWidget: Identifiable, Equatable {
     /// Entering or leaving the same chat keeps the request valid. A change
     /// of destination, even a round trip, retires the earlier request.
     private(set) var shortcutDestinationRevision: UInt64 = 0
+    @Published var recordingNotice: LinkRecordingNotice?
     @Published var link = RoomLinkState() {
         didSet {
+            if link.owner != oldValue.owner, recordingNotice != nil { recordingNotice = nil }
             let previousThread = oldValue.activeChat == nil ? oldValue.selectionID : oldValue.activeChatID
             let currentThread = link.activeChat == nil ? link.selectionID : link.activeChatID
             if link.selection != oldValue.selection || link.selectionID != oldValue.selectionID ||
@@ -359,6 +361,7 @@ struct RoomWidget: Identifiable, Equatable {
     }
     /// Link calls synchronously before admitting any different owner and on revocation.
     func discardOwner() {
+        recordingNotice = nil
         endCall()
         lineDestination = nil
         registeredTraining = []
