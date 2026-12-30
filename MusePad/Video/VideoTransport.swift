@@ -75,6 +75,7 @@ private final class VideoSocket {
     var ready = false
     var waiting = false
     var receiving = false
+    var retryReceiveAt: Double?
     var pending = 0
 
     func mayContinue(after error: NWError) -> Bool {
@@ -216,6 +217,7 @@ final class VideoTransport: VideoStream {
     private func listen(_ socket: VideoSocket) {
         guard owns(socket), !socket.receiving, !socket.waiting else { return }
         socket.receiving = true
+        socket.retryReceiveAt = nil
         let next: @Sendable (Data?, NWConnection.ContentContext?, Bool, NWError?) -> Void = {
             [weak self, weak socket] data, _, complete, error in
             guard let self, let socket, self.owns(socket) else { return }
@@ -232,10 +234,7 @@ final class VideoTransport: VideoStream {
             if let error, socket.mayContinue(after: error) {
                 // Avoid a tight loop on repeated local congestion. The
                 // consent and RTP deadlines remain active while waiting.
-                self.queue.asyncAfter(deadline: .now() + .milliseconds(20)) { [weak self, weak socket] in
-                    guard let self, let socket else { return }
-                    self.listen(socket)
-                }
+                socket.retryReceiveAt = self.now + 0.020
             } else if error != nil || (socket.path.tcp && complete) || data == nil {
                 self.lost(socket)
             } else { self.listen(socket) }
@@ -348,6 +347,11 @@ final class VideoTransport: VideoStream {
         let instant = now
         if consent.selected == nil, instant >= deadline { finish("video_timeout"); return }
         if let reason = consent.failure(now: instant) { finish(reason); return }
+        // This timer runs on the socket owner queue. Teardown removes
+        // the socket, so a pending retry can never outlive its connection.
+        for socket in sockets.values {
+            if let due = socket.retryReceiveAt, instant >= due, !socket.waiting { listen(socket) }
+        }
         for request in consent.checks(now: instant) {
             if let socket = sockets[request.path] { write(binding.request(request), to: socket) }
         }

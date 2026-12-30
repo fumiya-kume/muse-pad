@@ -53,8 +53,8 @@ enum RecordedSpeech {
             var opened: AudioFileID?
             let status = AudioFileOpenWithCallbacks(Unmanaged.passUnretained(storage).toOpaque(), {
                 context, offset, length, target, written in
-                read(context, offset, length, target, written)
-            }, nil, { context in size(context) }, nil, kAudioFileMP3Type, &opened)
+                RecordedSpeech.read(context, offset, length, target, written)
+            }, nil, { context in RecordedSpeech.size(context) }, nil, kAudioFileMP3Type, &opened)
             guard status == noErr, let file = opened else { return nil }
             defer { AudioFileClose(file) }
             var wrapped: ExtAudioFileRef?
