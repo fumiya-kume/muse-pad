@@ -49,6 +49,11 @@ import XCTest
         try receive(["type": "input_audio_buffer.speech_started", "item_id": id])
     }
 
+    func accept(_ id: String) throws {
+        try receive(["type": "hatch.voice.turn_started", "item_id": id,
+                     "submission_message_id": "submission-" + id])
+    }
+
     func caption(_ id: String, _ text: String) throws {
         try receive(["type": "conversation.item.input_audio_transcription.completed",
                      "item_id": id, "transcript": text])
@@ -65,9 +70,139 @@ import XCTest
         XCTAssertFalse(run.thinking)
         XCTAssertTrue(run.transcriptIDs.isEmpty)
     }
+
+    /// Keep the control channel live until the caption has been processed.
+    /// Both the registered command and the local shortcut use this display
+    /// callback, so repeating the same setting is observable without hardware.
+    func withRemoteBrightnessBeforeCaption(_ caption: () throws -> Void) async throws {
+        var levels = [Int]()
+        bus.setBrightness = { levels.append($0); return $0 }
+        DisplayCommands.install(in: bus)
+        let operation = try XCTUnwrap(bus.commands["display.set_brightness"])
+        let control = LinkControl(commands: [operation.name: operation])
+        control.onAction = bus.remoteAction
+        let peer = LinkTestService()
+        var result: LinkObject?
+        peer.handle = { [weak peer] frame in
+            guard let peer, frame.kind == 4 else { return }
+            var decoder = LinkRecords()
+            let record = try XCTUnwrap(decoder.read(frame.body).first)
+            if record["method"] as? String == "link.register" {
+                let id = try XCTUnwrap(record["id"] as? String)
+                let acknowledgement = try LinkRecords.encode(["id": id, "ok": true])
+                let invocation = try LinkRecords.encode(["method": "link.invoke", "id": "brightness",
+                                                         "command": operation.name, "params": ["percent": 40]])
+                try peer.send(frame.stream, status: 200, body: acknowledgement + invocation)
+            } else {
+                result = record
+            }
+        }
+        let worker = Task { @MainActor in try await control.run(peer.mux, node: "sample") }
+        defer { control.stop(); peer.mux.close(); worker.cancel() }
+        let limit = ContinuousClock.now.advanced(by: .seconds(5))
+        while result == nil {
+            guard ContinuousClock.now < limit else { throw LinkFailure.timeout }
+            await Task.yield()
+        }
+        let record = try XCTUnwrap(result)
+        XCTAssertEqual(record["method"] as? String, "link.result")
+        XCTAssertEqual(record["id"] as? String, "brightness")
+        XCTAssertEqual(LinkWire.bool(record["ok"]), true)
+        let payload = try XCTUnwrap(record["payload"] as? LinkObject)
+        XCTAssertEqual(LinkWire.integer(payload["percent"]), 40)
+        XCTAssertEqual(levels, [40])
+        XCTAssertTrue(media.call === run)
+        XCTAssertTrue(run.transcriptIDs.isEmpty)
+        try caption()
+        XCTAssertEqual(levels, [40], "The caption must not repeat the completed display action.")
+    }
 }
 
 final class OpeningUtteranceTests: XCTestCase {
+    @MainActor func testAcceptedWakeWithoutSpeechStartUsesEarlySuccessOnceOnItsOwnCaption() async throws {
+        for saved in [false, true] {
+            let room = try TurnRoom(.wake)
+            room.bus.media.deferringCard = true
+            let phrase = saved ? "朝の明るさ" : "Set brightness to forty percent now"
+            if saved {
+                _ = try room.media.choices.shortcuts.register(phrase, rules: [
+                    ["command": "display.set_brightness", "params": ["percent": 40]]
+                ], widgets: [])
+            }
+            try room.accept("opening")
+            XCTAssertEqual(room.run.firstAcceptedAtStart, 0)
+            XCTAssertEqual(room.run.speechStarts, 0)
+            XCTAssertTrue(room.run.thinking)
+            try await room.withRemoteBrightnessBeforeCaption {
+                XCTAssertTrue(room.run.remoteSuccess.hasSuccess(now: room.media.now))
+                XCTAssertTrue(room.bus.media.deferringCard)
+                try room.caption("opening", "ねえ Muse, " + phrase)
+                XCTAssertEqual(room.run.transcriptIDs, ["opening"])
+                XCTAssertNil(room.media.call)
+                XCTAssertNil(room.media.pendingAction)
+                XCTAssertFalse(room.bus.media.deferringCard)
+                XCTAssertTrue(room.bus.lines.isEmpty)
+            }
+        }
+    }
+
+    @MainActor func testIdleGreetingAndUnacceptedResponseDoNotCreditTheNextWakeRequest() async throws {
+        enum Stage: CaseIterable { case idle, greeting, awaitingAcceptance }
+        for stage in Stage.allCases {
+            let room = try TurnRoom(.wake)
+            if stage != .idle {
+                var response: LinkObject = ["id": "answer"]
+                if stage == .awaitingAcceptance { response["submission_message_id"] = "submission-opening" }
+                try room.receive(["type": "response.created", "response": response])
+            }
+            XCTAssertEqual(room.run.pending, stage != .idle)
+            XCTAssertFalse(room.run.thinking)
+            XCTAssertNil(room.run.firstAcceptedAtStart)
+            try await room.withRemoteBrightnessBeforeCaption {
+                XCTAssertFalse(room.run.remoteSuccess.hasSuccess(now: room.media.now))
+                try room.accept("opening")
+                let phrase = "ねえ Muse, Set brightness to forty percent now"
+                try room.caption("opening", phrase)
+                XCTAssertTrue(room.media.call === room.run)
+                XCTAssertNotNil(room.run.intentUntil)
+                XCTAssertEqual(room.bus.lines.last?.text, phrase)
+            }
+            room.media.finishCall(cue: false)
+        }
+    }
+
+    @MainActor func testEarlySuccessCannotCloseAQuestionOrAnotherAcceptedUtterance() async throws {
+        enum Change: CaseIterable { case question, newSpeech, replacedWithoutSpeechStart }
+        for change in Change.allCases {
+            let room = try TurnRoom(.wake)
+            try room.accept("opening")
+            try await room.withRemoteBrightnessBeforeCaption {
+                XCTAssertTrue(room.run.remoteSuccess.hasSuccess(now: room.media.now))
+                let request = "ねえ Muse, Set brightness to forty percent now"
+                if change == .question {
+                    try room.caption("opening", request + "?")
+                    XCTAssertEqual(room.bus.lines.last?.text, request + "?")
+                } else {
+                    if change == .newSpeech {
+                        try room.begin("another")
+                    } else {
+                        try room.receive(["type": "hatch.voice.input_suppressed", "item_id": "opening"])
+                    }
+                    try room.accept("another")
+                    try room.caption("opening", request)
+                    XCTAssertTrue(room.run.transcriptIDs.isEmpty)
+                    try room.caption("another", request)
+                    XCTAssertEqual(room.run.transcriptIDs, ["another"])
+                    XCTAssertEqual(room.bus.lines.last?.text, request)
+                }
+                XCTAssertTrue(room.media.call === room.run)
+                XCTAssertNil(room.run.intentUntil)
+                XCTAssertNil(room.bus.remoteAction("display.set_brightness", ["percent": 40]))
+            }
+            room.media.finishCall(cue: false)
+        }
+    }
+
     @MainActor func testNewSpeechCannotInheritFirstOnlyGoodbyeFromSuppressedTranscript() throws {
         for observedStart in [true, false] {
             let room = try TurnRoom()

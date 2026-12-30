@@ -290,12 +290,15 @@ extension MuseMedia {
     }
 
     private func acceptsRemoteAction(_ run: LiveAudioCall) -> Bool {
-        sameShortcutDestination(run) && run.origin == .wake && !run.video && !run.voiced &&
+        // Link can accept the opening turn before either a speech-start
+        // event or the caption. Pending work alone is not an accepted turn.
+        let beforeCaption = run.openingUtterance &&
+            (run.speechStarts == 1 || run.firstAcceptedAtStart == 0)
+        return sameShortcutDestination(run) && run.origin == .wake && !run.video && !run.voiced &&
         run.drainUntil == nil && !run.privacyHeld && bus?.trainingVisible == false &&
         bus?.spokenPromptID == nil && run.spokenPromptAtStart == nil &&
         choices.shortcuts.enabled && (run.allowShortcuts || run.intentUntil != nil) &&
-        run.speechStarts <= 1 && run.transcriptIDs.count <= 1 &&
-        (run.speechStarts == 1 || !run.transcriptIDs.isEmpty) &&
+        run.speechStarts <= 1 && (beforeCaption || run.transcriptIDs.count == 1) &&
         (run.actionScope == nil || run.actionScope == ShortcutRequestScope(self)) && canCall
     }
 
