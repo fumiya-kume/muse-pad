@@ -56,7 +56,8 @@ import XCTest
 
     func request() throws -> VoiceNoteDestination {
         let composer = try XCTUnwrap(VoiceNoteComposer(room: room))
-        return VoiceNoteDestination(owner: owner, bus: bus, generation: media.generation, composer: composer)
+        return VoiceNoteDestination(owner: owner, bus: bus, generation: media.generation, composer: composer,
+                                    speechGrant: media.noteSpeechGrant)
     }
 
     func granted(_ request: VoiceNoteDestination) {
@@ -249,7 +250,7 @@ final class VoiceNoteComposerTests: XCTestCase {
 
     @MainActor func testReleasingTheRoomDuringPlaybackStopsTheCurrentReplyBeforeTheNextBuffer() async throws {
         var bus: RoomBus? = RoomBus()
-        weak var live = bus
+        let live = { [weak bus] in bus }
         let owner = UUID().uuidString
         bus?.link.owner = owner
         bus?.link.vaultAccess = .ready
@@ -262,8 +263,13 @@ final class VoiceNoteComposerTests: XCTestCase {
         var scheduled = 0
         try await media.playLocalReply(feed, id: id) { _, played in
             scheduled += 1
+            XCTAssertEqual(live()?.link.verifiedMediaOwner, owner)
+            XCTAssertTrue(media.bus === bus)
+            XCTAssertEqual(media.speechID, id)
+            XCTAssertTrue(media.localSpeech === feed)
             bus = nil
-            XCTAssertNil(live)
+            XCTAssertNil(live())
+            XCTAssertNil(media.bus)
             played()
         }
         XCTAssertEqual(scheduled, 1)
@@ -273,6 +279,8 @@ final class VoiceNoteComposerTests: XCTestCase {
         XCTAssertFalse(media.localRead)
         XCTAssertThrowsError(try feed.next(at: media.now))
         try await media.playLocalReply(feed, id: id) { _, _ in XCTFail("No room to receive a late reply") }
+        XCTAssertNil(live())
+        XCTAssertNil(media.speechID)
     }
 
     @MainActor func testMuteLossOfOutputPhoneAndConsentCannotRequeueAReply() async throws {
@@ -383,6 +391,7 @@ final class VoiceNoteComposerTests: XCTestCase {
     @MainActor func testVisibleDiscardAndNormalAutomaticDeliveryBySilenceAndTimeLimit() async throws {
         let f = try NoteRoom()
         defer { f.close() }
+        f.media.volume = 80
         f.media.choices.spokenNotes = true
         let request = try f.request()
         f.granted(request)
@@ -409,6 +418,47 @@ final class VoiceNoteComposerTests: XCTestCase {
         XCTAssertEqual(f.aloud, [true, true])
         XCTAssertFalse(f.bus.media.noteRecording)
         XCTAssertFalse(f.bus.media.capturing)
+    }
+
+    @MainActor func testMutedNoteStillDeliversOnceAndOnlyANewRequestCanSpeak() async throws {
+        let f = try NoteRoom()
+        let old = UserDefaults.standard.object(forKey: "voice.gain")
+        defer {
+            f.close()
+            UserDefaults.standard.set(old, forKey: "voice.gain")
+        }
+        f.media.choices.spokenNotes = true
+        for edge in ["permission", "send", "capture", "encoding", "consent", "fresh"] {
+            f.media.applyGain(edge == "permission" || edge == "send" ? 0 : 80, feedback: false)
+            let request = try f.request()
+            if edge == "permission" { f.media.applyGain(80, feedback: false) }
+            f.granted(request)
+            f.speak()
+            if edge == "capture" {
+                f.media.applyGain(0, feedback: false)
+                f.media.applyGain(80, feedback: false)
+            }
+            f.media.stopNote(send: true)
+            let task = try XCTUnwrap(f.media.noteTask)
+            // The MainActor task has not started encoding or handed off to
+            // Link. No sleep or microphone timing determines this ordering.
+            if edge == "encoding" { f.media.applyGain(0, feedback: false) }
+            if edge == "consent" {
+                f.media.choices.spokenNotes = false
+                f.media.choices.spokenNotes = true
+            }
+            f.media.applyGain(80, feedback: false)
+            await task.value
+            XCTAssertEqual(f.posted.count, f.started, edge)
+            XCTAssertEqual(f.aloud.last, edge == "fresh", edge)
+            XCTAssertNil(f.media.noteTask, edge)
+            XCTAssertNil(f.media.noteUploadID, edge)
+        }
+        XCTAssertEqual(f.aloud, [false, false, false, false, false, true])
+        XCTAssertEqual(f.posted.count, 6)
+        let first = try XCTUnwrap(f.posted.first)
+        XCTAssertEqual(String(data: first.prefix(4), encoding: .ascii), "RIFF")
+        XCTAssertTrue(f.posted.allSatisfy { $0 == first })
     }
 
     @MainActor func testInterruptedUploadCannotAuthorizeAgainOrReleaseTheNextUpload() async throws {

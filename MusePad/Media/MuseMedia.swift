@@ -31,6 +31,7 @@ private final class MediaRoomLifetime {
     @Published var choices = MediaChoices() {
         didSet {
             revisions.change(from: oldValue, to: choices)
+            if oldValue.spokenNotes && !choices.spokenNotes { noteSpeechEpoch = UUID() }
             if (oldValue.spokenNotes && !choices.spokenNotes) ||
                 (oldValue.syntheticBackup && !choices.syntheticBackup && localRead) {
                 bus?.linkAudio.stopSpeech()
@@ -48,7 +49,9 @@ private final class MediaRoomLifetime {
     @Published var wait = AnswerWait(rawValue: UserDefaults.standard.string(forKey: "voice.wait") ?? "") ?? .standard {
         didSet { if bus != nil { UserDefaults.standard.set(wait.rawValue, forKey: "voice.wait") } }
     }
-    @Published var volume = min(100, max(0, UserDefaults.standard.object(forKey: "voice.gain") as? Int ?? 85))
+    @Published var volume = min(100, max(0, UserDefaults.standard.object(forKey: "voice.gain") as? Int ?? 85)) {
+        didSet { if volume == 0 { noteSpeechEpoch = UUID() } }
+    }
     @Published var warning: String?
     private(set) var saveRetry = WakeReloadSchedule()
     @Published private(set) var saveIssue: MediaSaveIssue? {
@@ -127,6 +130,8 @@ private final class MediaRoomLifetime {
     var noteTarget: VoiceNoteDestination?
     var noteTask: Task<Void, Never>?
     var noteUploadID: UUID?
+    private var noteSpeechEpoch = UUID()
+    var noteSpeechGrant: UUID? { choices.spokenNotes && volume > 0 ? noteSpeechEpoch : nil }
     @Published var speechID: UUID?
     var activeTask: Task<Void, Never>?
     var pendingAction: Task<Void, Never>?
@@ -506,6 +511,7 @@ private final class MediaRoomLifetime {
         cancelPractice()
         stopNote(send: false)
         noteUploadID = nil
+        noteSpeechEpoch = UUID()
         noteTask?.cancel()
         noteTask = nil
         pendingAction?.cancel()

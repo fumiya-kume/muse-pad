@@ -59,9 +59,12 @@ struct VoiceNoteDestination: Equatable {
     let permission: UInt64
     let generation: UUID
     let composer: VoiceNoteComposer?
+    let speechGrant: UUID?
 
-    @MainActor init(owner: String, bus: RoomBus, generation: UUID, composer: VoiceNoteComposer? = nil) {
+    @MainActor init(owner: String, bus: RoomBus, generation: UUID, composer: VoiceNoteComposer? = nil,
+                    speechGrant: UUID? = nil) {
         self.composer = composer
+        self.speechGrant = speechGrant
         self.owner = owner
         self.generation = generation
         chat = bus.link.selection
@@ -101,7 +104,8 @@ extension MuseMedia {
                  "语音留言不可用。请检查连接和麦克风。", "語音留言無法使用。請檢查連線和麥克風。"))
             return
         }
-        let target = VoiceNoteDestination(owner: owner, bus: bus, generation: generation, composer: composer)
+        let target = VoiceNoteDestination(owner: owner, bus: bus, generation: generation, composer: composer,
+                                          speechGrant: noteSpeechGrant)
         guard target.matches(bus, generation: generation) else { return }
         requestAccess(microphone: true, transcription: false) { [weak self] in
             guard let self else { return }
@@ -173,7 +177,6 @@ extension MuseMedia {
             return
         }
         let current = generation
-        let aloud = choices.spokenNotes
         // An interruption can retire this upload without changing the
         // registration or the visible chat. Never reuse a write decision.
         let upload = UUID()
@@ -195,7 +198,11 @@ extension MuseMedia {
             guard mayWrite(), self?.bus?.link.sending == false,
                   let wave, wave.count <= 2_097_152 else { return }
             do {
-                try await deliver(wave, aloud && self?.choices.spokenNotes == true, mayWrite)
+                // Keep the WAV and text reply even when the owner muted the
+                // request or revoked playback during capture or encoding.
+                // Link separately invalidates speech once delivery begins.
+                let aloud = original.speechGrant != nil && original.speechGrant == self?.noteSpeechGrant
+                try await deliver(wave, aloud, mayWrite)
             } catch {
                 if !Task.isCancelled, self?.generation == current, self?.noteUploadID == upload {
                     self?.bus?.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
