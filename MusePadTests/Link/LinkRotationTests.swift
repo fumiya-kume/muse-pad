@@ -75,6 +75,49 @@ final class LinkRotationTests: XCTestCase {
         }
     }
 
+    @MainActor func testContradictoryRefreshCannotInstallEitherValueOrReleaseTheCooldown() async throws {
+        enum Rejection: CaseIterable { case innerError, innerOK, innerSuccess, outerSuccess, payload }
+        for rejection in Rejection.allCases {
+            var stored = try paired()
+            let previous = try XCTUnwrap(stored.account)
+            var elapsed: TimeInterval = 5_000
+            var attempts = 0
+            let api = LinkAPI { _ in
+                attempts += 1
+                var pair: LinkObject = ["access_token": UUID().uuidString, "refresh_token": UUID().uuidString]
+                if attempts > 1 { return ["ok": true, "payload": pair] }
+                switch rejection {
+                case .innerError: pair["error_title"] = "unavailable"
+                case .innerOK: pair["ok"] = false
+                case .innerSuccess: pair["success"] = false
+                case .outerSuccess: return ["success": false, "payload": pair]
+                case .payload:
+                    pair["payload"] = false
+                    return pair
+                }
+                return ["ok": true, "payload": pair]
+            }
+            let initial = LinkAuthority(entry: stored, api: api, uptime: { elapsed }) { stored = $0 }
+            do { try await initial.rotate(); XCTFail("Ambiguous pair was installed") }
+            catch LinkFailure.authentication {}
+            XCTAssertTrue(stored.account?.access == previous.access)
+            XCTAssertTrue(stored.account?.refresh == previous.refresh)
+            XCTAssertNotNil(stored.account?.rotation)
+            initial.invalidate()
+            elapsed += 299
+            let resumed = LinkAuthority(entry: stored, api: api, uptime: { elapsed }) { stored = $0 }
+            do { try await resumed.rotate(); XCTFail("Retried the same credential too soon") }
+            catch LinkFailure.retryAfter(let remaining) { XCTAssertEqual(remaining, 1) }
+            XCTAssertEqual(attempts, 1)
+            elapsed += 1
+            try await resumed.rotate()
+            XCTAssertEqual(attempts, 2)
+            XCTAssertNil(stored.account?.rotation)
+            XCTAssertTrue(stored.account?.access != previous.access)
+            XCTAssertTrue(stored.account?.refresh != previous.refresh)
+        }
+    }
+
     @MainActor func testWallClockCannotReleaseAnUnconfirmedRotationOrExtendItPastItsInterval() async throws {
         for shift: TimeInterval in [3_600, -3_600] {
             var stored = try paired()

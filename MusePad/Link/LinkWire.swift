@@ -299,9 +299,14 @@ struct LinkAccount: Codable {
     }
 
     mutating func commitRefresh(_ object: LinkObject, now: Date, uptime: TimeInterval = LinkInstant.uptime) throws {
-        guard LinkWire.validReply(object) else { throw LinkFailure.authentication }
         let payload = object["payload"] as? LinkObject ?? object
-        guard let newAccess = LinkRules.token(payload["access_token"]),
+        // An explicit failure at either level makes the entire pair
+        // uncertain, even if the service also returned both strings.
+        guard LinkWire.validReply(object), LinkWire.validReply(payload),
+              LinkWire.bool(object["payload"]) != false,
+              object["success"] == nil || LinkWire.bool(object["success"]) == true,
+              payload["success"] == nil || LinkWire.bool(payload["success"]) == true,
+              let newAccess = LinkRules.token(payload["access_token"]),
               let newRefresh = LinkRules.token(payload["refresh_token"]),
               !newRefresh.hasSuffix(":") else { throw LinkFailure.authentication }
         access = newAccess
