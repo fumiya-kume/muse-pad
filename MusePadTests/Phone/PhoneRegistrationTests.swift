@@ -66,6 +66,13 @@ import XCTest
         bus.link.owner = owner
         bus.link.status = owner == nil ? .unpaired : .ready
         bus.link.vaultAccess = access
+        let phone = installPhone(in: bus)
+        bus.update(RoomConditions(foreground: true, authorized: true, linked: owner != nil,
+                                  ready: owner != nil, owner: owner))
+        return (bus, phone)
+    }
+
+    func installPhone(in bus: RoomBus) -> MusePhone {
         let device = PhoneDevice(calls: self, load: {
             self.loads += 1
             if self.failLoad { throw RoomFailure("Test read failure") }
@@ -107,10 +114,7 @@ import XCTest
             return [PhonePerson(identifier: "selection", name: "Sample", numbers: [
                 .init(number: "+12025550100", kind: .mobile)])]
         })
-        let phone = MusePhone(bus, device: device)
-        bus.update(RoomConditions(foreground: true, authorized: true, linked: owner != nil,
-                                  ready: owner != nil, owner: owner))
-        return (bus, phone)
+        return MusePhone(bus, device: device)
     }
 }
 
@@ -127,6 +131,200 @@ final class PhoneRegistrationTests: XCTestCase {
         let end = ContinuousClock.now.advanced(by: .seconds(2))
         while !check() && ContinuousClock.now < end { await Task.yield() }
         XCTAssertTrue(check())
+    }
+
+    @MainActor func testScheduledRetryWaitsForRestoredPhonePolicyWithoutRevivingARevokedGrant() async throws {
+        enum Entry: CaseIterable { case launch, resume, unreadable, requiredPhone }
+        for entry in Entry.allCases {
+            let suite = "NoticePhoneTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer {
+                defaults.removePersistentDomain(forName: suite)
+                try? FileManager.default.removeItem(at: root)
+            }
+            let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-01-04T23:55:00Z"))
+            let notice = try PanelNotice(["name": "brief", "request": "Morning", "time": "00:05"],
+                                         at: date.addingTimeInterval(-3600))
+            let pending = PendingNotice(revision: notice.id, day: 20260105, previous: nil,
+                                        attempts: 2, retryAfter: date)
+            let thread = UUID()
+            let archive = RoomArchive(root: root, scope: "owner")
+            var library = try archive.load()
+            try library.put(notice)
+            library.deviceChat = thread
+            library.attempted[notice.name] = pending.day
+            library.setPending(pending, for: notice.name)
+            try archive.publish(library)
+
+            let bus = RoomBus()
+            let source = RegistrationFixture()
+            source.failLoad = entry == .unreadable
+            source.record?.preferences.requiresPhone = entry == .requiredPhone
+            // Preserve RoomFeatures order. Link restores the owner inside
+            // the foreground callback, then Content and finally Phone run.
+            bus.onChange { [weak bus] state in
+                guard let bus, state.foreground, bus.link.owner == nil else { return }
+                var link = bus.link
+                link.owner = "owner"
+                link.vaultAccess = .ready
+                link.status = entry == .resume ? .reconnecting : .ready
+                bus.link = link
+            }
+            let content = MuseContent(root: root, defaults: defaults, now: { date })
+            content.delivery.zone = { TimeZone(secondsFromGMT: 0)! }
+            content.install(in: bus)
+            let phone = source.installPhone(in: bus)
+            @MainActor func sync(_ foreground: Bool = true) {
+                bus.update(RoomConditions(foreground: foreground, authorized: foreground,
+                                          presenceAllowed: bus.presenceAllowed, linked: bus.link.owner != nil,
+                                          ready: bus.link.status == .ready, owner: bus.link.owner))
+            }
+            defer { sync(false) }
+            var posts = 0
+            bus.postDevice = { [weak bus] _, id, allowed, submit in
+                XCTAssertTrue(bus?.chatAllowed == true)
+                XCTAssertTrue(bus?.noticePermissionPending == false)
+                XCTAssertTrue(allowed())
+                XCTAssertEqual(id, thread)
+                try submit()
+                posts += 1
+                throw LinkFailure.http(403, nil)
+            }
+            let policy = bus.noticePermissionRevision
+            sync()
+            XCTAssertTrue(bus.noticePermissionPending)
+            XCTAssertFalse(bus.chatAllowed)
+            XCTAssertEqual(try archive.load().pendingNotices?[notice.name], pending)
+            sync()
+            if entry == .unreadable {
+                XCTAssertFalse(phone.usable)
+                XCTAssertTrue(bus.noticePermissionPending)
+                content.tick()
+                XCTAssertTrue(try archive.matchesPublished(library))
+                sync(false)
+                source.failLoad = false
+                sync()
+            }
+            XCTAssertTrue(phone.usable)
+            XCTAssertFalse(bus.chatAllowed)
+            XCTAssertEqual(posts, 0)
+            if entry == .requiredPhone {
+                XCTAssertFalse(bus.noticePermissionPending)
+                XCTAssertNotEqual(bus.noticePermissionRevision, policy)
+                XCTAssertFalse(bus.presenceAllowed)
+                XCTAssertNil(try archive.load().pendingNotices)
+                // Let a genuine off/on transition finish before the tick.
+                phone.enterSettings()
+                phone.setGate(false)
+                phone.leaveSettings()
+                XCTAssertTrue(bus.presenceAllowed)
+            } else {
+                XCTAssertTrue(bus.noticePermissionPending)
+                content.tick()
+                XCTAssertEqual(try archive.load().pendingNotices?[notice.name], pending)
+            }
+            if entry == .resume {
+                sync()
+                XCTAssertTrue(content.delivery.busy)
+                XCTAssertTrue(bus.chatAllowed)
+                let previous = bus.chatPermissionRevision
+                sync(false)
+                XCTAssertFalse(bus.presenceAllowed)
+                XCTAssertTrue(bus.noticePermissionPending)
+                XCTAssertNotEqual(bus.chatPermissionRevision, previous)
+                bus.link.status = .ready
+                sync()
+                XCTAssertFalse(bus.chatAllowed)
+                XCTAssertEqual(try archive.load().pendingNotices?[notice.name]?.attempts, 2)
+            }
+            sync()
+            XCTAssertTrue(bus.chatAllowed)
+            XCTAssertFalse(bus.noticePermissionPending)
+            await waitFor { !content.delivery.busy }
+            if entry != .requiredPhone { XCTAssertEqual(bus.noticePermissionRevision, policy) }
+            XCTAssertEqual(posts, entry == .requiredPhone ? 0 : 1)
+            let saved = try archive.load()
+            XCTAssertNil(saved.pendingNotices)
+            XCTAssertEqual(saved.attempted[notice.name], pending.day)
+        }
+    }
+
+    @MainActor func testChangingPhoneRestrictionClosesSavedWaitBeforeAnotherPulseOrRestart() async throws {
+        enum Storage: CaseIterable { case writable, temporarilyUnreadable, differentOwner }
+        for storage in Storage.allCases {
+            let suite = "NoticeRevocationTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            defer {
+                defaults.removePersistentDomain(forName: suite)
+                try? FileManager.default.removeItem(at: root)
+            }
+            let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-01-04T23:55:00Z"))
+            let notice = try PanelNotice(["name": "brief", "request": "Morning", "time": "00:05"],
+                                         at: now.addingTimeInterval(-3600))
+            let archive = RoomArchive(root: root, scope: "owner")
+            var library = try archive.load()
+            try library.put(notice)
+            try archive.publish(library)
+
+            let source = RegistrationFixture()
+            source.record?.preferences.requiresPhone = true
+            let (bus, phone) = source.make()
+            phone.enterSettings()
+            bus.link.status = .reconnecting
+            PhonePriority.apply(phone.archive, liveProof: true, busy: false, to: bus)
+            XCTAssertTrue(bus.chatAllowed)
+            let oldPermission = bus.chatPermissionRevision
+            let oldPolicy = bus.noticePermissionRevision
+            let content = MuseContent(root: root, defaults: defaults, now: { now })
+            content.delivery.zone = { TimeZone(secondsFromGMT: 0)! }
+            bus.postDevice = { _, _, _, _ in XCTFail("Connection not ready") }
+            content.install(in: bus)
+            XCTAssertTrue(content.delivery.busy)
+            XCTAssertEqual(try archive.load().pendingNotices?[notice.name]?.attempts, 0)
+            let index = root.appending(path: "Library.plist")
+            let held = root.appending(path: "held.plist")
+            let other = try PropertyListEncoder().encode(RoomArchive.Envelope(scope: "another", library: library))
+            switch storage {
+            case .writable: break
+            case .temporarilyUnreadable: try FileManager.default.moveItem(at: index, to: held)
+            case .differentOwner: try other.write(to: index, options: .atomic)
+            }
+            phone.setGate(false)
+            XCTAssertFalse(phone.archive.preferences.requiresPhone)
+            XCTAssertTrue(bus.chatAllowed)
+            XCTAssertEqual(bus.chatPermissionRevision, oldPermission)
+            XCTAssertNotEqual(bus.noticePermissionRevision, oldPolicy)
+            XCTAssertFalse(content.delivery.busy)
+            if storage == .differentOwner {
+                XCTAssertEqual(try Data(contentsOf: index), other)
+                bus.update(RoomConditions())
+                continue
+            }
+            if storage == .temporarilyUnreadable {
+                XCTAssertNotNil(content.library.pendingNotices)
+                try FileManager.default.moveItem(at: held, to: index)
+                content.tick()
+            }
+            // For writable storage there has been no tick or foreground
+            // change since setGate. A cold launch sees this exact record.
+            let cancelled = try archive.load()
+            XCTAssertNil(cancelled.pendingNotices)
+            XCTAssertEqual(cancelled.attempted[notice.name], 20260105)
+            bus.update(RoomConditions())
+            let (freshBus, restoredPhone) = source.make()
+            let reopened = MuseContent(root: root, defaults: defaults, now: { now })
+            reopened.delivery.zone = { TimeZone(secondsFromGMT: 0)! }
+            freshBus.postDevice = { _, _, _, _ in XCTFail("Earlier request survived a policy change") }
+            reopened.install(in: freshBus)
+            for _ in 0..<6 { await Task.yield() }
+            XCTAssertTrue(restoredPhone.usable)
+            XCTAssertTrue(freshBus.chatAllowed)
+            XCTAssertFalse(reopened.delivery.busy)
+            XCTAssertEqual(reopened.library, cancelled)
+            freshBus.update(RoomConditions())
+        }
     }
 
     @MainActor private func assertClosed(_ phone: MusePhone, _ bus: RoomBus) {

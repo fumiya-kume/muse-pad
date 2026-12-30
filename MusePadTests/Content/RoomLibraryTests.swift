@@ -165,6 +165,50 @@ final class RoomLibraryTests: XCTestCase {
         XCTAssertEqual(try RoomArchive(root: root, scope: "one").load(), library)
     }
 
+    func testScheduleRecoveryChecksPublishedOwnerAndReservationWithoutChangingTheArchive() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = RoomArchive(root: root, scope: "one")
+        defer { try? store.erase() }
+        var library = try store.load()
+        XCTAssertThrowsError(try store.matchesPublished(library))
+        let sunday = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-01-04T08:52:00Z"))
+        let zone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let daily = try PanelNotice(["name": "daily", "request": "Daily", "time": "09:00"],
+                                    at: sunday.addingTimeInterval(-86400))
+        try library.put(daily)
+        library.deviceChat = UUID()
+        let index = root.appendingPathComponent("Library.plist")
+        try store.publish(library)
+        let legacyBytes = try Data(contentsOf: index)
+        let legacy = try PropertyListDecoder().decode(RoomArchive.Envelope.self, from: legacyBytes).library
+        XCTAssertEqual(legacy.deviceChat, library.deviceChat)
+        XCTAssertNil(legacy.deviceChatGeneration)
+        XCTAssertTrue(try store.matchesPublished(legacy))
+        let retry = PendingNotice(revision: daily.id, day: 20260105, previous: nil, attempts: 2, retryAfter: sunday)
+        library.setPending(retry, for: daily.name)
+        XCTAssertFalse(try store.matchesPublished(library))
+        library.deviceChatGeneration = UUID()
+        try store.publish(library)
+        let bytes = try Data(contentsOf: index)
+        let other = RoomArchive(root: root, scope: "two")
+        XCTAssertFalse(try other.matchesPublished(library))
+        var current = try store.load()
+        XCTAssertEqual(current.deviceChatGeneration, library.deviceChatGeneration)
+        XCTAssertFalse(current.claim(daily, at: sunday, zone: zone))
+        XCTAssertFalse(current.claim(daily, at: sunday.addingTimeInterval(86400), zone: zone))
+        XCTAssertEqual(current.pendingNotices?[daily.name], retry)
+        XCTAssertTrue(try store.matchesPublished(current))
+        current.deviceChatGeneration = UUID()
+        XCTAssertFalse(try store.matchesPublished(current))
+        XCTAssertEqual(try Data(contentsOf: index), bytes)
+        let incomplete = Data([1, 2])
+        try incomplete.write(to: index, options: .atomic)
+        XCTAssertThrowsError(try store.matchesPublished(library))
+        XCTAssertEqual(try Data(contentsOf: index), incomplete)
+        try bytes.write(to: index, options: .atomic)
+        XCTAssertTrue(try store.matchesPublished(library))
+    }
+
     func testUnreadableIndexDoesNotPruneOrReplaceAnExistingLibrary() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let owner = RoomArchive(root: root, scope: "stored")

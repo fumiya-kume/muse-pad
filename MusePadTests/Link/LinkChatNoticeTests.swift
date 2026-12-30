@@ -204,6 +204,44 @@ final class LinkChatNoticeTests: XCTestCase {
         }
     }
 
+    @MainActor func testLostNoticeWithFullLegacyListKeepsItsReservationWithoutKeepingTheDestination() async throws {
+        let f = try NoticeFixture()
+        let old = (0..<512).map { _ in UUID() }
+        f.bytes = try LinkWire.encode(["rooms": [], "damaged": false,
+                                      "attemptedDeviceChats": old.map(\.uuidString)])
+        f.reload()
+        let lost = LinkTestService()
+        lost.handle = { [weak lost] request in
+            guard let lost, request.kind == 2 else { return }
+            if request.path == "/chat/subscribe" { try lost.send(request.stream, status: 404, end: true) }
+            else { lost.mux.close() }
+        }
+        do { try await f.post(lost); XCTFail() } catch LinkFailure.uncertain {}
+        XCTAssertEqual(lost.seen.filter { $0.path == "/chat/stream" }.count, 1)
+        XCTAssertEqual(f.confirmations, 1)
+        let bytes = f.bytes
+        XCTAssertNil(bytes.range(of: Data(f.thread.uuidString.utf8)))
+        XCTAssertNil(try LinkWire.object(bytes)["attemptedDeviceChats"])
+        f.reload()
+        XCTAssertFalse(try f.canCreate())
+        XCTAssertFalse(try f.canCreate(try XCTUnwrap(old.first)))
+        let missing = LinkTestService()
+        defer { missing.mux.close() }
+        missing.handle = { [weak missing] request in
+            if request.kind == 2 { try missing?.send(request.stream, status: 404, end: true) }
+        }
+        f.day = 2
+        do { try await f.post(missing); XCTFail() } catch LinkFailure.http(404, _) {}
+        XCTAssertEqual(missing.seen.filter { $0.kind == 2 }.map(\.path), ["/chat/subscribe"])
+        XCTAssertEqual(f.confirmations, 1)
+        XCTAssertEqual(f.bytes, bytes)
+        f.day = 3
+        try await f.deliver("Existing chat", first: false)
+        XCTAssertEqual(f.confirmations, 2)
+        XCTAssertEqual(f.bytes, bytes)
+        XCTAssertEqual(try f.store.active(), .main)
+    }
+
     @MainActor func testLostReceiptDoesNotReopenTheFirstPostException() async throws {
         let f = try NoticeFixture()
         let lost = LinkTestService()

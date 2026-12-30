@@ -87,6 +87,7 @@ import CryptoKit
         bus.guides["scene"] = RoomDesign.brief
         bus.guides["widgets"] = RoomDesign.widgets
         bus.guides["notices"] = RoomDesign.notices
+        bus.revokeScheduledRetries = { [weak self] in self?.revokeScheduledRetries() }
         bus.offlineContents = { [weak self] in
             guard let self, self.available, let bus = self.bus,
                   bus.link.owner == nil, [.unpaired, .enrolling].contains(bus.link.status), self.owner == nil,
@@ -491,6 +492,24 @@ import CryptoKit
 // MARK: - Civil clock and dedicated preparation conversation
 
 extension MuseContent {
+    /// A change to required presence can leave conversation access open.
+    /// Record the cancellation now even when RoomConditions will not change.
+    private func revokeScheduledRetries() {
+        defer { delivery.stop() }
+        guard available, let owner, owner == bus?.link.verifiedMediaOwner,
+              let archive, let pending = library.pendingNotices, !pending.isEmpty else { return }
+        do {
+            guard try archive.matchesPublished(library) else { return }
+            try commit { next in
+                for name in pending.keys { next.closePending(for: name) }
+            }
+        } catch {
+            // The in-memory revision already denies the old writer. The
+            // scheduler rechecks the same revision and storage on its next tick.
+            return
+        }
+    }
+
     private func reschedule() {
         pulse?.cancel()
         guard available else { pulse = nil; return }

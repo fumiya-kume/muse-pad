@@ -72,6 +72,76 @@ import XCTest
 }
 
 final class LinkChatUpdateTests: XCTestCase {
+    @MainActor func testNewVersionDestinationCanPostAfter512OldReservationsButNoOldIDCanCreateAgain() async throws {
+        let device = try UpdateDevice()
+        let older = (0..<512).map { _ in UUID() }
+        let retired = try XCTUnwrap(older.first)
+        device.bytes = try LinkWire.encode(["rooms": [], "damaged": false,
+                                            "attemptedDeviceChats": older.map(\.uuidString)])
+        device.reopen()
+        XCTAssertTrue(try device.canCreate())
+        try await device.successfulFirstPost(to: LinkTestService())
+        XCTAssertEqual(device.approvals, 1)
+        let saved = try XCTUnwrap(device.bytes)
+        XCTAssertNil(saved.range(of: Data(device.thread.uuidString.utf8)))
+        XCTAssertNil(saved.range(of: Data(retired.uuidString.utf8)))
+        device.reopen()
+        XCTAssertFalse(try device.canCreate())
+        let peer = LinkTestService()
+        defer { peer.mux.close() }
+        peer.handle = { [weak peer] request in
+            if request.kind == 2 { try peer?.send(request.stream, status: 404, end: true) }
+        }
+        let api = LinkChatClient(mux: peer.mux, node: "unit")
+        do {
+            try await device.storage.postUpdate("New version", thread: retired, client: api, authorized: { true },
+                                                beforePost: { XCTFail("An earlier 404 exception was reused") })
+            XCTFail()
+        } catch LinkFailure.http(404, _) {}
+        XCTAssertEqual(peer.seen.filter { $0.kind == 2 }.map(\.path), ["/chat/subscribe"])
+        XCTAssertEqual(device.bytes, saved)
+        XCTAssertEqual(device.approvals, 1)
+    }
+
+    @MainActor func testFinalPublicationFailureReturns404ReservationOnlyToTheUnchangedBook() async throws {
+        for replaced in [false, true] {
+            let device = try UpdateDevice()
+            var other = LinkChatBook()
+            let destination = try other.proposed("Other")
+            try other.insert(destination, select: true)
+            let replacement = try other.serialized()
+            let peer = LinkTestService()
+            defer { peer.mux.close() }
+            peer.handle = { [weak peer] request in
+                if request.kind == 2 { try peer?.send(request.stream, status: 404, end: true) }
+            }
+            let api = LinkChatClient(mux: peer.mux, node: "unit")
+            var finalChecks = 0
+            do {
+                try await device.storage.postUpdate("Version", thread: device.thread, client: api, authorized: { true }) {
+                    XCTAssertFalse(try device.canCreate())
+                    try LinkMultiplexer.Admission.atHandoff { check in
+                        XCTAssertTrue(check())
+                        finalChecks += 1
+                        if replaced { device.bytes = replacement }
+                        throw LinkFailure.storage
+                    }
+                }
+                XCTFail()
+            } catch LinkFailure.storage {}
+            XCTAssertEqual(finalChecks, 1)
+            XCTAssertEqual(peer.seen.filter { $0.kind == 2 }.map(\.path), ["/chat/subscribe"])
+            if replaced {
+                XCTAssertEqual(device.bytes, replacement)
+                XCTAssertEqual(device.storage.state, .unavailable)
+            }
+            device.reopen()
+            XCTAssertEqual(try device.storage.active(), replaced ? destination : .main)
+            XCTAssertTrue(try device.canCreate())
+            try await device.successfulFirstPost(to: LinkTestService())
+        }
+    }
+
     @MainActor func testFailedPreconditionsAndInterruptedSubscriptionPreserveFirst404Allowance() async throws {
         for failure in ["offline", "storage", "busy", "closed", "lost", "closedAfter404", "withdrawn", "unwritable", "write", "version"] {
             let device = try UpdateDevice()

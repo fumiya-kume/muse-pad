@@ -115,7 +115,7 @@ struct PendingNotice: Codable, Equatable {
 
 struct RoomLibrary: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
-        case memo, day, night, actions, panels, notices, deviceChat, attempted, pendingNotices
+        case memo, day, night, actions, panels, notices, deviceChat, deviceChatGeneration, attempted, pendingNotices
     }
 
     var memo = ""
@@ -126,6 +126,7 @@ struct RoomLibrary: Codable, Equatable {
     var panels: [SavedPanel] = []
     @StoredNotices var notices: [PanelNotice] = []
     var deviceChat: UUID?
+    var deviceChatGeneration: UUID?
     var attempted: [String: Int] = [:]
     var pendingNotices: [String: PendingNotice]?
 
@@ -256,9 +257,15 @@ struct RoomLibrary: Codable, Equatable {
         setPending(nil, for: name)
     }
 
+    /// A rewind may have released the attempted marker while a newer
+    /// display day still owns this schedule's one retry record.
+    func reservedThrough(_ name: String) -> Int {
+        max(attempted[name] ?? 0, pendingNotices?[name]?.day ?? 0)
+    }
+
     mutating func claim(_ notice: PanelNotice, at now: Date, zone: TimeZone = .autoupdatingCurrent) -> Bool {
         guard notices.contains(notice),
-              let event = notice.due(at: now, after: attempted[notice.name], zone: zone) else { return false }
+              let event = notice.due(at: now, after: reservedThrough(notice.name), zone: zone) else { return false }
         attempted[notice.name] = event.day
         setPending(nil, for: notice.name)
         return true
@@ -291,6 +298,9 @@ extension RoomLibrary {
         panels = try fields.decode([SavedPanel].self, forKey: .panels)
         _notices = try fields.decodeIfPresent(StoredNotices.self, forKey: .notices) ?? StoredNotices(wrappedValue: [])
         deviceChat = try fields.decodeIfPresent(UUID.self, forKey: .deviceChat)
+        if fields.contains(.deviceChatGeneration) {
+            deviceChatGeneration = try fields.decode(UUID.self, forKey: .deviceChatGeneration)
+        }
 
         // The original format already stored closed days, but no retry map.
         // A missing or unreadable day ledger cannot prove any schedule is new.
@@ -499,6 +509,17 @@ final class RoomArchive {
         try write(data, to: url)
         staging[id] = url
         return url
+    }
+
+    /// A failed schedule save may be retried only against the same stored
+    /// room. Unlike load(), this never creates, repairs, prunes or replaces.
+    func matchesPublished(_ library: RoomLibrary) throws -> Bool {
+        guard try manager.attributesOfItem(atPath: root.path)[.type] as? FileAttributeType == .typeDirectory,
+              try manager.attributesOfItem(atPath: index.path)[.type] as? FileAttributeType == .typeRegular
+        else { throw Self.storage }
+        let bytes = try Data(contentsOf: index)
+        let saved = try PropertyListDecoder().decode(Envelope.self, from: bytes)
+        return saved.scope == scope && saved.library == library
     }
 
     func publish(_ library: RoomLibrary) throws {

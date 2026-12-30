@@ -1,6 +1,7 @@
 #if os(iOS)
 import Combine
 import CryptoKit
+import Darwin
 import Foundation
 import SwiftUI
 
@@ -15,6 +16,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     enum State { case initial, checking, unavailable, cancelled, current, unpublished, newer }
     typealias Loader = @MainActor () async throws -> [PublishedBuild]
     typealias Remove = @MainActor (URL) throws -> Void
+    typealias Metadata = @MainActor (URL) throws -> Void
 
     @Published private(set) var state = State.initial
     @Published private(set) var refreshOptIn = false
@@ -46,12 +48,14 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private struct ChatAvailability: Equatable {
         let owner: String?
         let generation: UInt64
+        let deviceChatGeneration: UUID?
         let connected: Bool
         let available: Bool
 
         init(_ value: RoomLinkState) {
             owner = value.verifiedMediaOwner
             generation = value.chatGeneration
+            deviceChatGeneration = value.deviceChatGeneration
             connected = value.status == .ready && !value.suspended
             available = connected && !value.awaitingCallEnd &&
                 !value.closingCall && value.chatStorage == .ready &&
@@ -60,6 +64,8 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     }
     private let record: URL
     private var receiptFile: URL { record.appendingPathExtension("versions") }
+    private var stagingFile: URL { record.appendingPathExtension("pending") }
+    private var stagingChecked = false
 
     // An off setting has no capability to post or resume work. Only the
     // same verified registration can reuse its duplicate-suppression data.
@@ -74,8 +80,25 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         var valid: Bool { registration.count == 32 && receipts.valid }
     }
 
+    /// The legacy grant omitted the chat generation. An explicit null or
+    /// fields from a withdrawal cannot be used as an intact legacy grant.
+    private struct ActiveGrant: Decodable {
+        private enum Field: String, CodingKey { case deviceChatGeneration, sharing, registration, receipts }
+        let value: Consent
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Field.self)
+            value = try Consent(from: decoder)
+            guard !fields.contains(.sharing), !fields.contains(.registration), !fields.contains(.receipts),
+                  !fields.contains(.deviceChatGeneration) || value.deviceChatGeneration != nil else {
+                throw RoomFailure("Inconsistent update setting")
+            }
+        }
+    }
+
     private let preferences: UserDefaults
     private let remove: Remove
+    private let metadata: Metadata
     private static let pendingKey = "room.updateSharingRemovalPending"
     private static let withdrawn = Data(#"{"sharing":false}"#.utf8)
     private var awaitingOwnerErase = false
@@ -88,6 +111,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     init(current: String? = nil, record: URL? = nil, preferences: UserDefaults = .standard,
          remove: @escaping Remove = { try FileManager.default.removeItem(at: $0) },
+         metadata: Metadata? = nil,
          now: @escaping () -> Date = { Date() },
          instant: @escaping () -> ContinuousClock.Instant = { .now },
          uptime: @escaping () -> TimeInterval = { LinkInstant.uptime }, load: Loader? = nil) {
@@ -95,6 +119,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         self.record = record ?? URL.applicationSupportDirectory.appending(path: "RoomReleaseSetting.json")
         self.preferences = preferences
         self.remove = remove
+        self.metadata = metadata ?? { try Self.excludeFromBackup($0) }
         self.now = now
         self.instant = instant
         self.uptime = uptime
@@ -190,27 +215,37 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         }
 
         if ownerChanged { forgetConsent() }
-        guard !awaitingOwnerErase, let owner, bus?.link.verifiedMediaOwner == owner else {
-            forgetConsent()
-            return
-        }
         if preferences.bool(forKey: Self.pendingKey) {
             forgetConsent()
             cleanupPending = true
+        }
+        // A force quit can leave an unpublished sibling, even before the
+        // first grant. Never read or promote it, including before pairing.
+        if status.foreground, !stagingChecked {
+            do { try cleanStaging() }
+            catch { forgetConsent(); return }
+        }
+        guard !awaitingOwnerErase, let owner, bus?.link.verifiedMediaOwner == owner else {
+            forgetConsent()
+            return
         }
         if status.foreground, !cleanupPending, consent == nil, let data = try? Data(contentsOf: record) {
             if data == Self.withdrawn || (try? JSONDecoder().decode(PastShares.self, from: data)) != nil {
                 // A withdrawal interrupted between sanitizing the setting
                 // and deleting it cannot be decoded as a positive grant.
                 cleanupPending = true
-            } else if let value = try? JSONDecoder().decode(Consent.self, from: data), value.owner == owner,
-                      let resumed = value.restored(at: LinkInstant(wall: now(), elapsed: uptime())) {
+            } else if let value = try? JSONDecoder().decode(ActiveGrant.self, from: data).value, value.owner == owner {
+                guard let resumed = value.restored(at: LinkInstant(wall: now(), elapsed: uptime())) else { return }
                 if resumed != value {
                     guard recordMatches(value) else { return }
                     do { try persist(resumed) } catch { return }
                 }
                 consent = resumed
                 refreshOptIn = true
+            } else if let inactive = try? JSONDecoder().decode(Consent.self, from: data), inactive.owner == owner {
+                // A contradictory but readable record can be sanitized by
+                // the owner without reviving its destination or losing receipts.
+                cleanupPending = true
             }
         }
         if status.foreground, let saved = consent {
@@ -221,8 +256,20 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
             }
         }
         guard maySend else { cancelRefresh(); return }
-        guard !retryOnReconnect, refresh == nil, versionChanged, let choice = consent, let bus,
-              let send = bus.postUpdate else { return }
+        guard !retryOnReconnect, refresh == nil, versionChanged, let saved = consent, let bus,
+              let send = bus.postUpdate, let choice = saved.destination(for: bus.link.deviceChatGeneration),
+              recordMatches(saved) else { return }
+        if choice != saved {
+            // A full destination repair forfeits the previous first-post
+            // reservation. Publish a new destination before even subscribing.
+            do {
+                try persist(choice) {
+                    self.maySend && self.consent == saved && self.recordMatches(saved) &&
+                        bus.link.deviceChatGeneration == choice.deviceChatGeneration
+                }
+            } catch { return }
+            consent = choice
+        }
         let ticket = UUID()
         let permission = bus.chatPermissionRevision
         let generation = bus.link.chatGeneration
@@ -241,24 +288,32 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
             let authorized: @MainActor () -> Bool = { [weak self] in
                 guard let self, self.refreshID == ticket, self.maySend,
                       self.bus?.chatPermissionRevision == permission,
-                      self.bus?.link.chatGeneration == generation else { return false }
+                      self.bus?.link.chatGeneration == generation,
+                      self.bus?.link.deviceChatGeneration == choice.deviceChatGeneration else { return false }
                 return self.consent?.owner == choice.owner && self.consent?.thread == choice.thread
             }
             let wait = choice.retryWait(at: LinkInstant(wall: self.now(), elapsed: self.uptime()))
             if wait > 0 {
                 do { try await Task.sleep(for: .seconds(wait), clock: .continuous) } catch { return }
             }
-            guard !Task.isCancelled, authorized(), self.versionChanged, self.consent == choice else { return }
+            guard !Task.isCancelled, authorized(), self.versionChanged, self.consent == choice,
+                  self.recordMatches(choice) else { return }
             guard let sent = choice.submitted(self.current) else { return }
+            var committed = false
             do {
                 try await send(choice.notice(self.current), choice.thread, authorized) {
                     try Task.checkCancellation()
                     guard authorized(), self.versionChanged, self.consent == choice,
                           self.recordMatches(choice) else { throw CancellationError() }
-                    // The writer has reached this POST. An uncertain result
-                    // must never cause an automatic repeat on reconnect.
-                    try self.persist(sent)
-                    self.consent = sent
+                    // Reservation can still lose its destination or permission.
+                    // Publish only at handoff, after every reversible check.
+                    try LinkMultiplexer.Admission.atHandoff { permitted in
+                        try self.persist(sent) {
+                            permitted() && authorized() && self.consent == choice && self.recordMatches(choice)
+                        }
+                        self.consent = sent
+                        committed = true
+                    }
                 }
             } catch {
                 if !Task.isCancelled, authorized() { self.retryOnReconnect = true }
@@ -270,7 +325,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                       !self.preferences.bool(forKey: Self.pendingKey),
                       let bus = self.bus, bus.chatAllowed, bus.chatPermissionRevision == permission,
                       self.owner == choice.owner, bus.link.verifiedMediaOwner == choice.owner,
-                      let saved = self.consent, self.recordMatches(saved),
+                      let saved = self.consent, saved == (committed ? sent : choice), self.recordMatches(saved),
                       let retry = choice.recovering(self.current, saved: saved, failure: error, now: self.now(),
                                                     uptime: self.uptime())
                 else { return }
@@ -289,7 +344,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private func recordMatches(_ value: Consent) -> Bool {
         guard (try? recordExists()) == true,
               let data = try? Data(contentsOf: record),
-              let saved = try? JSONDecoder().decode(Consent.self, from: data) else { return false }
+              let saved = try? JSONDecoder().decode(ActiveGrant.self, from: data).value else { return false }
         return saved == value
     }
 
@@ -520,17 +575,61 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         return try ReleaseCatalog.parse(data)
     }
 
-    private func persist(_ value: Consent) throws {
+    private func persist(_ value: Consent, allowed: @MainActor () -> Bool = { true }) throws {
         try FileManager.default.createDirectory(at: record.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try write(JSONEncoder().encode(value), to: record)
+        try write(JSONEncoder().encode(value), to: record, allowed: allowed)
     }
 
-    private func write(_ data: Data, to target: URL) throws {
+    private static func excludeFromBackup(_ target: URL) throws {
         var file = target
-        try data.write(to: file, options: [.atomic, .completeFileProtection])
         var metadata = URLResourceValues()
         metadata.isExcludedFromBackup = true
         try file.setResourceValues(metadata)
+    }
+
+    private func cleanStaging() throws {
+        stagingChecked = false
+        try deleteFile(stagingFile)
+        stagingChecked = true
+    }
+
+    /// One synchronous writer, one recoverable sibling for both settings and
+    /// receipts. A failure at any step before rename leaves the live file
+    /// byte-for-byte intact. No fallible metadata step follows publication.
+    private func write(_ data: Data, to target: URL, allowed: @MainActor () -> Bool = { true }) throws {
+        try cleanStaging()
+        let staged = stagingFile
+        do {
+            // Exclude even an interrupted partial write. Reapply after writing
+            // because editing a file can reset its backup metadata.
+            try Data().write(to: staged, options: [.withoutOverwriting, .completeFileProtection])
+            try Self.excludeFromBackup(staged)
+            let output = try FileHandle(forWritingTo: staged)
+            do {
+                try output.write(contentsOf: data)
+                try output.synchronize()
+                try output.close()
+            } catch {
+                try? output.close()
+                throw error
+            }
+            try metadata(staged)
+            _ = try recordExists(target)
+            guard try recordExists(staged),
+                  try stagingFile.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true,
+                  try Data(contentsOf: staged) == data else { throw RoomFailure("Invalid staged update settings") }
+            guard allowed() else { throw CancellationError() }
+            let status = staged.withUnsafeFileSystemRepresentation { source in
+                target.withUnsafeFileSystemRepresentation { destination -> Int32 in
+                    guard let source, let destination else { return -1 }
+                    return Darwin.rename(source, destination)
+                }
+            }
+            guard status == 0 else { throw RoomFailure("Could not publish update settings") }
+        } catch {
+            try? cleanStaging()
+            throw error
+        }
     }
 
     var cleanupMessage: String {
@@ -548,6 +647,11 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         guard !cleanupPending, !preferences.bool(forKey: Self.pendingKey),
               let owner = bus?.link.verifiedMediaOwner, owner == self.owner, CabinVersion(current) != nil,
               bus?.conditions.foreground == true, !refreshOptIn else { return }
+        guard let bus, bus.link.chatStorage == .ready else {
+            self.bus?.notify(cabinText("Check the chat destination in Settings.", "設定で会話の保存先を確認してください。",
+                                       "请在“设置”中核对对话目标。", "請在「設定」中核對對話對象。"))
+            return
+        }
         do {
             // A temporarily unavailable setting is not proof of a new grant.
             if try recordExists() {
@@ -560,21 +664,26 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                 guard past.valid else { throw RoomFailure("Invalid version receipts") }
                 if past.registration == PastShares.digest(owner) { receipts = past.receipts }
             }
-            let choice = Consent(owner: owner, last: current, thread: UUID(), receipts: receipts)
+            let choice = Consent(owner: owner, last: current, thread: UUID(), receipts: receipts,
+                                 deviceChatGeneration: bus.link.deviceChatGeneration)
+            try persist(choice) {
+                !self.awaitingOwnerErase && !self.cleanupPending && !self.preferences.bool(forKey: Self.pendingKey) &&
+                    self.owner == owner && bus.link.verifiedMediaOwner == owner && bus.conditions.foreground &&
+                    bus.link.chatStorage == .ready && bus.link.deviceChatGeneration == choice.deviceChatGeneration
+            }
             do {
-                try persist(choice)
                 try deleteFile(receiptFile)
             } catch {
-                // A file may have been committed even if backup exclusion
-                // failed. Never leave that authority active after a failure.
+                // Even if the grant was published before deletion of old
+                // receipts failed, never leave its authority active.
                 do { try eraseConsent(keepingReceipts: true) }
-                catch { bus?.notify(cleanupMessage); return }
+                catch { bus.notify(cleanupMessage); return }
                 throw error
             }
             consent = choice
             refreshOptIn = true
         } catch {
-            bus?.notify(cabinText("Couldn’t save update preferences.", "更新の設定を保存できませんでした。", "无法保存更新设置。", "無法儲存更新設定。"))
+            bus.notify(cabinText("Couldn’t save update preferences.", "更新の設定を保存できませんでした。", "无法保存更新设置。", "無法儲存更新設定。"))
         }
     }
 
@@ -637,6 +746,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         cleanupPending = true
         preferences.set(true, forKey: Self.pendingKey)
         if keepingReceipts {
+            try cleanStaging()
             if try recordExists() {
                 if let past = try withdrawnReceipts() {
                     // Sanitize *before* the second write. An interrupted move
@@ -650,9 +760,9 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                 }
                 try deleteFile(record)
             }
+            try cleanStaging()
         } else {
-            // Unpair and owner replacement remove both files, even if the
-            // first path is temporarily inaccessible. A retry checks both.
+            // A blocked path must not prevent cleanup of any other path.
             var failure: Error?
             for file in [record, receiptFile] {
                 do {
@@ -661,6 +771,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                     try deleteFile(file)
                 } catch { failure = error }
             }
+            do { try cleanStaging() } catch { failure = error }
             if let failure { throw failure }
         }
         preferences.removeObject(forKey: Self.pendingKey)
@@ -804,10 +915,14 @@ struct VersionPage: View {
                     Text(cabinText("After a version change, send the app name and previous and current versions once to a dedicated device conversation. Ask Muse to check supported features again.",
                                    "版が変わると、端末専用の会話にアプリ名と変更前後の版を一度だけ送り、対応機能の再確認をMuseに依頼します。",
                               "版本变更后，将应用名称和变更前后的版本号发送到设备专用对话，请 Muse 重新确认支持的功能。每个新版本仅发送一次。", "版本變更後，將 App 名稱和變更前後的版本號碼傳送至裝置專用對話，請 Muse 重新確認支援的功能。每個新版本僅傳送一次。"))
-                    Text(cabinText("Turning sharing off removes permission and the destination. To avoid duplicates, this iPad keeps a registration fingerprint and up to 4,096 submitted versions, including unconfirmed sends, until unpairing. Once full, it also skips versions at or below the recorded cutoff.",
-                                   "オフにすると許可と宛先を削除します。重複を防ぐため、登録を照合する値と送信した版を、結果不明の分も含め最大4,096件、連携解除までこのiPadに残します。上限に達すると、記録から外れた版とそれ以前の版には通知しません。",
-                                   "关闭分享会移除授权和目标对话。为避免重复，解除配对前，此 iPad 会保留注册校验值和最多 4,096 个已提交的版本号，包括结果未知的版本。达到上限后，将跳过移出记录的版本及更早版本。",
-                                   "關閉分享會移除授權和目標對話。為避免重複，解除配對前，此 iPad 會保留註冊驗證值和最多 4,096 個已提交的版本號，包括結果不明的版本。達到上限後，將略過移出記錄的版本及更早版本。"))
+                    Text(cabinText("Turning sharing off removes update permission and its destination. Until unpairing, this iPad keeps a registration fingerprint and up to 4,096 submitted versions, including unconfirmed sends. It skips discarded versions and earlier ones.",
+                                   "オフにすると更新を知らせる許可と宛先を削除します。連携解除まで、このiPadに登録の照合値と送信した版を最大4,096件（結果不明を含む）残し、上限で外れた版とそれ以前は通知しません。",
+                                   "关闭分享会删除更新通知的授权和目标对话。解除配对前，此 iPad 会保留注册校验值和最多 4,096 个已提交的版本号（含结果未知的版本），并跳过超出上限而移除的版本及更早版本。",
+                                   "關閉分享會刪除更新通知的授權和目標對話。解除配對前，此 iPad 會保留註冊驗證值和最多 4,096 個已提交的版本號（含結果不明的版本），並略過超出上限而移除的版本及更早版本。"))
+                    Text(cabinText("To prevent duplicate first posts, this iPad also keeps irreversible destination fingerprints until unpairing. Older records are converted once chats can be verified and saved.",
+                                   "初回投稿の重複を防ぐため、宛先に戻せない照合値も連携解除まで残します。旧記録は読み書きができ、会話先を確認できた時に変換します。",
+                                   "为防止重复发送首条消息，还会保留无法还原目标对话的校验值，直到解除配对。旧记录在可读写且能确认对话时转换。",
+                                   "為避免重複傳送第一則訊息，也會保留無法還原目標對話的驗證值，直到解除配對。舊記錄在可讀寫且能確認對話時轉換。"))
                 }
             }
             Section(cabinText("Release history", "更新履歴", "版本历史", "版本記錄")) {

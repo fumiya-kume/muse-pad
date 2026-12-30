@@ -9,6 +9,7 @@ import XCTest
     private final class Memory {
         var data: Data
         var rejectWrite = false
+        var writable = true
         init(_ book: LinkChatBook) throws { data = try JSONEncoder().encode(book) }
     }
 
@@ -49,7 +50,7 @@ import XCTest
             return LinkChatStorage(read: { file.data }, write: { bytes in
                 if file.rejectWrite { throw LinkFailure.storage }
                 file.data = bytes
-            })
+            }, writable: { file.writable })
         })
         room.link.owner = owner
         room.link.vaultAccess = .ready
@@ -64,7 +65,8 @@ import XCTest
         chats.load(scope: pairing, newPairing: false)
     }
 
-    func handleChat(_ frame: LinkTestService.Request, loseReceipt: Bool = false, diskFull: Bool = false) throws {
+    func handleChat(_ frame: LinkTestService.Request, loseReceipt: Bool = false, diskFull: Bool = false,
+                    readOnly: Bool = false) throws {
         guard frame.kind == 2 else { return }
         if frame.path == "/chat/subscribe" {
             try peer.send(frame.stream, status: 200)
@@ -80,6 +82,7 @@ import XCTest
         XCTAssertEqual(body["output_modality"] as? String, "text")
         if loseReceipt { try peer.reset(frame.stream); return }
         memory.rejectWrite = diskFull
+        memory.writable = !readOnly
         let receipt: LinkObject = ["message_id": UUID().uuidString, "is_thread": true, "session_id": thread]
         try peer.send(frame.stream, status: 200, body: LinkWire.encode(receipt), end: true)
     }
@@ -264,6 +267,73 @@ final class LinkChatCommandTests: XCTestCase {
         XCTAssertTrue(host.peer.seen.isEmpty)
     }
 
+    @MainActor func testApprovedRepairPublishesGenerationForBothDeviceSendersWithoutMovingCaptions() async throws {
+        let host = try ChatCommandHost()
+        defer { host.peer.mux.close() }
+        let room = host.room
+        room.update(RoomConditions(foreground: true, modal: true, authorized: true,
+                                   linked: true, ready: true, owner: host.pairing))
+        room.authorizeOwner = { true }
+        XCTAssertNil(room.link.deviceChatGeneration)
+        host.corrupt()
+        let review = try XCTUnwrap(room.reviewChatRepair)
+        let repair = try XCTUnwrap(room.repairChats)
+        let declined = try await review()
+        room.cancelChatRepair()
+        XCTAssertThrowsError(try repair(declined, true))
+        XCTAssertNil(room.link.deviceChatGeneration)
+        XCTAssertEqual(room.link.chatStorage, .damaged)
+        let allowed = try await review()
+        try repair(allowed, true)
+        let generation = try XCTUnwrap(room.link.deviceChatGeneration)
+        XCTAssertEqual(host.book.deviceChatGeneration, generation)
+        XCTAssertEqual(room.link.chatStorage, .ready)
+        host.chats.load(scope: host.pairing, newPairing: false)
+        XCTAssertEqual(room.link.deviceChatGeneration, generation)
+        XCTAssertTrue(host.peer.seen.isEmpty)
+
+        room.confirmChat = { _, _ in true }
+        host.peer.handle = { [weak host] request in try host?.handleChat(request) }
+        _ = try await host.run("chat.create", ["name": "Next", "confirmed": true, "select": true])
+        let selected = try host.book.active()
+        XCTAssertNotNil(selected.id)
+        room.link.activeChat = LinkDestination.main.name
+        room.lineDestination = LinkDestination.main.name
+        room.lines = [RoomLine(id: "kept", speaker: .muse, text: "Caption")]
+        let revision = room.shortcutDestinationRevision
+        let notice = UUID(), update = UUID()
+        let ids = Set([notice, update].map { $0.uuidString.lowercased() })
+        var accepted = Set<String>()
+        host.peer.handle = { [weak host] frame in
+            guard let host, frame.kind == 2 else { return }
+            let id = try XCTUnwrap(LinkWire.object(frame.body)["session_id"] as? String)
+            XCTAssertTrue(ids.contains(id))
+            if frame.path == "/chat/subscribe" {
+                let known = accepted.contains(id)
+                try host.peer.send(frame.stream, status: known ? 200 : 404, end: !known)
+            } else {
+                XCTAssertEqual(frame.path, "/chat/stream")
+                XCTAssertTrue(accepted.insert(id).inserted)
+                let reply: LinkObject = ["session_id": id, "is_thread": true, "message_id": UUID().uuidString]
+                try host.peer.send(frame.stream, status: 200, body: LinkWire.encode(reply), end: true)
+            }
+        }
+        let schedule = try XCTUnwrap(room.postDevice)
+        let version = try XCTUnwrap(room.postUpdate)
+        try await schedule("Schedule", notice, { true }, {})
+        try await version("Version", update, { true }, {})
+        XCTAssertEqual(accepted, ids)
+        XCTAssertEqual(host.posts.count, 3)
+        XCTAssertEqual(room.link.deviceChatGeneration, generation)
+        XCTAssertEqual(room.shortcutDestinationRevision, revision)
+        XCTAssertEqual(room.priorLines(in: LinkDestination.main.name).map(\.id), ["kept"])
+        XCTAssertEqual(room.link.activeChat, LinkDestination.main.name)
+        XCTAssertEqual(room.link.verifiedChatSelection, selected)
+        XCTAssertEqual(host.book.all, [.main, selected])
+        XCTAssertFalse(try host.book.needsDeviceChat(notice))
+        XCTAssertFalse(try host.book.needsDeviceChat(update))
+    }
+
     @MainActor func testRegisteredCommandsDistinguishInvalidRegistrationVMAndCorruptDestinations() async throws {
         let host = try ChatCommandHost()
         defer { host.peer.mux.close() }
@@ -347,7 +417,7 @@ final class LinkChatCommandTests: XCTestCase {
 
     @MainActor func testRegisteredCreationRetiresPermissionAndDistinguishesLostReceiptFromSaveFailure() async throws {
         enum Event: String, CaseIterable {
-            case decline, phoneRoundTrip, disconnect, receiptLost, saveFailed
+            case decline, phoneRoundTrip, disconnect, receiptLost, saveFailed, readOnly, revokedAfterPost
         }
         let create: LinkObject = ["name": "Calendar", "select": true, "confirmed": true]
         for event in Event.allCases {
@@ -374,23 +444,30 @@ final class LinkChatCommandTests: XCTestCase {
                     host.chats.disconnected()
                     host.room.link.status = .offline
                     host.room.link.status = .ready
-                case .receiptLost, .saveFailed: break
+                case .receiptLost, .saveFailed, .readOnly, .revokedAfterPost: break
                 }
                 return true
             }
             host.peer.handle = { [weak host] request in
-                try host?.handleChat(request, loseReceipt: event == .receiptLost, diskFull: event == .saveFailed)
+                if event == .revokedAfterPost, request.path == "/chat/stream" {
+                    host?.room.presenceAllowed = false
+                    host?.room.presenceAllowed = true
+                }
+                try host?.handleChat(request, loseReceipt: event == .receiptLost, diskFull: event == .saveFailed,
+                                     readOnly: event == .readOnly || event == .revokedAfterPost)
             }
             let code: String
             switch event {
             case .decline: code = "confirmation_required"
             case .phoneRoundTrip, .disconnect: code = "disconnected"
-            case .receiptLost: code = "create_unconfirmed"
-            case .saveFailed: code = "storage_error"
+            case .receiptLost, .revokedAfterPost: code = "create_unconfirmed"
+            case .saveFailed, .readOnly: code = "storage_error"
             }
             await host.expect(code, "chat.create", create)
             XCTAssertEqual(prompts, 1, event.rawValue)
-            XCTAssertEqual(host.posts.count, event == .receiptLost || event == .saveFailed ? 1 : 0, event.rawValue)
+            let posted = [Event.receiptLost, .saveFailed, .readOnly, .revokedAfterPost].contains(event)
+            XCTAssertEqual(host.posts.count, posted ? 1 : 0, event.rawValue)
+            XCTAssertEqual(host.room.link.chatCreationNotice != nil, event == .receiptLost || event == .revokedAfterPost)
             XCTAssertFalse(host.room.link.chatCreating)
             XCTAssertEqual(try host.book.active(), original)
             let list = try await host.run("chat.list")

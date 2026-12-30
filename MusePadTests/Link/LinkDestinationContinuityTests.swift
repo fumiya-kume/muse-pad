@@ -42,6 +42,25 @@ final class LinkDestinationContinuityTests: XCTestCase {
         XCTAssertTrue(LinkReset.revoked.preservesDestinations)
     }
 
+    func testLegacyAndConvertedDeviceReservationsNeverCrossRegistration() throws {
+        let side = UUID(), reserved = UUID()
+        let legacy = try LinkWire.encode(["rooms": [["id": side.uuidString, "name": "Study"]],
+                                          "selected": side.uuidString, "damaged": false,
+                                          "attemptedDeviceChats": [reserved.uuidString]])
+        let old = LinkChatBook.restore(legacy)
+        let converted = LinkChatBook.restore(try old.serialized())
+        for book in [old, converted] {
+            XCTAssertFalse(try book.needsDeviceChat(reserved))
+            let transfer = try book.transferable()
+            let fields = try LinkWire.object(transfer)
+            XCTAssertEqual(Set(fields.keys), ["rooms", "damaged", "selected"])
+            let next = LinkChatBook.restore(transfer)
+            XCTAssertEqual(try next.active(), LinkDestination(name: "Study", id: side))
+            XCTAssertTrue(try next.needsDeviceChat(reserved))
+            XCTAssertThrowsError(try next.needsDeviceChat(side))
+        }
+    }
+
     @MainActor func testManualRenewalNeedsADistinctOneUseOwnerApproval() async throws {
         let gate = LinkRegistrationGate()
         let sdk = "mgst_" + LinkWire.url64(LinkWire.randomBytes(32))

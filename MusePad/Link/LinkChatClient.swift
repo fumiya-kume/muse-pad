@@ -169,6 +169,10 @@ enum LinkDevicePost {
 /// local explanation. A receipt with conflicting evidence stays uncertain.
 struct LinkGreetingRefusal: Error {}
 
+/// Only a validated, matching receipt can establish that the greeting
+/// arrived even though this iPad can no longer save the destination.
+private struct LinkGreetingSaveFailure: Error {}
+
 @MainActor struct LinkChatClient {
     let mux: LinkMultiplexer
     let node: String
@@ -208,8 +212,8 @@ struct LinkGreetingRefusal: Error {}
               uploadAllowed: (() -> Bool)? = nil, admission: LinkMultiplexer.Admission? = nil,
               devicePost: Bool = false, beforePost: () throws -> Void = {}) async throws
         -> (LinkReceipt, Subscription?) {
-        // A voice note or spoken request needs permission until its last
-        // outgoing byte. Only the original chat can receive the reply.
+        // Check all upload conditions up to the last outgoing byte. Only
+        // the original owner and destination can accept a receipt.
         let posting = { authorized?() != false && uploadAllowed?() != false }
         guard posting() else { throw LinkFailure.refused }
         let request = try post.request(node: node)
@@ -246,10 +250,13 @@ struct LinkGreetingRefusal: Error {}
                 throw LinkGreetingRefusal()
             }
             let receipt = try LinkReceipt(reply.checked(), destination: post.destination)
+            if creating, !devicePost, uploadAllowed?() == false {
+                throw LinkGreetingSaveFailure()
+            }
             if subscription == nil {
                 // The post is already acknowledged. A missing reply stream must
                 // not induce a duplicate send or discard the accepted thread.
-                subscription = try? await subscribe(post.destination, authorized: authorized)
+                subscription = try? await subscribe(post.destination, authorized: posting)
             }
             try Task.checkCancellation()
             return (receipt, subscription)
@@ -257,7 +264,9 @@ struct LinkGreetingRefusal: Error {}
             subscription?.stream.cancel()
             // A scheduled request still waiting in the writer did not reach
             // the transport. Once handed off its delivery can be uncertain.
-            if admission?.started == false || error is LinkGreetingRefusal { throw error }
+            if admission?.started == false || error is LinkGreetingRefusal || error is LinkGreetingSaveFailure {
+                throw error
+            }
             // The exact stream can carry a refusal just before disconnect.
             // Other streams and transport errors cannot authorize a retry.
             if let refusal, let denial = response?.rejection(refusal) { throw denial }
@@ -356,17 +365,28 @@ extension LinkChatStorage {
         guard permits(request), request.room.name == name.trimmingCharacters(in: .whitespacesAndNewlines),
               await confirm(request.room.name, greeting) else { throw LinkChatIssue.confirmation }
         try Task.checkCancellation()
-        let current = { [weak self] in authorized() && self?.permits(request) == true }
-        guard current() else { throw LinkFailure.closed }
+        // The reservation and owner authorize the receipt. A writable book
+        // is additionally required for every outgoing request and the save.
+        let cancellation = LinkPostCancellation()
+        let current = { [weak self] in authorized() && self?.holds(request) == true && cancellation.active }
+        let canSave = { [weak self] in self?.permits(request) == true && cancellation.active }
+        guard current(), canSave() else { throw LinkFailure.closed }
         let post = LinkPost(destination: request.room, text: greeting)
         let admission = LinkMultiplexer.Admission {
-            guard current() else { throw LinkFailure.refused }
+            guard current(), canSave() else { throw LinkFailure.refused }
         }
         do {
-            let (_, preview) = try await client.post(post, creating: true, authorized: current, admission: admission)
-            preview?.stream.cancel()
-            try Task.checkCancellation()
+            try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                let (_, preview) = try await client.post(post, creating: true, authorized: current,
+                                                         uploadAllowed: canSave, admission: admission)
+                preview?.stream.cancel()
+                try Task.checkCancellation()
+            } onCancel: {
+                cancellation.cancel()
+            }
         } catch {
+            if error is LinkGreetingSaveFailure, !Task.isCancelled { throw LinkChatIssue.storage }
             // Only Settings holds a local reservation. The public chat.create
             // result codes stay unchanged for requests from a connection.
             if error is LinkGreetingRefusal {
@@ -377,7 +397,7 @@ extension LinkChatStorage {
             onUnconfirmed()
             throw LinkChatIssue.unconfirmed
         }
-        guard authorized() else {
+        guard !Task.isCancelled, current() else {
             onUnconfirmed()
             throw LinkChatIssue.unconfirmed
         }
@@ -588,7 +608,8 @@ extension MuseLink: LinkChatHost {}
             let key = thread.uuidString.lowercased()
             guard self.busy.insert(key).inserted else { throw LinkFailure.busy }
             defer { if epoch == self.generation { self.busy.remove(key) } }
-            try await storage.postUpdate(message, thread: thread, client: api, authorized: { [weak self, weak storage] in
+            try await storage.postUpdate(message, thread: thread, generation: bus.link.deviceChatGeneration,
+                                         client: api, authorized: { [weak self, weak storage] in
                 guard let self, let storage, self.storage === storage, self.generation == epoch,
                       self.selectionRevision == revision, self.owner?.registered === api.mux,
                       self.owner?.scope == self.scope else { return false }
@@ -747,6 +768,7 @@ extension MuseLink: LinkChatHost {}
         if store.state.canRepair && !next.chatStorage.canRepair { next.chatGeneration &+= 1 }
         next.greeting = greeting
         next.chatStorage = store.state
+        next.deviceChatGeneration = store.book?.deviceChatGeneration
         next.chatCreating = store.creating
         next.chatDestinations = store.book?.all ?? []
         next.chatNames = next.chatDestinations.map(\.name)
@@ -875,7 +897,8 @@ extension MuseLink: LinkChatHost {}
         defer { if epoch == generation { busy.remove(key) } }
         // The schedule owns its day and dedicated conversation. A change
         // to the user's chat or version-sharing preference is independent.
-        try await storage.postNotice(message, thread: thread, client: api, authorized: { [weak self, weak storage] in
+        try await storage.postNotice(message, thread: thread, generation: bus?.link.deviceChatGeneration,
+                                     client: api, authorized: { [weak self, weak storage] in
             guard let self, let storage, self.storage === storage, self.generation == epoch,
                   self.owner?.registered === api.mux, self.scope == scope, self.owner?.scope == scope,
                   self.bus?.link.verifiedMediaOwner == scope, self.bus?.conditions.foreground == true

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 
 struct LinkDestination: Codable, Equatable {
     let name: String
@@ -49,12 +52,90 @@ extension RoomLinkState {
 }
 #endif
 
+/// A one-use reservation can answer a membership question, never supply
+/// a destination. The actual UUID belongs to the feature holding permission.
+private enum DeviceChatMarker {
+    #if canImport(CryptoKit)
+    static let size = 32
+    static func value(_ id: UUID) -> Data {
+        Data(SHA256.hash(data: Data(id.uuidString.utf8)))
+    }
+    #elseif os(Linux)
+    // Linux hosts only the SwiftPM test harness. Use a stable fixture tag,
+    // with a distinct length that can never be accepted by an Apple build.
+    static let size = 20
+    static func value(_ id: UUID) -> Data {
+        let label = id.uuidString
+        return Data((String(label.prefix(8)) + String(label.suffix(12))).utf8)
+    }
+    #else
+    #error("Device chat reservations require Apple CryptoKit")
+    #endif
+}
+
 struct LinkChatBook: Codable {
+    static let reservationLimit = 32_768
     private(set) var rooms = [LinkDestination]()
     private(set) var selected: UUID?
     private(set) var damaged = false
-    private var attemptedDeviceChats: Set<UUID>?
+    private var deviceReservations = Set<Data>()
+    private(set) var needsReservationMigration = false
+    /// A full repair loses the reservation history. Dedicated destinations
+    /// saved by other features must then be replaced before any subscription.
+    private(set) var deviceChatGeneration: UUID?
     var all: [LinkDestination] { [.main] + rooms }
+
+    private enum CodingKeys: String, CodingKey {
+        case rooms, selected, damaged, deviceReservations, attemptedDeviceChats, deviceChatGeneration
+    }
+
+    init() {}
+
+    static func replacingDamagedBook() -> Self {
+        var replacement = Self()
+        replacement.deviceChatGeneration = UUID()
+        return replacement
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        rooms = try fields.decode([LinkDestination].self, forKey: .rooms)
+        selected = try fields.decodeIfPresent(UUID.self, forKey: .selected)
+        damaged = try fields.decode(Bool.self, forKey: .damaged)
+        if fields.contains(.deviceChatGeneration) {
+            deviceChatGeneration = try fields.decode(UUID.self, forKey: .deviceChatGeneration)
+        }
+        if fields.contains(.attemptedDeviceChats) {
+            guard !fields.contains(.deviceReservations) else { throw LinkFailure.invalid }
+            let legacy = try fields.decodeIfPresent([UUID].self, forKey: .attemptedDeviceChats) ?? []
+            guard legacy.count <= 512 else { throw LinkFailure.tooLarge }
+            deviceReservations = Set(legacy.map(DeviceChatMarker.value))
+            guard deviceReservations.count == legacy.count else { throw LinkFailure.invalid }
+            needsReservationMigration = true
+        } else if fields.contains(.deviceReservations) {
+            let entries = try fields.decode([Data].self, forKey: .deviceReservations)
+            guard entries.count <= Self.reservationLimit,
+                  entries.allSatisfy({ $0.count == DeviceChatMarker.size }) else { throw LinkFailure.invalid }
+            deviceReservations = Set(entries)
+            guard deviceReservations.count == entries.count else { throw LinkFailure.invalid }
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(rooms, forKey: .rooms)
+        try fields.encodeIfPresent(selected, forKey: .selected)
+        try fields.encode(damaged, forKey: .damaged)
+        try fields.encodeIfPresent(deviceChatGeneration, forKey: .deviceChatGeneration)
+        if !deviceReservations.isEmpty { try fields.encode(deviceReservations, forKey: .deviceReservations) }
+    }
+
+    func serialized() throws -> Data {
+        // At most 47 bytes per 32-byte Base64 marker in the protected file.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        return try encoder.encode(self)
+    }
 
     func active() throws -> LinkDestination {
         guard !damaged, let room = all.first(where: { $0.id == selected }) else {
@@ -74,24 +155,29 @@ struct LinkChatBook: Codable {
     }
 
     mutating func insert(_ room: LinkDestination, select: Bool) throws {
-        guard let id = room.id, attemptedDeviceChats?.contains(id) != true,
+        guard let id = room.id, !deviceReservations.contains(DeviceChatMarker.value(id)),
               !rooms.contains(where: { $0.id == id }),
               try proposed(room.name).name == room.name else { throw LinkFailure.invalid }
         rooms.append(room)
         if select { selected = room.id }
     }
 
-    /// Notices and release updates can reuse one dedicated ID for many days.
-    /// Reserve the 404 exception durably before the first attempt, including
-    /// when its eventual acknowledgement may be lost.
-    mutating func claimDeviceChat(_ id: UUID) throws -> Bool {
+    /// An old ID must never regain the 404 creation exception. Existing
+    /// dedicated conversations still work when no new marker would fit.
+    private func newReservation(_ id: UUID) throws -> Data? {
         _ = try active()
         guard !rooms.contains(where: { $0.id == id }) else { throw LinkFailure.invalid }
-        var attempts = attemptedDeviceChats ?? []
-        guard !attempts.contains(id) else { return false }
-        guard attempts.count < 512 else { throw LinkFailure.tooLarge }
-        attempts.insert(id)
-        attemptedDeviceChats = attempts
+        let marker = DeviceChatMarker.value(id)
+        guard !deviceReservations.contains(marker) else { return nil }
+        guard deviceReservations.count < Self.reservationLimit else { throw LinkFailure.tooLarge }
+        return marker
+    }
+
+    func needsDeviceChat(_ id: UUID) throws -> Bool { try newReservation(id) != nil }
+
+    mutating func claimDeviceChat(_ id: UUID) throws -> Bool {
+        guard let marker = try newReservation(id) else { return false }
+        deviceReservations.insert(marker)
         return true
     }
 
@@ -113,19 +199,20 @@ struct LinkChatBook: Codable {
     func transferable() throws -> Data {
         _ = try active()
         var copy = self
-        copy.attemptedDeviceChats = nil
-        let data = try JSONEncoder().encode(copy)
+        copy.deviceReservations = []
+        copy.deviceChatGeneration = nil
+        let data = try copy.serialized()
         guard !Self.restore(data).damaged else { throw LinkChatIssue.invalidChats }
         return data
     }
 
     private static func records(_ data: Data) -> Self? {
-        guard let saved = try? JSONDecoder().decode(Self.self, from: data), !saved.damaged,
-              (saved.attemptedDeviceChats?.count ?? 0) <= 512 else { return nil }
+        guard let saved = try? JSONDecoder().decode(Self.self, from: data), !saved.damaged else { return nil }
         var names = Set<String>()
-        var ids = saved.attemptedDeviceChats ?? []
+        var ids = Set<UUID>()
         for room in saved.rooms {
             guard let id = room.id, ids.insert(id).inserted, names.insert(room.name).inserted,
+                  !saved.deviceReservations.contains(DeviceChatMarker.value(id)),
                   LinkDestination.validLocalName(room.name) else { return nil }
         }
         return saved
@@ -143,6 +230,7 @@ struct LinkChatBook: Codable {
     static func resettingUnknownSelection(_ data: Data) -> Self? {
         guard var saved = records(data), (try? saved.active()) == nil else { return nil }
         saved.selected = nil
+        saved.needsReservationMigration = false
         return saved
     }
 }

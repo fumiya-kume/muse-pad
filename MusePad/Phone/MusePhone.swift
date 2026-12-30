@@ -132,6 +132,7 @@ private final class PhoneRoomLifetime {
         archiveStore = PhoneArchiveStore(device)
         registration = PhoneRegistration(bus.link)
         // Hold admission until the encrypted owner preferences have loaded.
+        bus.beginNoticePermissionCheck()
         bus.presenceAllowed = false
         bus.onReset { [weak self] in
             guard let self else { return }
@@ -286,6 +287,7 @@ private final class PhoneRoomLifetime {
     }
 
     private func suspendRegistration() {
+        holdUnrestrictedNotices()
         active = false
         if let bus {
             priorityPending = priorityPending || (bus.presenceAllowed && !bus.phoneBusy)
@@ -343,6 +345,7 @@ private final class PhoneRoomLifetime {
             }
             if active {
                 archiveStore.recordIfNeeded()
+                holdUnrestrictedNotices()
                 active = false
                 invalidate()
                 endSession(saveProof: device.protectedData() && registration == .verified(archive.owner))
@@ -470,6 +473,12 @@ private final class PhoneRoomLifetime {
         }
         do {
             try archiveStore.save(next, replacing: archive)
+            if archive.preferences.requiresPhone != next.preferences.requiresPhone ||
+                (replaced && archive.preferences.requiresPhone) {
+                // A live proof can keep conversation access open during a
+                // policy change. It cannot authorize an older queued notice.
+                bus?.invalidateNoticePermission()
+            }
             archive = next
             if retireRead { invalidate() }
             if restart { environment.start(self) }
@@ -598,6 +607,7 @@ private final class PhoneRoomLifetime {
     }
 
     private func clearSession() {
+        bus?.invalidateNoticePermission()
         registrationRevision = UUID()
         resetting = true
         invalidate()
@@ -640,9 +650,16 @@ private final class PhoneRoomLifetime {
         finish(.cancelled)
     }
 
+    private func holdUnrestrictedNotices() {
+        if loaded, !damaged, !archive.preferences.requiresPhone {
+            bus?.beginNoticePermissionCheck()
+        }
+    }
+
     private func publishAccess() {
         guard let bus else { return }
         PhonePriority.apply(usable ? archive : nil, liveProof: radio.verified, busy: calls.busy, to: bus)
+        if usable { bus.finishNoticePermissionCheck(requiresPhone: archive.preferences.requiresPhone) }
     }
 
     private func planPurge() {

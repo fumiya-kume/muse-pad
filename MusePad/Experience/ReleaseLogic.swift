@@ -215,6 +215,7 @@ struct ReleaseConsent: Codable, Equatable {
     let owner: String
     var last: String
     var thread: UUID
+    private(set) var deviceChatGeneration: UUID?
     private(set) var announced: Set<String>?
     private var announcedThrough: String?
     private(set) var retryAfter: Date?
@@ -269,12 +270,25 @@ struct ReleaseConsent: Codable, Equatable {
         LinkCooldown.restoredRetry(serviceDelay, deadline: retryAfter, at: now)?.remaining(at: now.elapsed) ?? 0
     }
 
-    init(owner: String, last: String, thread: UUID, receipts: Receipts? = nil) {
+    init(owner: String, last: String, thread: UUID, receipts: Receipts? = nil, deviceChatGeneration: UUID? = nil) {
         self.owner = owner
         self.last = last
         self.thread = thread
+        self.deviceChatGeneration = deviceChatGeneration
         self.announced = receipts?.versions
         self.announcedThrough = receipts?.through
+    }
+
+    /// Missing on both sides denotes the original intact chat book. A
+    /// confirmed new book has lost first-post history and needs a fresh ID.
+    /// Losing a previously known generation is never proof of a repair.
+    func destination(for generation: UUID?) -> Self? {
+        if deviceChatGeneration == generation { return self }
+        guard let generation else { return nil }
+        var copy = self
+        copy.deviceChatGeneration = generation
+        copy.thread = UUID()
+        return copy
     }
 
     private func alreadySubmitted(_ target: CabinVersion) -> Bool {

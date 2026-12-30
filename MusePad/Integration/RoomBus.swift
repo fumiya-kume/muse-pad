@@ -62,6 +62,7 @@ struct RoomLinkState: Equatable {
     var chatCreating = false
     var chatCreationNotice: ChatCreationNotice?
     var chatGeneration: UInt64 = 0
+    var deviceChatGeneration: UUID?
     var selection = "Main"
     var selectionID: UUID?
     var activeChat: String?
@@ -204,7 +205,7 @@ struct RoomWidget: Identifiable, Equatable {
     }
     @Published var conditions = RoomConditions() {
         didSet {
-            if conditions.presenceAllowed != oldValue.presenceAllowed { chatPermissionRevision &+= 1 }
+            if conditions.presenceAllowed != oldValue.presenceAllowed { conversationGateChanged() }
             if oldValue.permitsConversation(existing: false) && !conditions.permitsConversation(existing: false) {
                 retireWakeRequest()
             }
@@ -217,7 +218,7 @@ struct RoomWidget: Identifiable, Equatable {
     }
     @Published var presenceAllowed = true {
         didSet {
-            if oldValue != presenceAllowed { chatPermissionRevision &+= 1 }
+            if oldValue != presenceAllowed { conversationGateChanged() }
             if !presenceAllowed { holdVoiceInput() }
         }
     }
@@ -225,6 +226,52 @@ struct RoomWidget: Identifiable, Equatable {
     // A phone reconnect cannot revive an earlier pending send.
     private(set) var chatPermissionRevision: UInt64 = 0
     var chatAllowed: Bool { presenceAllowed && conditions.presenceAllowed }
+
+    // Foreground entry closes the live conversation gate until the phone
+    // preferences are known. Only an unsent scheduled request can wait for
+    // this check. No existing writer keeps its conversation authorization.
+    private enum NoticeCheck { case complete, readingPhone, waitingForRoom }
+    private var noticeCheck = NoticeCheck.complete
+    private(set) var noticePermissionRevision: UInt64 = 0
+    var noticePermissionPending: Bool { noticeCheck != .complete }
+
+    func beginNoticePermissionCheck() {
+        noticeCheck = .readingPhone
+    }
+
+    func finishNoticePermissionCheck(requiresPhone: Bool) {
+        guard noticeCheck == .readingPhone else { return }
+        if requiresPhone || !presenceAllowed {
+            // A required live proof never survives suspension, even if a
+            // new proof arrives before the next scheduler tick.
+            invalidateNoticePermission()
+            noticeCheck = .complete
+        } else {
+            // RoomConditions may still mirror the closed boot-time gate.
+            noticeCheck = conditions.presenceAllowed ? .complete : .waitingForRoom
+        }
+    }
+
+    var revokeScheduledRetries: (@MainActor () -> Void)?
+
+    func invalidateNoticePermission() {
+        noticePermissionRevision &+= 1
+        // The process may exit before the next regular scheduling pulse.
+        // Close saved retries immediately after retiring live authorization.
+        revokeScheduledRetries?()
+    }
+
+    private func conversationGateChanged() {
+        chatPermissionRevision &+= 1
+        switch noticeCheck {
+        case .complete: invalidateNoticePermission()
+        case .readingPhone: break
+        case .waitingForRoom:
+            if !presenceAllowed { invalidateNoticePermission() }
+            if !presenceAllowed || chatAllowed { noticeCheck = .complete }
+        }
+    }
+
     /// A local, optional veto on unsolicited speech. It provides no owner,
     /// microphone or conversation authorization and exposes no radio data.
     typealias AnnouncementCheck = @MainActor () -> Bool
