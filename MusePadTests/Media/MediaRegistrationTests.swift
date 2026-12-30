@@ -61,11 +61,11 @@ final class MediaRegistrationTests: XCTestCase {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
         var bus: RoomBus? = RoomBus()
-        weak var room = bus
+        let observedRoom = { [weak bus] in bus }
         var media: MuseMedia? = lifetimeRoom(try XCTUnwrap(bus), at: path)
-        weak var service = media
+        let observedService = { [weak media] in media }
         media = nil
-        XCTAssertNotNil(service, "The live room owns its media services")
+        XCTAssertNotNil(observedService(), "The live room owns its media services")
         let makeSettings = try XCTUnwrap(bus?.mediaSettings)
         let makeNote = try XCTUnwrap(bus?.voiceNote)
         let command = try XCTUnwrap(bus?.commands["quick.list"])
@@ -73,26 +73,29 @@ final class MediaRegistrationTests: XCTestCase {
         defer { prepared.finish() }
         XCTAssertTrue(prepared.authorized)
         var shown: AnyView? = makeSettings()
+        XCTAssertNotNil(observedRoom())
+        XCTAssertTrue(observedService()?.bus === bus)
+        XCTAssertEqual(observedService()?.owner, observedRoom()?.link.verifiedMediaOwner)
         bus = nil
-        XCTAssertNil(room)
-        XCTAssertNil(service?.bus)
+        XCTAssertNil(observedRoom())
+        XCTAssertNil(observedService()?.bus)
         XCTAssertFalse(prepared.authorized)
         XCTAssertNotNil(shown)
-        for _ in 0..<100 where service?.owner != nil { try await Task.sleep(for: .milliseconds(5)) }
+        for _ in 0..<100 where observedService()?.owner != nil { try await Task.sleep(for: .milliseconds(5)) }
         withExtendedLifetime(shown) {
-            XCTAssertNotNil(service, "The settings view retains Media without retaining its room")
-            XCTAssertNil(service?.owner)
-            XCTAssertFalse(service?.canCall == true)
-            service?.applyGain(99, feedback: false)
-            XCTAssertEqual(service?.volume, 70)
+            XCTAssertNotNil(observedService(), "The settings view retains Media without retaining its room")
+            XCTAssertNil(observedService()?.owner)
+            XCTAssertFalse(observedService()?.canCall == true)
+            observedService()?.applyGain(99, feedback: false)
+            XCTAssertEqual(observedService()?.volume, 70)
         }
         do {
             _ = try await command.run([:])
             XCTFail("A copied command must lose its authority")
         } catch is RoomFailure {}
         shown = nil
-        for _ in 0..<100 where service != nil { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertNil(service)
+        for _ in 0..<100 where observedService() != nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertNil(observedService())
         _ = makeSettings()
         _ = makeNote()
     }
@@ -101,7 +104,7 @@ final class MediaRegistrationTests: XCTestCase {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
         var bus: RoomBus? = RoomBus()
-        weak var room = bus
+        let observedRoom = { [weak bus] in bus }
         let media = lifetimeRoom(try XCTUnwrap(bus), at: path)
         let generation = media.generation
         let session = RegistrationSession(try XCTUnwrap(bus))
@@ -117,8 +120,15 @@ final class MediaRegistrationTests: XCTestCase {
         media.call = run
         media.startClock()
         let clock = try XCTUnwrap(media.activeTask)
+        XCTAssertNotNil(observedRoom())
+        XCTAssertTrue(media.bus === bus)
+        XCTAssertTrue(session.bus === observedRoom())
+        XCTAssertTrue(media.permissionWaiting)
+        XCTAssertEqual(session.closed, 0)
         bus = nil
-        XCTAssertNil(room)
+        XCTAssertNil(observedRoom())
+        XCTAssertNil(session.bus)
+        XCTAssertNil(media.bus)
         answer(true)
         for _ in 0..<100 where media.owner != nil { try await Task.sleep(for: .milliseconds(5)) }
         await permission.value
@@ -146,7 +156,7 @@ final class MediaRegistrationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: path) }
         for sound in [true, false] {
             var bus: RoomBus? = RoomBus()
-            weak var room = bus
+            let observedRoom = { [weak bus] in bus }
             let media = lifetimeRoom(try XCTUnwrap(bus), at: path)
             var began = false
             var decision: Task<Void, Never>?
@@ -176,8 +186,12 @@ final class MediaRegistrationTests: XCTestCase {
             for _ in 0..<100 where !began { try await Task.sleep(for: .milliseconds(5)) }
             XCTAssertTrue(began)
             let pending = try XCTUnwrap(decision ?? media.sound?.task)
+            XCTAssertNotNil(observedRoom())
+            XCTAssertTrue(media.bus === bus)
+            XCTAssertFalse(pending.isCancelled)
             bus = nil
-            XCTAssertNil(room)
+            XCTAssertNil(observedRoom())
+            XCTAssertNil(media.bus)
             for _ in 0..<100 where media.owner != nil { try await Task.sleep(for: .milliseconds(5)) }
             XCTAssertTrue(pending.isCancelled)
             if !pending.isCancelled { pending.cancel() }

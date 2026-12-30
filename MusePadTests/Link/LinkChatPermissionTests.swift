@@ -243,7 +243,9 @@ final class LinkChatPermissionTests: XCTestCase {
             let peer = LinkTestService()
             defer { peer.mux.close() }
             var source: RoomBus? = makeRoom()
-            weak var original = source
+            // Observe the original instance even if the presentation loses
+            // access while its room is still owned by this test.
+            let original = { [weak source] in source }
             var output = [String]()
             source?.linkAudio.spokenReply = { _, text in output.append(text) }
             let view = try presentation(source)
@@ -266,8 +268,10 @@ final class LinkChatPermissionTests: XCTestCase {
                     case .afterReceipt:
                         XCTFail("A closed room requested speech")
                     case .downloading, .fallback:
+                        XCTAssertTrue(view.canSpeak)
+                        XCTAssertTrue(view.current === original())
                         source = nil
-                        XCTAssertNil(original)
+                        XCTAssertNil(original())
                     case .sameName:
                         source?.link.selectionID = UUID()
                         source?.link.selectionID = nil
@@ -284,9 +288,11 @@ final class LinkChatPermissionTests: XCTestCase {
             let post = LinkPost(destination: .main, text: "A voice turn", voice: true)
             let (receipt, channel) = try await client.post(post, creating: false, authorized: { view.current != nil })
             XCTAssertEqual(receipt.user, "me")
+            XCTAssertEqual(original()?.link.verifiedMediaOwner, "original")
+            XCTAssertTrue(view.current === original())
             if interruption == .afterReceipt {
                 source = nil
-                XCTAssertNil(original)
+                XCTAssertNil(original())
             }
             try peer.send(subscription, body: transcript, end: true)
             let turn = LinkTurn(room: .main, receipt: receipt)
@@ -300,8 +306,15 @@ final class LinkChatPermissionTests: XCTestCase {
             XCTAssertEqual(peer.seen.filter { $0.path == "/chat/stream" }.count, 1)
             XCTAssertEqual(peer.seen.filter { $0.path.contains("tts-stream") }.count,
                            interruption == .afterReceipt ? 0 : 1)
+            switch interruption {
+            case .sameName, .presence, .none:
+                XCTAssertNotNil(original(), "Revoking a turn does not require destroying its room")
+            case .afterReceipt, .downloading, .fallback:
+                XCTAssertNil(original())
+            }
             source = nil
-            XCTAssertNil(original)
+            XCTAssertNil(original())
+            XCTAssertNil(view.current)
         }
     }
 

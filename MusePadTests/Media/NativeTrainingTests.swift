@@ -212,7 +212,7 @@ extension TrainerTests {
         let sample = try enrollmentFixture()
         for approved in [false, true] {
             var room: TrainingRoom? = TrainingRoom()
-            weak var bus = room?.bus
+            let observedBus = { [weak bus = room?.bus] in bus }
             let media = try XCTUnwrap(room?.media)
             let peer = try XCTUnwrap(room?.peer)
             let directory = try XCTUnwrap(room?.directory)
@@ -223,7 +223,7 @@ extension TrainerTests {
             }
             let owner = try XCTUnwrap(room?.owner)
             media.bind()
-            bus?.passcodeSet = !approved
+            room?.bus.passcodeSet = !approved
             let saved = try XCTUnwrap(room?.prepare(sample.label, samples: sample.recordings))
             let offer = try media.requestTrainingSend()
             await offer.work?.value
@@ -235,9 +235,9 @@ extension TrainerTests {
                 pending = try XCTUnwrap(offer.work)
                 XCTAssertEqual(offer.stage, .sending)
             } else {
-                let proof = try XCTUnwrap(TrainingReviewAccess(try XCTUnwrap(bus), locallyUnlocked: true))
+                let proof = try XCTUnwrap(TrainingReviewAccess(try XCTUnwrap(observedBus()), locallyUnlocked: true))
                 var opened = false
-                bus?.reviewTraining = {
+                room?.bus.reviewTraining = {
                     opened = true
                     try? await Task.sleep(for: .seconds(5))
                     return proof // Even a late successful proof must be ignored.
@@ -247,8 +247,14 @@ extension TrainerTests {
                 for _ in 0..<100 where !opened { try await Task.sleep(for: .milliseconds(5)) }
                 XCTAssertTrue(opened)
             }
+            XCTAssertEqual(observedBus()?.link.verifiedMediaOwner, owner)
+            XCTAssertTrue(media.bus === room?.bus)
+            XCTAssertTrue(media.training === offer)
+            XCTAssertTrue(ticket.isCurrent)
+            XCTAssertFalse(pending.isCancelled)
             room = nil
-            XCTAssertNil(bus)
+            XCTAssertNil(observedBus())
+            XCTAssertNil(media.bus)
             for _ in 0..<100 where media.owner != nil { try await Task.sleep(for: .milliseconds(5)) }
             await pending.value
             XCTAssertNil(media.training)
