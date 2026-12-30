@@ -134,6 +134,23 @@ final class BrowserPolicyTests: XCTestCase {
         XCTAssertEqual(try BrowserExcerpt.target(80), 80)
     }
 
+    func testReviewAndQueuedDeliveryExpireAtTheFirstClockBoundary() {
+        let start = ContinuousClock.now
+        let date = Date(timeIntervalSinceReferenceDate: 650_000)
+        let validity = BrowserReviewWindow(date: date, now: start)
+        let before = start.advanced(by: .milliseconds(34_999))
+        let end = start.advanced(by: .seconds(35))
+        let rewound = date.addingTimeInterval(-3600)
+        XCTAssertEqual(validity.remaining(date: date, now: start), 35)
+        XCTAssertTrue(validity.current(date: date.addingTimeInterval(34.999), now: before))
+        XCTAssertEqual(validity.remaining(date: rewound, now: before), 1)
+        XCTAssertFalse(validity.current(date: rewound, now: end))
+        XCTAssertEqual(validity.remaining(date: rewound, now: end), 0)
+        XCTAssertFalse(validity.current(date: date.addingTimeInterval(35), now: start))
+        XCTAssertEqual(validity.remaining(date: date.addingTimeInterval(35), now: start), 0)
+        XCTAssertEqual(validity.remaining(date: date.addingTimeInterval(32), now: start), 3)
+    }
+
     func testTakeoverAndExpiryInvalidateControlWithoutAutomaticHandback() {
         let start = ContinuousClock.now
         var access = BrowserAccess(now: start)

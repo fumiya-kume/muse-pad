@@ -304,3 +304,26 @@ struct BrowserAccess {
         return .none
     }
 }
+
+/// A delayed timer must never extend a browser decision or the time allowed
+/// to deliver that reviewed excerpt. The transport has its own longer limit.
+struct BrowserReviewWindow {
+    let expires: Date
+    let limit: ContinuousClock.Instant
+
+    init(date: Date = .now, now: ContinuousClock.Instant = .now) {
+        expires = date.addingTimeInterval(35)
+        limit = now.advanced(by: .seconds(35))
+    }
+
+    func current(date: Date = .now, now: ContinuousClock.Instant = .now) -> Bool {
+        date < expires && now < limit
+    }
+
+    func remaining(date: Date = .now, now: ContinuousClock.Instant = .now) -> Int {
+        guard current(date: date, now: now) else { return 0 }
+        let parts = now.duration(to: limit).components
+        let secondsLeft = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+        return Int(min(35, secondsLeft, expires.timeIntervalSince(date)).rounded(.up))
+    }
+}

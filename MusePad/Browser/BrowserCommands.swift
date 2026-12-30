@@ -8,7 +8,7 @@ struct BrowserTargets {
     let document: UUID
     let ticket: String
     let approval: UUID
-    let expires: Date
+    let validity: BrowserReviewWindow
     let items: [[String: Any]]
 }
 
@@ -303,7 +303,7 @@ extension MuseBrowser {
         _ = try await BrowserPage.perform(["kind": "review", "ticket": ticket], in: page)
         try stillVisible()
         latest = BrowserTargets(lease: lease, document: revision, ticket: ticket,
-                                approval: prompt.id, expires: prompt.expires, items: items)
+                                approval: prompt.id, validity: prompt.validity, items: items)
         return payload
     }
 

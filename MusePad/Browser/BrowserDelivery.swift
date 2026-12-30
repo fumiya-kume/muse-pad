@@ -103,7 +103,7 @@ struct BrowserRecipient: Equatable {
         if let review {
             guard let targets = browser.latest, targets.approval == review,
                   targets.ticket == request.uuidString, targets.document == document,
-                  targets.lease == lease, targets.expires > Date() else {
+                  targets.lease == lease, targets.validity.current() else {
                 valid = false
                 return false
             }

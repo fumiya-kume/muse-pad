@@ -10,7 +10,7 @@ struct BrowserDecision: Identifiable {
     let explanation: String
     let detail: String
     let action: String
-    let expires = Date().addingTimeInterval(35)
+    let validity = BrowserReviewWindow()
     var offersControl = false
 }
 
@@ -53,6 +53,7 @@ struct BrowserSiteClear: Equatable {
     private var pending: CheckedContinuation<Bool, Never>?
     private var observations: [NSKeyValueObservation] = []
     private var routeObservation: AnyCancellable?
+    private var phoneObservation: AnyCancellable?
     private var ownerDiscarded = false
     private var siteClear: BrowserSiteClear?
     var operation: UUID?
@@ -125,12 +126,15 @@ struct BrowserSiteClear: Equatable {
                         self.stopPlayback()
                     }
                     self.endSessionSharing()
-                } else if let request = self.operation {
-                    // The initial owner check precedes the first web view.
-                    // Even a switch back to the same route retires this PIN.
-                    self.operation = nil
-                    self.bus?.retireQuestion(request)
+                } else {
+                    self.retireOpening()
                 }
+            }
+        // The normal incoming-call handler dismisses an existing sheet or
+        // browser. There can be a gap between the two when neither exists.
+        phoneObservation = bus.$phoneBusy.merge(with: bus.$phoneCardVisible)
+            .sink { [weak self] active in
+                if active { self?.retireOpening() }
             }
         bus.onChange { [weak self] next in self?.changed(next) }
         bus.onReset { [weak self] in
@@ -148,6 +152,12 @@ struct BrowserSiteClear: Equatable {
         installCommands(in: bus)
     }
 
+    private func retireOpening() {
+        guard web == nil, let request = operation else { return }
+        operation = nil
+        bus?.retireQuestion(request)
+    }
+
     private func changed(_ next: RoomConditions) {
         if !next.foreground || !next.authorized || !next.modal || next.pendingDecision ||
             next.phoneBusy || next.owner != bus?.link.owner {
@@ -155,7 +165,13 @@ struct BrowserSiteClear: Equatable {
         }
         if next.foreground { stores.resumeCleanup() }
         else { rendererHealth.reset() }
-        guard web != nil else { return }
+        guard web != nil else {
+            if !next.foreground || !next.ready || next.phoneBusy || next.manualRest || next.autoRest ||
+                next.owner != bus?.link.owner || !next.presenceAllowed {
+                retireOpening()
+            }
+            return
+        }
         if owner != next.owner || next.phoneBusy || bus?.phoneCardVisible == true || next.manualRest || next.autoRest {
             close()
         } else if !next.foreground || !canShare {
@@ -480,6 +496,14 @@ struct BrowserSiteClear: Equatable {
     }
 
     func expire(now: BrowserAccess.Time = .now) {
+        if let prompt = decision, !prompt.validity.current(now: now) {
+            respond(false, id: prompt.id)
+        }
+        if let delivery, let targets = latest, targets.ticket == delivery.uuidString,
+           !targets.validity.current(now: now) {
+            latest = nil
+            self.delivery = nil
+        }
         switch access.expiration(now: now, deciding: decision != nil) {
         case .none: break
         case .close: close()
@@ -646,15 +670,15 @@ struct BrowserSiteClear: Equatable {
         web?.endEditing(true)
         decision = prompt
         decisionTimer = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(35)) } catch { return }
+            do { try await Task.sleep(until: prompt.validity.limit, clock: .continuous) } catch { return }
             self?.respond(false, id: prompt.id)
         }
         updateInput()
     }
 
     func ask(_ prompt: BrowserDecision) async -> Bool {
-        guard !Task.isCancelled, decision == nil, canShare, visible else { return false }
-        return await withTaskCancellationHandler {
+        guard !Task.isCancelled, prompt.validity.current(), decision == nil, canShare, visible else { return false }
+        let allowed: Bool = await withTaskCancellationHandler {
             await withCheckedContinuation { response in
                 pending = response
                 showDecision(prompt)
@@ -662,11 +686,12 @@ struct BrowserSiteClear: Equatable {
         } onCancel: {
             Task { @MainActor [weak self] in self?.respond(false, id: prompt.id) }
         }
+        return allowed && !Task.isCancelled && prompt.validity.current()
     }
 
     func respond(_ allowed: Bool, id: UUID) {
         guard let current = decision, id == current.id else { return }
-        let accepted = allowed && current.expires > Date() && visible && canShare &&
+        let accepted = allowed && current.validity.current() && visible && canShare &&
             access.expiration(deciding: true) == .none
         decisionTimer?.cancel()
         decisionTimer = nil

@@ -305,9 +305,12 @@ private struct BrowserApproval: View {
             Button(cabinText("Decline", "拒否", "拒绝", "拒絕")) { answer(false) }
                 .frame(minWidth: 44, minHeight: 44).accessibilityIdentifier("browser.deny")
             Spacer()
-            Text(timerInterval: Date.now...max(Date.now, request.expires), countsDown: true)
-                .monospacedDigit().font(.caption).fixedSize()
-                .accessibilityLabel(cabinText("Time remaining", "残り時間", "剩余时间", "剩餘時間"))
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                Text(Duration.seconds(request.validity.remaining())
+                    .formatted(.time(pattern: .minuteSecond(padMinuteToLength: 1))))
+                    .monospacedDigit().font(.caption).fixedSize()
+                    .accessibilityLabel(cabinText("Time remaining", "残り時間", "剩余时间", "剩餘時間"))
+            }
         }
         Button { answer(true) } label: {
             Text(verbatim: request.action).font(.headline).multilineTextAlignment(.center)

@@ -1012,6 +1012,93 @@ final class BrowserWebKitTests: XCTestCase {
         }
     }
 
+    @MainActor func testExpiredBrowserQuestionCannotApproveItsSuccessorOrExecuteAnOldAction() async throws {
+        let f = try await readyFixture()
+        f.service.offerControl()
+        let first = try XCTUnwrap(f.service.decision)
+        f.service.expire(now: first.validity.limit)
+        XCTAssertNil(f.service.decision)
+        XCTAssertFalse(f.service.access.sharing)
+        f.service.offerControl()
+        let current = try XCTUnwrap(f.service.decision)
+        f.service.respond(true, id: first.id)
+        XCTAssertEqual(f.service.decision?.id, current.id)
+        XCTAssertFalse(f.service.access.sharing)
+        f.service.respond(true, id: current.id)
+        XCTAssertTrue(f.service.access.sharing)
+        _ = try await f.read()
+        try f.begin("browser.click", ["id": 1])
+        let action = try await f.prompt("timed action")
+        f.service.expire(now: action.validity.limit)
+        f.service.respond(true, id: action.id)
+        try await f.expectRejection("expired action")
+        let presses = try await f.web.evaluateJavaScript("window.presses")
+        XCTAssertEqual(presses as? Int, 0)
+        XCTAssertNil(f.service.decision)
+        XCTAssertTrue(f.service.access.sharing)
+        XCTAssertTrue(f.web.isUserInteractionEnabled)
+    }
+
+    @MainActor func testReverifiedRegistrationCannotReuseAnEarlierClickOrItsAnswer() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        _ = try await f.read()
+        try f.begin("browser.click", ["id": 1])
+        let old = try await f.prompt("action before interruption")
+        let original = BrowserRecipient(f.bus.link)
+        f.bus.link.vaultAccess = .locked
+        f.bus.link.vaultAccess = .ready
+        XCTAssertEqual(BrowserRecipient(f.bus.link), original)
+        XCTAssertFalse(f.service.access.sharing)
+        XCTAssertNil(f.service.latest)
+        XCTAssertNil(f.service.decision)
+        f.service.respond(true, id: old.id)
+        try await f.expectRejection("action before re-verification")
+        f.service.grant(control: true)
+        try f.begin("browser.click", ["id": 1])
+        try await f.expectRejection("old target before fresh read")
+        _ = try await f.read()
+        try f.begin("browser.click", ["id": 1])
+        let fresh = try await f.prompt("new action after re-verification")
+        XCTAssertNotEqual(old.id, fresh.id)
+        f.service.respond(true, id: old.id)
+        XCTAssertEqual(f.service.decision?.id, fresh.id)
+        f.service.respond(false, id: fresh.id)
+        try await f.expectRejection("fresh action declined")
+        let presses = try await f.web.evaluateJavaScript("window.presses")
+        XCTAssertEqual(presses as? Int, 0)
+    }
+
+    @MainActor func testQueuedExcerptChecksElapsedTimeEvenBeforeTheNextTimerTick() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        for heartbeat in [false, true] {
+            let old = try await f.prepare("browser.read", approvals: 1)
+            let target = try XCTUnwrap(f.service.latest)
+            let bytes = try await f.transfer(old, allowed: false) {
+                if heartbeat {
+                    f.service.expire(now: target.validity.limit)
+                } else {
+                    // Simulate a wall clock that still has time left on an
+                    // otherwise identical review that is 35 seconds old.
+                    let elapsed = ContinuousClock.now.advanced(by: .seconds(-35))
+                    let expired = BrowserReviewWindow(date: .now, now: elapsed)
+                    XCTAssertGreaterThan(expired.expires, Date.now)
+                    f.service.latest = BrowserTargets(lease: target.lease, document: target.document,
+                        ticket: target.ticket, approval: target.approval, validity: expired, items: target.items)
+                }
+                XCTAssertFalse(old.authorized)
+            }
+            XCTAssertTrue(bytes.isEmpty)
+            XCTAssertNil(f.service.delivery)
+            XCTAssertNil(f.service.latest)
+            XCTAssertTrue(f.service.access.sharing)
+        }
+        let fresh = try await f.prepare("browser.read", approvals: 1)
+        let sent = try await f.transfer(fresh, allowed: true) {}
+        XCTAssertFalse(sent.isEmpty)
+    }
+
     @MainActor func testSameNameActiveThreadChangeCancelsReviewAndQueuedBytesUntilFreshGrant() async throws {
         let f = try await readyFixture()
         // A saved side conversation can have the same name as the primary one.
@@ -1323,6 +1410,84 @@ final class BrowserWebKitTests: XCTestCase {
         XCTAssertNil(browser.requested)
         XCTAssertNotEqual(page.url?.absoluteString, url)
         await cannotRead()
+    }
+
+    @MainActor func testInterruptionAfterOwnerDecisionAndBeforeWebViewCancelsInitialOpen() async throws {
+        _ = try await unlockedBrowserScene()
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let browser = MuseBrowser(stores: BrowserStores(directory: directory))
+        let room = RoomController(display: RoomPreviewScreen(), defaults: RoomPreviewDefaults.isolated(),
+                                  installFeatures: { bus, _ in browser.install(in: bus) })
+        let bus = room.bus
+        defer {
+            room.phaseChanged(.background)
+            browser.close()
+            XCTAssertNoThrow(try browser.stores.erase())
+        }
+        room.foreground = true
+        bus.link.owner = "synthetic-browser"
+        bus.link.status = .ready
+        bus.link.vaultAccess = .ready
+        bus.link.activeChat = "Main"
+        bus.passcodeSet = true
+        room.sync()
+        let command = try XCTUnwrap(bus.commands["display.open_browser"])
+        enum Interruption: CaseIterable { case phone, card, background, registration }
+        var previous: UUID?
+        for event in Interruption.allCases {
+            let first = Task { @MainActor in
+                do {
+                    _ = try await command.run(["url": "https://reading.example/blue"])
+                    return false
+                } catch { return error is RoomFailure }
+            }
+            defer { first.cancel() }
+            let limit = ContinuousClock.now.advanced(by: .seconds(3))
+            while room.approval == nil && ContinuousClock.now < limit {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let old = try XCTUnwrap(room.unlockTarget)
+            let approval = try XCTUnwrap(room.approval)
+            let question = try XCTUnwrap(approval.question)
+            XCTAssertNotEqual(previous, question.id)
+            previous = question.id
+            XCTAssertTrue(room.acceptUnlock(old))
+            room.sync()
+            room.resolveApproval(true, id: approval.id)
+            room.sync()
+            XCTAssertNil(room.approval)
+            XCTAssertNil(browser.web)
+            XCTAssertTrue(question.valid())
+            XCTAssertEqual(browser.operation, question.id)
+            // Still on the same main-actor turn. The owner decision returned
+            // but the continuation has not yet attached any web view.
+            switch event {
+            case .phone:
+                bus.phoneBusy = true
+                bus.phoneBusy = false
+            case .card:
+                bus.phoneCardVisible = true
+                bus.phoneCardVisible = false
+            case .background:
+                let state = bus.conditions
+                var hidden = state
+                hidden.foreground = false
+                bus.update(hidden)
+                bus.update(state)
+            case .registration:
+                bus.link.vaultAccess = .locked
+                bus.link.vaultAccess = .ready
+            }
+            XCTAssertNil(browser.operation)
+            XCTAssertFalse(question.valid())
+            XCTAssertFalse(room.acceptUnlock(old))
+            room.sync()
+            let rejected = await first.value
+            XCTAssertTrue(rejected)
+            XCTAssertNil(browser.web)
+            XCTAssertNil(browser.requested)
+            XCTAssertFalse(bus.browserVisible || bus.browserDecisionVisible || browser.access.sharing)
+        }
     }
 
     @MainActor func testActiveThreadChangeClosesTheActualBrowserUnlockAndRejectsItsLatePIN() async throws {
