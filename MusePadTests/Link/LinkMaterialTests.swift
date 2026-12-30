@@ -366,6 +366,87 @@ extension LinkMaterialTests {
         }
     }
 
+    @MainActor func testInterruptedRecordingCountsCanBeReadFromReopenedSettingsBeforeReconnection() async throws {
+        let room = try recordingRoom()
+        let bus = room.bus
+        let peer = LinkTestService()
+        defer { room.phaseChanged(.background); peer.mux.close() }
+        let client = LinkChatClient(mux: peer.mux, node: "node")
+        let item = try recordingReview(in: room, client: client)
+        var posts = 0
+        peer.handle = { [weak peer] frame in
+            guard let peer, frame.kind == 2 else { return }
+            if frame.path == "/chat/subscribe" {
+                try peer.send(frame.stream, status: 200)
+                return
+            }
+            XCTAssertEqual(frame.path, "/chat/stream")
+            posts += 1
+            if posts == 2 {
+                // The first receipt arrived. The next part left the writer
+                // but its response is lost while Settings is dismissed.
+                bus.link.status = .offline
+                room.sync()
+                XCTAssertNil(LinkRecordingNotice.offlineResult(in: room))
+                room.closeOverlay()
+                room.sync()
+                try peer.reset(frame.stream)
+                return
+            }
+            try peer.send(frame.stream, status: 202, end: true)
+        }
+        let pending = try XCTUnwrap(LinkRecordingNotice.submit(item, in: bus, send: { progress in
+            try await item.submit(approved: true, scope: item.owner, client: client,
+                                  current: .main, authorized: { bus.chatAllowed }, progress: progress)
+        }))
+        await pending.value
+        XCTAssertEqual(posts, 2)
+        XCTAssertTrue(item.documents.isEmpty)
+        XCTAssertFalse(item.access.permits())
+        XCTAssertNil(LinkRecordingNotice.offlineResult(in: room))
+        room.present(.settings)
+        XCTAssertEqual(room.overlay, .unlock)
+        XCTAssertNil(LinkRecordingNotice.offlineResult(in: room))
+        let target = try XCTUnwrap(room.unlockTarget)
+        XCTAssertTrue(room.acceptUnlock(target))
+        room.sync()
+        let result = try XCTUnwrap(LinkRecordingNotice.offlineResult(in: room))
+        XCTAssertTrue(result.finished)
+        XCTAssertEqual(result.total, 3)
+        XCTAssertEqual(result.accepted, 1)
+        XCTAssertEqual(result.uncertain, 2)
+        XCTAssertEqual(result.remaining, 1)
+        for language in CabinLanguage.allCases {
+            let text = result.message(in: language)
+            XCTAssertTrue(text.contains("3") && text.contains("2") && text.contains("1"))
+            XCTAssertTrue(text.contains("Muse"))
+            XCTAssertFalse(text.contains("part-") || text.contains(item.owner) || text.contains("1970"))
+        }
+        for status in [LinkStatus.serviceUnavailable, .reconnecting, .offline] {
+            bus.link.status = status
+            room.sync()
+            XCTAssertFalse(bus.conditions.ready)
+            XCTAssertEqual(LinkRecordingNotice.offlineResult(in: room), result)
+        }
+        bus.presenceAllowed = false
+        room.sync()
+        XCTAssertNil(LinkRecordingNotice.offlineResult(in: room))
+        bus.presenceAllowed = true
+        room.sync()
+        XCTAssertEqual(LinkRecordingNotice.offlineResult(in: room), result)
+        bus.link.status = .ready
+        room.sync()
+        XCTAssertNil(LinkRecordingNotice.offlineResult(in: room))
+        XCTAssertEqual(LinkRecordingNotice.current(in: room), result)
+        XCTAssertNil(LinkRecordingNotice.submit(item, in: bus, send: { _ in XCTFail("Old approval reused") }))
+        XCTAssertEqual(posts, 2)
+        bus.link.status = .offline
+        bus.link.owner = "replacement"
+        room.sync()
+        XCTAssertNil(LinkRecordingNotice.offlineResult(in: room))
+        XCTAssertNil(bus.recordingNotice)
+    }
+
     @MainActor func testRecordingReportCannotCrossRegistrationEvenIfTheSameOwnerReturns() async throws {
         for erase in [false, true] {
             let room = try recordingRoom()

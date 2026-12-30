@@ -111,6 +111,17 @@ struct RoomSettings: View {
 
     var body: some View {
         Form {
+            if let receipt = LinkRecordingNotice.offlineResult(in: room) {
+                Section {
+                    Text(verbatim: receipt.message())
+                        .fixedSize(horizontal: false, vertical: true)
+                        .privacySensitive()
+                        .accessibilityIdentifier("settings.recordingReceipt")
+                } header: {
+                    Text(cabinText("Last call recording submission", "直近の通話記録の提出結果",
+                                   "上次通话录音提交结果", "最近一次通話錄音提交結果"))
+                }
+            }
             Section {
                 if !room.registrationAvailable {
                     RegistrationHelp()

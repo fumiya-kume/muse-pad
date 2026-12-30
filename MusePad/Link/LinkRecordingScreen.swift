@@ -65,6 +65,13 @@ struct LinkRecordingNotice: Equatable {
         return notice
     }
 
+    // The file picker and review route require a live connection. A finished
+    // receipt is local and remains readable in the same authorized settings.
+    @MainActor static func offlineResult(in room: RoomController) -> Self? {
+        guard room.bus.link.waitingForService, let notice = current(in: room), notice.finished else { return nil }
+        return notice
+    }
+
     @MainActor func dismiss(in room: RoomController) {
         guard finished, Self.current(in: room) == self else { return }
         room.bus.recordingNotice = nil
