@@ -64,6 +64,19 @@ import XCTest
         try JSONDecoder().decode(ReleaseConsent.self, from: Data(contentsOf: record))
     }
 
+    static func protect(_ url: URL) throws {
+        var file = url
+        var flags = URLResourceValues()
+        flags.isExcludedFromBackup = true
+        try file.setResourceValues(flags)
+    }
+
+    func reconnect(_ bus: RoomBus) async {
+        bus.link.status = .reconnecting
+        bus.link.status = .ready
+        for _ in 0..<8 { await Task.yield() }
+    }
+
     private func field(_ name: String) throws -> String {
         let data = try Data(contentsOf: record)
         let saved = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -478,6 +491,128 @@ final class ReleaseConsentTests: XCTestCase {
         app.bus.update(RoomConditions())
     }
 
+    @MainActor func testDamagedReleaseDestinationRequiresDeletionAndFreshConsentWithoutRepeatingAVersion() async throws {
+        for field in ["thread", "deviceChatGeneration"] {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            let old = try previousSubmission(in: store, generation: UUID())
+            let history = try store.grant().receipts
+            var fields = try LinkWire.object(Data(contentsOf: store.record))
+            fields[field] = "invalid"
+            let damaged = try LinkWire.encode(fields)
+            try damaged.write(to: store.record, options: [.atomic, .completeFileProtection])
+            let app = store.launch("1.2")
+            let repairedBook = UUID()
+            app.bus.link.deviceChatGeneration = repairedBook
+            await store.reconnect(app.bus)
+            XCTAssertFalse(app.releases.refreshOptIn)
+            XCTAssertTrue(app.releases.cleanupPending)
+            XCTAssertTrue(app.releases.needsRemovalConfirmation)
+            XCTAssertFalse(app.releases.cannotCheckSharing)
+            app.releases.optIn(true)
+            XCTAssertEqual(try Data(contentsOf: store.record), damaged)
+            XCTAssertTrue(store.posts.isEmpty)
+
+            app.releases.optIn(false)
+            XCTAssertFalse(app.releases.cleanupPending)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.record.path))
+            let retained = try LinkWire.object(Data(contentsOf: store.receipts))
+            XCTAssertEqual(Set(retained.keys), ["registration", "receipts"])
+            app.releases.optIn(true)
+            let fresh = try store.grant()
+            XCTAssertTrue(app.releases.refreshOptIn)
+            XCTAssertNotEqual(fresh.thread.uuidString, old)
+            XCTAssertEqual(fresh.deviceChatGeneration, repairedBook)
+            XCTAssertEqual(fresh.receipts, history)
+            XCTAssertNil(fresh.submitted("1.1"))
+            XCTAssertEqual(fresh.last, "1.2")
+            app.bus.update(RoomConditions())
+
+            let rollback = store.launch("1.1", connected: false)
+            rollback.bus.link.deviceChatGeneration = repairedBook
+            store.connect(rollback.bus)
+            await store.reconnect(rollback.bus)
+            XCTAssertTrue(store.posts.isEmpty)
+            rollback.bus.update(RoomConditions())
+            let upgrade = store.launch("1.3", connected: false)
+            upgrade.bus.link.deviceChatGeneration = repairedBook
+            let posted = expectation(description: "Only a later version to the new destination")
+            upgrade.bus.postUpdate = { _, id, allowed, submit in
+                XCTAssertTrue(allowed())
+                XCTAssertEqual(id, fresh.thread)
+                try submit()
+                store.posts.append(id)
+                posted.fulfill()
+            }
+            store.connect(upgrade.bus)
+            await fulfillment(of: [posted], timeout: 2)
+            await store.reconnect(upgrade.bus)
+            XCTAssertEqual(store.posts, [fresh.thread])
+            upgrade.bus.update(RoomConditions())
+        }
+    }
+
+    @MainActor func testUnverifiedReleaseSettingsCannotBeDeletedOrOverwrittenDuringRecovery() async throws {
+        enum Damage: CaseIterable { case differentOwner, invalidHistory, replacementDuringDeletion, newGrant, observation }
+        for damage in Damage.allCases {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            _ = try previousSubmission(in: store)
+            var fields = try LinkWire.object(Data(contentsOf: store.record))
+            let foreign = try JSONEncoder().encode(ReleaseConsent(owner: "other", last: "1.0", thread: UUID()))
+            fields["thread"] = "invalid"
+            let recoverable = try LinkWire.encode(fields)
+            fields["announced"] = ["invalid"]
+            let unreadable = damage == .invalidHistory ? try LinkWire.encode(fields) : foreign
+            switch damage {
+            case .differentOwner, .invalidHistory:
+                try unreadable.write(to: store.record, options: [.atomic, .completeFileProtection])
+            case .replacementDuringDeletion:
+                try recoverable.write(to: store.record, options: [.atomic, .completeFileProtection])
+            case .newGrant:
+                try FileManager.default.removeItem(at: store.record)
+            case .observation: break
+            }
+            var replace = damage == .replacementDuringDeletion || damage == .newGrant || damage == .observation
+            let app = store.launch(damage == .observation ? "1.3" : "1.2", metadata: { url in
+                if replace {
+                    replace = false
+                    try foreign.write(to: store.record, options: [.atomic, .completeFileProtection])
+                }
+                try ConsentSandbox.protect(url)
+            })
+            if damage == .replacementDuringDeletion {
+                XCTAssertTrue(app.releases.needsRemovalConfirmation)
+                app.releases.optIn(false)
+            } else if damage == .newGrant {
+                app.releases.optIn(true)
+            }
+            await store.reconnect(app.bus)
+            XCTAssertTrue(app.releases.cannotCheckSharing)
+            XCTAssertFalse(app.releases.refreshOptIn)
+            let message = app.releases.cleanupMessage
+            app.releases.optIn(false)
+            app.releases.optIn(true)
+            app.releases.recheckSharing()
+            XCTAssertTrue(app.releases.cannotCheckSharing)
+            XCTAssertEqual(try Data(contentsOf: store.record), unreadable)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.staging.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.receipts.path))
+            XCTAssertTrue(store.posts.isEmpty)
+
+            try recoverable.write(to: store.record, options: [.atomic, .completeFileProtection])
+            app.releases.recheckSharing()
+            XCTAssertFalse(app.releases.cannotCheckSharing)
+            XCTAssertTrue(app.releases.cleanupPending)
+            XCTAssertNotEqual(app.releases.cleanupMessage, message)
+            app.releases.optIn(false)
+            XCTAssertFalse(app.releases.cleanupPending)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.record.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: store.receipts.path))
+            app.bus.update(RoomConditions())
+        }
+    }
+
     @MainActor func testUnsentReleaseRetainsItsGrantAndFirstPostUntilHandoff() async throws {
         enum Stop: CaseIterable { case protectedChat, withdrawn, metadata, changedBytes, lastCheck }
         for stop in Stop.allCases {
@@ -500,10 +635,7 @@ final class ReleaseConsentTests: XCTestCase {
                 if blocked, stop == .metadata { throw CocoaError(.fileWriteNoPermission) }
                 if blocked, stop == .changedBytes { try Data([0]).write(to: url) }
                 if blocked, stop == .lastCheck { permitted = false }
-                var file = url
-                var flags = URLResourceValues()
-                flags.isExcludedFromBackup = true
-                try file.setResourceValues(flags)
+                try ConsentSandbox.protect(url)
             })
             let bus = app.bus
             defer { bus.update(RoomConditions()) }
@@ -1187,6 +1319,166 @@ extension ReleaseConsentTests {
 
 #if os(iOS)
 extension ReleaseConsentTests {
+    @MainActor func testDefiniteRefusalSurvivesTemporaryReadOrWriteFailureOnTheSameGrant() async throws {
+        enum Failure: CaseIterable { case write, read, delayed }
+        for failure in Failure.allCases {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            let old = try previousSubmission(in: store)
+            let first = try store.grant()
+            let submitted = try XCTUnwrap(first.submitted("1.2"))
+            let hidden = store.directory.appending(path: "inaccessible")
+            let wall = Date(timeIntervalSinceReferenceDate: 1_000)
+            var elapsed: TimeInterval = 2_000
+            var blocked = false
+            var blockedWrites = 0
+            let failedSave = failure == .read ? nil : expectation(description: "Refusal could not be saved")
+            let app = store.launch("1.2", connected: false, now: { wall }, uptime: { elapsed }, metadata: { url in
+                if blocked {
+                    blockedWrites += 1
+                    if blockedWrites == 1 { failedSave?.fulfill() }
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+                try ConsentSandbox.protect(url)
+            })
+            let bus = app.bus
+            defer { bus.update(RoomConditions()) }
+            let refused = expectation(description: "Refused after the durable submission")
+            let delivered = expectation(description: "Retried after the setting recovered")
+            var attempts = [UUID]()
+            bus.postUpdate = { text, id, permitted, submit in
+                XCTAssertTrue(permitted())
+                XCTAssertTrue(text.contains("1.2 (previously 1.1)"))
+                attempts.append(id)
+                if attempts.count == 1 {
+                    XCTAssertEqual(id.uuidString, old)
+                    try submit()
+                    XCTAssertEqual(try store.grant(), submitted)
+                    if failure == .read {
+                        try FileManager.default.moveItem(at: store.record, to: hidden)
+                        try FileManager.default.createDirectory(at: store.record, withIntermediateDirectories: false)
+                    } else {
+                        blocked = true
+                    }
+                    refused.fulfill()
+                    if failure == .delayed { throw LinkFailure.http(429, 90) }
+                    throw LinkFailure.http(410, nil)
+                }
+                XCTAssertEqual(attempts.count, 2)
+                XCTAssertFalse(blocked)
+                let restored = try store.grant()
+                XCTAssertEqual(restored.thread, id)
+                XCTAssertEqual(restored.receipts, first.receipts)
+                if failure == .delayed {
+                    XCTAssertEqual(id.uuidString, old)
+                    XCTAssertGreaterThanOrEqual(elapsed, 2_090)
+                } else {
+                    XCTAssertNotEqual(id.uuidString, old)
+                }
+                try submit()
+                delivered.fulfill()
+            }
+            store.connect(bus)
+            await fulfillment(of: [refused], timeout: 2)
+            if let failedSave { await fulfillment(of: [failedSave], timeout: 2) }
+            await store.reconnect(bus)
+            XCTAssertEqual(attempts.count, 1)
+            if failure == .read {
+                try FileManager.default.removeItem(at: store.record)
+                try FileManager.default.moveItem(at: hidden, to: store.record)
+            } else {
+                XCTAssertGreaterThanOrEqual(blockedWrites, 2)
+                blocked = false
+            }
+            XCTAssertEqual(try store.grant(), submitted)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.staging.path))
+            if failure == .delayed {
+                elapsed += 30
+                await store.reconnect(bus)
+                XCTAssertEqual(attempts.count, 1)
+                let waiting = try store.grant()
+                XCTAssertEqual(waiting.retryAfter, wall.addingTimeInterval(90))
+                XCTAssertEqual(waiting.retryWait(at: .init(wall: wall, elapsed: elapsed)), 60)
+                elapsed += 60
+            }
+            await store.reconnect(bus)
+            await fulfillment(of: [delivered], timeout: 2)
+            await store.reconnect(bus)
+            XCTAssertEqual(attempts.count, 2)
+            let saved = try store.grant()
+            XCTAssertEqual(saved.receipts, submitted.receipts)
+            XCTAssertEqual(saved.last, "1.2")
+            XCTAssertEqual(saved.thread, attempts.last)
+        }
+    }
+
+    @MainActor func testLostOrObsoleteRefusalCannotUndoTheStoredReceipt() async throws {
+        enum Stop: CaseIterable { case uncertain, replaced, withdrawn, permission, owner, restart }
+        for stop in Stop.allCases {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            _ = try previousSubmission(in: store)
+            var blocked = false
+            let app = store.launch("1.2", connected: false, metadata: { url in
+                if blocked { throw CocoaError(.fileWriteNoPermission) }
+                try ConsentSandbox.protect(url)
+            })
+            let bus = app.bus
+            defer { bus.update(RoomConditions()) }
+            let first = expectation(description: "First submission")
+            var attempts = 0
+            bus.postUpdate = { _, _, _, submit in
+                attempts += 1
+                try submit()
+                blocked = true
+                first.fulfill()
+                throw LinkFailure.http(stop == .uncertain ? 503 : 410, nil)
+            }
+            store.connect(bus)
+            await fulfillment(of: [first], timeout: 2)
+            for _ in 0..<6 { await Task.yield() }
+            let original = try Data(contentsOf: store.record)
+            XCTAssertEqual(try store.lastVersion(), "1.2")
+            blocked = false
+            switch stop {
+            case .uncertain: break
+            case .replaced:
+                var other = try store.grant()
+                other.thread = UUID()
+                let bytes = try JSONEncoder().encode(other)
+                try bytes.write(to: store.record, options: [.atomic, .completeFileProtection])
+                await store.reconnect(bus)
+                XCTAssertEqual(try Data(contentsOf: store.record), bytes)
+                try original.write(to: store.record, options: [.atomic, .completeFileProtection])
+            case .withdrawn:
+                app.releases.optIn(false)
+                XCTAssertFalse(app.releases.refreshOptIn)
+                app.releases.optIn(true)
+                XCTAssertTrue(app.releases.refreshOptIn)
+                XCTAssertNotEqual(try Data(contentsOf: store.record), original)
+            case .permission:
+                bus.presenceAllowed = false
+                bus.presenceAllowed = true
+            case .owner:
+                bus.link.owner = "other-registration"
+                bus.link.owner = store.owner
+            case .restart:
+                bus.update(RoomConditions())
+                let cold = store.launch("1.2")
+                await store.reconnect(cold.bus)
+                XCTAssertTrue(store.posts.isEmpty)
+                cold.bus.update(RoomConditions())
+                XCTAssertEqual(try Data(contentsOf: store.record), original)
+                continue
+            }
+            await store.reconnect(bus)
+            XCTAssertEqual(attempts, 1)
+            if stop != .withdrawn { XCTAssertEqual(try Data(contentsOf: store.record), original) }
+            XCTAssertNil(try store.grant().submitted("1.1"))
+            XCTAssertNil(try store.grant().submitted("1.2"))
+        }
+    }
+
     @MainActor func testApplicationRefusalCanRestoreOnlyTheSameAuthorizedUpgrade() async throws {
         enum Outcome: CaseIterable { case refused, delayed, withdrawn, conflicting }
         for outcome in Outcome.allCases {

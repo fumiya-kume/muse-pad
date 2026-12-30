@@ -21,6 +21,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     @Published private(set) var state = State.initial
     @Published private(set) var refreshOptIn = false
     @Published private(set) var cleanupPending = false
+    @Published private(set) var cannotCheckSharing = false
     @Published private(set) var pageState = ReleasePageState.idle
     private var pageTicket = UUID()
     private var pageTask: Task<Void, Never>?
@@ -45,6 +46,18 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private typealias Consent = ReleaseConsent
     private var retryOnReconnect = false
     private var connection = UUID()
+
+    // A refusal may arrive after the receipt was published but while the
+    // protected setting is unavailable. Keep the decision, not the response
+    // or an extra copy on disk. Losing this proof must never replay a POST.
+    private struct PendingRefusal: Equatable {
+        let saved: Consent
+        let retry: Consent
+        let installed: String
+        let permission: UInt64
+        let connection: UUID
+    }
+    private var pendingRefusal: PendingRefusal?
     private struct ChatAvailability: Equatable {
         let owner: String?
         let generation: UInt64
@@ -93,6 +106,34 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                   !fields.contains(.deviceChatGeneration) || value.deviceChatGeneration != nil else {
                 throw RoomFailure("Inconsistent update setting")
             }
+        }
+    }
+
+    /// Only deletion uses this view. A damaged destination must not make
+    /// prior submissions unreadable or become an implicit new permission.
+    private struct WithdrawalHistory: Decodable {
+        private enum Field: String, CodingKey {
+            case owner, last, announced, announcedThrough, registration, receipts
+        }
+        let owner: String
+        let receipts: Consent.Receipts?
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Field.self)
+            owner = try fields.decode(String.self, forKey: .owner)
+            guard !fields.contains(.registration), !fields.contains(.receipts),
+                  try CabinVersion(fields.decode(String.self, forKey: .last)) != nil else {
+                throw RoomFailure("Unverified update history")
+            }
+            if !fields.contains(.announced) && !fields.contains(.announcedThrough) {
+                receipts = nil
+                return
+            }
+            let versions = try fields.decode(Set<String>.self, forKey: .announced)
+            let through = fields.contains(.announcedThrough) ? try fields.decode(String.self, forKey: .announcedThrough) : nil
+            let saved = Consent.Receipts(versions: versions, through: through)
+            guard saved.valid else { throw RoomFailure("Invalid version receipts") }
+            receipts = saved
         }
     }
 
@@ -180,6 +221,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     private func chatChanged(_ next: ChatAvailability) {
         cancelRefresh()
+        if let pendingRefusal, next.owner != pendingRefusal.saved.owner { self.pendingRefusal = nil }
         // A fast disconnect and reconnect can be coalesced into one
         // RoomConditions observation. Ordinary chat activity is not a retry.
         if !next.connected {
@@ -214,7 +256,11 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
             schedule()
         }
 
-        if ownerChanged { forgetConsent() }
+        if ownerChanged {
+            forgetConsent()
+            cannotCheckSharing = false
+            cleanupPending = preferences.bool(forKey: Self.pendingKey)
+        }
         if preferences.bool(forKey: Self.pendingKey) {
             forgetConsent()
             cleanupPending = true
@@ -223,36 +269,37 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         // first grant. Never read or promote it, including before pairing.
         if status.foreground, !stagingChecked {
             do { try cleanStaging() }
-            catch { forgetConsent(); return }
+            catch { forgetConsent(); cannotCheckSharing = true; return }
         }
         guard !awaitingOwnerErase, let owner, bus?.link.verifiedMediaOwner == owner else {
             forgetConsent()
             return
         }
-        if status.foreground, !cleanupPending, consent == nil, let data = try? Data(contentsOf: record) {
-            if data == Self.withdrawn || (try? JSONDecoder().decode(PastShares.self, from: data)) != nil {
-                // A withdrawal interrupted between sanitizing the setting
-                // and deleting it cannot be decoded as a positive grant.
-                cleanupPending = true
-            } else if let value = try? JSONDecoder().decode(ActiveGrant.self, from: data).value, value.owner == owner {
-                guard let resumed = value.restored(at: LinkInstant(wall: now(), elapsed: uptime())) else { return }
-                if resumed != value {
-                    guard recordMatches(value) else { return }
-                    do { try persist(resumed) } catch { return }
-                }
-                consent = resumed
-                refreshOptIn = true
-            } else if let inactive = try? JSONDecoder().decode(Consent.self, from: data), inactive.owner == owner {
-                // A contradictory but readable record can be sanitized by
-                // the owner without reviving its destination or losing receipts.
-                cleanupPending = true
-            }
+        if status.foreground, consent == nil {
+            do {
+                try restoreSetting(for: owner)
+                cannotCheckSharing = false
+            } catch { cannotCheckSharing = true; return }
         }
+        if status.foreground, !recoverRefusal() { return }
         if status.foreground, let saved = consent {
             let observed = saved.observing(current)
             if observed != saved {
                 guard recordMatches(saved) else { return }
-                do { try persist(observed); consent = observed } catch { return }
+                do {
+                    try persist(observed) {
+                        self.consent == saved && self.owner == owner && self.bus?.link.verifiedMediaOwner == owner &&
+                            !self.awaitingOwnerErase && !self.cleanupPending && !self.preferences.bool(forKey: Self.pendingKey) &&
+                            self.recordMatches(saved)
+                    }
+                    consent = observed
+                } catch {
+                    if (try? (activeRecord() == saved)) == false {
+                        forgetConsent()
+                        cannotCheckSharing = true
+                    }
+                    return
+                }
             }
         }
         guard maySend else { cancelRefresh(); return }
@@ -320,20 +367,14 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                 // A disconnect can cancel this operation just after a refusal
                 // arrived. Permit repair of the exact stored choice, without
                 // reauthorizing the cancelled writer or any withdrawn grant.
-                guard self.refreshID == nil || self.refreshID == ticket,
-                      !self.awaitingOwnerErase, !self.cleanupPending, self.refreshOptIn,
-                      !self.preferences.bool(forKey: Self.pendingKey),
-                      let bus = self.bus, bus.chatAllowed, bus.chatPermissionRevision == permission,
-                      self.owner == choice.owner, bus.link.verifiedMediaOwner == choice.owner,
-                      let saved = self.consent, saved == (committed ? sent : choice), self.recordMatches(saved),
+                guard self.refreshID == nil || self.refreshID == ticket, self.pendingRefusal == nil,
+                      let bus = self.bus, let saved = self.consent, saved == (committed ? sent : choice),
                       let retry = choice.recovering(self.current, saved: saved, failure: error, now: self.now(),
                                                     uptime: self.uptime())
                 else { return }
-                do {
-                    try self.persist(retry)
-                    self.consent = retry
-                } catch { return }
-                self.retryOnReconnect = self.connection == connection
+                self.pendingRefusal = PendingRefusal(saved: saved, retry: retry, installed: self.current,
+                                                     permission: permission, connection: connection)
+                guard self.recoverRefusal() else { return }
                 if !self.retryOnReconnect, self.refreshID == nil {
                     self.changed(bus.conditions)
                 }
@@ -341,11 +382,66 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         }
     }
 
+    private func restoreSetting(for owner: String) throws {
+        guard try recordExists() else { return }
+        let data = try Data(contentsOf: record)
+        // A pending withdrawal always takes precedence, including if a
+        // stale positive setting becomes readable during cleanup.
+        guard !cleanupPending, let value = try? JSONDecoder().decode(ActiveGrant.self, from: data).value,
+              value.owner == owner, CabinVersion(value.last) != nil,
+              let resumed = value.restored(at: LinkInstant(wall: now(), elapsed: uptime())) else {
+            _ = try withdrawnReceipts(in: data, for: owner)
+            cleanupPending = true
+            return
+        }
+        if resumed != value {
+            try persist(resumed) {
+                self.owner == owner && self.bus?.link.verifiedMediaOwner == owner && !self.awaitingOwnerErase &&
+                    !self.cleanupPending && !self.preferences.bool(forKey: Self.pendingKey) && self.recordMatches(value)
+            }
+        }
+        consent = resumed
+        refreshOptIn = true
+    }
+
+    private func recoverRefusal() -> Bool {
+        guard let pending = pendingRefusal else { return true }
+        @MainActor func stillAuthorized() -> Bool {
+            guard let bus else { return false }
+            return pendingRefusal == pending && current == pending.installed && consent == pending.saved &&
+                !awaitingOwnerErase && !cleanupPending && refreshOptIn && !preferences.bool(forKey: Self.pendingKey) &&
+                owner == pending.saved.owner && bus.link.verifiedMediaOwner == owner &&
+                bus.chatAllowed && bus.chatPermissionRevision == pending.permission
+        }
+        do {
+            // A different, absent or invalid record permanently retires this
+            // decision. A read error only defers it. The next attempt must
+            // still match both the in-memory grant and the entire live file.
+            guard stillAuthorized(), try activeRecord() == pending.saved else {
+                pendingRefusal = nil
+                return false
+            }
+            try persist(pending.retry) { stillAuthorized() && self.recordMatches(pending.saved) }
+        } catch {
+            if !stillAuthorized() || (try? (activeRecord() == pending.saved)) == false {
+                pendingRefusal = nil
+            }
+            return false
+        }
+        pendingRefusal = nil
+        consent = pending.retry
+        retryOnReconnect = connection == pending.connection
+        return true
+    }
+
+    private func activeRecord() throws -> Consent? {
+        guard try recordExists() else { return nil }
+        let data = try Data(contentsOf: record)
+        return try? JSONDecoder().decode(ActiveGrant.self, from: data).value
+    }
+
     private func recordMatches(_ value: Consent) -> Bool {
-        guard (try? recordExists()) == true,
-              let data = try? Data(contentsOf: record),
-              let saved = try? JSONDecoder().decode(ActiveGrant.self, from: data).value else { return false }
-        return saved == value
+        (try? activeRecord()) == value
     }
 
     private func cancelRefresh() {
@@ -633,13 +729,32 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     }
 
     var cleanupMessage: String {
-        cabinText("Sharing is off. Removing the sharing settings didn’t finish. Retry deletion before sharing again.",
+        if cannotCheckSharing {
+            return cabinText("Update sharing is paused. Unlock this iPad and check again. If the registration or version history cannot be verified, the saved setting stays unchanged.",
+                             "更新の共有を停止しています。iPadをロック解除して再確認してください。登録や版の履歴を確認できない場合、保存した設定は変更しません。",
+                             "已暂停版本分享。请解锁此 iPad 后重新检查。若无法核实注册信息或版本记录，已保存的设置将保持不变。",
+                             "已暫停版本分享。請解鎖此 iPad 後重新檢查。若無法核實註冊資訊或版本記錄，已儲存的設定將保持不變。")
+        }
+        if needsRemovalConfirmation {
+            return cabinText("Sharing is off. Delete this unusable setting, then turn sharing on again for a new destination. Submitted versions stay recorded.",
+                             "共有はオフです。使えない設定を削除し、再びオンにすると新しい宛先を使えます。送信済みの版の記録は残ります。",
+                             "分享已关闭。删除无效设置后重新开启分享即可使用新目标对话。已提交的版本记录会保留。",
+                             "分享已關閉。刪除無效設定後重新開啟分享即可使用新的目標對話。已提交的版本記錄會保留。")
+        }
+        return cabinText("Sharing is off. Removing the sharing settings didn’t finish. Retry deletion before sharing again.",
                   "共有はオフです。共有設定の削除が完了しませんでした。再び共有する前に削除を再試行してください。",
                   "分享已关闭，但分享设置尚未删除完毕。再次分享前，请重试删除。", "分享已關閉，但分享設定尚未刪除完畢。再次分享前，請重試刪除。")
     }
 
+    var needsRemovalConfirmation: Bool { cleanupPending && !preferences.bool(forKey: Self.pendingKey) }
+
+    func recheckSharing() {
+        guard cannotCheckSharing, let bus else { return }
+        changed(bus.conditions)
+    }
+
     func optIn(_ enable: Bool) {
-        guard !awaitingOwnerErase else { return }
+        guard !awaitingOwnerErase, !cannotCheckSharing else { return }
         if !enable {
             do { try eraseConsent(keepingReceipts: true) } catch { bus?.notify(cleanupMessage) }
             return
@@ -654,10 +769,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         }
         do {
             // A temporarily unavailable setting is not proof of a new grant.
-            if try recordExists() {
-                let old = try JSONDecoder().decode(Consent.self, from: Data(contentsOf: record))
-                guard old.owner != owner else { throw RoomFailure("Update setting unavailable") }
-            }
+            guard try !recordExists() else { throw RoomFailure("Update setting unavailable") }
             var receipts: Consent.Receipts?
             if try recordExists(receiptFile) {
                 let past = try JSONDecoder().decode(PastShares.self, from: Data(contentsOf: receiptFile))
@@ -669,7 +781,8 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
             try persist(choice) {
                 !self.awaitingOwnerErase && !self.cleanupPending && !self.preferences.bool(forKey: Self.pendingKey) &&
                     self.owner == owner && bus.link.verifiedMediaOwner == owner && bus.conditions.foreground &&
-                    bus.link.chatStorage == .ready && bus.link.deviceChatGeneration == choice.deviceChatGeneration
+                    bus.link.chatStorage == .ready && bus.link.deviceChatGeneration == choice.deviceChatGeneration &&
+                    (try? self.recordExists()) == false
             }
             do {
                 try deleteFile(receiptFile)
@@ -699,6 +812,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     private func forgetConsent() {
         cancelRefresh()
+        pendingRefusal = nil
         retryOnReconnect = false
         consent = nil
         if refreshOptIn { refreshOptIn = false }
@@ -726,17 +840,19 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         guard try !recordExists(target) else { throw RoomFailure("Update settings still present") }
     }
 
-    private func withdrawnReceipts() throws -> PastShares? {
-        let data = try Data(contentsOf: record)
+    private func withdrawnReceipts(in data: Data, for owner: String) throws -> PastShares? {
         if data == Self.withdrawn { return nil }
         if let past = try? JSONDecoder().decode(PastShares.self, from: data) {
-            guard past.valid else { throw RoomFailure("Invalid version receipts") }
+            guard past.valid, past.registration == PastShares.digest(owner),
+                  let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  Set(fields.keys) == ["registration", "receipts"] else {
+                throw RoomFailure("Invalid version receipts")
+            }
             return past
         }
-        let grant = try JSONDecoder().decode(Consent.self, from: data)
-        guard grant.owner == owner, let receipts = grant.receipts else { return nil }
-        guard receipts.valid else { throw RoomFailure("Invalid version receipts") }
-        return PastShares(registration: PastShares.digest(grant.owner), receipts: receipts)
+        let history = try JSONDecoder().decode(WithdrawalHistory.self, from: data)
+        guard history.owner == owner else { throw RoomFailure("Unverified update setting") }
+        return history.receipts.map { PastShares(registration: PastShares.digest(owner), receipts: $0) }
     }
 
     private func eraseConsent(keepingReceipts: Bool = false) throws {
@@ -748,16 +864,34 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         if keepingReceipts {
             try cleanStaging()
             if try recordExists() {
-                if let past = try withdrawnReceipts() {
+                guard let owner, bus?.link.verifiedMediaOwner == owner else {
+                    throw RoomFailure("Unverified update setting")
+                }
+                let original = try Data(contentsOf: record)
+                @MainActor func matches(_ expected: Data) -> Bool {
+                    self.owner == owner && self.bus?.link.verifiedMediaOwner == owner &&
+                        self.preferences.bool(forKey: Self.pendingKey) && (try? self.recordExists()) == true &&
+                        (try? Data(contentsOf: self.record)) == expected
+                }
+                let sanitized: Data
+                if let past = try withdrawnReceipts(in: original, for: owner) {
                     // Sanitize *before* the second write. An interrupted move
                     // leaves enough to retry, without a destination or grant.
-                    let data = try JSONEncoder().encode(past)
-                    try write(data, to: record)
+                    sanitized = try JSONEncoder().encode(past)
+                    try write(sanitized, to: record) { matches(original) }
                     _ = try recordExists(receiptFile)
-                    try write(data, to: receiptFile)
+                    try write(sanitized, to: receiptFile) { matches(sanitized) }
                 } else {
-                    try? write(Self.withdrawn, to: record)
+                    do {
+                        try write(Self.withdrawn, to: record) { matches(original) }
+                        sanitized = Self.withdrawn
+                    } catch {
+                        // A full volume can still permit removal if there
+                        // are no receipts and the original file is intact.
+                        sanitized = original
+                    }
                 }
+                guard matches(sanitized) else { throw RoomFailure("Changed update setting") }
                 try deleteFile(record)
             }
             try cleanStaging()
@@ -776,6 +910,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         }
         preferences.removeObject(forKey: Self.pendingKey)
         cleanupPending = false
+        cannotCheckSharing = false
     }
 }
 
@@ -905,10 +1040,16 @@ struct VersionPage: View {
                     Toggle(cabinText("Share new version with Muse", "新しいバージョンをMuseに知らせる",
                               "向 Muse 分享新版本信息", "與 Muse 分享新版本資訊"),
                            isOn: Binding(get: { releases.refreshOptIn }, set: releases.optIn))
-                        .disabled(releases.cleanupPending)
-                    if releases.cleanupPending {
+                        .disabled(releases.cleanupPending || releases.cannotCheckSharing)
+                    if releases.cannotCheckSharing {
                         Text(releases.cleanupMessage)
-                        Button(cabinText("Retry deletion", "削除を再試行", "重试删除", "重試刪除")) { releases.optIn(false) }
+                        Button(cabinText("Check again", "再確認", "重新检查", "重新檢查")) { releases.recheckSharing() }
+                            .accessibilityIdentifier("releases.recheckSharing")
+                    } else if releases.cleanupPending {
+                        Text(releases.cleanupMessage)
+                        Button(releases.needsRemovalConfirmation
+                               ? cabinText("Delete setting", "設定を削除", "删除设置", "刪除設定")
+                               : cabinText("Retry deletion", "削除を再試行", "重试删除", "重試刪除")) { releases.optIn(false) }
                             .accessibilityIdentifier("releases.retryDeletion")
                     }
                 } footer: {
