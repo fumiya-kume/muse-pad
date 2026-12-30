@@ -225,8 +225,15 @@ struct RoomSettings: View {
                                    "現在、このiPadを操作する人は誰でも設定を変更できます。", "能使用这台 iPad 的人都可以更改这些设置。", "能使用這部 iPad 的人都可以更改這些設定。"))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                NavigationLink { VersionPage(releases: room.releases) } label: {
-                    LabeledContent(cabinText("Versions and updates", "バージョンと更新", "版本和更新", "版本與更新"), value: room.releases.current)
+                NavigationLink { VersionPage(releases: room.releases, inSettings: true) } label: {
+                    let title = cabinText("Versions and updates", "バージョンと更新", "版本和更新", "版本與更新")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title).lineLimit(nil)
+                        Text(room.releases.current).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }.accessibilityIdentifier("settings.releases")
                 Button(cabinText("Open iPad Settings", "iPadの設定を開く", "打开 iPad 设置", "開啟 iPad 設定")) {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
@@ -597,6 +604,38 @@ struct PairingTokenStatus: View {
     }
 }
 
+/// Keep the problem and the path back to the editor in the visible sheet.
+/// A Form can defer creating a row until it is scrolled into view.
+struct PairingCorrection: View {
+    let message: String
+    let edit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: message)
+                .font(.body.weight(.medium))
+                .foregroundStyle(.red)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("setup.error")
+            Button(action: edit) {
+                Label(cabinText("Edit token", "トークンを訂正", "修改令牌", "修改權杖"), systemImage: "pencil")
+                    .font(.headline)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityIdentifier("setup.correct")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 9)
+        .background(.regularMaterial)
+        .overlay(alignment: .top) { Divider() }
+    }
+}
+
 struct PairingSteps: View {
     let page: UUID
     @Environment(\.scenePhase) private var phase
@@ -611,12 +650,26 @@ struct PairingSteps: View {
     }
     private var tokenEditor: Binding<String> {
         Binding(get: { value }, set: { raw in
-            let next = EnrollmentInput.editing(raw)
+            let next = Self.revisedEntry(raw, replacing: value)
             guard next != value else { return }
+            // Editing, even if the original characters are entered again,
+            // retires the earlier request for confirmation.
+            if checking != nil { checking = nil; waiting = false }
             value = next
             error = nil
             cancelTokenReview()
         })
+    }
+
+    static func revisedEntry(_ raw: String, replacing previous: String) -> String {
+        // A secure editor can replace its prefilled text on the first key
+        // press. Count the fixed prefix exactly once in either input mode.
+        let entry = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if previous == EnrollmentInput.prefix, !entry.hasPrefix(EnrollmentInput.prefix),
+           entry.count <= 48 - EnrollmentInput.prefix.count {
+            return EnrollmentInput.prefix + entry
+        }
+        return EnrollmentInput.editing(raw)
     }
     @State private var error: String?
     @State private var waiting = false
@@ -631,19 +684,28 @@ struct PairingSteps: View {
     var body: some View {
         ScrollViewReader { scroll in
             setupForm
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if step == .token, let error {
+                        PairingCorrection(message: error) {
+                            self.error = nil
+                            scroll.scrollTo("setup.tokenRow", anchor: .center)
+                            editing = true
+                        }
+                    }
+                }
                 .scrollDismissesKeyboard(.interactively)
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
                     if step == .token, editing {
-                        scroll.scrollTo("setup.tokenStatus", anchor: .center)
+                        scroll.scrollTo("setup.tokenRow", anchor: .center)
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
-                    if error != nil { scroll.scrollTo("setup.error", anchor: .center) }
+                    if step != .token, error != nil { scroll.scrollTo("setup.error", anchor: .center) }
                 }
                 .task(id: error) {
                     // Wait for the inserted Form row to acquire its frame.
                     // Also covers a hardware keyboard with no hide event.
-                    guard error != nil else { return }
+                    guard step != .token, error != nil else { return }
                     await Task.yield()
                     guard !Task.isCancelled, error != nil else { return }
                     scroll.scrollTo("setup.error", anchor: .center)
@@ -660,9 +722,12 @@ struct PairingSteps: View {
                         .lineLimit(1).minimumScaleFactor(0.5)
                         .frame(width: 43, height: 43)
                         .background(Circle().fill(CabinPaint.pine))
-                    Text(heading).font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text(heading).font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
+                        ProgressView(value: Double(step.number), total: 4)
+                            .accessibilityLabel(cabinText("Setup", "初期設定", "设置向导", "設定精靈"))
+                    }
                 }
-                ProgressView(value: Double(step.number), total: 4).accessibilityLabel(cabinText("Setup", "初期設定", "设置向导", "設定精靈"))
             }
             if bus.link.vaultAccess != .ready {
                 Section { RegistrationHelp() }
@@ -674,7 +739,7 @@ struct PairingSteps: View {
                 case .complete(let owner): finish(for: owner)
                 }
             }
-            if let error {
+            if step != .token, let error {
                 Section {
                     Text(verbatim: error)
                         .font(.body.weight(.medium))
@@ -685,6 +750,7 @@ struct PairingSteps: View {
                 }
             }
         }
+        .listSectionSpacing(.compact)
         .background {
             PairingTransition(room: room, page: page, session: room.accessSession)
                 .frame(width: 0, height: 0).allowsHitTesting(false)
@@ -719,6 +785,8 @@ struct PairingSteps: View {
             guard next == .background else { return }
             review.cancel()
             checking = nil
+            waiting = false
+            error = nil
             confirmingPairing = false
             cancelTokenReview()
             value = EnrollmentInput.prefix
@@ -738,6 +806,7 @@ struct PairingSteps: View {
         .onDisappear {
             review.cancel()
             checking = nil
+            waiting = false
             cancelTokenReview()
             value = EnrollmentInput.prefix
             room.leavePairingPage(page)
@@ -751,6 +820,70 @@ struct PairingSteps: View {
         case .controls: return cabinText("Choose your controls", "操作方法を選ぶ", "选择控制方式", "選擇控制方式")
         case .complete: return cabinText("Your room is ready", "部屋の準備ができました", "房间已准备就绪", "房間已準備就緒")
         }
+    }
+
+    @ViewBuilder private var tokenLinks: some View {
+        Link(cabinText("Review SDK terms", "SDK利用規約を確認", "查看 SDK 条款", "檢視 SDK 條款"),
+             destination: URL(string: "https://gadgets.muse.ai/sdk-terms")!)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: 44)
+        Link(cabinText("Get your personal SDK token", "自分のSDKトークンを取得", "获取个人 SDK 令牌", "取得個人 SDK 權杖"),
+             destination: URL(string: "https://gadgets.muse.ai/settings/sdk-tokens")!)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: 44)
+    }
+
+    private var secureToken: some View {
+        let prompt = cabinText("Paste or type your personal SDK token", "個人用SDKトークンを入力またはペースト",
+                               "粘贴或输入个人 SDK 令牌", "貼上或輸入個人 SDK 權杖")
+        return VStack(alignment: .leading, spacing: 8) {
+            // A nonempty SecureField hides its own placeholder. Keep the
+            // instruction and boundary visible when iPad masks the contents.
+            Text(prompt).font(.headline).fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("setup.tokenPrompt")
+            Text(cabinText("We've filled in the first 5 characters. Type the remaining 43 or paste all 48.",
+                           "先頭の5文字は入力済みです。残りの43文字を入力するか、48文字すべてを貼り付けてください。",
+                           "已填入前 5 个字符。请再输入 43 个字符，或粘贴全部 48 个字符。",
+                           "已填入前 5 個字元。請再輸入 43 個字元，或貼上全部 48 個字元。"))
+                .font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("setup.tokenHint")
+            HStack(spacing: 10) {
+                Image(systemName: "lock.fill").foregroundStyle(.secondary).accessibilityHidden(true)
+                SecureField(prompt, text: tokenEditor)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1).privacySensitive()
+                    .focused($editing).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .keyboardType(.asciiCapable)
+                    .submitLabel(.done)
+                    .onSubmit { submitToken() }
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .accessibilityLabel(prompt)
+                    .accessibilityIdentifier("setup.token")
+            }
+            .padding(.horizontal, 13)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(editing ? Color.accentColor : Color.secondary, lineWidth: editing ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .id("setup.tokenRow")
+    }
+
+    @ViewBuilder private var tokenControls: some View {
+        PairingTokenStatus(count: EnrollmentInput.count(value), valid: EnrollmentInput.token(value) != nil)
+        Button(action: submitToken) {
+            Text(cabinText("Save token", "トークンを保存", "保存令牌", "儲存權杖"))
+                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(!hasInput || waiting)
+        .accessibilityIdentifier("setup.save")
     }
 
     @ViewBuilder private var token: some View {
@@ -767,42 +900,41 @@ struct PairingSteps: View {
             Text(cabinText("Sign in to Muse on a separate phone. Both devices need internet access. Bluetooth lets the phone find this iPad during setup.",
                            "別のスマートフォンでMuseにサインインします。両方の端末をインターネットに接続してください。設定中はBluetoothでこのiPadを見つけます。",
                            "请在另一部手机上登录 Muse。两台设备都需要联网。设置时，手机通过蓝牙查找这台 iPad。", "請在另一部手機上登入 Muse。兩部裝置都需要連上網際網路。設定時，手機透過藍牙尋找這部 iPad。"))
-            Link(cabinText("Review SDK terms", "SDK利用規約を確認",
-                    "查看 SDK 条款", "檢視 SDK 條款"), destination: URL(string: "https://gadgets.muse.ai/sdk-terms")!)
-            Link(cabinText("Get your personal SDK token", "自分のSDKトークンを取得",
-                    "获取个人 SDK 令牌", "取得個人 SDK 權杖"), destination: URL(string: "https://gadgets.muse.ai/settings/sdk-tokens")!)
+                .fixedSize(horizontal: false, vertical: true)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 22) { tokenLinks }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 8) { tokenLinks }
+            }
+            .buttonStyle(.borderless)
+            .accessibilityElement(children: .contain)
         }
         Section {
             if saved {
                 Label(cabinText("Token saved", "トークンは保存済みです", "令牌已保存", "權杖已儲存"), systemImage: "checkmark.shield")
             }
-            SecureField(cabinText("Paste or type your token", "トークンを入力またはペースト", "粘贴或输入令牌", "貼上或輸入權杖"), text: tokenEditor)
-                .lineLimit(1).privacySensitive()
-                .focused($editing).textInputAutocapitalization(.never).autocorrectionDisabled()
-                .keyboardType(.asciiCapable)
-                .submitLabel(.done)
-                .onSubmit { submitToken() }
-                .accessibilityIdentifier("setup.token")
-            PairingTokenStatus(count: EnrollmentInput.count(value), valid: EnrollmentInput.token(value) != nil)
-                .id("setup.tokenStatus")
-            Button(cabinText("Save token", "トークンを保存", "保存令牌", "儲存權杖"), action: submitToken)
-                .disabled(!hasInput || waiting).accessibilityIdentifier("setup.save")
+            secureToken
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 24) { tokenControls }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 8) { tokenControls }
+            }
+            .accessibilityElement(children: .contain)
             if hasInput {
-                Button(cabinText("Cancel editing", "編集を取り消す", "取消编辑", "取消編輯"), role: .cancel) {
+                Button(role: .cancel) {
                     editing = false
                     checking = nil
                     waiting = false
                     cancelTokenReview()
                     value = EnrollmentInput.prefix
                     error = nil
+                } label: {
+                    Text(cabinText("Cancel editing", "編集を取り消す", "取消编辑", "取消編輯"))
+                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true).frame(minHeight: 44)
                 }
+                .accessibilityIdentifier("setup.cancelEdit")
             }
-        } header: {
-            Text(cabinText("Personal SDK token", "個人用SDKトークン", "个人 SDK 令牌", "個人 SDK 權杖"))
         } footer: {
-            Text(cabinText("The first 5 characters are filled in. Type the remaining 43 or paste all 48. Keep your token private.",
-                           "先頭の5文字は入力済みです。残りの43文字を入力するか、48文字すべてを貼り付けてください。ほかの人に見せないでください。",
-                           "已填入前 5 个字符。请再输入 43 个字符，或粘贴全部 48 个字符。请妥善保管令牌。", "已填入前 5 個字元。請再輸入 43 個字元，或貼上全部 48 個字元。請妥善保管權杖。"))
+            Text(cabinText("Keep your token private.", "トークンはほかの人に見せないでください。",
+                           "请妥善保管令牌。", "請妥善保管權杖。"))
         }
         Section {
             Button(cabinText("Continue", "続ける", "继续", "繼續")) {
@@ -864,6 +996,7 @@ struct PairingSteps: View {
         tokenReview = nil
         guard let token = EnrollmentInput.token(value), let save = bus.saveToken else {
             bus.cancelRegistration(choice)
+            error = verificationHelp
             return
         }
         do {

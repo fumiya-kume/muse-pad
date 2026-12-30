@@ -24,7 +24,7 @@ final class MediaEraseTests: XCTestCase {
         var resets = 0
         var marker: LinkReset?
         var completions = 0
-        let protected = MediaStorage(container: directory) { target in
+        let protected = MediaStorage(container: directory, remove: { target in
             guard target.path == directory.appendingPathComponent("Voice").path else {
                 XCTFail("Erasure escaped the media area")
                 throw LinkFailure.storage
@@ -35,7 +35,7 @@ final class MediaEraseTests: XCTestCase {
             case 2: return // Even a reported success must leave no directory.
             default: try FileManager.default.removeItem(at: target)
             }
-        }
+        })
         try protected.save(preferences, owner: owner)
         let sibling = directory.appendingPathComponent("untouched")
         try Data([1]).write(to: sibling)

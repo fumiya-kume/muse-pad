@@ -608,9 +608,11 @@ struct VersionPage: View {
     @State private var selectedVersion = ""
     private enum Filter { case all, exact, newer }
 
-    private var inSettings: Bool {
-        guard let route = room.overlay else { return false }
-        return room.destination(for: route) == .settings
+    private let inSettings: Bool
+
+    init(releases: RoomReleases, inSettings: Bool = false) {
+        self.releases = releases
+        self.inSettings = inSettings
     }
 
     private var history: [PublishedBuild] {
@@ -644,8 +646,11 @@ struct VersionPage: View {
                 } else {
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
                         VStack(alignment: .leading) {
-                            Button(cabinText("Check for updates", "アップデートを確認", "检查更新", "檢查更新")) {
+                            Button {
                                 Task { await releases.lookup() }
+                            } label: {
+                                Text(cabinText("Check for updates", "アップデートを確認", "检查更新", "檢查更新"))
+                                    .lineLimit(nil).fixedSize(horizontal: false, vertical: true).frame(minHeight: 44)
                             }
                             .disabled(bus.media.inCall || bus.phoneBusy || releases.nextCheck != nil)
                             .accessibilityIdentifier("releases.check")
@@ -670,10 +675,13 @@ struct VersionPage: View {
                         releases.cancelPage()
                     }.accessibilityIdentifier("releases.cancelOpen")
                 } else {
-                    Button(cabinText("Open MusePad releases in browser", "ブラウザでMusePadの公開版を見る",
-                              "在浏览器中查看 MusePad 公开版本", "在瀏覽器中查看 MusePad 公開版本"), action: openPage)
-                        .disabled(releases.pageState == .opening)
-                        .accessibilityIdentifier("releases.open")
+                    Button(action: openPage) {
+                        Text(cabinText("Open MusePad releases in browser", "ブラウザでMusePadの公開版を見る",
+                                      "在浏览器中查看 MusePad 公开版本", "在瀏覽器中查看 MusePad 公開版本"))
+                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true).frame(minHeight: 44)
+                    }
+                    .disabled(releases.pageState == .opening)
+                    .accessibilityIdentifier("releases.open")
                 }
                 if !releases.pageMessage.isEmpty { Text(releases.pageMessage) }
             } header: {
@@ -728,14 +736,27 @@ struct VersionPage: View {
         }
         .navigationTitle(cabinText("Versions and updates", "バージョンと更新", "版本和更新", "版本與更新"))
         .navigationBarBackButtonHidden(inSettings)
-        .toolbar {
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .top, spacing: 0) {
             if inSettings {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { dismiss() } label: {
-                        Label(cabinText("Back to Settings", "設定に戻る", "返回设置", "返回設定"), systemImage: "chevron.backward")
-                    }
-                    .accessibilityIdentifier("releases.return")
+                // Keep a named button available even when the sheet's own
+                // controls consume the toolbar or the list has been scrolled.
+                let title = cabinText("Back to Settings", "設定に戻る", "返回设置", "返回設定")
+                Button { dismiss() } label: {
+                    Label(title, systemImage: "chevron.backward")
+                        .font(.headline)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 5)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+                .accessibilityLabel(title)
+                .accessibilityIdentifier("releases.return")
+                .background(.regularMaterial)
             }
         }
         .onChange(of: releases.catalog, initial: true) { _, versions in
