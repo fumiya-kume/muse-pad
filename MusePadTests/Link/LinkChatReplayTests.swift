@@ -81,6 +81,35 @@ final class LinkChatReplayTests: XCTestCase {
         }
     }
 
+    @MainActor func testAnotherAuthorsLiveRowsStayExcludedAcrossOwnerEchoAndNextPost() async throws {
+        let memory = LinkChatReplay()
+        let room = LinkDestination(name: "Side", id: UUID())
+        var events = try line(room, "message.user", ["id": "guest"])
+        events += try line(room, "delta.message_start", ["id": "hidden", "task_id": "other-task"])
+        events += try line(room, "message.user", ["id": "one"])
+        events += try line(room, "message.assistant", ["id": "assistant-msg-hidden", "content": "Other reply"])
+        events += try line(room, "task.status", ["task_id": "other-task", "status": "failed"])
+        events += try line(room, "delta.message_start", ["id": "late", "task_id": "other-task"])
+        events += try line(room, "message.assistant", ["id": "assistant-msg-late", "content": "Other reply"])
+        events += try line(room, "delta.message_start", ["id": "detached", "parent_message_id": "guest"])
+        events += try line(room, "delta.message_start", ["id": "first", "task_id": "my-task"])
+        events += try line(room, "message.user", ["id": "guest-again"])
+        events += try line(room, "message.assistant", ["id": "assistant-msg-first", "content": "My correction"])
+        events += try line(room, "task.status", ["task_id": "my-task", "status": "completed"])
+        events += try line(room, "message.assistant", ["id": "second", "parent_message_id": "one",
+                                                       "content": "My second reply"])
+        let first = try await completed(memory, room: room, user: "one", events: events)
+        XCTAssertEqual(first.rows.map(\.text), ["My correction", "My second reply"])
+
+        var next = try line(room, "task.status", ["task_id": "other-task", "status": "failed"])
+        for key in ["hidden", "late", "detached"] {
+            next += try line(room, "message.assistant", ["id": "assistant-msg-" + key, "content": "Stale"])
+        }
+        next += try line(room, "message.assistant", ["id": "fresh", "content": "Next reply"])
+        let second = try await completed(memory, room: room, user: "two", events: next)
+        XCTAssertEqual(second.rows.map(\.text), ["Next reply"])
+    }
+
     @MainActor func testIncompleteReplayHistoryRequiresCurrentAncestryAndPreservesCorrectionsAndTaskSiblings() async throws {
         for memory in [LinkChatReplay(referenceLimit: 1), LinkChatReplay(byteLimit: 4)] {
             let room = LinkDestination(name: "Side", id: UUID())

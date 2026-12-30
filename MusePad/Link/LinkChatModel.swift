@@ -451,7 +451,7 @@ struct LinkTurn {
     private var matchesUser: Bool?
     private var routing = LinkChatRouting()
     private var visibility = LinkChatVisibility()
-    private var foreignMessages = Set<String>()
+    private var foreign = Set<Reference>()
     private var silentCompletion = false
     private var known: Set<String>
     private var activeTasks = Set<String>()
@@ -464,7 +464,14 @@ struct LinkTurn {
     private(set) var used: [Reference] = []
     private var tracked = Set<Reference>()
 
-    private mutating func track(_ reference: Reference) throws {
+    private func belongsToTurn(_ reference: Reference) -> Bool {
+        tracked.contains(reference) && !foreign.contains(reference)
+    }
+
+    // Count excluded replies in the same bounded set. A persistent row may
+    // omit its parent and task, even when repeated in a later subscription.
+    private mutating func track(_ reference: Reference, excluded: Bool = false) throws {
+        if excluded { foreign.insert(reference) } else { foreign.remove(reference) }
         guard tracked.insert(reference).inserted else { return }
         guard used.count < 512 else {
             trackingIncomplete = true
@@ -493,7 +500,8 @@ struct LinkTurn {
                 // message alias now, even when this packet has no text.
                 if event.assistant, let id {
                     retired.insert(.message(id))
-                    try track(.message(id))
+                    try track(.message(id), excluded: true)
+                    known.remove(id)
                     live[id] = nil
                     rows.removeAll { $0.key == id }
                 }
@@ -503,15 +511,28 @@ struct LinkTurn {
         // A late visibility or ancestry marker still applies to later
         // fragments. Sequence numbers order the actual text and status.
         let hidden = try visibility.excludes(event)
-        if event.assistant, let id {
-            if let parent = event.parent, !known.contains(parent) {
-                foreignMessages.insert(id)
-                guard foreignMessages.count <= 512 else { throw LinkFailure.tooLarge }
+        let status = event.name == "task.status" || event.name == "agent.status"
+        if event.assistant || status {
+            let currentMessage = id.map { belongsToTurn(.message($0)) } == true
+            let currentTask = event.task.map { belongsToTurn(.task($0)) } == true
+            let otherTask = event.task.map { foreign.contains(.task($0)) } == true
+            // An author boundary may change between a live start and the
+            // final row. Preserve existing local corrections and task ends.
+            let other = event.parent.map { !known.contains($0) } ??
+                ((matchesUser == false || otherTask) && !(event.assistant ? currentMessage : currentTask))
+            if other, let task = event.task, !currentTask { try track(.task(task), excluded: true) }
+            if event.assistant, let id {
+                if other {
+                    try track(.message(id), excluded: true)
+                    known.remove(id)
+                }
+                if hidden || other {
+                    live[id] = nil
+                    rows.removeAll { $0.key == id }
+                }
+                if event.parent == nil && foreign.contains(.message(id)) { return }
             }
-            if hidden || foreignMessages.contains(id) {
-                live[id] = nil
-                rows.removeAll { $0.key == id }
-            }
+            if other { return }
         }
         let lane = event.name.hasPrefix("delta.") ? "live" : event.name
         if let seq = event.seq, let previous = sequences[lane], seq <= previous { return }
@@ -537,17 +558,13 @@ struct LinkTurn {
         // fragments and other messages of the same proved task still work.
         let strict = requiresProof && room.id != nil
         let boundary = !strict && (matchesUser ?? (room.id != nil))
-        let continuation = id.map { strict ? tracked.contains(.message($0)) : known.contains($0) } == true
-        let relatedTask = event.task.map { strict ? tracked.contains(.task($0)) : known.contains($0) } == true
+        let continuation = id.map { belongsToTurn(.message($0)) } == true
+        let relatedTask = event.task.map { belongsToTurn(.task($0)) } == true
         let attributable = event.parent.map { known.contains($0) } ??
             (boundary || continuation || (relatedTask && (!event.assistant || matchesUser != false)))
-        if event.assistant, let id {
-            if event.parent == nil && foreignMessages.contains(id) { return }
-            if event.parent != nil && attributable { foreignMessages.remove(id) }
-        }
         guard attributable else { return }
         if let seq = event.seq, sequences.count < 24 { sequences[lane] = seq }
-        if event.name == "task.status" || event.name == "agent.status" {
+        if status {
             let key = event.task ?? event.name
             if event.task != nil { known.insert(key); try track(.task(key)) }
             let values = ["status", "activity_code", "activity_text"].compactMap { body[$0] as? String }
