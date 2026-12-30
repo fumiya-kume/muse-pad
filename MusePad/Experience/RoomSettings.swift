@@ -649,7 +649,7 @@ struct PairingSteps: View {
         return !text.isEmpty && text != EnrollmentInput.prefix
     }
     private var tokenEditor: Binding<String> {
-        Binding(get: { value }, set: { raw in
+        Binding(get: { Self.editableEntry(value) }, set: { raw in
             let next = Self.revisedEntry(raw, replacing: value)
             guard next != value else { return }
             // Editing, even if the original characters are entered again,
@@ -661,15 +661,22 @@ struct PairingSteps: View {
         })
     }
 
+    // The fixed prefix is never editable. A first keystroke, backspace or
+    // select-all therefore applies only to the protected continuation.
+    static func editableEntry(_ value: String) -> String {
+        guard value.hasPrefix(EnrollmentInput.prefix) else { return value }
+        return String(value.dropFirst(EnrollmentInput.prefix.count))
+    }
+
     static func revisedEntry(_ raw: String, replacing previous: String) -> String {
-        // A secure editor can replace its prefilled text on the first key
-        // press. Count the fixed prefix exactly once in either input mode.
         let entry = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if previous == EnrollmentInput.prefix, !entry.hasPrefix(EnrollmentInput.prefix),
-           entry.count <= 48 - EnrollmentInput.prefix.count {
-            return EnrollmentInput.prefix + entry
-        }
-        return EnrollmentInput.editing(raw)
+        let prefix = EnrollmentInput.prefix
+        guard !entry.isEmpty else { return prefix }
+        // Preserve a malformed whole paste for correction. Never truncate
+        // overlong input or drop a partial prefix from a 43-character body.
+        if !previous.hasPrefix(prefix) { return entry }
+        if entry.count >= 48, previous == prefix || entry.hasPrefix(prefix) { return entry }
+        return prefix + entry
     }
     @State private var error: String?
     @State private var waiting = false

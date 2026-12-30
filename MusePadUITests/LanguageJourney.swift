@@ -12,7 +12,11 @@ import UIKit
         let settings: String
         let cancel: String
         let done: String
+        let prompt: String
+        let save: String
+        let back: String
         let check: String
+        let open: String
     }
 
     private func reachable(_ item: XCUIElement, within seconds: TimeInterval = 5) -> Bool {
@@ -29,17 +33,27 @@ import UIKit
     /// Form controls can be lazily created when the text size increases.
     /// Scroll only inside the active sheet and do not touch any control.
     private func reveal(_ item: XCUIElement, enabled: Bool = true, navigation: String = "sheet.close") -> Bool {
-        guard app.buttons[navigation].waitForExistence(timeout: 6) else { return false }
+        let header = app.buttons[navigation]
+        guard header.waitForExistence(timeout: 6) else { return false }
         for _ in 0..<12 {
             let form = [app.collectionViews.firstMatch, app.tables.firstMatch, app.scrollViews.firstMatch]
                 .first(where: { $0.exists && !$0.frame.isEmpty })
             guard let form else { return false }
-            let visible = app.frame.intersection(form.frame)
+            var visible = app.frame.intersection(form.frame)
+            if header.frame.intersects(visible) {
+                visible = visible.divided(atDistance: header.frame.maxY - visible.minY, from: .minYEdge).remainder
+            }
+            guard !visible.isEmpty else { return false }
             if item.exists, !item.frame.isEmpty,
-               visible.contains(CGPoint(x: item.frame.midX, y: item.frame.midY)),
+               visible.contains(item.frame),
                !enabled || item.isHittable { return true }
-            let start = form.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.77))
-            let end = form.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.32))
+            let above = item.exists && !item.frame.isEmpty && item.frame.minY < visible.minY
+            let origin = app.coordinate(withNormalizedOffset: .zero)
+            let x = visible.midX - app.frame.minX
+            let y = visible.minY - app.frame.minY
+            let upper = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.31))
+            let lower = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.68))
+            let (start, end) = above ? (upper, lower) : (lower, upper)
             start.press(forDuration: 0.1, thenDragTo: end)
         }
         return false
@@ -49,13 +63,17 @@ import UIKit
         continueAfterFailure = false
         let languages = [
             Labels(tag: "en", region: "en_US", settings: "Settings", cancel: "Cancel", done: "Done",
-                   check: "Check for updates"),
+                   prompt: "Paste or type your personal SDK token", save: "Save token",
+                   back: "Back to Settings", check: "Check for updates", open: "Open MusePad releases in browser"),
             Labels(tag: "ja", region: "ja_JP", settings: "設定", cancel: "キャンセル", done: "完了",
-                   check: "アップデートを確認"),
+                   prompt: "個人用SDKトークンを入力またはペースト", save: "トークンを保存",
+                   back: "設定に戻る", check: "アップデートを確認", open: "ブラウザでMusePadの公開版を見る"),
             Labels(tag: "zh-Hans", region: "zh_CN", settings: "设置", cancel: "取消", done: "完成",
-                   check: "检查更新"),
+                   prompt: "粘贴或输入个人 SDK 令牌", save: "保存令牌",
+                   back: "返回设置", check: "检查更新", open: "在浏览器中查看 MusePad 公开版本"),
             Labels(tag: "zh-Hant", region: "zh_TW", settings: "設定", cancel: "取消", done: "完成",
-                   check: "檢查更新")
+                   prompt: "貼上或輸入個人 SDK 權杖", save: "儲存權杖",
+                   back: "返回設定", check: "檢查更新", open: "在瀏覽器中查看 MusePad 公開版本")
         ]
         for labels in languages {
             XCUIDevice.shared.orientation = .portrait
@@ -83,8 +101,16 @@ import UIKit
         pair.tap()
         XCTAssertTrue(reachable(close), labels.tag)
         XCTAssertEqual(close.label, labels.cancel, labels.tag)
+        let prompt = app.staticTexts["setup.tokenPrompt"]
+        XCTAssertTrue(reveal(prompt), labels.tag)
+        XCTAssertEqual(prompt.label, labels.prompt, labels.tag)
         let token = app.secureTextFields["setup.token"]
         XCTAssertTrue(reveal(token), labels.tag)
+        XCTAssertEqual(token.label, labels.prompt, labels.tag)
+        let save = app.buttons["setup.save"]
+        XCTAssertTrue(reveal(save, enabled: false), labels.tag)
+        XCTAssertEqual(save.label, labels.save, labels.tag)
+        XCTAssertFalse(save.isEnabled, labels.tag)
         let next = app.buttons["setup.continue"]
         XCTAssertTrue(reveal(next, enabled: false), labels.tag)
         XCTAssertFalse(next.isEnabled, labels.tag)
@@ -95,23 +121,35 @@ import UIKit
         settings.tap()
         XCTAssertTrue(reachable(close), labels.tag)
         XCTAssertEqual(close.label, labels.done, labels.tag)
-        let releases = app.descendants(matching: .any).matching(identifier: "settings.releases").firstMatch
+        let releases = app.buttons["settings.releases"]
         XCTAssertTrue(reveal(releases), labels.tag)
         XCTAssertTrue(reachable(releases), labels.tag)
         releases.tap()
         let back = app.buttons["releases.return"]
-        XCTAssertTrue(reachable(back), labels.tag)
+        guard reachable(back) else {
+            for name in ["settings.releases", "sheet.close", "releases.return", "releases.check", "releases.open"] {
+                let item = app.buttons[name]
+                if item.exists { print("MusePad update control", name, item.frame, item.isHittable) }
+            }
+            XCTFail("Opening updates must expose a Back to Settings button in " + labels.tag)
+            return
+        }
+        XCTAssertEqual(back.label, labels.back, labels.tag)
         let check = app.buttons["releases.check"]
         XCTAssertTrue(reveal(check, navigation: "releases.return"), labels.tag)
         XCTAssertTrue(reachable(check), labels.tag)
         XCTAssertEqual(check.label, labels.check, labels.tag)
+        XCTAssertFalse(check.frame.intersects(back.frame), labels.tag)
         let open = app.buttons["releases.open"]
         XCTAssertTrue(reveal(open, navigation: "releases.return"), labels.tag)
         XCTAssertTrue(reachable(open), labels.tag)
+        XCTAssertEqual(open.label, labels.open, labels.tag)
         XCTAssertNotEqual(open.label, labels.check, labels.tag)
         XCTAssertTrue(reachable(back), labels.tag)
+        XCTAssertFalse(open.frame.intersects(back.frame), labels.tag)
         back.tap()
         XCTAssertTrue(reachable(releases), labels.tag)
+        XCTAssertFalse(back.exists, labels.tag)
         XCTAssertTrue(reachable(close), labels.tag)
         XCTAssertEqual(close.label, labels.done, labels.tag)
         close.tap()

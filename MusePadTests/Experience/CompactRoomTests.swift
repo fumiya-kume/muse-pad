@@ -72,6 +72,21 @@ final class CompactRoomTests: XCTestCase {
         }
     }
 
+    @MainActor func testTokenCorrectionKeepsItsOwnActionBelowTheTranslatedErrorAtLargeSizes() {
+        let room = makeRoom()
+        for language in CabinLanguage.allCases {
+            let message = language.select("Check all 48 characters, starting with mgst_.",
+                                          "mgst_で始まる48文字すべてを確認してください。",
+                                          "请检查以 mgst_ 开头的全部 48 个字符。",
+                                          "請檢查以 mgst_ 開頭的全部 48 個字元。")
+            let correction = PairingCorrection(message: message) {}
+            let regular = fitted(correction, room: room, width: 500, height: 230, type: .large)
+            let narrow = fitted(correction, room: room, width: 320, height: 820, type: .accessibility5)
+            XCTAssertGreaterThan(regular.height, 44)
+            XCTAssertGreaterThan(narrow.height, regular.height)
+        }
+    }
+
     @MainActor func testWidgetShortcutsSettingsAndCallEndFitActualInsetsAt320Points() {
         let room = makeRoom()
         room.tour = .widgets

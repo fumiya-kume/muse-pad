@@ -4,6 +4,57 @@ import XCTest
 @testable import MusePad
 
 final class PairingStepTests: XCTestCase {
+    @MainActor func testDeletingInTheProtectedFieldDoesNotEditOrDuplicateTheFixedPrefix() {
+        let prefix = EnrollmentInput.prefix
+        var value = prefix
+        // Start empty, then type every partial prefix as actual body text.
+        // Deleting it must monotonically return to five and stay there.
+        for length in 0...prefix.count {
+            let body = String(prefix.prefix(length))
+            value = PairingSteps.revisedEntry(body, replacing: value)
+            XCTAssertEqual(EnrollmentInput.count(value), prefix.count + length)
+            for _ in 0..<(length + 3) {
+                let before = EnrollmentInput.count(value)
+                let raw = String(PairingSteps.editableEntry(value).dropLast())
+                value = PairingSteps.revisedEntry(raw, replacing: value)
+                XCTAssertEqual(EnrollmentInput.count(value), max(prefix.count, before - 1))
+                XCTAssertNil(EnrollmentInput.token(value))
+            }
+            XCTAssertTrue(PairingSteps.editableEntry(value).isEmpty)
+            XCTAssertTrue(value == prefix)
+        }
+        let edited = PairingSteps.revisedEntry("bad", replacing: value)
+        XCTAssertEqual(EnrollmentInput.count(edited), 8)
+        XCTAssertTrue(PairingSteps.revisedEntry("", replacing: edited) == prefix)
+    }
+
+    @MainActor func testProtectedEditorAcceptsAWholePasteOrContinuationWithoutRepairingInvalidInput() {
+        let prefix = EnrollmentInput.prefix
+        let body = LinkWire.url64(Data(repeating: 0, count: 32))
+        let whole = prefix + body
+        for raw in [body, whole, " \n" + whole + "\t ", " \t" + body + "\n"] {
+            let value = PairingSteps.revisedEntry(raw, replacing: prefix)
+            XCTAssertEqual(EnrollmentInput.count(value), 48)
+            XCTAssertTrue(EnrollmentInput.token(value) == whole)
+            XCTAssertTrue(PairingSteps.editableEntry(value) == body)
+        }
+        let startsSame = prefix + String(body.dropFirst(prefix.count))
+        let continued = PairingSteps.revisedEntry(startsSame, replacing: prefix)
+        XCTAssertTrue(EnrollmentInput.token(continued) == prefix + startsSame)
+        for raw in [String(whole.dropLast()) + "!", String(repeating: "!", count: 48)] {
+            let invalid = PairingSteps.revisedEntry(raw, replacing: prefix)
+            XCTAssertEqual(EnrollmentInput.count(invalid), 48)
+            XCTAssertNil(EnrollmentInput.token(invalid))
+        }
+        for raw in [body + "X", whole + "X", whole + whole, prefix + whole] {
+            let invalid = PairingSteps.revisedEntry(raw, replacing: prefix)
+            XCTAssertGreaterThan(EnrollmentInput.count(invalid), 48)
+            XCTAssertNil(EnrollmentInput.token(invalid))
+        }
+        let corrected = PairingSteps.revisedEntry(whole, replacing: prefix + "bad")
+        XCTAssertTrue(EnrollmentInput.token(corrected) == whole)
+    }
+
     private func savedToken() -> RoomLinkState {
         var link = RoomLinkState()
         link.vaultAccess = .ready

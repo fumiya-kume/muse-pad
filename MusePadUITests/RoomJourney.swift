@@ -192,7 +192,7 @@ final class RoomJourney: XCTestCase {
 
     /// SwiftUI creates Form rows lazily. Scroll in the sheet, keeping the
     /// gesture above the keyboard and away from the room's own pan controls.
-    private func reveal(_ row: XCUIElement, forTap: Bool = false) -> Bool {
+    private func reveal(_ row: XCUIElement, forTap: Bool = false, fullTarget: Bool = false) -> Bool {
         guard app.buttons["sheet.close"].waitForExistence(timeout: 5) else { return false }
         let containers = [app.collectionViews.firstMatch, app.tables.firstMatch, app.scrollViews.firstMatch]
         for attempt in 0...4 {
@@ -204,8 +204,9 @@ final class RoomJourney: XCTestCase {
             }
             if eventually(0.8, {
                 guard row.exists else { return false }
-                if forTap { return row.isEnabled && row.isHittable }
                 let bounds = row.frame
+                if fullTarget && (bounds.isEmpty || !visible.contains(bounds)) { return false }
+                if forTap { return row.isEnabled && row.isHittable }
                 return !bounds.isEmpty && visible.contains(CGPoint(x: bounds.midX, y: bounds.midY))
             }) { return true }
             guard attempt < 4, visible.height > 64, visible.width > 0 else { break }
@@ -214,7 +215,11 @@ final class RoomJourney: XCTestCase {
             let y = visible.minY - app.frame.minY
             let start = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.77))
             let end = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.28))
-            start.press(forDuration: 0.05, thenDragTo: end)
+            if fullTarget && row.exists && !row.frame.isEmpty && row.frame.minY < visible.minY {
+                end.press(forDuration: 0.05, thenDragTo: start)
+            } else {
+                start.press(forDuration: 0.05, thenDragTo: end)
+            }
         }
         return false
     }
@@ -222,32 +227,76 @@ final class RoomJourney: XCTestCase {
     private func checkInvalidToken() {
         tap("room.avatar")
         let secure = app.secureTextFields["setup.token"]
-        XCTAssertTrue(reveal(secure, forTap: true), "Find the secure token entry")
+        let prompt = app.staticTexts["setup.tokenPrompt"]
+        let hint = app.staticTexts["setup.tokenHint"]
+        let count = app.staticTexts["setup.tokenCount"]
+        let save = app.buttons["setup.save"]
+        XCTAssertTrue(eventually(5) {
+            let forms = [self.app.collectionViews.firstMatch, self.app.tables.firstMatch, self.app.scrollViews.firstMatch]
+            guard let form = forms.first(where: { $0.exists && !$0.frame.isEmpty }) else { return false }
+            let bounds = self.app.frame.intersection(form.frame)
+            return [prompt, hint, secure, count, save].allSatisfy {
+                $0.exists && !$0.frame.isEmpty && bounds.contains($0.frame)
+            }
+        }, "The Japanese portrait sheet must show the entire token entry and Save before any scroll")
+        XCTAssertEqual(prompt.label, "個人用SDKトークンを入力またはペースト")
+        XCTAssertEqual(secure.label, prompt.label)
+        XCTAssertTrue(hint.label.contains("先頭の5文字は入力済みです"))
+        XCTAssertTrue(hint.label.contains("残りの43文字"))
+        XCTAssertTrue(hint.label.contains("48文字すべて"))
+        XCTAssertFalse(save.isEnabled)
+        XCTAssertFalse(count.frame.intersects(save.frame))
+        XCTAssertEqual(count.label, "5 / 48")
+        XCTAssertTrue(reveal(secure, forTap: true, fullTarget: true), "Find the secure token entry")
         secure.tap()
-        secure.typeText("bad")
-        XCTAssertTrue(reveal(app.buttons["setup.save"], forTap: true), "Reach Save token")
+        let delete = XCUIKeyboardKey.delete.rawValue
+        secure.typeText(delete + delete + "bad")
+        XCTAssertTrue(reveal(save, forTap: true, fullTarget: true), "Reach Save token")
+        XCTAssertTrue(eventually(3) { count.exists && count.label == "8 / 48" },
+                      "Backspace must leave the fixed prefix intact and typing must count it once")
         tap("setup.save")
 
         // A validation failure must reveal itself. Do not scroll on behalf
         // of the owner until we have observed the post-submit layout.
         let alert = app.staticTexts["setup.error"]
-        XCTAssertTrue(eventually(5) {
+        func validationVisible() -> Bool {
             guard alert.exists, !alert.frame.isEmpty else { return false }
             let bounds = alert.frame
             let keyboard = self.app.keyboards.firstMatch
             return self.app.frame.contains(bounds) &&
                 (!keyboard.exists || !keyboard.frame.intersects(bounds)) && alert.isHittable
-        }, "Show the validation message above the keyboard without manual scrolling")
+        }
+        guard eventually(5, validationVisible) else {
+            for control in ["setup.save", "setup.cancelEdit", "setup.correct", "sheet.close"] { describeButton(control) }
+            if alert.exists { print("MusePad validation geometry", alert.frame, alert.isHittable) }
+            XCTFail("Show the validation message above the keyboard without manual scrolling")
+            return
+        }
+        let edit = app.buttons["setup.correct"]
+        XCTAssertTrue(eventually(3) { edit.exists && edit.isEnabled && edit.isHittable })
+        XCTAssertEqual(edit.label, "トークンを訂正")
+        XCTAssertFalse(edit.frame.intersects(alert.frame))
         let next = app.buttons["setup.continue"]
         XCTAssertTrue(reveal(next), "Continue must remain present after invalid input")
         XCTAssertFalse(next.isEnabled, "An invalid token must never allow pairing")
-        let error = app.descendants(matching: .any).matching(identifier: "setup.error").firstMatch
-        XCTAssertTrue(reveal(error), "Display the token validation error below the setup actions")
+        XCTAssertTrue(eventually(3, validationVisible), "Keep the token error visible below the setup actions")
         let message = "mgst_で始まる48文字すべてを確認してください。"
-        XCTAssertTrue(error.label.contains(message) || app.staticTexts[message].exists,
+        XCTAssertTrue(alert.label.contains(message) || app.staticTexts[message].exists,
                       "Explain the invalid token format in Japanese")
-        XCTAssertTrue(eventually(3) { error.label.contains(message) },
+        XCTAssertTrue(eventually(3) { alert.label.contains(message) },
                       "The error row itself must explain what to correct")
+        tap("setup.correct")
+        XCTAssertTrue(eventually(5) { !alert.exists && !edit.exists && secure.exists && secure.isHittable },
+                      "Correction must return to the protected field without another scroll")
+        let cancel = app.buttons["setup.cancelEdit"]
+        XCTAssertTrue(reveal(cancel, forTap: true, fullTarget: true))
+        XCTAssertEqual(cancel.label, "編集を取り消す")
+        tap("setup.cancelEdit")
+        XCTAssertTrue(eventually(5) { !alert.exists && !cancel.exists && save.exists && !save.isEnabled })
+        XCTAssertTrue(reveal(count, fullTarget: true))
+        XCTAssertEqual(count.label, "5 / 48")
+        XCTAssertTrue(reveal(next))
+        XCTAssertFalse(next.isEnabled)
         tap("sheet.close")
         XCTAssertTrue(eventually(5) { !self.app.buttons["sheet.close"].exists })
     }
