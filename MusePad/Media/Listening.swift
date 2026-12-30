@@ -119,8 +119,7 @@ extension MuseMedia {
             permissionWaiting = false
             stopStandby()
             if sound?.invitation == true { cancelSound() }
-            edit { $0.enabled = false }
-            if choices.enabled { choices.enabled = false; bus.media.wakeEnabled = false }
+            revoke([.wake])
             return
         }
         guard !damaged, choices.method != .paused else {

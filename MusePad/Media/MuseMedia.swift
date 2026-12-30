@@ -33,6 +33,14 @@ import UIKit
     }
     @Published var volume = min(100, max(0, UserDefaults.standard.object(forKey: "voice.gain") as? Int ?? 85))
     @Published var warning: String?
+    private(set) var saveRetry = WakeReloadSchedule()
+    @Published private(set) var saveIssue: MediaSaveIssue? {
+        didSet {
+            guard saveIssue != oldValue else { return }
+            if saveIssue == .untilQuit { saveRetry.failed(at: now) }
+            else { saveRetry.clear() }
+        }
+    }
     private(set) var wakeReload = WakeReloadSchedule()
     @Published var damaged = false {
         didSet {
@@ -267,6 +275,7 @@ import UIKit
         inputRecovery.reset()
         permissionID = UUID()
         permissionWaiting = false
+        music.cancelConnection()
         generation = UUID()
         approvedTrainer = nil
         trainingNotice = nil
@@ -340,6 +349,7 @@ import UIKit
         choices = MediaChoices()
         music.clear()
         warning = nil
+        saveIssue = nil
         damaged = false
         practiceHint = ""
         trainingNotice = nil
@@ -347,6 +357,8 @@ import UIKit
     }
 
     func reconcile(_ state: RoomConditions) {
+        if !state.modal || state.phoneBusy || state.pendingDecision || state.manualRest || state.autoRest ||
+            (state.foreground && !state.authorized) { music.cancelConnection() }
         guard let active = verifiedOwner, active == state.owner else {
             suspendRegistration()
             return
@@ -359,6 +371,7 @@ import UIKit
             recognitionFailures = 0
             damaged = false
             warning = nil
+            saveIssue = storage.saveIssue(owner: active)
             do { choices = try storage.read(owner: active) }
             catch {
                 choices = MediaChoices()
@@ -369,6 +382,7 @@ import UIKit
                  "唤醒数据已损坏。请选择恢复方式。", "喚醒資料已損毀。請選擇復原方式。")
             }
             bus.media.wakeEnabled = choices.enabled
+            retryRevocations(at: now, afterRead: true)
         }
         if state.foreground { observeInputMute(AVAudioApplication.shared.isInputMuted, at: now) }
         if let current = training, !trainingAllowed(current) { cancelTraining(current, error: .changed) }
@@ -416,6 +430,7 @@ import UIKit
         waitingForClose = false
         damaged = false
         warning = nil
+        saveIssue = nil
         practiceHint = ""
         trainingNotice = nil
         bus.media = RoomMediaState()
@@ -442,18 +457,82 @@ import UIKit
         bus.media.level = 0
     }
 
-    @discardableResult
-    func save(_ updated: MediaChoices, recover: Bool = false) -> Bool {
-        guard hasCurrentOwner, let owner, !damaged || recover else { return false }
+    private func applyChoices(_ updated: MediaChoices) {
+        let stop = choices.enabled && !updated.enabled
+        let stopAnswer = choices.handsFree && !updated.handsFree
+        let retireShortcut = choices.shortcuts != updated.shortcuts
+        choices = updated
+        bus.media.wakeEnabled = updated.enabled
+        if stop {
+            stopStandby()
+            if sound?.invitation == true { cancelSound() }
+        } else if stopAnswer && call?.waitingAnswer == true {
+            settleInvitation(.missed)
+        }
+        if retireShortcut {
+            pendingAction?.cancel()
+            pendingAction = nil
+        }
+    }
+
+    private var saveFailureMessage: String {
+        cabinText("Unable to save audio settings on this iPad.", "このiPadに音声の設定を保存できません。",
+                  "无法在此 iPad 上保存音频设置。", "無法在此 iPad 上儲存音訊設定。")
+    }
+
+    /// Never copy a failed grant or a damaged placeholder into the real
+    /// preference record. A restrictive delta is safe to apply immediately.
+    private func retainStops(_ stops: MediaRevocations, owner: String) {
+        guard !stops.isEmpty else {
+            saveIssue = storage.saveIssue(owner: owner) ?? .notSaved
+            return
+        }
+        let restricted = stops.applying(to: choices)
+        if restricted != choices { applyChoices(restricted) }
         do {
-            try storage.save(updated, owner: owner)
-            choices = updated
+            try storage.restrict(stops, owner: owner)
+            saveIssue = .restrictionsSaved
+        } catch {
+            saveIssue = .untilQuit
+        }
+    }
+
+    func revoke(_ kinds: Set<MediaRevocations.Kind>) {
+        guard hasCurrentOwner, let owner else { return }
+        let stops = MediaRevocations(kinds)
+        if damaged {
+            // The placeholder may already say "off". Record the owner's
+            // decision against the unreadable original regardless.
+            retainStops(stops, owner: owner)
+        } else {
+            _ = save(stops.applying(to: choices))
+        }
+    }
+
+    @discardableResult
+    func save(_ updated: MediaChoices, recover: Bool = false, localDecision: Bool = false) -> Bool {
+        guard hasCurrentOwner, let owner else { return false }
+        let stops = MediaRevocations(from: choices, to: updated)
+        guard !damaged || recover else {
+            retainStops(stops, owner: owner)
+            return false
+        }
+        // Stop capture and retire old action tickets before any synchronous
+        // disk work. Successful persistence is required for grants only.
+        if !stops.isEmpty {
+            applyChoices(stops.applying(to: choices))
+            guard hasCurrentOwner, self.owner == owner else { return false }
+        }
+        do {
+            try storage.saveCurrent(updated, owner: owner, localDecision: localDecision)
+            applyChoices(updated)
+            saveIssue = nil
             damaged = false
-            bus.media.wakeEnabled = updated.enabled
+            if warning == saveFailureMessage { warning = nil }
             return true
         } catch {
-            warning = cabinText("Unable to save audio settings on this iPad.", "このiPadに音声の設定を保存できません。",
-                 "无法在此 iPad 上保存音频设置。", "無法在此 iPad 上儲存音訊設定。")
+            retainStops(stops, owner: owner)
+            if stops.isEmpty { warning = saveFailureMessage }
             return false
         }
     }
@@ -461,7 +540,38 @@ import UIKit
     func edit(_ change: (inout MediaChoices) -> Void) {
         var copy = choices
         change(&copy)
-        _ = save(copy)
+        _ = save(copy, localDecision: true)
+    }
+
+    /// Do not wait for a second tap when protected storage becomes writable.
+    /// First try the small restriction record. If only the main storage is
+    /// available, fold in the stops only after confirming its current contents.
+    func retryRevocations(at time: Double, afterRead: Bool = false) {
+        guard saveIssue == .untilQuit, afterRead || saveRetry.due(at: time),
+              conditions.foreground, hasCurrentOwner, let owner else { return }
+        do {
+            try storage.restrict(MediaRevocations(), owner: owner)
+            saveIssue = .restrictionsSaved
+        } catch {
+            if !damaged, let effective = try? storage.read(owner: owner, requireExisting: true),
+               effective == choices {
+                do {
+                    try storage.saveCurrent(effective, owner: owner, localDecision: false)
+                    saveIssue = nil
+                    if warning == saveFailureMessage { warning = nil }
+                    return
+                } catch {}
+            }
+            saveRetry.failed(at: time)
+        }
+    }
+
+    func retryMediaSave() {
+        guard hasCurrentOwner, conditions.foreground, conditions.authorized, conditions.modal,
+              !conditions.pendingDecision, saveIssue == .untilQuit || saveIssue == .restrictionsSaved else { return }
+        if damaged { retryWakeData(at: now, requested: true) }
+        if damaged { retryRevocations(at: now, afterRead: true) }
+        else { _ = save(choices) }
     }
 
     func startClock() {
@@ -474,8 +584,8 @@ import UIKit
         }
     }
 
-    func retryWakeData(at time: Double) {
-        guard damaged, wakeReload.due(at: time), conditions.foreground, hasCurrentOwner, let owner,
+    func retryWakeData(at time: Double, requested: Bool = false) {
+        guard damaged, requested || wakeReload.due(at: time), conditions.foreground, hasCurrentOwner, let owner,
               call == nil, sound == nil, !recordingNote, practice == nil, training == nil,
               !permissionWaiting, !testing else { return }
         do {
@@ -487,9 +597,10 @@ import UIKit
                 guard let trained = restored.trained else { throw LinkFailure.storage }
                 _ = try trained.restore()
             }
-            choices = restored
-            bus.media.wakeEnabled = restored.enabled
+            applyChoices(restored)
+            saveIssue = storage.saveIssue(owner: owner)
             damaged = false
+            retryRevocations(at: time, afterRead: true)
             recognitionFailures = 0
             warning = nil
         } catch {
@@ -519,6 +630,7 @@ import UIKit
             observeInputMute(AVAudioApplication.shared.isInputMuted, at: time)
         }
         retryWakeData(at: time)
+        retryRevocations(at: time)
         if closingCueUntil > 0 && time >= closingCueUntil {
             closingCueUntil = 0
             if call == nil && sound == nil && speechID == nil && !device.capturing { device.stop() }

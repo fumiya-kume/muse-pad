@@ -22,6 +22,7 @@ struct VoiceSettings: View {
     }
     var body: some View {
         Form {
+            MediaSaveNotice(media: media)
             if showPhraseFirst {
                 methodSettings
                 listening
@@ -98,13 +99,20 @@ struct VoiceSettings: View {
 
     private var listening: some View {
         Section {
-            if media.choices.enabled {
+            if media.damaged {
+                Label(cabinText("Listening is paused. You can revoke permission before the settings recover.",
+                                "待ち受けを停止中です。設定が復旧する前でも許可を取り消せます。",
+                                "已暂停聆听。设置恢复前也可以撤销权限。", "已暫停聆聽。設定恢復前也可以撤銷權限。"),
+                      systemImage: "mic.slash")
+            } else if media.choices.enabled {
                 Label(cabinText("Wake listening allowed", "待ち受けを許可済み",
                  "已允许待机聆听", "已允許待機聆聽"), systemImage: "checkmark.circle")
                 Text(cabinText("Tap the moon to rest. Hold it to lock or unlock the app microphone. You can also use Lock microphone in Settings.",
                                "月をタップすると休止します。長押しでアプリのマイクをロック・解除できます。設定の「マイクをロック」でも切り替えられます。",
                  "轻点月亮即可休息。长按可锁定或解锁 App 的麦克风，也可在设置中选择“锁定麦克风”。", "點一下月亮即可休息。按住可鎖定或解鎖 App 的麥克風，也可在設定中選擇「鎖定麥克風」。"))
                     .font(.callout)
+            }
+            if media.choices.enabled || media.damaged {
                 Button(cabinText("Revoke listening permission", "待ち受けの許可を取り消す",
                  "撤销聆听权限", "撤銷聆聽權限"), role: .destructive) {
                     media.setWake(false)
@@ -241,11 +249,18 @@ struct VoiceSettings: View {
     }
     private var privacy: some View {
         Section {
-            Toggle(cabinText("Allow hands-free answers", "お誘いに声で返事する",
+            if media.damaged {
+                Button(cabinText("Revoke hands-free answers", "音声で返事する許可を取り消す",
+                                 "撤销语音回复邀请权限", "撤銷語音回覆邀請權限"), role: .destructive) {
+                    media.revoke([.handsFree])
+                }.accessibilityIdentifier("voice.revokeInvitationAnswers")
+            } else {
+                Toggle(cabinText("Allow hands-free answers", "お誘いに声で返事する",
                  "允许语音回复邀请", "允許語音回覆邀請"),
-                   isOn: Binding(get: { media.choices.handsFree }, set: { on in media.edit { $0.handsFree = on } }))
-            .disabled(media.owner == nil || (!media.choices.enabled && !media.choices.handsFree))
-            .accessibilityIdentifier("voice.invitationAnswers")
+                       isOn: Binding(get: { media.choices.handsFree }, set: { on in media.edit { $0.handsFree = on } }))
+                .disabled(media.owner == nil || (!media.choices.enabled && !media.choices.handsFree))
+                .accessibilityIdentifier("voice.invitationAnswers")
+            }
         } header: {
             Text(cabinText("Incoming invitations", "Museからのお誘い",
                  "收到的邀请", "收到的邀請"))

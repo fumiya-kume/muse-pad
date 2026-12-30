@@ -6,6 +6,24 @@ struct QuickSettings: View {
     private var book: QuickBook { media.choices.shortcuts }
     var body: some View {
         Form {
+            MediaSaveNotice(media: media)
+            if media.damaged {
+                Section {
+                    Button(cabinText("Keep shortcuts off after recovery", "設定の復旧後もショートカットを停止する",
+                                     "设置恢复后仍停用快捷操作", "設定恢復後仍停用快捷操作"), role: .destructive) {
+                        media.revoke([.shortcuts])
+                    }
+                }
+            } else {
+                settings
+            }
+        }
+        .disabled(media.owner == nil)
+        .navigationTitle(cabinText("Voice shortcuts", "音声ショートカット",
+                 "语音快捷操作", "語音快捷操作"))
+    }
+
+    @ViewBuilder private var settings: some View {
             Section {
                 Toggle(cabinText("Voice shortcuts", "音声ショートカット",
                  "语音快捷操作", "語音快捷操作"),
@@ -79,10 +97,6 @@ struct QuickSettings: View {
                                "登録した言葉は標準の操作より優先します。最上部のスイッチで両方を停止できます。",
                  "已保存的短语优先于内置示例。总开关控制两者。", "已儲存的詞語優先於內建範例。總開關可控制兩者。"))
             }
-        }
-        .disabled(media.owner == nil || media.damaged)
-        .navigationTitle(cabinText("Voice shortcuts", "音声ショートカット",
-                 "语音快捷操作", "語音快捷操作"))
     }
     private func toggle(_ action: SpokenAction) -> some View {
         Toggle(action.example, isOn: Binding(get: { !book.disabled.contains(action) }, set: { value in

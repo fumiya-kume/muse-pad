@@ -149,45 +149,94 @@ struct MusicPauseReceipt {
         }
     }
 
-    func connect() {
-        guard let media, !ownerBusy, hasCurrentOwner, let owner = media.owner, media.conditions.authorized else { return }
+    private struct Connection {
+        let id = UUID()
+        let generation: UUID
+        let owner: String
+        let stillOpen: @MainActor () -> Bool
+    }
+    private var request: Connection?
+
+    private var canConnect: Bool {
+        guard let media, hasCurrentOwner, !media.damaged, !media.choices.musicConnected else { return false }
+        let state = media.conditions
+        return state.foreground && state.authorized && state.modal && !state.pendingDecision &&
+            !state.manualRest && !state.autoRest && !state.phoneBusy && !media.bus.phoneBusy &&
+            !media.bus.browserVisible && !media.bus.phoneCardVisible && !media.bus.trainingVisible &&
+            media.bus.media.invitation == nil
+    }
+
+    func beginConnection(stillOpen: @escaping @MainActor () -> Bool) -> UUID? {
+        guard !ownerBusy, canConnect, stillOpen(), let media, let owner = media.owner else { return nil }
+        let pending = Connection(generation: media.generation, owner: owner, stillOpen: stillOpen)
+        request = pending
         ownerBusy = true
-        let epoch = media.generation
+        return pending.id
+    }
+
+    func cancelConnection() {
+        guard request != nil else { return }
+        request = nil
+        ownerBusy = false
+    }
+
+    func finishConnection(_ id: UUID, permitted: Bool) -> Bool {
+        guard let pending = request, pending.id == id else { return false }
+        cancelConnection()
+        guard let media, canConnect, media.generation == pending.generation,
+              media.owner == pending.owner, pending.stillOpen() else { return false }
+        guard permitted else {
+            accessProblem = cabinText("Allow Media & Apple Music in iPad Settings.",
+                                      "iPadの設定でメディアとApple Musicへのアクセスを許可してください。",
+                                      "请在 iPad 设置中允许访问“媒体与 Apple Music”。",
+                                      "請在 iPad 設定中允許取用「媒體與 Apple Music」。")
+            return false
+        }
+        accessProblem = nil
+        media.edit {
+            $0.musicConnected = true
+            $0.shareMusic = false
+            $0.controlMusic = false
+        }
+        return media.choices.musicConnected
+    }
+
+    func connect(stillOpen: @escaping @MainActor () -> Bool) {
+        guard let id = beginConnection(stillOpen: stillOpen) else { return }
         MPMediaLibrary.requestAuthorization { [weak self] answer in
             Task { @MainActor in
-                guard let self, let media = self.media else { return }
-                self.ownerBusy = false
-                guard self.hasCurrentOwner, media.owner == owner, media.generation == epoch else { return }
-                guard answer == .authorized else {
-                    self.accessProblem = cabinText("Allow Media & Apple Music in iPad Settings.",
-                                                   "iPadの設定でメディアとApple Musicへのアクセスを許可してください。",
-                 "请在 iPad 设置中允许访问“媒体与 Apple Music”。", "請在 iPad 設定中允許取用「媒體與 Apple Music」。")
-                    return
+                guard let self else { return }
+                // A system permission sheet can briefly deactivate the scene.
+                // Closing the settings page discards the ticket immediately.
+                for _ in 0..<20 where self.request?.id == id && self.media?.conditions.foreground == false {
+                    try? await Task.sleep(for: .milliseconds(50))
                 }
-                self.accessProblem = nil
-                media.edit { $0.musicConnected = true }
-                self.updateAccess()
+                if self.finishConnection(id, permitted: answer == .authorized && self.libraryPermitted) {
+                    self.updateAccess()
+                }
             }
         }
     }
+
     func disconnect() {
-        media?.edit { value in
-            value.musicConnected = false
-            value.shareMusic = false
-            value.controlMusic = false
-        }
+        media?.revoke([.connect])
         clear()
     }
+
+    func libraryAccessRevoked() {
+        guard hasCurrentOwner, media?.choices.musicConnected == true else { return }
+        disconnect()
+        accessProblem = cabinText("Music access revoked. Reconnect in Settings.",
+                                  "ミュージックの許可が取り消されました。設定で再接続してください。",
+                                  "音乐访问权限已撤销。请在设置中重新连接。", "音樂取用權限已撤銷。請在設定中重新連線。")
+    }
+
     func updateAccess() {
         guard let media else { return }
         guard authorized else {
-            if player != nil { clear() }
             if hasCurrentOwner && media.choices.musicConnected && !libraryPermitted {
-                accessProblem = cabinText("Music access revoked. Reconnect in Settings.",
-                                          "ミュージックの許可が取り消されました。設定で再接続してください。",
-                 "音乐访问权限已撤销。请在设置中重新连接。", "音樂取用權限已撤銷。請在設定中重新連線。")
-                media.edit { $0.musicConnected = false; $0.shareMusic = false; $0.controlMusic = false }
-            }
+                libraryAccessRevoked()
+            } else if player != nil { clear() }
             return
         }
         if player == nil {
@@ -254,6 +303,7 @@ struct MusicPauseReceipt {
     }
 
     func clear() {
+        cancelConnection()
         cancelResume()
         player = nil
         identity = nil
@@ -271,7 +321,6 @@ struct MusicPauseReceipt {
         externalChangePending = false
         switching = nil
         accessProblem = nil
-        ownerBusy = false
         discardQueue()
         if let bus = media?.bus {
             if bus.player != nil { bus.dismissPlayer() }

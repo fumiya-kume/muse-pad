@@ -5,6 +5,7 @@ import SwiftUI
 struct MusicSettings: View {
     @ObservedObject var media: MuseMedia
     @ObservedObject var deck: MusicDeck
+    @EnvironmentObject private var room: RoomController
     @State private var picker = false
     @State private var selection: MPMediaItemCollection?
     @State private var replacing = false
@@ -12,11 +13,17 @@ struct MusicSettings: View {
     @Environment(\.openURL) private var openURL
     var body: some View {
         Form {
+            MediaSaveNotice(media: media)
             Section {
                 Text(cabinText("Connect the Music app on this iPad to see the current track and control playback here. Choose separately what Muse can read and change.",
                                "このiPadのミュージックと接続し、再生中の曲の表示や操作ができます。Museに許可する情報と操作は別々に選べます。",
                  "连接此 iPad 的“音乐”App 后，即可在这里查看当前曲目并控制播放。请分别选择允许 Muse 读取和更改的内容。", "連接此 iPad 的「音樂」App 後，即可在這裡查看目前的歌曲並控制播放。請分別選擇允許 Muse 讀取和更改的內容。"))
-                if media.choices.musicConnected {
+                if media.damaged {
+                    Button(cabinText("Keep Music disconnected after recovery", "設定の復旧後もミュージックに接続しない",
+                                     "设置恢复后仍断开音乐连接", "設定恢復後仍中斷音樂連線"), role: .destructive) {
+                        deck.disconnect()
+                    }
+                } else if media.choices.musicConnected {
                     Toggle(cabinText("Share song and queue details with Muse", "曲と再生リストの情報をMuseに共有",
                  "与 Muse 共享歌曲和播放队列详情", "與 Muse 分享歌曲和播放佇列詳細資訊"),
                            isOn: Binding(get: { media.choices.shareMusic }, set: { value in media.edit { $0.shareMusic = value } }))
@@ -33,8 +40,14 @@ struct MusicSettings: View {
                  "断开音乐连接", "中斷音樂連線"), role: .destructive) { deck.disconnect() }
                 } else {
                     Button(cabinText("Connect Music", "ミュージックに接続",
-                 "连接音乐", "連接音樂")) { deck.connect() }
-                        .disabled(deck.ownerBusy || media.owner == nil)
+                 "连接音乐", "連接音樂")) {
+                        let session = room.accessSession
+                        deck.connect { [weak room] in
+                            guard let room, room.accessSession == session, room.foreground, room.settingsAllowed,
+                                  let route = room.overlay else { return false }
+                            return room.destination(for: route) == .settings
+                        }
+                    }.disabled(deck.ownerBusy || media.owner == nil || media.damaged)
                     if media.owner == nil { Text(cabinText("Pair Muse first.", "先にMuseを接続してください。",
                  "请先配对 Muse。", "請先配對 Muse。")) }
                 }
@@ -78,6 +91,10 @@ struct MusicSettings: View {
                  "在“音乐”App 中播放选中的 \(selection?.count ?? 0) 首歌曲。", "在「音樂」App 中播放所選的 \(selection?.count ?? 0) 首歌曲。"))
         }
         .onChange(of: media.owner) { _, _ in selection = nil; replacing = false; picker = false }
+        .onChange(of: media.choices.musicConnected) { _, connected in
+            if !connected { selection = nil; replacing = false; picker = false }
+        }
+        .onDisappear { deck.cancelConnection() }
     }
 }
 
