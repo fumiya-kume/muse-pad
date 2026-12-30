@@ -74,8 +74,10 @@ extension MuseBrowser {
         guard name == "browser.read" || name == "browser.scroll" || result["page"] != nil else {
             return RoomReply(result)
         }
-        guard operation == id else { throw RoomFailure("Browser permission changed") }
-        return try BrowserDelivery(browser: self, page: page, request: id, name: name,
+        guard operation == id, let current = web, current === page || result["page"] != nil else {
+            throw RoomFailure("Browser permission changed")
+        }
+        return try BrowserDelivery(browser: self, page: current, request: id, name: name,
                                    recipient: recipient, permission: permission, lease: lease,
                                    deadline: deadline).reply(result)
     }
@@ -101,18 +103,18 @@ extension MuseBrowser {
                 throw error
             }
         case "browser.back":
-            guard page.canGoBack else { return ["went_back": false] }
+            guard childVisible || page.canGoBack else { return ["went_back": false] }
             let revision = document
             let prompt = BrowserDecision(title: cabinText("Go back one page?", "前のページに戻りますか？"),
                 explanation: cabinText("You may lose unfinished changes. Review the next summary before sharing it.",
                                        "編集中の内容が失われる場合があります。戻ったページの共有前に内容を確認できます。"),
-                detail: BrowserPrivacy.address(page.backForwardList.backItem?.url),
+                detail: BrowserPrivacy.address(backAddress),
                 action: cabinText("Go back once", "一度だけ戻る"))
             activity(muse: true)
             guard await ask(prompt), revision == document else { throw RoomFailure("Back declined or expired") }
             _ = try permitted(id)
             try beginControl()
-            guard page.goBack() != nil else { return ["went_back": false] }
+            guard popChild() || page.goBack() != nil else { return ["went_back": false] }
             latest = nil
             return try await afterAction("went_back", id: id)
         case "browser.click", "browser.type":
@@ -327,10 +329,10 @@ extension MuseBrowser {
             repeat {
                 try await Task.sleep(for: .milliseconds(250))
                 let page = try permitted(id)
-                if !page.isLoading && !loading { break }
+                if !page.isLoading && !loading && childRequest == nil { break }
             } while ContinuousClock.now < deadline
             let page = try permitted(id)
-            guard !page.isLoading else { throw RoomFailure("Still loading") }
+            guard !page.isLoading, childRequest == nil else { throw RoomFailure("Still loading") }
             output["page"] = try await snapshot(id, excerpt: BrowserExcerpt([:], compact: true))
         } catch {
             // The action already ran. Never execute it again to recover a missing

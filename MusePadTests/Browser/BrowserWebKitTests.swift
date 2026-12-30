@@ -36,12 +36,17 @@ final class BrowserWebKitTests: XCTestCase {
         var errorDescription: String? { description }
     }
 
+    @MainActor private final class RecoveryLog {
+        var requests: [URLRequest] = []
+    }
+
     @MainActor private final class Fixture {
         let bus: RoomBus
         let service: MuseBrowser
         let window: UIWindow
         private weak var previousKey: UIWindow?
         let web: WKWebView
+        let recoveries: RecoveryLog
         private var observed = "not probed"
         private var invocation: Task<RoomCommand.Object, Error>?
         private var held: RoomReply?
@@ -66,7 +71,12 @@ final class BrowserWebKitTests: XCTestCase {
             let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
             let bus = RoomBus()
             self.bus = bus
-            let service = MuseBrowser(stores: BrowserStores(directory: directory))
+            let log = RecoveryLog()
+            self.recoveries = log
+            let service = MuseBrowser(stores: BrowserStores(directory: directory)) { _, request in
+                // Observe recovery without making a network request.
+                log.requests.append(request)
+            }
             self.service = service
             service.install(in: bus)
             bus.link.owner = "fixture"
@@ -88,6 +98,15 @@ final class BrowserWebKitTests: XCTestCase {
             window.makeKeyAndVisible()
             window.layoutIfNeeded()
             host.view.layoutIfNeeded()
+        }
+
+        func attachCurrentPage() throws {
+            let current = try XCTUnwrap(service.web)
+            let host = try XCTUnwrap(window.rootViewController)
+            current.frame = host.view.bounds
+            host.view.addSubview(current)
+            host.view.layoutIfNeeded()
+            XCTAssertTrue(service.visible)
         }
 
         private func failure(_ stage: String) -> Failure {
@@ -414,6 +433,110 @@ final class BrowserWebKitTests: XCTestCase {
         addTeardownBlock { await fixture.finish() }
         try await fixture.loaded()
         return fixture
+    }
+
+    @MainActor func testChildStackEvictionAndStoppingAccessApplyToEveryPage() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        let lease = f.service.access.lease
+        var views = [f.web]
+        for _ in 1...4 {
+            let source = try XCTUnwrap(views.last)
+            let next = try XCTUnwrap(f.service.pushChild(over: source))
+            views.append(next)
+            try f.attachCurrentPage()
+            XCTAssertNil(source.window)
+            XCTAssertNotEqual(ObjectIdentifier(source), ObjectIdentifier(next))
+            XCTAssertFalse(next.configuration.preferences.javaScriptCanOpenWindowsAutomatically)
+            XCTAssertEqual(f.service.access.lease, lease)
+            XCTAssertTrue(f.service.access.sharing)
+            XCTAssertLessThanOrEqual(f.service.parents.pages.count, 3)
+        }
+        XCTAssertNil(views[1].navigationDelegate)
+        XCTAssertFalse(f.service.parents.pages.contains(where: { $0 === views[1] }))
+        f.service.takeBack()
+        for index in [3, 2, 0] {
+            try f.begin("browser.read")
+            try await f.expectRejection("private child read")
+            f.service.back()
+            XCTAssertTrue(f.service.web === views[index])
+            try f.attachCurrentPage()
+            XCTAssertFalse(f.service.access.sharing)
+            XCTAssertTrue(f.service.requestsPaused)
+        }
+        XCTAssertFalse(f.service.childVisible)
+        try f.begin("browser.read")
+        try await f.expectRejection("private root read")
+        f.service.grant(control: false)
+        let result = try await f.read()
+        XCTAssertEqual(result["title"] as? String, "Garden book")
+    }
+
+    @MainActor func testScriptedWindowCannotBorrowARealApprovalAndAnApprovedLinkIsSingleUse() async throws {
+        let f = try await readyFixture()
+        let link = try XCTUnwrap(URL(string: "https://reading.example/child"))
+        _ = try await f.web.evaluateJavaScript("""
+            const childLink = document.querySelector("a");
+            childLink.href = "/child";
+            childLink.target = "_blank";
+            childLink.addEventListener("click", event => event.preventDefault());
+            childLink.click();
+            true;
+        """)
+        let scripted = await BrowserPage.consumeChildLink(link, remote: false, in: f.web)
+        XCTAssertFalse(scripted)
+        let ticket = UUID().uuidString
+        _ = try await BrowserPage.perform(["kind": "read", "ticket": ticket], in: f.web)
+        _ = try await BrowserPage.perform(["kind": "click", "id": 3, "ticket": ticket], in: f.web)
+        let approved = await BrowserPage.consumeChildLink(link, remote: true, in: f.web)
+        let repeated = await BrowserPage.consumeChildLink(link, remote: true, in: f.web)
+        XCTAssertTrue(approved)
+        XCTAssertFalse(repeated)
+    }
+
+    @MainActor func testProcessTerminationDropsPendingActionAndUsesOnlyAFreshHomeRequest() async throws {
+        let f = try await readyFixture()
+        f.service.grant(control: true)
+        _ = try await f.read()
+        try f.begin("browser.type", ["id": 2, "text": "Flowers", "submit": true])
+        let review = try await f.prompt("action before termination")
+        f.service.webViewWebContentProcessDidTerminate(f.web)
+        f.service.webViewWebContentProcessDidTerminate(f.web)
+        f.service.respond(true, id: review.id)
+        try await f.expectRejection("no action after termination")
+        XCTAssertTrue(f.service.recovering && f.bus.browserVisible)
+        XCTAssertFalse(f.service.access.sharing || f.bus.browserDecisionVisible)
+        XCTAssertNil(f.service.latest)
+        XCTAssertNil(f.web.window)
+        XCTAssertTrue(f.recoveries.requests.isEmpty)
+        f.service.recoverIfReady(now: ContinuousClock.now.advanced(by: .seconds(5)))
+        f.service.recoverIfReady(now: ContinuousClock.now.advanced(by: .seconds(600)))
+        XCTAssertEqual(f.recoveries.requests.count, 1)
+        let request = try XCTUnwrap(f.recoveries.requests.first)
+        XCTAssertEqual(request.url, BrowserAddress.home)
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertNil(request.httpBody)
+        XCTAssertNil(request.httpBodyStream)
+        XCTAssertFalse(f.service.recovering)
+        XCTAssertFalse(f.service.web === f.web)
+        XCTAssertNil(f.service.web?.backForwardList.backItem)
+    }
+
+    @MainActor func testParentFailureIsDeferredAndCloseCancelsAQueuedRecovery() async throws {
+        let f = try await readyFixture()
+        let child = try XCTUnwrap(f.service.pushChild(over: f.web))
+        try f.attachCurrentPage()
+        f.service.webViewWebContentProcessDidTerminate(f.web)
+        f.service.recoverIfReady(now: ContinuousClock.now.advanced(by: .seconds(600)))
+        XCTAssertTrue(f.recoveries.requests.isEmpty)
+        XCTAssertTrue(f.service.web === child)
+        XCTAssertFalse(f.service.recovering)
+        XCTAssertTrue(f.service.popChild())
+        XCTAssertTrue(f.service.recovering)
+        f.service.close()
+        f.service.recoverIfReady(now: ContinuousClock.now.advanced(by: .seconds(600)))
+        XCTAssertTrue(f.recoveries.requests.isEmpty)
+        XCTAssertFalse(f.bus.browserVisible)
     }
 
     @MainActor func testVisiblePageRedactionOwnerTakeoverAndClose() async throws {

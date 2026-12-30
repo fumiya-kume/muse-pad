@@ -39,6 +39,7 @@ struct ApprovalRequest: Identifiable {
     let message: String
     let deadline: Date
     let limit: ContinuousClock.Instant
+    let rest: CabinRest
     let question: OwnerQuestion?
     let action: String
     let phonePrompt: Bool
@@ -80,7 +81,11 @@ enum NativeCard {
         didSet { defaults.set(light.rawValue, forKey: "room.light") }
     }
     @Published var sleepMinutes = 10 {
-        didSet { defaults.set(sleepMinutes, forKey: "room.sleep"); touch() }
+        didSet {
+            defaults.set(sleepMinutes, forKey: "room.sleep")
+            if let screen = reviewScreen { reviewInput(on: screen) }
+            touch()
+        }
     }
     @Published var keepAwake = false {
         didSet { defaults.set(keepAwake, forKey: "room.awake"); sync() }
@@ -98,6 +103,7 @@ enum NativeCard {
             // Opening Settings or any other sheet retires that review.
             let confirming = (oldValue == nil && overlay == .consent) || (oldValue == .consent && overlay == nil)
             if !confirming { widgetReview = UUID() }
+            reconcileReview()
         }
     }
     @Published private(set) var accessSession = UUID() {
@@ -127,6 +133,8 @@ enum NativeCard {
     @Published var compactSecondary = false
     @Published var expired = false
     private var activity = RoomInactivity()
+    private(set) var reviewTimer = RoomReviewTimer()
+    private var reviewTask: Task<Void, Never>?
     private(set) var idleDeadline: Date?
     private var idleTask, alertTask, expiryTask, spotlightTask: Task<Void, Never>?
     private let defaults: UserDefaults
@@ -141,7 +149,7 @@ enum NativeCard {
     var local: Bool { bus.link.owner == nil }
     var registrationAvailable: Bool { bus.link.registrationVerified }
     var memoAccess: MemoAccess? {
-        guard foreground, registrationAvailable, overlay == .memo else { return nil }
+        guard foreground, registrationAvailable, reviewCurrent, overlay == .memo else { return nil }
         return MemoAccess(session: accessSession, owner: bus.link.owner)
     }
 
@@ -208,10 +216,10 @@ enum NativeCard {
     var verifiedOwner: Bool {
         foreground && (unlocked || (registrationAvailable && bus.trustedDevicePresent && bus.presenceAllowed))
     }
-    var settingsAllowed: Bool { !bus.passcodeSet || verifiedOwner }
+    var settingsAllowed: Bool { reviewCurrent && (!bus.passcodeSet || verifiedOwner) }
 
     var unlockTarget: RoomUnlockTarget? {
-        guard foreground, let route = overlay, destination(for: route) == .unlock,
+        guard foreground, reviewCurrent, let route = overlay, destination(for: route) == .unlock,
               !bus.phoneCardVisible, !bus.browserVisible else { return nil }
         if route == .consent {
             guard let approval, stillVisible(approval) else { return nil }
@@ -287,7 +295,7 @@ enum NativeCard {
         bus.passcodeSet = protection.configured
         bus.widgetWindow = { [weak self] surface in
             guard let self, self.foreground, self.registrationAvailable, self.resting == .awake,
-                  self.approval == nil, self.bus.media.invitation == nil else { return nil }
+                  self.reviewCurrent, self.approval == nil, self.bus.media.invitation == nil else { return nil }
             let session: UUID
             switch surface {
             case .settings:
@@ -370,7 +378,7 @@ enum NativeCard {
                 title: cabinText("Create a chat?", "会話を作成しますか？"),
                 message: cabinText("Chat name", "会話名") + "  " + name + "\n\n" +
                     cabinText("The first message will be", "最初に送信するメッセージ") + "\n" + greeting,
-                action: cabinText("Send and create", "送信して作成"))
+                action: cabinText("Send and create", "送信して作成"), presentOverRest: true)
         }
         bus.notify = { [weak self] in self?.show($0) }
         bus.activity = { [weak self] in self?.touch() }
@@ -447,23 +455,23 @@ enum NativeCard {
         for _ in 0..<20 {
             guard !Task.isCancelled, session == accessSession,
                   owner == bus.link.owner, access == bus.link.vaultAccess else { return false }
-            if foreground { return true }
+            if foreground { return reviewCurrent }
             do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
         }
         return false
     }
 
     private func requestApproval(title: String, message: String, action: String, forPhone: Bool = false,
-                                 forTraining: Bool = false, question: OwnerQuestion? = nil,
+                                 forTraining: Bool = false, question: OwnerQuestion? = nil, presentOverRest: Bool = false,
                                  trainingAccess: ((TrainingReviewAccess) -> Void)? = nil) async -> Bool {
         guard let owner = bus.link.owner, foreground, registrationAvailable, bus.link.status == .ready, overlay == nil,
               !bus.browserVisible, !bus.phoneBusy, !bus.phoneCardVisible, bus.presenceAllowed,
               approval == nil, bus.media.invitation == nil,
               bus.phonePromptVisible == forPhone, bus.spokenPromptID == nil, bus.trainingVisible == forTraining,
-              resting == .awake, question?.valid() != false, !Task.isCancelled else { return false }
+              (resting == .awake || presentOverRest), question?.valid() != false, !Task.isCancelled else { return false }
         let request = ApprovalRequest(owner: owner, title: title, message: message,
                                       deadline: Date().addingTimeInterval(40), limit: .now.advanced(by: .seconds(40)),
-                                      question: question, action: action, phonePrompt: forPhone,
+                                      rest: resting, question: question, action: action, phonePrompt: forPhone,
                                       training: forTraining, trainingAccess: trainingAccess)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -472,9 +480,8 @@ enum NativeCard {
                 overlay = .consent
                 sync()
                 decisionDeadline = Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(40))
-                    guard !Task.isCancelled else { return }
-                    self?.resolveApproval(false, id: request.id)
+                    do { try await Task.sleep(until: request.limit, clock: .continuous) } catch { return }
+                    self?.expireApproval(id: request.id, at: .now)
                 }
             }
         } onCancel: {
@@ -482,8 +489,16 @@ enum NativeCard {
         }
     }
 
+    func expireApproval(id: UUID, at now: ContinuousClock.Instant) {
+        guard let request = approval, id == request.id, now >= request.limit else { return }
+        resolveApproval(false, id: id)
+        sync()
+    }
+
+    // The sheet may cover a sleeping room. It never changes the underlying
+    // rest policy. A separate change of that policy invalidates the question.
     private func stillVisible(_ request: ApprovalRequest) -> Bool {
-        foreground && overlay == .consent && registrationAvailable && resting == .awake &&
+        foreground && overlay == .consent && registrationAvailable && resting == request.rest &&
             request.question?.valid() != false && Date.now < request.deadline &&
             ContinuousClock.now < request.limit && bus.link.owner == request.owner && bus.link.status == .ready &&
             !bus.phoneBusy && !bus.phoneCardVisible && request.phonePrompt == bus.phonePromptVisible &&
@@ -663,6 +678,7 @@ enum NativeCard {
             if overlay != nil { closeOverlay() }
             cancelSpotlight()
         }
+        reconcileReview()
         bus.update(currentConditions())
         UIApplication.shared.isIdleTimerDisabled = foreground && registrationAvailable && (inConversation || bus.trainingVisible ||
             (bus.browserVisible && bus.browserPlaying && !bus.phoneBusy && !bus.phoneCardVisible) ||
@@ -715,6 +731,59 @@ enum NativeCard {
             presenceAllowed: bus.presenceAllowed, night: isNight, linked: !local,
             ready: registrationAvailable && bus.link.status == .ready, inCall: bus.media.inCall,
             owner: bus.link.owner, phase: phase)
+    }
+
+    private var reviewScreen: RoomReviewTimer.Screen? {
+        if overlay != nil { return .sheet(accessSession) }
+        return bus.spokenPromptID.map(RoomReviewTimer.Screen.widget)
+    }
+
+    private var reviewCurrent: Bool {
+        guard let screen = reviewScreen else { return true }
+        return reviewTimer.expired(at: .now) != screen
+    }
+
+    func reviewInput(on screen: RoomReviewTimer.Screen, at time: ContinuousClock.Instant = .now) {
+        guard foreground, screen == reviewScreen, screen == reviewTimer.screen else { return }
+        reviewTimer.input(on: screen, sleepMinutes: sleepMinutes, at: time)
+        reconcileReview(at: time, reschedule: true)
+    }
+
+    private func reconcileReview(at time: ContinuousClock.Instant = .now, reschedule: Bool = false) {
+        let previous = reviewTimer.screen
+        reviewTimer.show(reviewScreen, sleepMinutes: sleepMinutes, at: time)
+        if let expired = reviewTimer.expired(at: time) {
+            expireReview(expired, at: time)
+            return
+        }
+        guard reschedule || previous != reviewTimer.screen || reviewTask == nil else { return }
+        reviewTask?.cancel()
+        reviewTask = nil
+        guard let deadline = reviewTimer.deadline, let screen = reviewTimer.screen else { return }
+        reviewTask = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard !Task.isCancelled, let self, self.reviewTimer.deadline == deadline else { return }
+            self.expireReview(screen, at: .now)
+        }
+    }
+
+    func expireReview(_ screen: RoomReviewTimer.Screen, at time: ContinuousClock.Instant) {
+        guard reviewScreen == screen, reviewTimer.expired(at: time) == screen else { return }
+        reviewTask?.cancel()
+        reviewTask = nil
+        switch screen {
+        case .sheet:
+            closeOverlay()
+        case .widget(let id):
+            bus.deferWidgetQuestion?(id)
+            guard bus.spokenPromptID != id else { return }
+        }
+        if foreground, (1...15).contains(sleepMinutes), resting == .awake, !protecting {
+            sleep(manual: false)
+        } else {
+            sync()
+            touch()
+        }
     }
 
     func touch() {
@@ -830,7 +899,8 @@ enum NativeCard {
     func sleep(manual: Bool) {
         guard !inConversation, !rightOccupied, !bus.phoneBusy, !deciding,
               manual || !editingDraft else { return }
-        overlay = nil
+        if overlay != nil { closeOverlay() }
+        unlocked = false
         cancelIdle()
         resting = manual ? .manual : .automatic
         sync()

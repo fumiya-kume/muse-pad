@@ -9,6 +9,7 @@ struct BrowserSurface: View {
     private var backLabel: String {
         if browser.controlled { return cabinText("Take back control", "操作を取り戻す") }
         if browser.editing || browser.decision != nil { return cabinText("Cancel", "キャンセル") }
+        if browser.childVisible { return cabinText("Close this page and return", "このページを閉じて戻る") }
         return cabinText("Back", "戻る")
     }
 
@@ -18,6 +19,12 @@ struct BrowserSurface: View {
                 HStack(spacing: 4) {
                     icon("chevron.backward", backLabel, id: "back", action: browser.back)
                         .keyboardShortcut(.cancelAction)
+                    if browser.childVisible && !browser.editing {
+                        Label(String(browser.parents.pages.count), systemImage: "square.on.square")
+                            .font(.caption.weight(.semibold))
+                            .accessibilityLabel(cabinText("Open child pages", "開いている子画面"))
+                            .accessibilityValue(String(browser.parents.pages.count))
+                    }
                     address
                     icon("xmark", cabinText("Close browser", "ブラウザを閉じる"), id: "close", action: browser.close)
                         .keyboardShortcut("w", modifiers: .command)
@@ -51,7 +58,15 @@ struct BrowserSurface: View {
                     .accessibilityLabel(cabinText("Loading page", "読み込み中"))
             }
             ZStack {
-                if let web = browser.web {
+                if browser.recovering {
+                    ContentUnavailableView {
+                        Label(cabinText("Returning home", "ホームに戻ります"), systemImage: "safari")
+                    } description: {
+                        Text(cabinText("The page stopped. Sharing ended and your last action won’t be repeated. You can close the browser at any time.",
+                                       "ページの表示が停止したため、共有を終了しました。直前の操作は繰り返しません。ブラウザはいつでも閉じられます。"))
+                    }
+                    .accessibilityIdentifier("browser.recovery")
+                } else if let web = browser.web {
                     BrowserWebSurface(web: web)
                         .allowsHitTesting(!browser.controlled && browser.decision == nil)
                         .accessibilityHidden(browser.controlled || browser.decision != nil)
@@ -120,7 +135,7 @@ struct BrowserSurface: View {
         .accessibilityHint(cabinText("Turn off to block reading, actions and requests to open pages.",
                                      "オフにすると読み取り、操作、ページを開く要求が止まります。"))
         .accessibilityIdentifier("browser.permission")
-        .disabled(!browser.access.sharing && (!browser.canShare || browser.editing || browser.decision != nil))
+        .disabled(browser.recovering || (!browser.access.sharing && (!browser.canShare || browser.editing || browser.decision != nil)))
         .frame(minHeight: 44)
         .keyboardShortcut("s", modifiers: [.command, .shift])
         .tint(CabinPaint.pine)
@@ -169,7 +184,7 @@ struct BrowserSurface: View {
                 }
                 .keyboardShortcut("l", modifiers: .command)
                 .accessibilityIdentifier("browser.address")
-                .disabled(browser.controlled || browser.decision != nil)
+                .disabled(browser.recovering || browser.controlled || browser.decision != nil)
                 if !browser.controlled && browser.decision == nil {
                     if browser.loading {
                         icon("stop.fill", cabinText("Stop loading", "読み込みを停止"), id: "stop") {
@@ -225,7 +240,7 @@ struct BrowserSurface: View {
             } label: {
                 adaptiveLabel(title, symbol: browser.access.sharing ? "person.wave.2.fill" : "person.crop.circle")
             }
-            .disabled(browser.editing || browser.decision != nil)
+            .disabled(browser.recovering || browser.editing || browser.decision != nil)
             .accessibilityHint(cabinText("Sharing options", "共有オプション"))
             .accessibilityIdentifier("browser.sharing")
         }
@@ -371,6 +386,8 @@ struct BrowserSettings: View {
                 }.accessibilityIdentifier("browser.open")
                 Text(cabinText("Web addresses and links open over HTTPS only. Other search text goes to Google. Browsing starts private.",
                                "アドレスやリンクはHTTPSでのみ開き、その他の検索語はGoogleに送ります。最初は非共有です。"))
+                Text(cabinText("Use Back to close a child page. The browser keeps up to three above the original. It closes after 15 idle minutes without playback.",
+                               "子画面は「戻る」で閉じられます。元のページの上に最大3枚残ります。再生や操作がない状態が15分続くとブラウザは閉じます。"))
             }
             Section {
                 Label(browser.canShare ? cabinText("Muse is connected", "Museと接続中")

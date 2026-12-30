@@ -8,6 +8,7 @@ struct RoomSheet: View {
     let route: RoomOverlay
     var destination: RoomOverlay { room.destination(for: route) }
     var body: some View {
+        let screen = RoomReviewTimer.Screen.sheet(room.accessSession)
         NavigationStack {
             Group {
                 switch destination {
@@ -51,6 +52,18 @@ struct RoomSheet: View {
         .id(destination == .unlock)
         .id(room.registrationAvailable)
         .id(room.accessSession)
+        .simultaneousGesture(TapGesture().onEnded { room.reviewInput(on: screen) })
+        .simultaneousGesture(DragGesture().onEnded { _ in room.reviewInput(on: screen) })
+        .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidChangeNotification)) { notice in
+            if (notice.object as? UITextField)?.isFirstResponder == true { room.reviewInput(on: screen) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UITextView.textDidChangeNotification)) { notice in
+            if (notice.object as? UITextView)?.isFirstResponder == true { room.reviewInput(on: screen) }
+        }
+        .onKeyPress(phases: .down) { _ in
+            room.reviewInput(on: screen)
+            return .ignored
+        }
     }
 }
 
@@ -175,6 +188,9 @@ struct RoomSettings: View {
                 } header: {
                     Text(cabinText("Display", "表示"))
                 } footer: {
+                    let limit = RoomReviewTimer.minutes(for: room.sleepMinutes)
+                    Text(cabinText("Settings close after \(limit) minutes of inactivity.",
+                                   "操作がないと、\(limit)分後に設定を閉じます。"))
                     Text(cabinText("Automatic light changes at 6 AM and 6 PM. To keep this iPad in one app, turn on Guided Access in Settings → Accessibility.",
                                    "自動の場合は6時と18時に切り替わります。アプリを固定するには「設定」→「アクセシビリティ」でアクセスガイドを有効にします。"))
                 }

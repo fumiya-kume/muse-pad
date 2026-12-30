@@ -131,3 +131,35 @@ final class RoomBehaviorTests: XCTestCase {
         XCTAssertNil(EnrollmentInput.token("mgst_" + String(repeating: "A", count: 42) + "!"))
     }
 }
+
+extension RoomBehaviorTests {
+    func testIdleReviewClosesAtEarlierOfRestAndFifteenMinutes() {
+        let start = ContinuousClock.now
+        for (minutes, seconds) in [(0, 900), (5, 300), (10, 600), (30, 900), (60, 900)] {
+            let screen = RoomReviewTimer.Screen.sheet(UUID())
+            let end = start.advanced(by: .seconds(seconds))
+            var timer = RoomReviewTimer()
+            timer.show(screen, sleepMinutes: minutes, at: start)
+            timer.show(screen, sleepMinutes: minutes, at: end.advanced(by: .seconds(-1)))
+            XCTAssertNil(timer.expired(at: end.advanced(by: .milliseconds(-1))))
+            timer.input(on: screen, sleepMinutes: minutes, at: end)
+            XCTAssertEqual(timer.expired(at: end), screen)
+        }
+    }
+
+    func testInteractionOnlyExtendsTheCurrentVisibleReview() {
+        let start = ContinuousClock.now
+        let first = RoomReviewTimer.Screen.widget(UUID())
+        let next = RoomReviewTimer.Screen.sheet(UUID())
+        var timer = RoomReviewTimer()
+        timer.show(first, sleepMinutes: 5, at: start)
+        timer.input(on: first, sleepMinutes: 5, at: start.advanced(by: .seconds(200)))
+        XCTAssertEqual(timer.deadline, start.advanced(by: .seconds(500)))
+        timer.show(next, sleepMinutes: 5, at: start.advanced(by: .seconds(400)))
+        timer.input(on: first, sleepMinutes: 5, at: start.advanced(by: .seconds(450)))
+        XCTAssertEqual(timer.deadline, start.advanced(by: .seconds(700)))
+        timer.show(nil, sleepMinutes: 5, at: start.advanced(by: .seconds(600)))
+        XCTAssertNil(timer.deadline)
+        XCTAssertNil(timer.expired(at: start.advanced(by: .seconds(1_000))))
+    }
+}

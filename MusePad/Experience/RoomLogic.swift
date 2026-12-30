@@ -180,3 +180,35 @@ enum EnrollmentInput {
         return input
     }
 }
+
+/// A displayed sheet has its own idle clock. Room events (music, status and
+/// widget refreshes) cannot keep an authenticated screen alive.
+struct RoomReviewTimer {
+    enum Screen: Equatable {
+        case sheet(UUID)
+        case widget(UUID)
+    }
+
+    private(set) var screen: Screen?
+    private(set) var deadline: ContinuousClock.Instant?
+
+    static func minutes(for sleepMinutes: Int) -> Int {
+        sleepMinutes > 0 ? min(sleepMinutes, 15) : 15
+    }
+
+    mutating func show(_ next: Screen?, sleepMinutes: Int, at now: ContinuousClock.Instant) {
+        guard next != screen else { return }
+        screen = next
+        deadline = next == nil ? nil : now.advanced(by: .seconds(Self.minutes(for: sleepMinutes) * 60))
+    }
+
+    mutating func input(on current: Screen, sleepMinutes: Int, at now: ContinuousClock.Instant) {
+        guard current == screen, let deadline, now < deadline else { return }
+        self.deadline = now.advanced(by: .seconds(Self.minutes(for: sleepMinutes) * 60))
+    }
+
+    func expired(at now: ContinuousClock.Instant) -> Screen? {
+        guard let deadline, now >= deadline else { return nil }
+        return screen
+    }
+}

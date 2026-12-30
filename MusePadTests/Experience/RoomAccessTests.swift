@@ -311,3 +311,78 @@ extension RoomAccessTests {
     }
 }
 #endif
+
+#if os(iOS)
+extension RoomAccessTests {
+    @MainActor func testSettingsExpiryRetiresTheUnlockAndRequiresNewAuthentication() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background) }
+        room.bus.passcodeSet = true
+        room.present(.settings)
+        let screen = RoomReviewTimer.Screen.sheet(room.accessSession)
+        let initial = try XCTUnwrap(room.unlockTarget)
+        XCTAssertTrue(room.acceptUnlock(initial))
+        let end = try XCTUnwrap(room.reviewTimer.deadline)
+        room.bus.activity()
+        room.sync()
+        XCTAssertEqual(room.reviewTimer.deadline, end)
+        room.expireReview(screen, at: end)
+        XCTAssertFalse(room.unlocked)
+        XCTAssertNil(room.overlay)
+        XCTAssertNil(room.reviewTimer.screen)
+        if room.resting != .awake { room.wake() }
+        room.present(.settings)
+        XCTAssertEqual(room.overlay, .unlock)
+        XCTAssertFalse(room.acceptUnlock(initial))
+        room.expireReview(screen, at: end.advanced(by: .seconds(1)))
+        XCTAssertNotNil(room.unlockTarget)
+        XCTAssertFalse(room.unlocked)
+    }
+
+    @MainActor func testWidgetInactivityDefersOnlyTheQuestionThatExpired() throws {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background) }
+        let bus = room.bus
+        var deferred: [UUID] = []
+        bus.deferWidgetQuestion = { [weak bus] id in deferred.append(id); bus?.spokenPromptID = nil }
+        let first = UUID(), next = UUID()
+        bus.spokenPromptID = first
+        room.sync()
+        let end = try XCTUnwrap(room.reviewTimer.deadline)
+        bus.spokenPromptID = next
+        room.sync()
+        room.expireReview(.widget(first), at: end)
+        XCTAssertTrue(deferred.isEmpty)
+        XCTAssertEqual(bus.spokenPromptID, next)
+        let expiry = try XCTUnwrap(room.reviewTimer.deadline)
+        room.reviewInput(on: .widget(next), at: expiry)
+        XCTAssertEqual(deferred, [next])
+        XCTAssertNil(bus.spokenPromptID)
+        XCTAssertFalse(bus.conditions.pendingDecision)
+    }
+
+    @MainActor func testUnansweredChatOverRestKeepsTheOriginalMicrophonePolicy() async throws {
+        for manual in [true, false] {
+            let room = makeRoom()
+            defer { room.phaseChanged(.background) }
+            room.sleep(manual: manual)
+            let initial = room.bus.conditions
+            let (id, task) = try await request(room)
+            let limit = try XCTUnwrap(room.approval?.limit)
+            XCTAssertTrue(room.bus.conditions.pendingDecision)
+            XCTAssertTrue(room.bus.conditions.holdInput)
+            XCTAssertEqual(room.bus.conditions.manualRest, manual)
+            XCTAssertEqual(room.bus.conditions.autoRest, !manual)
+            room.expireApproval(id: id, at: limit)
+            room.resolveApproval(true, id: id)
+            let sent = await task.value
+            XCTAssertFalse(sent)
+            XCTAssertNil(room.overlay)
+            XCTAssertFalse(room.unlocked)
+            XCTAssertTrue(room.restingCoverVisible)
+            XCTAssertEqual(room.bus.conditions, initial)
+            if manual { XCTAssertFalse(room.bus.conditions.permitsConversation(existing: false)) }
+        }
+    }
+}
+#endif

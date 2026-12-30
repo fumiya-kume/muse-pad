@@ -101,6 +101,10 @@ import UIKit
         bindMemo()
         network.permits = { [weak self] panel in self?.mayServe(panel) == true }
         bus.resolveWidget = { [weak self] word in self?.resolve(word) }
+        bus.deferWidgetQuestion = { [weak self] token in
+            guard let self, let question = self.prompt, question.id == token else { return }
+            self.later(question)
+        }
         bus.scene = { [weak self] size, panel, phase, dark in
             self?.render(size: size, panel: panel, phase: phase, dark: dark) ?? AnyView(EmptyView())
         }

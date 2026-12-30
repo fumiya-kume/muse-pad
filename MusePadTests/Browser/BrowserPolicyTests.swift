@@ -38,7 +38,7 @@ final class BrowserPolicyTests: XCTestCase {
                                   mainTarget: target, download: download)
         }
         XCTAssertEqual(route(), .open(encrypted))
-        XCTAssertEqual(route(target: nil), .open(encrypted))
+        XCTAssertEqual(route(target: nil), .child(encrypted))
         XCTAssertEqual(route(activated: false), .deny)
         XCTAssertEqual(route(activated: false, target: nil), .deny)
         XCTAssertEqual(route(method: "POST"), .deny)
@@ -151,6 +151,57 @@ final class BrowserPolicyTests: XCTestCase {
         access.share(control: false)
         XCTAssertTrue(access.sharing)
         XCTAssertFalse(access.beginControl())
+    }
+
+    func testPlaybackKeepsBrowserOpenWithoutRetainingRemoteTouches() {
+        let start = ContinuousClock.now
+        var access = BrowserAccess(now: start)
+        access.share(control: true, now: start)
+        XCTAssertTrue(access.beginControl(now: start))
+        access.playback(true, now: start)
+        XCTAssertEqual(access.expiration(now: start.advanced(by: .seconds(45)), deciding: false), .takeBack)
+        access.takeBack(stopSharing: false, now: start.advanced(by: .seconds(45)))
+        XCTAssertEqual(access.expiration(now: start.advanced(by: .seconds(3600)), deciding: false), .none)
+        XCTAssertTrue(access.playing && access.sharing && access.allowsChanges)
+        let end = start.advanced(by: .seconds(3601))
+        access.playback(false, now: end)
+        access.playback(false, now: end.advanced(by: .seconds(300)))
+        XCTAssertEqual(access.expiration(now: end.advanced(by: .seconds(899)), deciding: false), .none)
+        XCTAssertEqual(access.expiration(now: end.advanced(by: .seconds(900)), deciding: false), .close)
+        XCTAssertEqual(access.expiration(now: end.advanced(by: .seconds(900)), deciding: true), .none)
+    }
+
+    func testOnlyTheOldestChildIsDiscardedWhenOpeningAFourth() {
+        var parents = BrowserParents<Int>()
+        XCTAssertNil(parents.push(0))
+        XCTAssertNil(parents.push(1))
+        XCTAssertNil(parents.push(2))
+        XCTAssertEqual(parents.push(3), 1)
+        XCTAssertEqual(parents.pages, [0, 2, 3])
+        XCTAssertEqual(parents.pop(), 3)
+        XCTAssertEqual(parents.pop(), 2)
+        XCTAssertEqual(parents.pop(), 0)
+        XCTAssertNil(parents.pop())
+    }
+
+    func testProcessRecoveryCoalescesAndOnlyReturnsToHome() {
+        var recovery = BrowserRecovery()
+        var now = ContinuousClock.now
+        for delay in [2, 4, 8, 16, 32, 64, 128, 256, 512, 600, 600] {
+            recovery.stopped(now: now)
+            recovery.stopped(now: now.advanced(by: .seconds(1)))
+            XCTAssertNil(recovery.destination(now: now.advanced(by: .seconds(delay - 1))))
+            now = now.advanced(by: .seconds(delay))
+            XCTAssertEqual(recovery.destination(now: now), BrowserAddress.home)
+            XCTAssertNil(recovery.destination(now: now))
+            recovery.loaded(now: now)
+            now = now.advanced(by: .seconds(1))
+        }
+        now = now.advanced(by: .seconds(1800))
+        recovery.stopped(now: now)
+        XCTAssertEqual(recovery.due, now.advanced(by: .seconds(2)))
+        recovery.cancel()
+        XCTAssertNil(recovery.destination(now: now.advanced(by: .seconds(600))))
     }
 
     func testInterruptedErasureCannotReattachAFormerStore() throws {

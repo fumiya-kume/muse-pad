@@ -23,6 +23,11 @@ extension MuseBrowser: WKNavigationDelegate, WKUIDelegate {
             if action.targetFrame?.isMainFrame != false { refused(view) }
             return
         }
+        if case .child(let target) = plan, let address = action.request.url {
+            decisionHandler(.cancel)
+            openChild(target, original: address, from: view)
+            return
+        }
         if action.targetFrame?.isMainFrame != false {
             if decision != nil {
                 decisionHandler(.cancel)
@@ -38,6 +43,31 @@ extension MuseBrowser: WKNavigationDelegate, WKUIDelegate {
             return
         }
         decisionHandler(.allow)
+    }
+
+    private func openChild(_ target: URL, original: URL, from view: WKWebView) {
+        guard childRequest == nil, !editing, decision == nil, visible else { return }
+        let request = UUID()
+        let revision = document
+        let lease = access.lease
+        let remote = controlled
+        childRequest = request
+        Task { @MainActor [weak self, weak view] in
+            guard let view else { return }
+            let activated = await BrowserPage.consumeChildLink(original, remote: remote, in: view)
+            guard let self, self.childRequest == request else { return }
+            self.childRequest = nil
+            guard self.web === view, self.document == revision, self.access.lease == lease,
+                  self.controlled == remote, !remote || (self.canShare && self.access.allowsChanges),
+                  self.visible, self.decision == nil else { return }
+            guard activated else { self.refused(view); return }
+            if self.pushChild(over: view) != nil { self.navigate(target) }
+        }
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        guard web === webView, childVisible, decision == nil, !editing else { return }
+        popChild()
     }
 
     func webView(_ view: WKWebView, decidePolicyFor response: WKNavigationResponse,
@@ -73,6 +103,7 @@ extension MuseBrowser: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
         guard view === web else { return }
+        pageLoaded()
         location = view.url
         loading = false
         requested = nil
@@ -97,12 +128,7 @@ extension MuseBrowser: WKNavigationDelegate, WKUIDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ view: WKWebView) {
-        guard view === web else { return }
-        endSessionSharing()
-        pageChanged()
-        loading = false
-        message = cabinText("The page stopped. Open it again to continue.",
-                            "ページが停止しました。再度開いてください。")
+        pageStopped(view)
     }
 
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,

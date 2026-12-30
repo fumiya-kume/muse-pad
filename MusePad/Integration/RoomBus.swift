@@ -402,6 +402,7 @@ struct RoomWidget: Identifiable, Equatable {
     var spotlightMusic: ((Int) -> Void)?
     var requestMusic: (Int) -> Bool = { _ in false }
     var widgetWindow: ((WidgetSurface) -> WidgetWindow?)?
+    var deferWidgetQuestion: ((UUID) -> Void)?
     weak var widgetVoiceInput: PhoneVoiceInput?
     @Published var widgetVoiceStatus: PhoneVoiceEvent?
     private(set) var widgetPromptRevision: UInt64 = 0

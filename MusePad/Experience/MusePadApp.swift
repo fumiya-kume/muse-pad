@@ -88,7 +88,16 @@ private struct CabinWindow: View {
                !bus.phonePromptVisible, bus.spokenPromptID == nil, !bus.phoneCardVisible {
                 training()
             }
-            if let overlay = bus.contentOverlay { overlay() }
+            if let overlay = bus.contentOverlay {
+                let visible = bus.spokenPromptID
+                overlay()
+                    .simultaneousGesture(TapGesture().onEnded {
+                        if let visible { room.reviewInput(on: .widget(visible)) }
+                    })
+                    .simultaneousGesture(DragGesture().onEnded { _ in
+                        if let visible { room.reviewInput(on: .widget(visible)) }
+                    })
+            }
             if let phone = bus.phoneOverlay { phone() }
             if bus.media.inCall, room.overlay == nil, bus.phonePromptVisible || bus.spokenPromptID != nil || bus.trainingVisible {
                 VStack {
@@ -222,6 +231,8 @@ private struct CabinWindow: View {
             }.contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(room.deciding)
+        .accessibilityHidden(room.deciding)
         .accessibilityIdentifier("rest.wake")
     }
 }

@@ -32,10 +32,33 @@ import WebKit
                 track(observer.takeRecords());
                 return protectedInputs.has(element);
             };
+            // A scripted click can look like a link to the navigation
+            // delegate. Require the same one-use activation in this world.
+            let opening;
+            const remember = (link, remote) => {
+                if (link?.href) opening = {href:link.href, remote, end:performance.now() + 1500};
+            };
+            document.addEventListener("click", event => {
+                if (!event.isTrusted) return;
+                remember(event.composedPath().find(node => node instanceof HTMLAnchorElement), false);
+            }, true);
+            globalThis.musePadApprovedLink = link => remember(link, true);
+            globalThis.musePadConsumeLink = (address, remote) => {
+                const action = opening;
+                opening = undefined;
+                return !!action && action.remote === remote && action.href === address && performance.now() <= action.end;
+            };
         })();
         """#
         controller.addUserScript(WKUserScript(source: guardSource, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: true, in: world))
+    }
+
+    static func consumeChildLink(_ address: URL, remote: Bool, in web: WKWebView) async -> Bool {
+        let result = try? await web.callAsyncJavaScript(
+            "return document.visibilityState === 'visible' && globalThis.musePadConsumeLink(address, remote)",
+            arguments: ["address": address.absoluteString, "remote": remote], in: nil, contentWorld: world)
+        return result as? Bool == true
     }
 
     static func perform(_ job: [String: Any], in web: WKWebView) async throws -> [String: Any] {
@@ -338,6 +361,7 @@ import WebKit
         if (job.kind === "click") {
             if (el.form && /^(submit|image)$/.test(el.type) &&
                 Array.from(el.form.elements).some(x => x.type !== "hidden" && privateInput(x))) return denied;
+            if (el.localName === "a") globalThis.musePadApprovedLink(el);
             el.click();
             return {ok:true};
         }

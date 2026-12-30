@@ -92,17 +92,61 @@ enum BrowserAddress {
 /// Only ordinary link activations can become a fresh secure GET.
 /// Forms, subframes, automatic windows and redirects never get that privilege.
 enum BrowserNavigationPlan: Equatable {
-    case deny, proceed, open(URL)
+    case deny, proceed, open(URL), child(URL)
 
     init(url: URL?, activated: Bool, method: String?, mainSource: Bool, mainTarget: Bool?, download: Bool) {
         guard !download else { self = .deny; return }
         if mainTarget == nil || (activated && mainTarget == true) {
             guard activated, mainSource, method == "GET",
                   let target = BrowserAddress.secureDestination(url) else { self = .deny; return }
-            self = .open(target)
+            self = mainTarget == nil ? .child(target) : .open(target)
         } else {
             self = BrowserAddress.permits(url) ? .proceed : .deny
         }
+    }
+}
+
+/// The active page is outside this stack. Entries are the root followed
+/// by the hidden children we can return to, in opening order.
+struct BrowserParents<Page> {
+    private(set) var pages: [Page] = []
+    var previous: Page? { pages.last }
+
+    mutating func push(_ page: Page) -> Page? {
+        pages.append(page)
+        return pages.count > 3 ? pages.remove(at: 1) : nil
+    }
+
+    mutating func pop() -> Page? { pages.popLast() }
+}
+
+/// Several processes can disappear together under memory pressure. There is
+/// only one outstanding recovery for this browser, regardless of page count.
+struct BrowserRecovery {
+    typealias Time = ContinuousClock.Instant
+    private(set) var due: Time?
+    private var stableSince: Time?
+    private var nextDelay = 2
+
+    mutating func stopped(now: Time = .now) {
+        guard due == nil else { return }
+        if let stableSince, now >= stableSince.advanced(by: .seconds(1800)) { nextDelay = 2 }
+        stableSince = nil
+        due = now.advanced(by: .seconds(nextDelay))
+        nextDelay = min(600, nextDelay * 2)
+    }
+
+    mutating func loaded(now: Time = .now) {
+        if due == nil, stableSince == nil { stableSince = now }
+    }
+
+    mutating func cancel() { due = nil }
+
+    mutating func destination(now: Time = .now) -> URL? {
+        guard let due, now >= due else { return nil }
+        self.due = nil
+        // Do not replay the previous URL, history, form data or JavaScript.
+        return BrowserAddress.home
     }
 }
 
@@ -202,6 +246,7 @@ struct BrowserAccess {
     private(set) var controller = Controller.person
     private(set) var sharing = false
     private(set) var allowsChanges = false
+    private(set) var playing = false
     private(set) var lease = UUID()
     private var lastUse: Time
     private var lastMuse: Time?
@@ -234,6 +279,14 @@ struct BrowserAccess {
             allowsChanges = false
         }
         lastMuse = nil
+        if stopSharing { lastUse = now }
+    }
+
+    /// Playback protects the viewing session, never the remote controller.
+    /// A fresh 15-minute interval starts when playback actually stops.
+    mutating func playback(_ active: Bool, now: Time = .now) {
+        guard active != playing else { return }
+        playing = active
         lastUse = now
     }
 
@@ -243,8 +296,8 @@ struct BrowserAccess {
     }
 
     func expiration(now: Time = .now, deciding: Bool) -> Expiry {
+        if !playing, !deciding, now >= lastUse.advanced(by: .seconds(900)) { return .close }
         if let lastMuse, now >= lastMuse.advanced(by: .seconds(45)) { return .takeBack }
-        if !deciding, now >= lastUse.advanced(by: .seconds(900)) { return .close }
         return .none
     }
 }

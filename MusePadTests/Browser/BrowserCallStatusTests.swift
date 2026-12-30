@@ -5,6 +5,37 @@ import XCTest
 @testable import MusePad
 
 final class BrowserCallStatusTests: XCTestCase {
+    @MainActor func testOnlyVisibleForegroundWebPlaybackCanKeepTheDisplayAwake() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let prior = UIApplication.shared.isIdleTimerDisabled
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            UIApplication.shared.isIdleTimerDisabled = prior
+        }
+        let room = RoomController(defaults: defaults, installFeatures: { _, _ in })
+        room.bus.link.vaultAccess = .ready
+        room.foreground = true
+        room.bus.browserVisible = true
+        room.sync()
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        room.bus.browserPlaying = true
+        room.sync()
+        XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
+        room.foreground = false
+        room.sync()
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        room.foreground = true
+        room.bus.phoneBusy = true
+        room.sync()
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        room.bus.phoneBusy = false
+        room.bus.browserVisible = false
+        room.sync()
+        XCTAssertFalse(room.bus.browserPlaying)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+    }
+
     @MainActor func testReadoutUsesLiveCaptureAndOnlyTheFinalFiveSeconds() throws {
         var media = RoomMediaState()
         for phase in [RoomPhase.idle, .sleep, .incoming, .music] {
