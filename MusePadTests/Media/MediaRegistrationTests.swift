@@ -19,6 +19,27 @@ import XCTest
     }
 }
 
+/// Return a positive measurement even when the original caller cancelled.
+@MainActor private final class DelayedAnnouncementCheck {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+    private(set) var count = 0
+    var pending: Bool { continuation != nil }
+
+    func measure() async -> RoomBus.AnnouncementCheck {
+        count += 1
+        guard !released, !pending else { return { false } }
+        await withCheckedContinuation { continuation = $0 }
+        return { true }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 final class MediaRegistrationTests: XCTestCase {
     /// Use real Media registrations. Keep the test free of permission
     /// prompts, live services, hardware capture, and audible output.
@@ -167,6 +188,128 @@ final class MediaRegistrationTests: XCTestCase {
             XCTAssertNil(media.gainRequest)
             XCTAssertFalse(media.choices.allowVolume)
             XCTAssertFalse(media.device.effectPlaying)
+        }
+    }
+
+    @MainActor func testPendingAnnouncementIsExclusiveAndLatePermissionCannotReviveIt() async throws {
+        enum Stop: CaseIterable { case mute, phone, route, tap, revoked, destination, timeout, cancelled }
+        let defaults = UserDefaults.standard
+        let gain = defaults.object(forKey: "voice.gain")
+        defer { defaults.set(gain, forKey: "voice.gain") }
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        for stop in Stop.allCases {
+            let bus = RoomBus()
+            let media = lifetimeRoom(bus, at: path)
+            let check = DelayedAnnouncementCheck()
+            bus.prepareAnnouncement = { await check.measure() }
+            var downloads = [String]()
+            bus.download = { path, _ in
+                downloads.append(path)
+                throw RoomFailure("Stopped before playback.")
+            }
+            let request = Task { @MainActor () -> String in
+                do {
+                    _ = try await media.receiveSound("sound.speak", ["path": "first.mp3"])
+                    return "unexpected"
+                } catch let failure as RoomFailure { return failure.reason }
+                catch { return "unexpected" }
+            }
+            defer { request.cancel(); check.release() }
+            for _ in 0..<100 where !check.pending { try await Task.sleep(for: .milliseconds(5)) }
+            let op = try XCTUnwrap(media.sound)
+            let worker = try XCTUnwrap(op.task)
+            XCTAssertTrue(check.pending)
+            XCTAssertEqual(op.phase, .checking)
+            XCTAssertNil(bus.media.invitation)
+            XCTAssertFalse(bus.media.announcement || bus.media.capturing)
+            if stop == .mute {
+                for command in ["sound.play", "sound.speak", "muserooms.call"] {
+                    do {
+                        _ = try await media.receiveSound(command, ["path": "other.mp3", "topic": "Other"])
+                        XCTFail("A second sound must not queue")
+                    } catch let failure as RoomFailure { XCTAssertEqual(failure.reason, "Audio busy.") }
+                }
+                XCTAssertTrue(media.sound === op)
+                XCTAssertEqual(check.count, 1)
+            }
+            switch stop {
+            case .mute:
+                media.applyGain(0, feedback: false)
+                media.applyGain(80, feedback: false)
+                XCTAssertEqual(media.volume, 80)
+            case .phone:
+                bus.phoneBusy = true
+                bus.enforcePhonePriority()
+                bus.phoneBusy = false
+            case .route:
+                media.audioRouteChanged()
+            case .tap:
+                bus.startCall?()
+                // Cancel synchronously, before a system permission prompt.
+                let access = try XCTUnwrap(media.permissionTask)
+                media.cancelPendingAccess()
+                await access.value
+            case .revoked:
+                bus.presenceAllowed = false
+                bus.presenceAllowed = true
+                media.advance(op, now: media.now)
+            case .destination:
+                let chat = bus.link.selection
+                bus.link.selection = "Other"
+                bus.link.selection = chat
+                media.advance(op, now: media.now)
+            case .timeout:
+                media.advance(op, now: op.started + 44)
+                XCTAssertTrue(media.sound === op)
+                media.advance(op, now: op.started + 45)
+            case .cancelled:
+                request.cancel()
+                for _ in 0..<100 where media.sound != nil { try await Task.sleep(for: .milliseconds(5)) }
+            }
+            XCTAssertNil(media.sound, "\(stop)")
+            XCTAssertTrue(worker.isCancelled, "\(stop)")
+            guard media.sound == nil, op.result != nil else { return XCTFail("Suspended request was not retired") }
+            // Late success must not affect even a new, unrelated request.
+            let next = SoundOperation("sound.play", started: media.now, chat: "Main", pairing: media.generation)
+            media.sound = next
+            check.release()
+            await worker.value
+            let outcome = await request.value
+            XCTAssertNotEqual(outcome, "unexpected", "\(stop)")
+            if stop == .timeout { XCTAssertTrue(outcome.contains("timed out")) }
+            if stop == .mute { XCTAssertTrue(outcome.contains("muted")) }
+            XCTAssertTrue(media.sound === next)
+            XCTAssertNil(next.result)
+            XCTAssertTrue(downloads.isEmpty, "\(stop)")
+            XCTAssertNil(media.call)
+            XCTAssertFalse(bus.media.announcement || bus.media.capturing || media.device.effectPlaying)
+            media.cancelSound()
+        }
+    }
+
+    @MainActor func testDeniedMeasurementCannotDownloadAndFreshPermissionOnlyStartsFreshRequest() async throws {
+        let bus = RoomBus()
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let media = lifetimeRoom(bus, at: path)
+        var downloads = [String]()
+        bus.download = { path, limit in
+            XCTAssertEqual(limit, 524_288)
+            downloads.append(path)
+            throw RoomFailure("Stopped before playback.")
+        }
+        for allowed in [false, true] {
+            bus.prepareAnnouncement = { { allowed } }
+            do {
+                _ = try await media.receiveSound("sound.speak", ["path": allowed ? "fresh.mp3" : "denied.mp3"])
+                XCTFail("The fixture has no audio")
+            } catch let failure as RoomFailure {
+                XCTAssertEqual(failure.reason, allowed ? "Stopped before playback." : "Announcement unavailable. Do not repeat.")
+            }
+            XCTAssertEqual(downloads, allowed ? ["fresh.mp3"] : [])
+            XCTAssertNil(media.sound)
+            XCTAssertFalse(bus.media.announcement || media.device.effectPlaying)
         }
     }
 

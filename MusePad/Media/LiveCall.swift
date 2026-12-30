@@ -91,6 +91,7 @@ extension MuseMedia {
     func tap() {
         guard let bus else { return }
         if call != nil { interruptReply(); return }
+        if sound?.phase == .checking { cancelSound() }
         guard sound?.invitation != true, !recordingNote, practice == nil, !testing else { return }
         guard canCall else {
             reconnectForTap()

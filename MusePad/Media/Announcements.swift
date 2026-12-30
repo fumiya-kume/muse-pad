@@ -14,7 +14,7 @@ import Foundation
             }
         }
     }
-    enum Phase { case preparing, playing, answering, connecting }
+    enum Phase { case checking, preparing, playing, answering, connecting }
     let command: String
     let started: Double
     let chat: String
@@ -27,6 +27,10 @@ import Foundation
     var handoff: InvitationHandoff?
     var currentDestination: () -> Bool = { true }
     var localPermission: RoomBus.AnnouncementCheck = { true }
+
+    func preparationExpired(at time: Double) -> Bool {
+        (phase == .checking || phase == .preparing) && time - started >= 45
+    }
 
     func expired(at time: Double) -> Bool {
         // Bound actual incoming operations. No answer window exists during
@@ -66,6 +70,12 @@ extension MuseMedia {
         }
     }
 
+    private var availableForSound: Bool {
+        call == nil && speechID == nil && practice == nil && !practicing && !testing &&
+            bus?.link.sending == false && !recordingNote && bridge == nil && !permissionWaiting &&
+            pendingAction == nil && training == nil && bus?.trainingVisible == false
+    }
+
     func receiveSound(_ command: String, _ params: RoomCommand.Object) async throws -> RoomCommand.Object {
         // A private recording session may also make canCall false.
         // Report busy first and never queue a download for later.
@@ -77,43 +87,57 @@ extension MuseMedia {
         guard volume > 0 && !conditions.muted else { throw RoomFailure("Audio muted.") }
         guard canCall, let download = bus?.download, let selection = bus?.link.selection else { throw RoomFailure("Device unavailable.") }
         if command == "sound.speak" && call != nil { throw RoomFailure("Busy. Write in the active chat.") }
-        guard sound == nil, call == nil, speechID == nil, practice == nil, bus?.link.sending == false,
-              !recordingNote, !testing, bridge == nil, !permissionWaiting, pendingAction == nil else {
-            throw RoomFailure("Audio busy.")
-        }
+        guard sound == nil, availableForSound else { throw RoomFailure("Audio busy.") }
         let op = SoundOperation(command, started: now, chat: selection, pairing: generation)
-        if (op.announcement || op.invitation), let prepare = bus?.prepareAnnouncement {
-            let revision = bus?.link.chatGeneration
-            let gate = bus?.chatPermissionRevision
-            let route = bus?.shortcutDestinationRevision
-            let invitations = revisions.invitation
-            op.localPermission = await prepare()
-            guard !Task.isCancelled, op.localPermission(), op.pairing == generation,
-                  bus?.link.selection == op.chat, revision == bus?.link.chatGeneration,
-                  route == bus?.shortcutDestinationRevision, !op.invitation || invitations == revisions.invitation,
-                  gate == bus?.chatPermissionRevision, canCall, volume > 0, !conditions.muted,
-                  sound == nil, call == nil, speechID == nil, practice == nil, bus?.link.sending == false,
-                  !recordingNote, !testing, bridge == nil, !permissionWaiting, pendingAction == nil,
-                  !practicing, training == nil, bus?.trainingVisible == false else {
-                throw RoomFailure("Announcement unavailable. Do not repeat.")
-            }
-        }
         var invitationTopic: String?
         if op.invitation {
             guard choices.enabled, !cleanupPending, DeviceAudio.microphoneGranted, !damaged,
                   choices.method != .paused, now >= blockedUntil else { throw RoomFailure("Invitations unavailable.") }
-            op.currentDestination = { [weak self] in
-                guard let self else { return false }
-                return self.canCall && self.choices.enabled
-            }
             guard let raw = params["topic"] as? String else { throw RoomFailure("Missing invitation subject.") }
             let topic = raw.components(separatedBy: .controlCharacters).joined(separator: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !topic.isEmpty else { throw RoomFailure("Missing invitation subject.") }
             invitationTopic = String(topic.prefix(40))
         }
-        stageSound(op, invitationTopic: invitationTopic)
-        op.task = Task { @MainActor [weak self, weak op] in
+        let topic = invitationTopic
+        let prepare = op.announcement || op.invitation ? bus?.prepareAnnouncement : nil
+        if let bus, op.announcement || op.invitation {
+            let revision = bus.link.chatGeneration
+            let gate = bus.chatPermissionRevision
+            let route = bus.shortcutDestinationRevision
+            let invitations = revisions.invitation
+            op.currentDestination = { [weak self, weak op] in
+                guard let self, let bus = self.bus, let op, self.canCall, bus.link.selection == op.chat,
+                      bus.link.chatGeneration == revision, bus.shortcutDestinationRevision == route,
+                      bus.chatPermissionRevision == gate else { return false }
+                return !op.invitation || (self.choices.enabled && self.revisions.invitation == invitations &&
+                                          !self.damaged && DeviceAudio.microphoneGranted)
+            }
+        }
+        // Reserve the request before ranging. Mute, a phone call, a new
+        // conversation or a timeout can now retire it even while suspended.
+        // Do not stop standby or publish an offer until local approval.
+        if prepare != nil {
+            op.phase = .checking
+            sound = op
+        } else {
+            stageSound(op, invitationTopic: topic)
+        }
+        let worker = Task { @MainActor [weak self, weak op] in
+            if let prepare {
+                guard !Task.isCancelled, op?.phase == .checking, self?.sound === op else { return }
+                let permission = await prepare()
+                guard let self, let op, self.sound === op, op.phase == .checking, !Task.isCancelled else { return }
+                guard permission(), self.availableForSound, op.currentDestination(), op.pairing == self.generation,
+                      self.volume > 0, !op.preparationExpired(at: self.now),
+                      !op.invitation || (!self.cleanupPending && self.now >= self.blockedUntil) else {
+                    self.cancelSound(error: RoomFailure("Announcement unavailable. Do not repeat."))
+                    return
+                }
+                op.localPermission = permission
+                op.phase = .preparing
+                self.stageSound(op, invitationTopic: topic)
+            }
             guard !Task.isCancelled, op?.phase == .preparing, self?.sound === op else { return }
             do {
                 let data = try await download(path, 524_288)
@@ -125,13 +149,19 @@ extension MuseMedia {
                 self.cancelSound(error: safe)
             }
         }
-        while op.result == nil {
-            if Task.isCancelled {
-                if sound === op { cancelSound() }
-                throw RoomFailure("Playback cancelled.")
+        op.task = worker
+        await withTaskCancellationHandler {
+            while op.result == nil && !Task.isCancelled {
+                if sound === op && op.preparationExpired(at: now) {
+                    cancelSound(error: RoomFailure("Audio preparation timed out."))
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
             }
-            try? await Task.sleep(nanoseconds: 50_000_000)
+        } onCancel: {
+            worker.cancel()
         }
+        if Task.isCancelled && sound === op { cancelSound() }
         guard let result = op.result else { throw RoomFailure("Playback cancelled.") }
         return try result.get()
     }
@@ -177,8 +207,9 @@ extension MuseMedia {
     }
 
     func beginSound(_ data: Data, for op: SoundOperation) async throws {
-        guard op.pairing == generation, sound === op, canCall, op.localPermission(),
-              !op.invitation || (choices.enabled && op.currentDestination() && bus?.link.selection == op.chat) else {
+        guard !Task.isCancelled, op.pairing == generation, sound === op, op.phase == .preparing,
+              !op.preparationExpired(at: now), canCall, op.localPermission(), op.currentDestination(),
+              !op.invitation || (choices.enabled && bus?.link.selection == op.chat) else {
             throw RoomFailure("Audio session changed.")
         }
         guard volume > 0 else { throw RoomFailure("Audio muted.") }
@@ -192,8 +223,8 @@ extension MuseMedia {
             output = adjusted
         }
         guard !Task.isCancelled, op.pairing == generation, sound === op, op.phase == .preparing,
-              canCall, volume > 0, op.localPermission(),
-              !op.invitation || (choices.enabled && op.currentDestination()) else {
+              !op.preparationExpired(at: now), canCall, volume > 0, op.localPermission(), op.currentDestination(),
+              !op.invitation || choices.enabled else {
             throw RoomFailure("Audio session changed.")
         }
         try device.playClip(output, purpose: op.invitation ? .invitation : op.announcement ? .announcement : .effect)
@@ -237,8 +268,9 @@ extension MuseMedia {
               !op.invitation || (choices.enabled && op.currentDestination() && bus.link.selection == op.chat) else { cancelSound(); return }
         if op.invitation && op.expired(at: instant) { settleInvitation(.missed); return }
         switch op.phase {
-        case .preparing:
-            if instant - op.started >= 45 { cancelSound(error: RoomFailure("Audio download timed out.")) }
+        case .checking, .preparing:
+            guard op.currentDestination(), op.localPermission() else { cancelSound(); return }
+            if op.preparationExpired(at: instant) { cancelSound(error: RoomFailure("Audio preparation timed out.")) }
         case .playing:
             guard !device.effectPlaying || instant >= op.playsUntil else { return }
             device.stop()
@@ -264,7 +296,7 @@ extension MuseMedia {
     }
 
     private var displayedInvitation: SoundOperation? {
-        guard let op = sound, op.invitation, op.phase != .connecting, op.result == nil,
+        guard let op = sound, op.invitation, op.phase != .checking, op.phase != .connecting, op.result == nil,
               op.pairing == generation, bus?.media.invitation != nil else { return nil }
         return op
     }
@@ -279,7 +311,7 @@ extension MuseMedia {
 
     func answerByTouch(_ accept: Bool) {
         guard let bus else { return }
-        guard let op = sound, op.invitation, op.phase != .connecting, op.result == nil else { return }
+        guard let op = sound, op.invitation, op.phase != .checking, op.phase != .connecting, op.result == nil else { return }
         if bus.phoneBusy || bus.phoneCardVisible || conditions.phoneBusy { interruptForPhone(); return }
         guard op.pairing == generation, op.currentDestination(), bus.link.selection == op.chat,
               !op.expired(at: now) else { settleInvitation(.missed); return }
@@ -351,6 +383,7 @@ extension MuseMedia {
         sound = nil
         op.task?.cancel()
         op.task = nil
+        guard op.phase != .checking else { return }
         if op.invitation {
             bus?.media.invitation = nil
             bus?.media.invitationDetail = nil

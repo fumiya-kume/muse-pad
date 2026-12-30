@@ -37,7 +37,8 @@ import Foundation
         guard owner != nil, media.owner == owner, media.generation == generation,
               media.permissionID == permission, media.revisions.wake == method,
               media.revisions.invitation == enabled, bus.wakeRequestRevision == request,
-              media.canCall, media.call == nil, media.sound == nil, media.practice == nil,
+              media.canCall, media.call == nil, media.sound == nil || media.sound?.phase == .checking,
+              media.practice == nil,
               !media.testing, !media.recordingNote, !media.permissionWaiting,
               !media.damaged, !media.cleanupPending, !media.waitingForClose,
               !bus.link.suspended, !bus.link.awaitingCallEnd, media.inputRecovery.permits(media.now),
@@ -319,6 +320,7 @@ extension MuseMedia {
     func receivedWakeText(_ text: String, admission: TextWakeAdmission) {
         guard let bus else { return }
         guard admission.listener == listenerID, bus.media.wakeListening else { return }
+        if sound?.phase == .checking { cancelSound() }
         stopStandby()
         blockedUntil = now + 1
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -389,6 +391,7 @@ extension MuseMedia {
     func detected(_ context: WakeBridge) {
         guard let bus else { return }
         guard bus.media.wakeListening, canListen else { stopStandby(); return }
+        if sound?.phase == .checking { cancelSound() }
         let listening = listenerID
         bus.activity()
         guard listenerID == listening else { return }

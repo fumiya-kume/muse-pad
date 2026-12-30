@@ -361,14 +361,19 @@ final class AudioPriorityTests: XCTestCase {
 #if os(iOS)
 extension AudioPriorityTests {
     @MainActor func testObservedPhoneCallInterruptsOneInvitationInEveryPhase() {
-        for phase in [SoundOperation.Phase.preparing, .playing, .answering] {
+        for phase in [SoundOperation.Phase.checking, .preparing, .playing, .answering, .connecting] {
             let bus = RoomBus()
             let media = MuseMedia(bus: bus)
             media.bind()
             let op = SoundOperation("muserooms.call", started: media.now, chat: "Main", pairing: media.generation)
             op.phase = phase
             media.sound = op
-            bus.media.invitation = "Sample"
+            if phase == .checking {
+                XCTAssertNil(media.invitationAnswer())
+                media.answerByTouch(false)
+                XCTAssertNil(op.result)
+                XCTAssertTrue(media.sound === op)
+            } else { bus.media.invitation = "Sample" }
             let wire = PrivacyTestCall()
             if phase == .answering {
                 let run = LiveAudioCall(origin: .answer, video: false, now: media.now, chat: "Main",

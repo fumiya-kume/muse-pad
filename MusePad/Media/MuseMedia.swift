@@ -364,7 +364,8 @@ private final class MediaRoomLifetime {
         bus.spokenPromptID == nil && bus.link.activeChat == nil && !bus.link.chatCreating &&
         recognitionFailures < 5 && inputRecovery.permits(now) && !permissionWaiting && microphoneGranted &&
         now >= blockedUntil && now >= closingCueUntil && call == nil && speechID == nil &&
-        practice == nil && !testing && sound == nil && !recordingNote && pendingAction == nil &&
+        practice == nil && !testing && (sound == nil || sound?.phase == .checking) &&
+        !recordingNote && pendingAction == nil &&
         !bus.link.sending && noteTask == nil
     }
 

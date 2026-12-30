@@ -186,6 +186,27 @@ final class TextWakeTests: XCTestCase {
         XCTAssertTrue(f.sent.isEmpty)
     }
 
+    @MainActor func testOwnerWakeTakesPriorityWhileIncomingInvitationIsStillChecking() async throws {
+        let f = TextWakeRoom()
+        defer { f.close() }
+        let admission = f.arm()
+        let op = SoundOperation("muserooms.call", started: f.media.now, chat: f.bus.link.selection,
+                                pairing: f.media.generation)
+        op.phase = .checking
+        f.media.sound = op
+        XCTAssertTrue(f.media.eligibleForStandby(microphoneGranted: true))
+        XCTAssertTrue(admission.permits(f.media))
+        XCTAssertNil(f.media.invitationAnswer())
+        f.recognize(admission: admission)
+        let delivery = try XCTUnwrap(f.media.pendingAction)
+        await delivery.value
+        XCTAssertEqual(f.sent, [f.question])
+        guard case .failure? = op.result else { return XCTFail("The owner must supersede the incoming offer") }
+        XCTAssertNil(f.media.sound)
+        XCTAssertNil(f.bus.media.invitation)
+        XCTAssertFalse(f.bus.media.capturing)
+    }
+
     @MainActor func testStaleOrBlockedRecognitionCannotWakeOrRunAShortcut() {
         enum Block: CaseIterable {
             case manual, muted, background, protectedData, presence, phone, unlockedAgain, changedOwner
