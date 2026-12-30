@@ -21,7 +21,7 @@ struct PhoneArchive: Codable, Equatable {
 /// A fresh observer and a fresh peer proof remain mandatory on return.
 struct PhoneInterruption {
     private struct Scope: Equatable {
-        let owner: String
+        let owner: String?
         let registration: UUID
         let peer: Data?
         let noticePolicy: UUID?
@@ -30,8 +30,10 @@ struct PhoneInterruption {
         let muted: Set<String>
 
         init?(_ archive: PhoneArchive, registration: UUID) {
-            guard let owner = archive.owner, !owner.isEmpty else { return nil }
-            self.owner = owner
+            // A verified local room has no remote owner. Its registration
+            // revision still changes on loss of verification or replacement.
+            guard archive.owner?.isEmpty != true else { return nil }
+            owner = archive.owner
             self.registration = registration
             peer = archive.trust.map { Data(SHA256.hash(data: $0.identity.key)) }
             noticePolicy = archive.noticePolicyID
@@ -51,6 +53,12 @@ struct PhoneInterruption {
     private let calls: ObservedCalls
     private let window: ObservationWindow
     private var notes = NoteRecovery()
+    var callIDs: Set<UUID> { calls.exclusionIDs }
+
+    static func sameScope(_ prior: PhoneArchive, _ next: PhoneArchive, registration: UUID) -> Bool {
+        guard let scope = Scope(prior, registration: registration) else { return false }
+        return Scope(next, registration: registration) == scope
+    }
 
     init?(archive: PhoneArchive, registration: UUID, calls: ObservedCalls, window: ObservationWindow,
           notes: NoteRecovery, date: Date, at now: ContinuousClock.Instant) {
@@ -70,7 +78,7 @@ struct PhoneInterruption {
                 at now: ContinuousClock.Instant) -> (calls: ObservedCalls, window: ObservationWindow, notes: NoteRecovery)? {
         guard now >= left, now <= left.advanced(by: .seconds(120)),
               Scope(archive, registration: registration) == scope else { return nil }
-        let prior = now <= left.advanced(by: .seconds(8)) ? calls.awaitingConfirmation(in: snapshot) : ObservedCalls()
+        let prior = calls.awaitingConfirmation(in: snapshot, window: window, departed: left, at: now)
         return (prior, window.retaining(prior.trackedIDs), notes)
     }
 }
@@ -178,7 +186,9 @@ private final class PhoneRoomLifetime {
     private var callWindow = ObservationWindow()
     private var interruption: PhoneInterruption?
     private var subscriptions = [NSObjectProtocol]()
-    private var ignoredCalls = Set<UUID>()
+    // Exclusions survive a lock and a temporarily empty observer. Keep no
+    // call details, ID, owner or time in this process-only suppression set.
+    private var ignoredCalls = Set<Data>()
     private var lastAttempt: ContinuousClock.Instant?
     private var notes = NoteRecovery()
     private var directoryGeneration = UUID()
@@ -360,7 +370,7 @@ private final class PhoneRoomLifetime {
         resumePermission = nil
         lastAttempt = nil
         deniedDestinations = PhoneDialRefusals()
-        ignoredCalls.removeAll()
+        excludePriorCalls()
         excludeCurrentCalls = true
         invalidate()
         endSession(saveProof: false)
@@ -475,6 +485,22 @@ private final class PhoneRoomLifetime {
         updateGuide()
     }
 
+    private func callTag(_ id: UUID) -> Data {
+        Data(SHA256.hash(data: Data(id.uuidString.utf8)))
+    }
+
+    private func excludePriorCalls() {
+        for id in calls.exclusionIDs.union(interruption?.callIDs ?? []) {
+            ignoredCalls.insert(callTag(id))
+        }
+    }
+
+    private func cancelCallReturn() {
+        guard calls.hasPendingReturns else { return }
+        calls.discardReturns()
+        callWindow = callWindow.retaining(calls.trackedIDs)
+    }
+
     private func startObserving() {
         let token = UUID()
         observation = token
@@ -488,7 +514,7 @@ private final class PhoneRoomLifetime {
         if excludeCurrentCalls {
             // A call already underway when an account was locked or replaced
             // still blocks capture, but is not the new owner's card or history.
-            ignoredCalls = Set(snapshot.map(\.id))
+            for event in snapshot { ignoredCalls.insert(callTag(event.id)) }
             excludeCurrentCalls = false
         } else if let resumed = previous?.resume(archive: archive, registration: registrationRevision,
                                                 snapshot: snapshot, at: .now) {
@@ -498,6 +524,7 @@ private final class PhoneRoomLifetime {
         }
         calls.retain(Set(snapshot.map(\.id)))
         for event in snapshot { observe(event, snapshot: snapshot) }
+        if callWindow.monitoring { startCallWatch() }
         publishCall()
     }
 
@@ -552,6 +579,11 @@ private final class PhoneRoomLifetime {
                 // policy change. It cannot authorize an older queued notice.
                 bus?.noticePolicyID = next.noticePolicyID
                 bus?.invalidateNoticePermission()
+            }
+            if (calls.hasPendingReturns || notes.recovering) &&
+                !PhoneInterruption.sameScope(archive, next, registration: registrationRevision) {
+                cancelCallReturn()
+                if notes.recovering { notes = NoteRecovery() }
             }
             archive = next
             if retireRead { invalidate() }
@@ -611,6 +643,7 @@ private final class PhoneRoomLifetime {
     }
 
     private func storageFailure() {
+        excludePriorCalls()
         interruption = nil
         notes = NoteRecovery()
         environment.stop()
@@ -692,7 +725,7 @@ private final class PhoneRoomLifetime {
         registrationRevision = UUID()
         resetting = true
         invalidate()
-        ignoredCalls.removeAll()
+        excludePriorCalls()
         excludeCurrentCalls = true
         deniedDestinations = PhoneDialRefusals()
         resumePermission = nil
@@ -795,6 +828,7 @@ extension MusePhone {
 
     func disconnect() {
         guard canReduceAccess else { return }
+        cancelCallReturn()
         notes = NoteRecovery()
         resumePermission = nil
         reconnect?.cancel()
@@ -873,8 +907,8 @@ extension MusePhone {
         invalidate()
         reconnect?.cancel()
         resumePermission = nil
+        excludePriorCalls()
         if commit({ $0.forgetPhone() }) {
-            ignoredCalls.formUnion(calls.trackedIDs)
             radio.stop(forget: true)
             banners.clear()
             publishAccess()
@@ -886,9 +920,13 @@ extension MusePhone {
 // MARK: - Observable calls and companion notes
 
 extension MusePhone {
-    private func observe(_ callback: PhoneObservation, snapshot: [PhoneObservation]? = nil) {
+    private func observe(_ callback: PhoneObservation, snapshot: [PhoneObservation]? = nil,
+                         at instant: ContinuousClock.Instant = .now) {
         guard usable else { return }
-        let verify = !callback.ended && calls.needsConfirmation(callback.id)
+        let tag = callTag(callback.id)
+        let excluded = ignoredCalls.contains(tag)
+        let verify = !callback.ended && (calls.needsConfirmation(callback.id) ||
+            (excluded && !calls.active.contains(where: { $0.id == callback.id })))
         let event: PhoneObservation
         if verify {
             // A delayed callback is not evidence that the call returned.
@@ -900,11 +938,14 @@ extension MusePhone {
         } else { event = callback }
         let wasBusy = calls.busy
         let visible = calls.card
+        if calls.hasPendingReturns {
+            calls.discardReturns(at: instant, checking: event)
+            callWindow = callWindow.retaining(calls.trackedIDs)
+        }
         guard calls.receive(event, now: .now, confirmedActive: verify) else { return }
-        let instant = ContinuousClock.now
         callWindow.observe(event, at: instant)
         if calls.busy { startCallWatch() }
-        if ignoredCalls.contains(event.id) || callWindow.expired(event.id, at: instant) { calls.dismiss(event.id) }
+        if excluded || callWindow.expired(event.id, at: instant) { calls.dismiss(event.id) }
         if calls.busy && !wasBusy {
             publishAccess()
             invalidate()
@@ -928,10 +969,10 @@ extension MusePhone {
             }
         }
         publishCall()
-        if !ignoredCalls.contains(event.id) && archive.preferences.savesCalls {
+        if !excluded && archive.preferences.savesCalls {
             _ = commit { $0.history.record(event, now: .now) }
         }
-        if event.ended { ignoredCalls.remove(event.id) }
+        if event.ended { ignoredCalls.remove(tag) }
         if wasBusy && !calls.busy { scheduleReconnect() }
     }
 
@@ -952,7 +993,7 @@ extension MusePhone {
         guard usable, callWindow.monitoring else { return }
         let reported = device.calls.current
         for event in reported where !calls.active.contains(where: { $0.event == event }) {
-            observe(event, snapshot: reported)
+            observe(event, snapshot: reported, at: instant)
         }
         guard usable, callWindow.monitoring else { return }
         let present = Set(reported.filter { !$0.ended }.map(\.id))
@@ -960,7 +1001,6 @@ extension MusePhone {
         callWindow.refresh(present, at: instant, calls: &next)
         guard calls != next else { return }
         calls = next
-        ignoredCalls.formIntersection(next.trackedIDs)
         publishCall()
         if !next.busy { scheduleReconnect() }
     }
@@ -1055,7 +1095,8 @@ extension MusePhone {
             notes = NoteRecovery()
             _ = commit { $0.history.eraseNotices() }
         case .calls:
-            ignoredCalls.formUnion(calls.trackedIDs)
+            excludePriorCalls()
+            cancelCallReturn()
             _ = commit { $0.history.eraseCalls() }
         case .contacts:
             directory.removeAll()

@@ -242,6 +242,7 @@ struct NoteRecovery: Equatable {
     private var resumed: Moment?
     private var delivered = [NearbyNote]()
     private var withdrawn = Set<UUID>()
+    var recovering: Bool { lost != nil }
 
     mutating func disconnected(date: Date, at now: ContinuousClock.Instant) {
         guard scope != nil, lost == nil || resumed != nil else { return }

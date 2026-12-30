@@ -177,6 +177,197 @@ final class NoteRecoveryTests: XCTestCase {
     }
 
     #if os(iOS)
+    @MainActor func testInitiallyEmptyObserverWaitsForTheSameLiveCallAfterForegroundReturn() throws {
+        for owner: String? in ["owner", nil] {
+            for path in ["immediate", "callback", "snapshot", "different", "ended", "late", "permission", "disconnect"] {
+                let source = RegistrationFixture()
+                source.record?.owner = owner
+                let (bus, phone) = source.make(owner: owner)
+                let foreground = bus.conditions
+                var away = foreground
+                away.foreground = false
+                var x = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+                let old = try XCTUnwrap(source.changed)
+                source.current = [x]
+                old(x)
+                x.connected = true
+                source.current = [x]
+                old(x)
+                let connected = try XCTUnwrap(phone.calls.card?.connectedSince)
+                let recorded = phone.archive.history.calls
+                phone.dismissCall(x.id)
+                bus.update(away)
+                source.current = path == "immediate" ? [x] : []
+                bus.update(foreground)
+                let current = try XCTUnwrap(source.changed)
+                let start = ContinuousClock.now
+                if path != "immediate" {
+                    XCTAssertTrue(phone.calls.hasPendingReturns)
+                    XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible || phone.callInProgress)
+                    old(x)
+                    current(x)
+                    phone.reconcileObservedCalls(at: start)
+                    XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible || phone.callInProgress)
+                    XCTAssertEqual(phone.archive.history.calls, recorded)
+                    if path == "ended" {
+                        var terminal = x
+                        terminal.ended = true
+                        current(terminal)
+                        XCTAssertFalse(phone.calls.hasPendingReturns)
+                        source.current = [x]
+                        current(x)
+                        XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible)
+                        XCTAssertTrue(phone.archive.history.calls.first?.ended == true)
+                        continue
+                    }
+                    if path == "permission" {
+                        phone.enterSettings()
+                        phone.saveCalls(false)
+                        phone.saveCalls(true)
+                        phone.leaveSettings()
+                        XCTAssertFalse(phone.calls.hasPendingReturns)
+                    }
+                    if path == "disconnect" {
+                        phone.enterSettings()
+                        phone.disconnect()
+                        phone.leaveSettings()
+                        XCTAssertFalse(phone.calls.hasPendingReturns)
+                    }
+                    if path == "different" { x.id = UUID() }
+                    x.held = true
+                    source.current = [x]
+                    if path == "callback" || path == "permission" || path == "disconnect" {
+                        var stale = x
+                        stale.held = false
+                        current(stale)
+                    } else {
+                        phone.reconcileObservedCalls(at: start.advanced(by: .seconds(path == "late" ? 9 : 1)))
+                    }
+                    XCTAssertEqual(phone.calls.active.first?.event.held, true)
+                }
+                XCTAssertTrue(bus.phoneBusy && phone.callInProgress)
+                XCTAssertEqual(phone.calls.active.first?.id, x.id)
+                if ["different", "late", "permission", "disconnect"].contains(path) {
+                    XCTAssertNil(phone.calls.active.first?.connectedSince)
+                    XCTAssertTrue(bus.phoneCardVisible)
+                } else {
+                    XCTAssertEqual(phone.calls.active.first?.connectedSince, connected)
+                    XCTAssertFalse(bus.phoneCardVisible)
+                    XCTAssertEqual(phone.archive.history.calls, recorded)
+                }
+            }
+        }
+    }
+
+    @MainActor func testClearedCallCannotReappearThroughAnEmptyObserverAfterLockOrOwnerSwitch() throws {
+        for boundary in ["lock", "owner", "eraseWhileWaiting", "forgetWhileWaiting", "eraseAfterExpiry"] {
+            let source = RegistrationFixture()
+            let (bus, phone) = source.make()
+            var foreground = bus.conditions
+            var away = foreground
+            away.foreground = false
+            var x = PhoneObservation(id: UUID(), outgoing: false, connected: true, held: false, ended: false)
+            source.current = [x]
+            source.changed?(x)
+            phone.dismissCall(x.id)
+            phone.enterSettings()
+            if boundary == "lock" { phone.eraseHistory(.calls) }
+            phone.leaveSettings()
+            if boundary == "lock" { bus.link.vaultAccess = .locked }
+            bus.update(away)
+            source.current = []
+            if boundary == "lock" { bus.link.vaultAccess = .ready }
+            if boundary == "owner" {
+                foreground.owner = "next"
+                bus.link.owner = foreground.owner
+                source.record = PhoneArchive(owner: foreground.owner)
+                source.record?.preferences.savesCalls = true
+            }
+            bus.update(foreground)
+            if boundary == "eraseWhileWaiting" || boundary == "forgetWhileWaiting" || boundary == "eraseAfterExpiry" {
+                XCTAssertTrue(phone.calls.hasPendingReturns)
+                if boundary == "eraseAfterExpiry" {
+                    phone.reconcileObservedCalls(at: ContinuousClock.now.advanced(by: .seconds(9)))
+                    XCTAssertFalse(phone.calls.hasPendingReturns)
+                }
+                phone.enterSettings()
+                if boundary == "forgetWhileWaiting" { phone.forget() }
+                else { phone.eraseHistory(.calls) }
+                phone.leaveSettings()
+            }
+            XCTAssertFalse(phone.calls.hasPendingReturns)
+            let current = try XCTUnwrap(source.changed)
+            current(x)
+            XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible)
+            source.current = [x]
+            current(x)
+            XCTAssertTrue(bus.phoneBusy)
+            XCTAssertFalse(bus.phoneCardVisible)
+            XCTAssertTrue(phone.archive.history.calls.isEmpty)
+            x.ended = true
+            source.current = []
+            current(x)
+            XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible)
+            XCTAssertTrue(phone.archive.history.calls.isEmpty)
+            let fresh = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+            source.current = [fresh]
+            current(fresh)
+            XCTAssertTrue(bus.phoneBusy && bus.phoneCardVisible)
+            XCTAssertEqual(phone.archive.history.calls.map(\.id), boundary == "forgetWhileWaiting" ? [] : [fresh.id])
+        }
+    }
+
+    @MainActor func testRepeatedDeparturesCannotRenewCallOrNoteRecoveryInAVerifiedLocalRoom() throws {
+        let source = RegistrationFixture()
+        var archive = try XCTUnwrap(source.record)
+        archive.owner = nil
+        let revision = UUID()
+        let start = ContinuousClock.now
+        let date = Date.now
+        var calls = ObservedCalls()
+        var window = ObservationWindow()
+        var notes = NoteRecovery()
+        let scope = notes.connected(date: date, at: start)
+        let x = PhoneObservation(id: UUID(), outgoing: true, connected: false, held: false, ended: false)
+        calls.receive(x, now: date)
+        calls.dismiss(x.id)
+        window.observe(x, at: start)
+        let first = try XCTUnwrap(PhoneInterruption(archive: archive, registration: revision, calls: calls,
+                                                   window: window, notes: notes, date: date, at: start))
+        let empty = try XCTUnwrap(first.resume(archive: archive, registration: revision, snapshot: [],
+                                               at: start.advanced(by: .seconds(6))))
+        XCTAssertFalse(empty.calls.busy)
+        XCTAssertTrue(empty.calls.hasPendingReturns && empty.window.monitoring)
+        let repeated = try XCTUnwrap(PhoneInterruption(archive: archive, registration: revision, calls: empty.calls,
+            window: empty.window, notes: empty.notes, date: date.addingTimeInterval(7), at: start.advanced(by: .seconds(7))))
+        let before = try XCTUnwrap(repeated.resume(archive: archive, registration: revision, snapshot: [x],
+                                                   at: start.advanced(by: .seconds(8))))
+        XCTAssertTrue(before.calls.hasPendingReturns && before.window.monitoring)
+        var after = try XCTUnwrap(repeated.resume(archive: archive, registration: revision, snapshot: [x],
+                                                 at: start.advanced(by: .seconds(9))))
+        XCTAssertFalse(after.calls.hasPendingReturns || after.window.monitoring || after.calls.busy)
+        XCTAssertFalse(after.calls.receive(x, now: date))
+        XCTAssertTrue(after.calls.receive(x, now: date, confirmedActive: true))
+        XCTAssertEqual(after.calls.card?.id, x.id)
+        var onTime = after.notes
+        let end = start.advanced(by: .seconds(120))
+        let wall = date.addingTimeInterval(120)
+        let permission = onTime.connected(date: wall, at: end)
+        XCTAssertEqual(permission, scope)
+        var helper = NoteOutbox()
+        helper.interrupted(scope: scope, at: start)
+        XCTAssertTrue(helper.queue(note(), date: date.addingTimeInterval(5), at: start.advanced(by: .seconds(5))))
+        let queued = try XCTUnwrap(helper.next(scope: permission, at: end))
+        XCTAssertEqual(onTime.check(queued, date: wall, at: end), .accept)
+        XCTAssertNotEqual(after.notes.connected(date: date.addingTimeInterval(121),
+                                                at: start.advanced(by: .seconds(121))), scope)
+        XCTAssertNil(repeated.resume(archive: archive, registration: UUID(), snapshot: [x],
+                                     at: start.advanced(by: .seconds(8))))
+        archive.owner = "paired"
+        XCTAssertNil(repeated.resume(archive: archive, registration: revision, snapshot: [x],
+                                     at: start.advanced(by: .seconds(8))))
+    }
+
     @MainActor func testShortForegroundLossRechecksCallsAndKeepsStartDismissalAndExpiry() throws {
         for cover in ["visible", "hidden", "expired", "different", "missing"] {
             let source = RegistrationFixture()

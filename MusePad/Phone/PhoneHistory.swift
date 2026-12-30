@@ -173,21 +173,54 @@ struct ObservedCalls: Equatable {
     // original display time and dismissal across a longer route change,
     // but never restore on a delayed callback alone.
     private var absent = [Active]()
+    // Only a return from a suspended observer gets this shorter deadline.
+    // Another departure before confirmation must not start a fresh window.
+    private var returnLimits = [UUID: ContinuousClock.Instant]()
+    private var recheckOnly = [UUID]()
     var trackedIDs: Set<UUID> { Set(active.map(\.id)).union(absent.map(\.id)) }
-    func needsConfirmation(_ id: UUID) -> Bool { absent.contains { $0.id == id } }
+    var exclusionIDs: Set<UUID> { trackedIDs.union(recheckOnly) }
+    var hasPendingReturns: Bool { !returnLimits.isEmpty }
+    func awaitingReturn(_ id: UUID) -> Bool { returnLimits[id] != nil }
+    func needsConfirmation(_ id: UUID) -> Bool {
+        absent.contains { $0.id == id } || recheckOnly.contains(id)
+    }
 
-    // Never make a saved call active. Only a matching, live observation
-    // can inherit the start time or the owner's decision to hide its card.
-    func awaitingConfirmation(in snapshot: [PhoneObservation]) -> Self {
+    // The first foreground snapshot may still be empty. Preserve the old
+    // metadata out of sight until a matching live observation confirms it.
+    func awaitingConfirmation(in snapshot: [PhoneObservation], window: ObservationWindow,
+                              departed: ContinuousClock.Instant, at now: ContinuousClock.Instant) -> Self {
         var result = Self()
-        result.absent = (active + absent).filter { prior in
-            snapshot.contains { current in
-                !current.ended && current.id == prior.id && current.outgoing == prior.event.outgoing &&
-                    (!prior.event.connected || current.connected)
-            }
+        result.ended = ended
+        result.recheckOnly = recheckOnly
+        for prior in active + absent {
+            let id = prior.id
+            guard let limit = returnLimits[id] ?? window.returnLimit(id, departing: departed) else { continue }
+            result.absent.append(prior)
+            result.returnLimits[id] = limit
         }
         result.hidden = hidden.intersection(result.trackedIDs)
+        result.discardReturns(at: now)
+        for event in snapshot { result.discardReturns(at: now, checking: event) }
         return result
+    }
+
+    /// On expiry retain no clock, state or dismissal. A stale delegate
+    /// callback alone still cannot make the old ID an active call.
+    mutating func discardReturns(at now: ContinuousClock.Instant? = nil, checking event: PhoneObservation? = nil) {
+        guard hasPendingReturns else { return }
+        let retired = returnLimits.compactMap { id, limit -> UUID? in
+            guard let now, now <= limit else { return id }
+            guard let event, event.id == id else { return nil }
+            guard !event.ended, let old = absent.first(where: { $0.id == id }),
+                  old.event.outgoing == event.outgoing, !old.event.connected || event.connected else { return id }
+            return nil
+        }
+        guard !retired.isEmpty else { return }
+        for id in retired { returnLimits[id] = nil }
+        absent.removeAll { retired.contains($0.id) }
+        hidden.subtract(retired)
+        recheckOnly.append(contentsOf: retired)
+        if recheckOnly.count > 128 { recheckOnly.removeFirst(recheckOnly.count - 128) }
     }
 
     var busy: Bool { !active.isEmpty }
@@ -216,9 +249,11 @@ struct ObservedCalls: Equatable {
     mutating func receive(_ event: PhoneObservation, now: Date, confirmedActive: Bool = false) -> Bool {
         guard !ended.contains(event.id) else { return false }
         let missing = absent.first(where: { $0.id == event.id })
-        guard missing == nil || event.ended || confirmedActive else { return false }
+        guard !needsConfirmation(event.id) || event.ended || confirmedActive else { return false }
         let previous = active.first(where: { $0.id == event.id })
         guard previous?.event != event else { return false }
+        returnLimits[event.id] = nil
+        recheckOnly.removeAll { $0 == event.id }
         absent.removeAll { $0.id == event.id }
         active.removeAll { $0.id == event.id }
         if event.ended {
@@ -241,7 +276,9 @@ struct ObservedCalls: Equatable {
         absent.append(contentsOf: active.filter { !live.contains($0.id) })
         if absent.count > 128 { absent.removeFirst(absent.count - 128) }
         active.removeAll { !live.contains($0.id) }
-        hidden.formIntersection(trackedIDs)
+        let tracked = trackedIDs
+        hidden.formIntersection(tracked)
+        returnLimits = returnLimits.filter { tracked.contains($0.key) }
         selectConnected()
     }
 }
@@ -258,6 +295,11 @@ struct ObservationWindow {
     }
     private var entries: [UUID: Entry] = [:]
     var monitoring: Bool { !entries.isEmpty }
+
+    func returnLimit(_ id: UUID, departing: ContinuousClock.Instant) -> ContinuousClock.Instant? {
+        guard let entry = entries[id] else { return nil }
+        return min(entry.missing ?? departing, departing).advanced(by: .seconds(8))
+    }
 
     func retaining(_ ids: Set<UUID>) -> Self {
         var result = self
@@ -281,6 +323,7 @@ struct ObservationWindow {
 
     mutating func refresh(_ current: Set<UUID>, at now: ContinuousClock.Instant,
                           calls: inout ObservedCalls) {
+        calls.discardReturns(at: now)
         var keep = Set(calls.active.map(\.id))
         for observed in calls.active {
             let id = observed.id
@@ -301,7 +344,7 @@ struct ObservationWindow {
         // Stop polling an absent call at its original observation expiry.
         let tracked = calls.trackedIDs
         entries = entries.filter { id, entry in
-            keep.contains(id) || (tracked.contains(id) && now < entry.expiry)
+            keep.contains(id) || calls.awaitingReturn(id) || (tracked.contains(id) && now < entry.expiry)
         }
     }
 }
