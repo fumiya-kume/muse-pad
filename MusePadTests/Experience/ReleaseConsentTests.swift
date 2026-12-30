@@ -130,6 +130,47 @@ final class ReleaseConsentTests: XCTestCase {
         }
     }
 
+    @MainActor func testOfflineIntermediateLaunchSuppliesPreviousVersionWithoutPostingAStaleUpdate() async throws {
+        let store = try ConsentSandbox()
+        defer { store.dispose() }
+        try store.grantOriginalVersion()
+        let thread = try store.thread()
+        var notifications = [String]()
+        for version in ["1.1", "1.2", "1.2"] {
+            let launch = store.launch(version, connected: false)
+            let bus = launch.bus
+            bus.link.owner = store.owner
+            bus.link.vaultAccess = .ready
+            bus.link.status = .offline
+            bus.update(RoomConditions(foreground: true, linked: true, owner: store.owner))
+            XCTAssertTrue(launch.releases.refreshOptIn)
+            XCTAssertEqual(try store.lastVersion(), "1.0")
+            XCTAssertTrue(store.posts.isEmpty)
+            bus.update(RoomConditions())
+        }
+        let latest = store.launch("1.3", connected: false)
+        let delivery = expectation(description: "Only the installed version is announced")
+        latest.bus.postUpdate = { message, id, allowed, commit in
+            XCTAssertTrue(allowed())
+            XCTAssertEqual(id.uuidString, thread)
+            try commit()
+            notifications.append(message)
+            delivery.fulfill()
+            throw URLError(.networkConnectionLost)
+        }
+        store.connect(latest.bus)
+        await fulfillment(of: [delivery], timeout: 2)
+        latest.bus.update(RoomConditions())
+        XCTAssertEqual(try store.lastVersion(), "1.3")
+        XCTAssertEqual(notifications, [
+            "MusePad 1.3 (previously 1.2). Please check device.guide again for supported capabilities."
+        ])
+        let again = store.launch("1.3")
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertTrue(store.posts.isEmpty)
+        again.bus.update(RoomConditions())
+    }
+
     @MainActor func testPreflightFailureDoesNotConsumeGrantAndColdStartCanRetry() async throws {
         let store = try ConsentSandbox()
         defer { store.dispose() }

@@ -125,6 +125,39 @@ extension ReleaseBehaviorTests {
         }
     }
 
+    func testObservedVersionIsIndependentOfReceiptsThroughOfflineUpdatesRefusalsAndRollback() throws {
+        let grant = ReleaseConsent(owner: "unit", last: "1.0", thread: UUID())
+        let legacy = try JSONEncoder().encode(grant)
+        XCTAssertNil(try LinkWire.object(legacy)["pendingChange"])
+        let baseline = try JSONDecoder().decode(ReleaseConsent.self, from: legacy)
+        XCTAssertEqual(baseline.observing("v1.0.0"), baseline)
+        let rolledBack = baseline.observing("1.1").observing("1.0")
+        XCTAssertEqual(rolledBack, baseline)
+        XCTAssertNil(rolledBack.submitted("1"))
+        let first = try XCTUnwrap(baseline.observing("1.1").submitted("1.1"))
+        let offline = first.observing("1.2")
+        XCTAssertEqual(offline.last, "1.1")
+        XCTAssertEqual(offline.observing("v1.2.0"), offline)
+        let next = offline.observing("1.3")
+        let restored = try JSONDecoder().decode(ReleaseConsent.self, from: JSONEncoder().encode(next))
+        XCTAssertTrue(restored.notice("1.3").contains("(previously 1.2)"))
+        XCTAssertTrue(restored.needsNotice(for: "1.3"))
+        XCTAssertEqual(restored.thread, grant.thread)
+        let attempt = try XCTUnwrap(restored.submitted("1.3"))
+        let retry = try XCTUnwrap(restored.recovering("1.3", saved: attempt, failure: LinkFailure.http(429, 90),
+                                                    now: .now, uptime: 50))
+        XCTAssertEqual(retry.notice("1.3"), restored.notice("1.3"))
+        XCTAssertTrue(retry.needsNotice(for: "1.3"))
+        let back = retry.observing("1.1")
+        XCTAssertEqual(back.retryWait(at: .init(wall: .now, elapsed: 70)), 70)
+        XCTAssertNil(back.submitted("1.1"))
+        let upgrade = back.observing("1.4")
+        XCTAssertTrue(upgrade.notice("1.4").contains("(previously 1.1)"))
+        let sent = try XCTUnwrap(upgrade.submitted("1.4"))
+        XCTAssertFalse(sent.needsNotice(for: "1.4"))
+        XCTAssertNil(sent.observing("1.1").observing("1.4").submitted("1.4"))
+    }
+
     func testVersionReceiptSurvivesRollbackAndOlderConsentWithoutAHistory() throws {
         let grant = ReleaseConsent(owner: "unit", last: "1.0", thread: UUID())
         let original = try JSONEncoder().encode(grant)

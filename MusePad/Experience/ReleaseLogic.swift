@@ -219,9 +219,21 @@ struct ReleaseConsent: Codable, Equatable {
     private(set) var retryAfter: Date?
     private(set) var serviceDelay: LinkCooldown?
 
+    // A launch can observe an upgrade without a usable connection. Keep
+    // that change separate from the durable submission and retry markers.
+    private struct Change: Codable, Equatable {
+        let previous: String
+        let installed: String
+    }
+    private var pendingChange: Change?
+
     func restored(at now: LinkInstant) -> Self? {
         guard serviceDelay?.isValidRetry != false,
               retryAfter?.timeIntervalSinceReferenceDate.isFinite != false else { return nil }
+        if let change = pendingChange {
+            guard let from = CabinVersion(change.previous), let to = CabinVersion(change.installed),
+                  from != to else { return nil }
+        }
         var copy = self
         copy.serviceDelay = LinkCooldown.restoredRetry(serviceDelay, deadline: retryAfter, at: now)
         if copy.serviceDelay == nil { copy.retryAfter = nil }
@@ -238,9 +250,32 @@ struct ReleaseConsent: Codable, Equatable {
         self.thread = thread
     }
 
+    /// Record the most recent version seen by this registration, including
+    /// offline launches. A second launch of the same version keeps its source.
+    func observing(_ current: String) -> Self {
+        let source = pendingChange?.installed ?? last
+        guard let installed = CabinVersion(current), let previous = CabinVersion(source),
+              previous != installed else { return self }
+        var copy = self
+        if installed == CabinVersion(last) || announced?.contains(installed.text) == true {
+            // A rollback to the stored baseline or an announced version
+            // cannot earn another post, even for grants predating the ledger.
+            copy.last = current
+            copy.pendingChange = nil
+        } else {
+            copy.pendingChange = Change(previous: source, installed: current)
+        }
+        return copy
+    }
+
+    private func sourceVersion(for current: String) -> String {
+        guard let change = pendingChange else { return last }
+        return CabinVersion(change.installed) == CabinVersion(current) ? change.previous : change.installed
+    }
+
     func needsNotice(for current: String) -> Bool {
-        guard let installed = CabinVersion(current), let previous = CabinVersion(last),
-              installed != previous else { return false }
+        guard let installed = CabinVersion(current), let baseline = CabinVersion(last), installed != baseline,
+              let previous = CabinVersion(sourceVersion(for: current)), installed != previous else { return false }
         return announced?.contains(installed.text) != true
     }
 
@@ -248,6 +283,7 @@ struct ReleaseConsent: Codable, Equatable {
         guard needsNotice(for: current), let version = CabinVersion(current) else { return nil }
         var copy = self
         copy.last = current
+        copy.pendingChange = nil
         copy.retryAfter = nil
         copy.serviceDelay = nil
         copy.announced = (announced ?? []).union([version.text])
@@ -276,6 +312,7 @@ struct ReleaseConsent: Codable, Equatable {
 
     func notice(_ current: String) -> String {
         // Both version strings have already passed the strict numeric parser.
-        "MusePad " + current + " (previously " + last + "). Please check device.guide again for supported capabilities."
+        "MusePad " + current + " (previously " + sourceVersion(for: current) +
+            "). Please check device.guide again for supported capabilities."
     }
 }

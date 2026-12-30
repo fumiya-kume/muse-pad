@@ -195,12 +195,12 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                 refreshOptIn = true
             }
         }
-        if var observed = consent, let installed = CabinVersion(current), installed != CabinVersion(observed.last),
-           observed.announced?.contains(installed.text) == true, recordMatches(observed) {
-            // A rollback to a previously announced version needs no notice,
-            // but supplies the correct previous version for the next change.
-            observed.last = current
-            do { try persist(observed); consent = observed } catch { return }
+        if status.foreground, let saved = consent {
+            let observed = saved.observing(current)
+            if observed != saved {
+                guard recordMatches(saved) else { return }
+                do { try persist(observed); consent = observed } catch { return }
+            }
         }
         guard maySend else { cancelRefresh(); return }
         guard !retryOnReconnect, refresh == nil, versionChanged, let choice = consent, let bus,
