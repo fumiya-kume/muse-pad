@@ -328,11 +328,144 @@ struct VoiceNoteActions: View {
     }
 }
 
+/// A popover may outlive its presenter. Tie each touch to the original
+/// composer, reply, registration and access decision. Stopping the visible
+/// reply remains possible even when the settings are locked.
+@MainActor final class ReplyVolumeAccess: Identifiable {
+    let id = UUID()
+    private let reply: UUID
+    private let target: VoiceNoteDestination
+    private let session: UUID
+    private let destination: UInt64
+    private let permission: TrainingReviewAccess?
+    private var active = true
+
+    init?(reply: UUID, composer: VoiceNoteComposer, room: RoomController, media: MuseMedia) {
+        guard let owner = media.owner else { return nil }
+        self.reply = reply
+        session = room.accessSession
+        destination = room.bus.shortcutDestinationRevision
+        target = VoiceNoteDestination(owner: owner, bus: room.bus, generation: media.generation, composer: composer)
+        permission = room.settingsAllowed
+            ? TrainingReviewAccess(room.bus, locallyUnlocked: room.unlocked, settingsSession: room.accessSession) : nil
+        guard visible(room, media) else { return nil }
+    }
+
+    func visible(_ room: RoomController, _ media: MuseMedia) -> Bool {
+        active && room.foreground && room.accessSession == session && media.speechID == reply &&
+            room.bus.shortcutDestinationRevision == destination &&
+            media.owner == target.owner && media.canCall && media.call == nil && media.sound == nil &&
+            room.bus.media.announcement && target.mayContinueUpload(room.bus, generation: media.generation)
+    }
+
+    func canAdjust(_ room: RoomController, _ media: MuseMedia) -> Bool {
+        guard visible(room, media), room.settingsAllowed, let permission else { return false }
+        return permission == TrainingReviewAccess(room.bus, locallyUnlocked: room.unlocked, settingsSession: session)
+    }
+
+    func change(_ level: Double, room: RoomController, media: MuseMedia) {
+        guard level.isFinite, (0...100).contains(level), canAdjust(room, media) else { return }
+        media.applyGain(Int(level.rounded()), feedback: false)
+    }
+
+    func stop(room: RoomController, media: MuseMedia) {
+        guard visible(room, media) else { return }
+        invalidate()
+        room.bus.linkAudio.stopSpeech()
+        if media.speechID == reply { media.stopReply() }
+    }
+
+    func invalidate() { active = false }
+}
+
+struct ReplyVolumePanel: View {
+    let volume: Binding<Double>?
+    let stop: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Button(role: .destructive, action: stop) {
+                    Label(cabinText("Stop", "停止", "停止", "停止"), systemImage: "stop.fill")
+                        .font(.headline).lineLimit(1).minimumScaleFactor(0.65)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel(cabinText("Stop reading aloud", "読み上げを停止", "停止朗读", "停止朗讀"))
+                .accessibilityIdentifier("note.reply.stop")
+                Spacer(minLength: 4)
+                Button(action: close) {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 24))
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(cabinText("Close", "閉じる", "关闭", "關閉"))
+                .accessibilityIdentifier("note.reply.close")
+                .keyboardShortcut(.cancelAction)
+            }
+            ViewThatFits(in: .vertical) {
+                adjustment.fixedSize(horizontal: false, vertical: true)
+                ScrollView { adjustment }
+            }
+        }
+        .padding(12)
+        .frame(width: 238)
+        .presentationCompactAdaptation(.popover)
+    }
+
+    @ViewBuilder private var adjustment: some View {
+        if let volume {
+            let title = cabinText("MusePad volume", "MusePadの音量", "MusePad 音量", "MusePad 音量")
+            VStack(spacing: 2) {
+                HStack(spacing: 7) {
+                    Text(title).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Text("\(Int(volume.wrappedValue))%").monospacedDigit().lineLimit(1)
+                        .minimumScaleFactor(0.65).layoutPriority(1)
+                }
+                .font(.subheadline)
+                Slider(value: volume, in: 0...100, step: 1)
+                    .frame(minHeight: 44)
+                    .accessibilityLabel(title)
+                    .accessibilityValue("\(Int(volume.wrappedValue))%")
+                    .accessibilityIdentifier("note.reply.volume")
+            }
+        } else {
+            Text(cabinText("Volume settings are locked.", "音量設定はロックされています。",
+                           "音量设置已锁定。", "音量設定已鎖定。"))
+                .font(.subheadline).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct ReplyVolumeReview: View {
+    @ObservedObject var media: MuseMedia
+    @ObservedObject var room: RoomController
+    @ObservedObject var bus: RoomBus
+    let access: ReplyVolumeAccess
+    let close: () -> Void
+
+    var body: some View {
+        ReplyVolumePanel(volume: gain, stop: {
+            access.stop(room: room, media: media)
+            close()
+        }, close: close)
+        .onChange(of: access.visible(room, media), initial: true) { _, valid in if !valid { close() } }
+        .onDisappear { access.invalidate() }
+    }
+
+    private var gain: Binding<Double>? {
+        guard access.canAdjust(room, media) else { return nil }
+        return Binding(get: { access.canAdjust(room, media) ? Double(media.volume) : 0 },
+                       set: { access.change($0, room: room, media: media) })
+    }
+}
+
 struct NoteButtons: View {
     @ObservedObject var media: MuseMedia
     @EnvironmentObject private var room: RoomController
     @State private var composer: VoiceNoteComposer?
     @State private var review = false
+    @State private var replyAccess: ReplyVolumeAccess?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -340,6 +473,24 @@ struct NoteButtons: View {
                 VoiceNoteActions(seconds: media.noteSeconds,
                                  discard: { media.stopNote(send: false) },
                                  send: { media.stopNote(send: true) })
+            } else if let id = media.speechID {
+                Button {
+                    guard let composer, replyAccess == nil else { return }
+                    replyAccess = ReplyVolumeAccess(reply: id, composer: composer, room: room, media: media)
+                } label: {
+                    Image(systemName: "speaker.wave.2.fill").font(.system(size: 21, weight: .medium))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(cabinText("Reply volume and stop", "返信の音量と読み上げ停止",
+                                             "回复音量和停止朗读", "回覆音量和停止朗讀"))
+                .accessibilityIdentifier("note.reply.controls")
+                .popover(item: $replyAccess) { access in
+                    ReplyVolumeReview(media: media, room: room, bus: room.bus, access: access) {
+                        dismiss(access)
+                    }
+                }
+                .id(id)
             } else {
                 Button { review = true } label: {
                     Image(systemName: "waveform.badge.plus").font(.system(size: 21, weight: .medium))
@@ -353,7 +504,15 @@ struct NoteButtons: View {
             }
         }
         .onAppear { if composer == nil { composer = VoiceNoteComposer(room: room) } }
+        .onChange(of: media.speechID) { _, _ in
+            if let replyAccess { dismiss(replyAccess) }
+            review = false
+        }
+        .onChange(of: room.foreground) { _, active in
+            if !active, let replyAccess { dismiss(replyAccess) }
+        }
         .onDisappear {
+            if let replyAccess { dismiss(replyAccess) }
             if let composer { media.dismissNote(composer) }
             composer = nil
             review = false
@@ -372,6 +531,11 @@ struct NoteButtons: View {
                            "話したあと1秒間の無音、または55秒で選択中のチャットへ送信します。×で破棄できます。",
                  "静音 1 秒或录满 55 秒后，会向选中的聊天发送一条录音。轻点 × 即可丢弃。", "靜默 1 秒或錄滿 55 秒後，會將一則錄音傳送至所選聊天。點一下 × 即可捨棄。"))
         }
+    }
+
+    private func dismiss(_ access: ReplyVolumeAccess) {
+        access.invalidate()
+        if replyAccess === access { replyAccess = nil }
     }
 }
 #endif

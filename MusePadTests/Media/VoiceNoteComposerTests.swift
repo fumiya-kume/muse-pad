@@ -97,6 +97,112 @@ import XCTest
 }
 
 final class VoiceNoteComposerTests: XCTestCase {
+    @MainActor func testVisibleReplyVolumeRequiresCurrentOwnerButStoppingIsAlwaysAvailable() throws {
+        let f = try NoteRoom()
+        let old = UserDefaults.standard.object(forKey: "voice.gain")
+        defer {
+            f.media.stopReply()
+            f.close()
+            UserDefaults.standard.set(old, forKey: "voice.gain")
+        }
+        f.bus.passcodeSet = true
+        f.bus.trustedDevicePresent = true
+        f.bus.link.sending = true
+        f.media.applyGain(30, feedback: false)
+        let (id, _) = try f.syntheticReply()
+        let composer = try XCTUnwrap(VoiceNoteComposer(room: f.room))
+        @MainActor func review() throws -> ReplyVolumeAccess {
+            try XCTUnwrap(ReplyVolumeAccess(reply: id, composer: composer, room: f.room, media: f.media))
+        }
+        let access = try review()
+        access.change(31, room: f.room, media: f.media)
+        XCTAssertEqual(f.media.volume, 31)
+        XCTAssertFalse(f.media.choices.allowVolume, "A direct adjustment must not grant remote access")
+        for value in [Double.nan, -1, 101] { access.change(value, room: f.room, media: f.media) }
+        XCTAssertEqual(f.media.volume, 31)
+        f.bus.trustedDevicePresent = false
+        XCTAssertFalse(access.canAdjust(f.room, f.media))
+        f.bus.trustedDevicePresent = true
+        access.change(32, room: f.room, media: f.media)
+        XCTAssertEqual(f.media.volume, 31, "A reconnected phone cannot validate the old sheet")
+        let restored = try review()
+        restored.change(32, room: f.room, media: f.media)
+        XCTAssertEqual(f.media.volume, 32)
+        f.bus.trustedDevicePresent = false
+        let locked = try review()
+        locked.change(70, room: f.room, media: f.media)
+        XCTAssertEqual(f.media.volume, 32)
+        var cancellations = 0
+        f.bus.linkAudio.stopSpeech = { cancellations += 1 }
+        locked.stop(room: f.room, media: f.media)
+        locked.stop(room: f.room, media: f.media)
+        XCTAssertEqual(cancellations, 1)
+        XCTAssertNil(f.media.speechID)
+        XCTAssertEqual(f.media.volume, 32)
+    }
+
+    @MainActor func testDismissedControlsCannotChangeOrStopAnotherReply() throws {
+        let f = try NoteRoom()
+        let old = UserDefaults.standard.object(forKey: "voice.gain")
+        defer {
+            f.media.stopReply()
+            f.close()
+            UserDefaults.standard.set(old, forKey: "voice.gain")
+        }
+        f.bus.passcodeSet = false
+        f.media.applyGain(70, feedback: false)
+        let (id, _) = try f.syntheticReply()
+        let composer = try XCTUnwrap(VoiceNoteComposer(room: f.room))
+        let access = try XCTUnwrap(ReplyVolumeAccess(reply: id, composer: composer, room: f.room, media: f.media))
+        f.media.stopReply()
+        let (next, _) = try f.syntheticReply()
+        XCTAssertNil(ReplyVolumeAccess(reply: id, composer: composer, room: f.room, media: f.media))
+        access.change(0, room: f.room, media: f.media)
+        access.stop(room: f.room, media: f.media)
+        XCTAssertEqual(f.media.speechID, next)
+        let current = try XCTUnwrap(ReplyVolumeAccess(reply: next, composer: composer, room: f.room, media: f.media))
+        XCTAssertTrue(current.canAdjust(f.room, f.media))
+        current.invalidate()
+        current.change(0, room: f.room, media: f.media)
+        let reopened = try XCTUnwrap(ReplyVolumeAccess(reply: next, composer: composer, room: f.room, media: f.media))
+        f.room.foreground = false
+        reopened.change(1, room: f.room, media: f.media)
+        f.media.dismissNote(composer)
+        f.room.foreground = true
+        reopened.change(2, room: f.room, media: f.media)
+        reopened.stop(room: f.room, media: f.media)
+        XCTAssertEqual(f.media.speechID, next)
+        XCTAssertEqual(f.media.volume, 70)
+        let visible = try XCTUnwrap(VoiceNoteComposer(room: f.room))
+        let fresh = try XCTUnwrap(ReplyVolumeAccess(reply: next, composer: visible, room: f.room, media: f.media))
+        fresh.change(0, room: f.room, media: f.media)
+        XCTAssertNil(f.media.speechID)
+        XCTAssertEqual(f.media.volume, 0)
+    }
+
+    @MainActor func testReplyControlsReuseTheNoteButtonAndFitNarrowLargeType() throws {
+        let f = try NoteRoom()
+        defer { f.media.stopReply(); f.close() }
+        _ = try f.syntheticReply()
+        let button = NoteButtons(media: f.media).environmentObject(f.room)
+            .environment(\.dynamicTypeSize, .accessibility5)
+        let host = UIHostingController(rootView: button)
+        host.safeAreaRegions = []
+        let size = host.sizeThatFits(in: CGSize(width: 44, height: 44))
+        XCTAssertEqual(size.width, 44, accuracy: 0.5)
+        XCTAssertEqual(size.height, 44, accuracy: 0.5)
+        for permitted in [true, false] {
+            let controls = ReplyVolumePanel(volume: permitted ? .constant(100) : nil, stop: {}, close: {})
+                .environment(\.dynamicTypeSize, .accessibility5)
+            let panel = UIHostingController(rootView: controls)
+            panel.safeAreaRegions = []
+            let fitted = panel.sizeThatFits(in: CGSize(width: 240, height: 184))
+            XCTAssertLessThanOrEqual(fitted.width, 240)
+            XCTAssertGreaterThanOrEqual(fitted.height, 44)
+            XCTAssertLessThanOrEqual(fitted.height, 184.5)
+        }
+    }
+
     @MainActor func testLocalReplyKeepsVoiceAndAdjustsOnlyTheCurrentPlayer() async throws {
         let f = try NoteRoom()
         let old = UserDefaults.standard.object(forKey: "voice.gain")
