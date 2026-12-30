@@ -37,6 +37,13 @@ import XCTest
         try self.handle?(request)
     }
 
+    /// Interrupt just the response being tested, leaving the authenticated
+    /// channel available for a later, independent owner decision.
+    func reset(_ stream: UInt64) throws {
+        let reset = LinkProto.bytes(5, LinkProto.number(1, 1))
+        try mux.receive(LinkProto.bytes(1, LinkProto.number(1, stream) + reset))
+    }
+
     func send(_ stream: UInt64, status: Int? = nil, body: Data = Data(),
               headers: [(String, String)] = [], end: Bool = false) throws {
         var data = Data()

@@ -12,7 +12,10 @@ import XCTest
     var chat = LinkDestination.main
     var sends = 0
     var archive = Data()
-    var loseReceipt = false
+    enum Receipt {
+        case identified, empty(Int), noResponse, interrupted
+    }
+    var receipt = Receipt.identified
     lazy var media = MuseMedia(bus: bus, storage: MediaStorage(container: directory))
 
     init(bus supplied: RoomBus? = nil) {
@@ -42,10 +45,18 @@ import XCTest
             }
             self.archive.append(event.body)
             guard event.closed else { return }
-            let response: Data
-            if self.loseReceipt { response = Data() }
-            else { response = try LinkWire.encode(["result": ["message_id": "approved"]]) }
-            try self.peer.send(event.stream, status: 200, body: response, end: true)
+            switch self.receipt {
+            case .identified:
+                let response = try LinkWire.encode(["result": ["message_id": "approved"]])
+                try self.peer.send(event.stream, status: 200, body: response, end: true)
+            case .empty(let status):
+                try self.peer.send(event.stream, status: status, end: true)
+            case .noResponse:
+                try self.peer.reset(event.stream)
+            case .interrupted:
+                try self.peer.send(event.stream, status: 200, end: false)
+                try self.peer.reset(event.stream)
+            }
         }
     }
 
@@ -521,13 +532,44 @@ extension TrainerTests {
         XCTAssertEqual(media.choices.method, .paused)
     }
 
+    @MainActor func testNativeTrainingNeedsACompleteReceiptButNoReplyIdentifier() async throws {
+        let sample = try enrollmentFixture()
+        let cases: [(TrainingRoom.Receipt, WakeEnrollment.Transfer)] = [
+            (.empty(200), .sent), (.empty(204), .sent), (.interrupted, .unconfirmed)
+        ]
+        for (receipt, expected) in cases {
+            let room = TrainingRoom()
+            defer { room.clear() }
+            let set = try room.prepare(sample.label, samples: sample.recordings)
+            room.receipt = receipt
+            let media = room.media
+            let flow = try media.requestTrainingSend()
+            await flow.work?.value
+            let approval = flow.decision
+            media.approveTransfer(flow, decision: approval, manual: false, checkedChat: false)
+            await flow.work?.value
+            XCTAssertEqual(room.sends, 1)
+            XCTAssertNil(media.training)
+            XCTAssertEqual(media.choices.enrollment?.transfer, expected)
+            let saved = try media.storage.read(owner: room.owner)
+            XCTAssertEqual(saved.enrollment?.id, set.id)
+            XCTAssertEqual(saved.enrollment?.transfer, expected)
+            XCTAssertNil(saved.trained)
+            XCTAssertEqual(media.trainingStatus()["setup"] as? String, expected == .sent ? "sent" : "recorded")
+            media.approveTransfer(flow, decision: approval, manual: false, checkedChat: true)
+            XCTAssertEqual(room.sends, 1)
+            XCTAssertEqual(room.peer.seen.filter { $0.path == "/chat/stream" }.count, 1)
+            if expected == .sent { XCTAssertThrowsError(try media.requestTrainingSend()) }
+        }
+    }
+
     @MainActor func testNativeTransferLossNeedsFreshDecisionAndChatCheck() async throws {
         let room = TrainingRoom()
         defer { room.clear() }
         let sample = try enrollmentFixture()
         _ = try room.prepare(sample.label, samples: sample.recordings)
         let media = room.media
-        room.loseReceipt = true
+        room.receipt = .noResponse
         let send = try media.requestTrainingSend()
         await send.work?.value
         media.approveTransfer(send, decision: send.decision, manual: false, checkedChat: false)

@@ -134,6 +134,48 @@ final class LinkMaterialTests: XCTestCase {
         XCTAssertThrowsError(try main.check(LinkReply(status: 200, headers: [], body: Data([0]))))
     }
 
+    @MainActor func testReceiptNeedsCompletionButNoChatTurnIdentifier() async throws {
+        enum Response: CaseIterable { case noHeader, interrupted, empty, separateEnd, accepted, declined }
+        for mode in Response.allCases {
+            let peer = LinkTestService()
+            defer { peer.mux.close() }
+            let document = LinkMaterial(chat: .main, note: "Reference data",
+                attachment: LinkAttachment(file: "sample.zip", mime: "application/zip", bytes: Data([0, 1])))
+            let client = LinkChatClient(mux: peer.mux, node: "node")
+            peer.handle = { [weak peer] frame in
+                guard let peer, frame.kind == 2 else { return }
+                if frame.path == "/chat/subscribe" {
+                    try peer.send(frame.stream, status: 200)
+                    return
+                }
+                XCTAssertEqual(frame.path, "/chat/stream")
+                switch mode {
+                case .noHeader:
+                    try peer.reset(frame.stream)
+                case .interrupted, .separateEnd:
+                    try peer.send(frame.stream, status: 200)
+                    if mode == .interrupted { try peer.reset(frame.stream) }
+                    else { try peer.send(frame.stream, end: true) }
+                case .empty:
+                    try peer.send(frame.stream, status: 200, end: true)
+                case .accepted, .declined:
+                    let reply = try LinkWire.encode(["accepted": mode == .accepted])
+                    try peer.send(frame.stream, status: 202, body: reply, end: true)
+                }
+            }
+            do {
+                try await client.deliver(document, authorized: { true })
+                XCTAssertTrue([Response.empty, .accepted, .separateEnd].contains(mode))
+            } catch LinkFailure.uncertain {
+                XCTAssertTrue(mode == .noHeader || mode == .interrupted)
+            } catch LinkFailure.refused {
+                XCTAssertEqual(mode, .declined)
+            }
+            XCTAssertFalse(peer.mux.closed)
+            XCTAssertEqual(peer.seen.filter { $0.path == "/chat/stream" }.count, 1)
+        }
+    }
+
     @MainActor func testApprovedOggPartsShareOneDestinationAndNeverAwaitRepliesOrRepeat() async throws {
         for mode in ["ok", "changed", "lost", "timeout", "refused", "declined", "unapproved"] {
             let ambiguous = mode == "lost" || mode == "timeout"
