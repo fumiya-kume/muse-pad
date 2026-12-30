@@ -141,6 +141,51 @@ final class TextWakeTests: XCTestCase {
         XCTAssertTrue(f.sent.isEmpty)
     }
 
+    @MainActor func testRecognizedQuestionsAndQuotedCommandsReachChatIntact() async throws {
+        // Exercise only the text returned by the device. No assumption is
+        // made about which locales supply punctuation or quotation marks.
+        for (suffix, expected) in [(", next?", "next?"), ("、次？。", "次？。"),
+                                   ("：『終了して』", "『終了して』"), ("，取消？", "取消？"),
+                                   ("　「結束通話」", "「結束通話」"), (", “show weather”", "“show weather”"),
+                                   (", 'next'", "'next'"), (", stop?", "stop?")] {
+            let f = TextWakeRoom()
+            defer { f.close() }
+            f.bus.widgets = [RoomWidget(id: "sky", name: "Weather")]
+            for word in ["next", "次"] {
+                _ = try f.media.choices.shortcuts.register(word, rules: [
+                    ["command": "widget.show", "params": ["name": "Weather"]]
+                ], widgets: ["Weather"])
+            }
+            let request = try XCTUnwrap(AppleListener.postPhraseRequest(suffix))
+            XCTAssertEqual(request, expected)
+            f.recognize(request)
+            let delivery = try XCTUnwrap(f.media.pendingAction, suffix)
+            await delivery.value
+            XCTAssertEqual(f.sent, [expected], suffix)
+            XCTAssertEqual(f.attempts, 1)
+            XCTAssertNil(f.bus.selectedWidget)
+            XCTAssertNil(f.media.call)
+        }
+    }
+
+    @MainActor func testOrdinaryWakeSeparatorsRetainShortcutsAndUnquotedDismissals() throws {
+        for raw in ["", " 、 ", "…", " ？ ", "。！"] {
+            XCTAssertNil(AppleListener.postPhraseRequest(raw), raw)
+        }
+        let f = TextWakeRoom()
+        defer { f.close() }
+        f.recognize(try XCTUnwrap(AppleListener.postPhraseRequest(", that's all.")))
+        XCTAssertEqual(f.room.resting, .automatic)
+        XCTAssertNil(f.media.pendingAction)
+        f.bus.widgets = [RoomWidget(id: "sky", name: "Weather")]
+        let request = try XCTUnwrap(AppleListener.postPhraseRequest("、　show weather  "))
+        XCTAssertEqual(request, "show weather")
+        f.recognize(request)
+        XCTAssertEqual(f.bus.selectedWidget, "sky")
+        XCTAssertNil(f.media.pendingAction)
+        XCTAssertTrue(f.sent.isEmpty)
+    }
+
     @MainActor func testStaleOrBlockedRecognitionCannotWakeOrRunAShortcut() {
         enum Block: CaseIterable {
             case manual, muted, background, protectedData, presence, phone, unlockedAgain, changedOwner

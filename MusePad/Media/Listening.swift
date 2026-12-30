@@ -330,10 +330,17 @@ extension MuseMedia {
         // A one-breath request never constructs LiveAudioCall. Retire
         // old music receipts at this admission boundary as well.
         music.newConversation()
-        // A successful music stop takes precedence over the word “stop”.
-        if tryShortcut(text, live: nil, wakeAllowed: allowed) { return }
-        guard !SpokenText.goodbye(text, first: true), let send = bus.sendWakeText,
-              admission.permits(self), bus.revealWakeRequest(.chat), allowed() else { return }
+        // Quoting a command is a conversation. Check before shortcut
+        // normalization can discard the quotes. Preserve internal apostrophes.
+        let quotes = CharacterSet(charactersIn: "「」『』“”\"＂«»‘")
+        let quoted = text.rangeOfCharacter(from: quotes) != nil || text.first == "'" || text.last == "'"
+        if !quoted {
+            // A successful music stop takes precedence over the word “stop”.
+            if tryShortcut(text, live: nil, wakeAllowed: allowed) { return }
+            if SpokenText.goodbye(text, first: true) { return }
+        }
+        guard let send = bus.sendWakeText, admission.permits(self),
+              bus.revealWakeRequest(.chat), allowed() else { return }
         pendingAction = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, let action = self.pendingAction else { return }
             defer {

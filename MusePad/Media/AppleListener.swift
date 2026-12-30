@@ -84,6 +84,16 @@ import Speech
         }
     }
 
+    /// A recognition segment can include the delimiter after the name.
+    /// Leave questions and quoted words intact for the decision and the chat.
+    static func postPhraseRequest(_ suffix: String) -> String? {
+        let separators = ",，、.。．:：;；!！…-—"
+        let text = suffix.drop(while: { $0.isWhitespace || separators.contains($0) })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.contains(where: { !$0.isWhitespace && !$0.isPunctuation }) else { return nil }
+        return String(text.prefix(2_000))
+    }
+
     private func analyze(_ result: SFSpeechRecognitionResult) {
         let transcript = result.bestTranscription
         // Locate the exact end of an entire recognized prefix. Never forward
@@ -110,10 +120,9 @@ import Speech
                     suffix = String(chunk[cursor...])
                     if let first = suffix.first, first.isASCII && first.isLetter { continue }
                 }
-                suffix = suffix.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-                if !suffix.isEmpty {
+                if let request = Self.postPhraseRequest(suffix) {
                     possibleRequest = true
-                    if result.isFinal { report(.request(String(suffix.prefix(2_000)))) }
+                    if result.isFinal { report(.request(request)) }
                     return
                 }
                 if possibleRequest && !result.isFinal { return }
