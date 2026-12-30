@@ -125,6 +125,11 @@ struct BrowserSiteClear: Equatable {
                         self.stopPlayback()
                     }
                     self.endSessionSharing()
+                } else if let request = self.operation {
+                    // The initial owner check precedes the first web view.
+                    // Even a switch back to the same route retires this PIN.
+                    self.operation = nil
+                    self.bus?.retireQuestion(request)
                 }
             }
         bus.onChange { [weak self] next in self?.changed(next) }

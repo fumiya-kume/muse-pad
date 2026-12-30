@@ -6,7 +6,7 @@ enum WakeDestination { case shortcut, chat }
 
 /// The requester owns the lifetime of the exact data, scope and recipient.
 @MainActor struct OwnerQuestion {
-    enum Kind { case phone, widget }
+    enum Kind { case phone, widget, browser }
     let id: UUID
     let kind: Kind
     let title: String
@@ -158,7 +158,8 @@ struct RoomWidget: Identifiable, Equatable {
                 link.suspended != oldValue.suspended || link.awaitingCallEnd != oldValue.awaitingCallEnd ||
                 link.chatStorage != oldValue.chatStorage || link.chatGeneration != oldValue.chatGeneration ||
                 link.selection != oldValue.selection || link.selectionID != oldValue.selectionID ||
-                link.activeChat != oldValue.activeChat || link.chatCreating != oldValue.chatCreating {
+                link.activeChat != oldValue.activeChat || link.activeChatID != oldValue.activeChatID ||
+                link.chatCreating != oldValue.chatCreating {
                 // Never carry a partial local transcript into another chat,
                 // even if the selection returns before the recognition callback.
                 retireWakeRequest()

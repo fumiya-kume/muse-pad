@@ -154,6 +154,145 @@ final class PhoneRegistrationTests: XCTestCase {
         bus.link = next
     }
 
+    @MainActor func testChangedHistoryRetiresTheQuestionDuringOwnerVerificationOrDirectReview() async throws {
+        enum Edit: CaseIterable {
+            case sameSource, newSource, clearNotes, appendCall, updateCall, clearCalls
+
+            var operation: PhoneOperation {
+                switch self {
+                case .sameSource, .newSource, .clearNotes: return .notifications(limit: 1)
+                default: return .calls(kind: nil, query: nil, limit: 1)
+                }
+            }
+
+            func apply(to state: inout PhoneArchive) {
+                let now = Date.now
+                switch self {
+                case .sameSource, .newSource:
+                    let source = self == .sameSource ? "unit" : "different"
+                    state.preferences.knownSources.insert(source)
+                    state.history.record(PhoneNotice(id: UUID(), time: now, title: "sample",
+                                                     message: "new", bundleID: source), now: now)
+                case .clearNotes: state.history.eraseNotices()
+                case .clearCalls: state.history.eraseCalls()
+                case .appendCall, .updateCall:
+                    let id = self == .appendCall ? UUID() : (state.history.calls.first?.id ?? UUID())
+                    state.history.record(PhoneObservation(id: id, outgoing: true, connected: true,
+                                                          held: false, ended: true), now: now)
+                }
+            }
+        }
+        for edit in Edit.allCases {
+            for pin in [false, true] {
+                let source = RegistrationFixture()
+                let scope = try XCTUnwrap(edit.operation.readScope)
+                source.record?.preferences.reads[scope] = .ask
+                source.record?.preferences.knownSources = ["unit"]
+                let (bus, phone) = source.make()
+                bus.passcodeSet = pin
+                var verification: OwnerQuestion?
+                var retired: UUID?
+                bus.authorizeQuestion = { question in
+                    verification = question
+                    while !Task.isCancelled && question.valid() { await Task.yield() }
+                    return true // a positive answer arriving after cancellation
+                }
+                bus.retireQuestion = { retired = $0 }
+                let request = Task { @MainActor in try await phone.perform(edit.operation) }
+                defer { request.cancel() }
+                await waitFor { phone.review != nil }
+                let review = try XCTUnwrap(phone.review)
+                XCTAssertEqual(review.locked, pin)
+                if pin {
+                    phone.unlock(review.id)
+                    await waitFor { verification != nil }
+                    XCTAssertEqual(verification?.valid(), true)
+                }
+                XCTAssertTrue(phone.commit { edit.apply(to: &$0) })
+                XCTAssertEqual(retired, review.id)
+                XCTAssertNil(phone.review)
+                XCTAssertFalse(phone.verificationPending || bus.phonePromptVisible)
+                XCTAssertFalse(verification?.valid() ?? false)
+                phone.answer(.ongoing, id: review.id)
+                do {
+                    let reply = try await request.value
+                    reply.finish()
+                    XCTFail("A retired decision disclosed a changed feed")
+                } catch { XCTAssertTrue(error is RoomFailure) }
+                XCTAssertEqual(source.record?.preferences.reads[scope], .ask)
+                XCTAssertEqual(phone.archive.preferences.reads[scope], .ask)
+                XCTAssertNil(phone.operationID)
+            }
+        }
+    }
+
+    @MainActor func testApprovedReadCannotSwitchHistoryWhileResumingOrWhileQueued() async throws {
+        for queued in [false, true] {
+            let source = RegistrationFixture()
+            source.record?.preferences.reads.notifications = .ask
+            source.record?.preferences.knownSources = ["unit"]
+            let (bus, phone) = source.make()
+            defer { withExtendedLifetime(bus) {} }
+            let request = Task { @MainActor in try await phone.perform(.notifications(limit: 1)) }
+            defer { request.cancel() }
+            await waitFor { phone.review != nil }
+            let original = phone.archive.history
+            phone.answer(.ongoing, id: try XCTUnwrap(phone.review?.id))
+            var result: RoomReply?
+            if queued {
+                result = try await request.value
+                XCTAssertEqual(result?.authorized, true)
+            }
+            let now = Date.now
+            XCTAssertTrue(phone.commit { archive in
+                archive.history.record(PhoneNotice(id: UUID(), time: now, title: "sample",
+                                                   message: "new", bundleID: "unit"), now: now)
+            })
+            XCTAssertTrue(phone.commit { $0.history = original })
+            if let result {
+                XCTAssertFalse(result.authorized)
+                result.finish()
+            } else {
+                do {
+                    let unexpected = try await request.value
+                    unexpected.finish()
+                    XCTFail("History changed between answering and saving the approval")
+                } catch { XCTAssertTrue(error is RoomFailure) }
+            }
+            XCTAssertEqual(phone.archive.preferences.reads.notifications, queued ? .ongoing : .ask)
+        }
+    }
+
+    @MainActor func testCurrentPasscodeReviewStillNeedsAChoiceBeforeAnyContactFetch() async throws {
+        let operations: [PhoneOperation] = [.contacts(query: "Sample"), .notifications(limit: 1),
+                                            .calls(kind: nil, query: nil, limit: 1)]
+        for operation in operations {
+            let source = RegistrationFixture()
+            let scope = try XCTUnwrap(operation.readScope)
+            source.record?.preferences.reads[scope] = .ask
+            let (bus, phone) = source.make()
+            bus.passcodeSet = true
+            bus.authorizeQuestion = { $0.valid() }
+            let before = source.fetches
+            let request = Task { @MainActor in try await phone.perform(operation) }
+            defer { request.cancel() }
+            await waitFor { phone.review != nil }
+            let review = try XCTUnwrap(phone.review)
+            XCTAssertTrue(review.locked)
+            XCTAssertEqual(source.fetches, before)
+            phone.unlock(review.id)
+            await waitFor { phone.review?.locked == false }
+            XCTAssertEqual(source.fetches, before)
+            phone.answer(.once, id: review.id)
+            let result = try await request.value
+            XCTAssertTrue(result.authorized)
+            XCTAssertEqual(source.fetches, scope == .contacts ? before + 1 : before)
+            XCTAssertEqual(phone.archive.preferences.reads[scope], .ask)
+            result.finish()
+            withExtendedLifetime(bus) {}
+        }
+    }
+
     @MainActor func testMainAndSelectedSideChatAllowReviewedContactReadAndOnlyAConfirmedHandoff() async throws {
         for side in [false, true] {
             let source = RegistrationFixture()

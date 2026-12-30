@@ -206,6 +206,47 @@ final class TextWakeTests: XCTestCase {
         }
     }
 
+    @MainActor func testChangingOnlyTheActiveThreadRetiresTheOldListenerAndPendingUpload() async throws {
+        let f = TextWakeRoom()
+        defer { f.close() }
+        let side = UUID()
+        f.bus.link.activeChat = "Main"
+        let before = f.bus.wakeRequestRevision
+        var stopped = 0
+        f.bus.stopTextListener = { stopped += 1 }
+        f.bus.link.activeChatID = side
+        XCTAssertNotEqual(f.bus.wakeRequestRevision, before)
+        XCTAssertEqual(stopped, 1)
+        f.bus.link.activeChatID = side
+        XCTAssertEqual(stopped, 1)
+        f.bus.stopTextListener = nil
+        f.bus.link.activeChat = nil
+        f.bus.link.activeChatID = nil
+
+        let late = f.arm()
+        XCTAssertTrue(late.permits(f.media))
+        f.bus.link.activeChatID = side
+        f.bus.link.activeChatID = nil
+        XCTAssertFalse(late.permits(f.media))
+        f.recognize(admission: late)
+        XCTAssertNil(f.media.pendingAction)
+        XCTAssertEqual(f.attempts, 0)
+        f.beforeWrite = { [weak f] in
+            f?.bus.link.activeChatID = side
+            f?.bus.link.activeChatID = nil
+        }
+        f.recognize()
+        let queued = try XCTUnwrap(f.media.pendingAction)
+        await queued.value
+        XCTAssertEqual(f.attempts, 1)
+        XCTAssertTrue(f.sent.isEmpty)
+        f.beforeWrite = nil
+        f.recognize()
+        let next = try XCTUnwrap(f.media.pendingAction)
+        await next.value
+        XCTAssertEqual(f.sent, [f.question])
+    }
+
     @MainActor func testRetiringInputStopsQueuedWritesButLeavesAcceptedReplyReadable() async throws {
         for accepted in [false, true] {
             let f = TextWakeRoom()

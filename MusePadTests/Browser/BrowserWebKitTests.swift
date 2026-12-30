@@ -1004,6 +1004,130 @@ final class BrowserWebKitTests: XCTestCase {
         }
     }
 
+    @MainActor func testSameNameActiveThreadChangeCancelsReviewAndQueuedBytesUntilFreshGrant() async throws {
+        let f = try await readyFixture()
+        // A saved side conversation can have the same name as the primary one.
+        let side = UUID()
+        f.bus.link.activeChat = "Main"
+        f.service.grant(control: false)
+        let main = BrowserRecipient(f.bus.link)
+        try f.begin("browser.read")
+        let pending = try await f.prompt("primary conversation review")
+        f.bus.link.activeChatID = side
+        XCTAssertNotEqual(BrowserRecipient(f.bus.link), main)
+        XCTAssertNil(f.service.decision)
+        XCTAssertFalse(f.service.access.sharing)
+        f.service.respond(true, id: pending.id)
+        try await f.expectRejection("expired primary conversation review")
+
+        f.service.grant(control: false)
+        let queued = try await f.prepare("browser.read", approvals: 1)
+        let bytes = try await f.transfer(queued, allowed: false) {
+            f.bus.link.activeChatID = nil
+            f.bus.link.activeChatID = side
+            XCTAssertNil(f.service.latest)
+            XCTAssertNil(f.service.delivery)
+            XCTAssertFalse(f.service.access.sharing)
+            XCTAssertTrue(f.web.isUserInteractionEnabled)
+        }
+        XCTAssertTrue(bytes.isEmpty)
+        try f.begin("browser.read")
+        try await f.expectRejection("same-name round trip requires a fresh grant")
+        f.service.grant(control: false)
+        let fresh = try await f.prepare("browser.read", approvals: 1)
+        let allowed = try await f.transfer(fresh, allowed: true) {
+            f.bus.link.activeChatID = side
+            f.bus.link.name = "New display name"
+        }
+        XCTAssertFalse(allowed.isEmpty)
+    }
+
+    @MainActor func testInitialBrowserPINIsBoundBeforePageExistsEvenOnSameNameRoundTrip() async throws {
+        let f = try await readyFixture()
+        f.service.close()
+        f.bus.link.activeChat = "Main"
+        f.bus.passcodeSet = true
+        var offered: UUID?
+        var retired: UUID?
+        f.bus.retireQuestion = { retired = $0 }
+        f.bus.authorizeOwner = { XCTFail("An unscoped PIN cannot authorize a new page"); return false }
+        f.bus.authorizeQuestion = { [weak f] request in
+            guard let f else { return false }
+            XCTAssertEqual(request.kind, .browser)
+            XCTAssertEqual(request.message, "https://reading.example/blue")
+            XCTAssertTrue(request.valid())
+            XCTAssertNil(f.service.web)
+            offered = request.id
+            f.bus.link.activeChatID = UUID()
+            f.bus.link.activeChatID = nil
+            XCTAssertFalse(request.valid())
+            // Simulate a late accepted PIN even though the dialog was retired.
+            return true
+        }
+        try f.begin("display.open_browser", ["url": "https://reading.example/blue"])
+        try await f.expectRejection("PIN completed after a destination round trip")
+        XCTAssertNotNil(offered)
+        XCTAssertEqual(retired, offered)
+        XCTAssertNil(f.service.operation)
+        XCTAssertNil(f.service.web)
+        XCTAssertFalse(f.bus.browserVisible)
+        XCTAssertFalse(f.bus.browserDecisionVisible)
+    }
+
+    #if DEBUG
+    @MainActor func testActiveThreadChangeClosesTheActualBrowserUnlockAndRejectsItsLatePIN() async throws {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let browser = MuseBrowser(stores: BrowserStores(directory: directory))
+        let room = RoomController(display: RoomPreviewScreen(), defaults: RoomPreviewDefaults.isolated(),
+                                  installFeatures: { bus, _ in browser.install(in: bus) })
+        let bus = room.bus
+        defer {
+            room.phaseChanged(.background)
+            browser.close()
+            XCTAssertNoThrow(try browser.stores.erase())
+        }
+        room.foreground = true
+        bus.link.owner = "synthetic-browser"
+        bus.link.status = .ready
+        bus.link.vaultAccess = .ready
+        bus.link.activeChat = "Main"
+        bus.passcodeSet = true
+        room.sync()
+        let command = try XCTUnwrap(bus.commands["display.open_browser"])
+        let first = Task { @MainActor in
+            do {
+                _ = try await command.run(["url": "https://reading.example/blue"])
+                return false
+            } catch { return error is RoomFailure }
+        }
+        defer { first.cancel() }
+        let limit = ContinuousClock.now.advanced(by: .seconds(3))
+        while room.approval == nil && ContinuousClock.now < limit {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let old = try XCTUnwrap(room.unlockTarget)
+        let question = try XCTUnwrap(room.approval?.question)
+        XCTAssertEqual(question.kind, .browser)
+        XCTAssertTrue(question.valid())
+        do {
+            _ = try await command.run(["url": "https://reading.example/other"])
+            XCTFail("A second page replaced the pending PIN")
+        } catch { XCTAssertTrue(error is RoomFailure) }
+        XCTAssertEqual(room.unlockTarget, old)
+        bus.link.activeChatID = UUID()
+        bus.link.activeChatID = nil
+        XCTAssertNil(room.approval)
+        XCTAssertNil(room.unlockTarget)
+        XCTAssertFalse(question.valid())
+        XCTAssertFalse(room.acceptUnlock(old))
+        let rejected = await first.value
+        XCTAssertTrue(rejected)
+        XCTAssertFalse(room.unlocked)
+        XCTAssertFalse(bus.browserVisible)
+        XCTAssertNil(browser.web)
+    }
+    #endif
+
     @MainActor func testQueuedPageCannotCrossDestinationDocumentOrOwner() async throws {
         let f = try await readyFixture()
         f.service.grant(control: true)

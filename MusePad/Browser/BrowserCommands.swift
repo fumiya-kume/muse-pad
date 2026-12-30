@@ -182,14 +182,30 @@ extension MuseBrowser {
             throw RoomFailure("Unsafe destination")
         }
         let initial = web == nil
-        let account = bus.link.owner
+        let recipient = BrowserRecipient(bus.link)
+        let permission = bus.chatPermissionRevision
+        let policy = bus.trainingPolicyRevision
+        let stillCurrent: @MainActor () -> Bool = { [weak self, weak bus] in
+            guard let self, let bus else { return false }
+            return self.operation == id && !self.requestsPaused && bus.chatAllowed &&
+                bus.chatPermissionRevision == permission && bus.trainingPolicyRevision == policy &&
+                BrowserRecipient(bus.link) == recipient
+        }
         if initial {
             guard !bus.conditions.modal else { throw RoomFailure("Display busy") }
             if bus.passcodeSet && !bus.conditions.authorized {
-                guard await bus.authorizeOwner?() == true else { throw RoomFailure("Owner verification required") }
+                let question = OwnerQuestion(id: id, kind: .browser,
+                    title: cabinText("Review a shared browser request?", "ブラウザ共有の依頼を確認しますか？",
+                                     "要查看浏览器共享请求吗？", "要檢視瀏覽器分享要求嗎？"),
+                    message: BrowserPrivacy.address(target),
+                    action: cabinText("Review this page", "このページを確認", "查看此页面", "檢視此頁面"),
+                    valid: stillCurrent)
+                guard await bus.authorizeQuestion?(question) == true, stillCurrent() else {
+                    throw RoomFailure("Owner verification required")
+                }
                 for _ in 0..<20 where bus.conditions.modal { try await Task.sleep(for: .milliseconds(25)) }
             }
-            guard operation == id, canShare, account == bus.link.owner, !Task.isCancelled else {
+            guard stillCurrent(), canShare, !Task.isCancelled else {
                 throw RoomFailure("Browser request canceled")
             }
             try present()
@@ -197,10 +213,10 @@ extension MuseBrowser {
         var opened = false
         defer { if initial && !opened && operation == id { close() } }
         for _ in 0..<40 where !visible {
-            guard operation == id, canShare else { throw RoomFailure("Browser unavailable") }
+            guard stillCurrent(), canShare else { throw RoomFailure("Browser unavailable") }
             try await Task.sleep(for: .milliseconds(50))
         }
-        guard operation == id, !Task.isCancelled else { throw RoomFailure("Browser request canceled") }
+        guard stillCurrent(), !Task.isCancelled else { throw RoomFailure("Browser request canceled") }
         let prompt = BrowserDecision(
             title: cabinText("Open this page with Muse?", "Museと一緒にこのページを開きますか？",
                       "要和 Muse 一起打开此页面吗？", "要和 Muse 一起開啟此頁面嗎？"),
@@ -210,7 +226,7 @@ extension MuseBrowser {
                       "Muse 可以滚动页面。请逐次核对摘录、点击和文字输入。收回控制权将停止所有分享，包括读取。", "Muse 可以捲動頁面。請逐次核對摘錄、點選和文字輸入。收回控制權將停止所有分享，包括讀取。"),
             detail: target.absoluteString, action: cabinText("Open and share", "開いて共有", "打开并分享", "開啟並分享"))
         activity(muse: true)
-        guard await ask(prompt), !requestsPaused, canShare, visible, operation == id, bus.link.owner == account, !Task.isCancelled else {
+        guard await ask(prompt), stillCurrent(), canShare, visible, !Task.isCancelled else {
             throw RoomFailure("Open declined or canceled")
         }
         if initial { grant(control: true) }

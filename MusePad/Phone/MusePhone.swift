@@ -80,6 +80,8 @@ private struct PhoneRecipient: Equatable {
     var operationID: UUID?
     var operationRecipient: UUID?
     var operationGate: UInt64?
+    // Held from the question through the last transport authorization.
+    var operationScope: PhoneScope?
     private(set) var recipient = UUID()
     private(set) var recipientReady = false
     private var destinationObserver: AnyCancellable?
@@ -435,9 +437,16 @@ private struct PhoneRecipient: Equatable {
         let restart = replaced || next.preferences.logging != archive.preferences.logging
         next.history.purge(at: .now)
         guard next != archive else { return true }
+        let retireRead = !archive.history.matches(next.history, for: operationScope)
+        if retireRead, let scope = operationScope, next.preferences.reads[scope] == .ongoing {
+            // A purge in the same save as an approval must not grant a new
+            // recurring permission for records the owner was never asked about.
+            next.preferences.reads[scope] = archive.preferences.reads[scope]
+        }
         do {
             try archiveStore.save(next, replacing: archive)
             archive = next
+            if retireRead { invalidate() }
             if restart { environment.start(self) }
             planPurge()
             return true
@@ -601,6 +610,7 @@ private struct PhoneRecipient: Equatable {
         operationID = nil
         operationRecipient = nil
         operationGate = nil
+        operationScope = nil
         approvedByVoice = nil
         finish(.cancelled)
     }
@@ -853,13 +863,14 @@ extension MusePhone {
         }
         if archive.history.notices.contains(where: { $0.id == note.id }) { return true }
         let notice = PhoneNotice(companion: note, time: time)
+        let arrivedDuringReview = bus.phonePromptVisible
         guard commit({ state in
             state.preferences.knownSources.insert(note.source)
             state.history.record(notice, now: time)
         }) else { return false }
         notes.published(note)
         let state = bus.conditions
-        if !calls.busy && !state.modal && state.foreground &&
+        if !arrivedDuringReview && !calls.busy && !state.modal && state.foreground &&
             !bus.phoneCardVisible && !bus.phonePromptVisible && !bus.trainingVisible && bus.spokenPromptID == nil {
             banners.show(notice, now: time)
             scheduleBanners()

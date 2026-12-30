@@ -62,6 +62,7 @@ extension MusePhone {
         operationID = nil
         operationRecipient = nil
         operationGate = nil
+        operationScope = nil
         approvedByVoice = nil
         finish(.cancelled)
     }
@@ -108,6 +109,8 @@ extension MusePhone {
             }
         }
 
+        operationScope = scope
+        let selectedHistory = archive.history
         let readingDevice = archive.trust?.identity
         let measurementRevision = environment.revision
         let question = PhoneReview(operation: request, choices: [], locked: ownerCheckNeeded)
@@ -118,7 +121,8 @@ extension MusePhone {
             let answer = await decide(question)
             try check(ticket)
             guard bus.trainingPolicyRevision == privacy, bus.trainingPhoneRevision == proof,
-                  archive.preferences.selectedContacts == preferences.selectedContacts else {
+                  archive.preferences.selectedContacts == preferences.selectedContacts,
+                  selectedHistory.matches(archive.history, for: scope) else {
                 throw RoomFailure("Owner authorization changed.")
             }
             if scope == .light || scope == .proximity {
@@ -136,6 +140,7 @@ extension MusePhone {
                         throw RoomFailure("Contact details changed. No handoff.")
                     }
                 }
+                guard question.current else { throw failure(.timeout) }
                 guard commit({ $0.preferences.reads.record(.ongoing, for: scope) }) else {
                     throw RoomFailure("Unable to save the permission.")
                 }
@@ -146,6 +151,9 @@ extension MusePhone {
         try check(ticket)
         purge()
         try check(ticket)
+        guard selectedHistory.matches(archive.history, for: scope) else {
+            throw RoomFailure("Phone authorization changed.")
+        }
         let permit = PhoneReadPermit(state: readState, scope: scope, review: question, approvedOnce: approvedOnce)
         let authorized: @MainActor () -> Bool = { [weak self] in
             guard let self, self.admitted, !self.settingsVisible, self.review == nil,
@@ -349,6 +357,7 @@ extension MusePhone {
                       self.bus.trainingPhoneRevision == proof, self.bus.passcodeSet,
                       self.recipient == access.recipient, self.archive.owner == access.owner,
                       self.archive.preferences == access.preferences, let current = self.review,
+                      access.history.matches(self.archive.history, for: current.operation?.readScope),
                       current.id == id, current.current, current.locked, current.operation == question.operation,
                       current.choices == question.choices else { return false }
                 return true

@@ -14,6 +14,31 @@ final class PhoneDisclosureTests: XCTestCase {
                      passcode: true, trusted: true, nearby: true)
     }
 
+    func testOnlyUnchangedUnexpiredRecordsFromTheQuestionCanBeApproved() throws {
+        let now = Date.now
+        let original = context(now).history
+        for scope in [PhoneScope.calls, .notifications] {
+            XCTAssertTrue(original.matches(original, for: scope, at: now))
+            XCTAssertFalse(original.matches(original, for: scope, at: now.addingTimeInterval(1)))
+        }
+        for source in ["unit", "different"] {
+            var changed = original
+            let note = PhoneNotice(id: UUID(), time: now, title: "sample", message: "new", bundleID: source)
+            changed.record(note, now: now)
+            XCTAssertFalse(original.matches(changed, for: .notifications, at: now))
+            XCTAssertTrue(original.matches(changed, for: .calls, at: now))
+            changed.eraseNotices()
+            XCTAssertFalse(original.matches(changed, for: .notifications, at: now))
+        }
+        var calls = original
+        let id = try XCTUnwrap(calls.calls.first?.id)
+        calls.record(.init(id: id, outgoing: true, connected: true, held: false, ended: true), now: now)
+        XCTAssertFalse(original.matches(calls, for: .calls, at: now))
+        XCTAssertTrue(original.matches(calls, for: .notifications, at: now))
+        calls.eraseCalls()
+        XCTAssertFalse(original.matches(calls, for: .calls, at: now))
+    }
+
     func testEveryReadDependsOnTheOriginalOwnerTrustTicketScopeAndTwoClocks() throws {
         let date = Date.now
         let instant = ContinuousClock.now
