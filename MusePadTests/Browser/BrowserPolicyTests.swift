@@ -3,6 +3,39 @@ import XCTest
 @testable import MusePad
 
 final class BrowserPolicyTests: XCTestCase {
+    func testUnchangedDecodedAddressKeepsExactEncodedDestination() throws {
+        let examples = [
+            ("a%2Fb?q=x%26y%3Dz%23one#c%3Fd", "a/b?q=x&y=z#one#c?d"),
+            ("%E5%BA%AD%3F1?q=50%25%20%2B%20%252F", "庭?1?q=50% + %2F"),
+            ("a%2Fb", "a/b"), ("a/b", "a/b")
+        ]
+        let base = "https://reader.example/"
+        for (encoded, decoded) in examples {
+            let original = try XCTUnwrap(URL(string: base + encoded))
+            let entry = BrowserAddress.Edit(location: original)
+            XCTAssertEqual(entry.display, base + decoded)
+            XCTAssertEqual(entry.destination(entry.display)?.absoluteString, base + encoded)
+        }
+    }
+
+    func testAddressEditingKeepsURLAndSearchPolicyForOriginalAndChangedText() throws {
+        let original = try XCTUnwrap(URL(string: "https://reader.example/a%2Fb"))
+        let entry = BrowserAddress.Edit(location: original)
+        for input in ["https://reader.example/a/b?q=x&y", "/目次", "花园", "尋找 花園", "Blue & green",
+                      "http://reader.example/b", "", "file:///book", "https://name@reader.example"] {
+            XCTAssertEqual(entry.destination(input), BrowserAddress.destination(input), input)
+        }
+        let empty = BrowserAddress.Edit(location: nil)
+        XCTAssertEqual(empty.display, "")
+        XCTAssertEqual(empty.destination(""), BrowserAddress.home)
+        for input in ["file:///book", "https://reader.example/%0d", "https://name@reader.example"] {
+            let unsafe = BrowserAddress.Edit(location: try XCTUnwrap(URL(string: input)))
+            XCTAssertNil(unsafe.destination(unsafe.display))
+        }
+        let plain = BrowserAddress.Edit(location: try XCTUnwrap(URL(string: "http://reader.example/a%2Fb")))
+        XCTAssertEqual(plain.destination(plain.display)?.absoluteString, original.absoluteString)
+    }
+
     func testAddressAndUnicodeSearch() throws {
         XCTAssertEqual(BrowserAddress.destination(nil), BrowserAddress.home)
         XCTAssertEqual(BrowserAddress.destination("   "), BrowserAddress.home)

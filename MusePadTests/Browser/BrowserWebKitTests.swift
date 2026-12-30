@@ -1137,16 +1137,90 @@ final class BrowserWebKitTests: XCTestCase {
         XCTAssertFalse(allowed.isEmpty)
     }
 
-    /// No navigation is expected. Also cancel it at WebKit's boundary if a
-    /// future regression accepts an expired answer before the assertion.
+    /// Inspect the proposed request and cancel at WebKit's boundary. Neither
+    /// an address test nor an erroneously accepted approval may leave the app.
     @MainActor private final class InitialPageStop: NSObject, WKNavigationDelegate {
         private(set) var attempted = 0
+        private(set) var request: URLRequest?
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            if let scheme = action.request.url?.scheme, ["http", "https"].contains(scheme) { attempted += 1 }
+            if let scheme = action.request.url?.scheme, ["http", "https"].contains(scheme) {
+                attempted += 1
+                request = action.request
+            }
             decisionHandler(.cancel)
         }
+
+        func firstRequest() async throws -> URLRequest {
+            let limit = ContinuousClock.now.advanced(by: .seconds(5))
+            while request == nil && ContinuousClock.now < limit {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            return try XCTUnwrap(request)
+        }
+    }
+
+    @MainActor func testUnchangedAddressUsesTheDisplayedPageInAFreshGETAfterLocationChanges() async throws {
+        let f = try await readyFixture()
+        let blocker = InitialPageStop()
+        f.web.navigationDelegate = blocker
+        let original = try XCTUnwrap(URL(string: "https://reading.example/a%2Fb?q=x%26y"))
+        let other = try XCTUnwrap(URL(string: "https://reading.example/a/b?q=x&y"))
+        f.service.grant(control: true)
+        f.service.location = original
+        f.service.edit()
+        XCTAssertEqual(f.service.draft, other.absoluteString)
+        XCTAssertThrowsError(try f.service.beginControl())
+        // A new page can have the very same text after decoding.
+        f.service.pageChanged()
+        f.service.location = other
+        XCTAssertTrue(f.service.editing && f.service.access.sharing)
+        f.service.submitAddress()
+        f.service.submitAddress()
+        XCTAssertFalse(f.service.editing || f.service.access.sharing)
+        XCTAssertTrue(f.service.draft.isEmpty)
+        XCTAssertEqual(f.service.requested?.absoluteString, original.absoluteString)
+        let request = try await blocker.firstRequest()
+        XCTAssertEqual(blocker.attempted, 1)
+        XCTAssertEqual(request.url?.absoluteString, original.absoluteString)
+        XCTAssertEqual(request.httpMethod, "GET")
+        XCTAssertNil(request.httpBody)
+        XCTAssertNil(request.httpBodyStream)
+    }
+
+    @MainActor func testBackClearsTheAddressEditAndCannotResubmitItOnANewPage() async throws {
+        let f = try await readyFixture()
+        let blocker = InitialPageStop()
+        f.web.navigationDelegate = blocker
+        let first = try XCTUnwrap(URL(string: "https://reading.example/page%2Fone"))
+        let next = try XCTUnwrap(URL(string: "https://reading.example/page/one"))
+        f.service.grant(control: false)
+        f.service.location = first
+        f.service.edit()
+        XCTAssertEqual(f.service.draft, next.absoluteString)
+        f.service.back()
+        f.service.submitAddress()
+        XCTAssertTrue(f.service.access.sharing && f.bus.browserVisible)
+        XCTAssertFalse(f.service.editing)
+        XCTAssertTrue(f.service.draft.isEmpty)
+        XCTAssertNil(f.service.requested)
+        f.service.location = next
+        f.service.edit()
+        XCTAssertEqual(f.service.draft, next.absoluteString)
+        f.service.draft = "file:///book"
+        f.service.submitAddress()
+        XCTAssertTrue(f.service.editing && f.service.access.sharing)
+        XCTAssertNotNil(f.service.message)
+        XCTAssertNil(f.service.requested)
+        XCTAssertEqual(blocker.attempted, 0)
+        f.service.draft = next.absoluteString
+        f.service.submitAddress()
+        XCTAssertEqual(f.service.requested?.absoluteString, next.absoluteString)
+        XCTAssertFalse(f.service.editing || f.service.access.sharing)
+        let request = try await blocker.firstRequest()
+        XCTAssertEqual(blocker.attempted, 1)
+        XCTAssertEqual(request.url?.absoluteString, next.absoluteString)
     }
 
     @MainActor func testFirstPageRequiresTheSamePhoneProofEvenWhenConversationsStayAllowed() async throws {

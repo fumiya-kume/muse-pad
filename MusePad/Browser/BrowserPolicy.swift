@@ -6,6 +6,25 @@ import CoreFoundation
 enum BrowserAddress {
     static let home = URL(string: "https://muse.ai/")!
 
+    /// Keep the address the owner tapped even if the page redirects while
+    /// they type. Decoding can turn data into delimiters such as /, & or #.
+    struct Edit {
+        let location: URL?
+
+        var display: String {
+            guard let location else { return "" }
+            return location.absoluteString.removingPercentEncoding ?? location.absoluteString
+        }
+
+        func destination(_ input: String) -> URL? {
+            if let location, input.utf8.elementsEqual(display.utf8) {
+                // Recheck the original spelling with the typed URL policy.
+                return BrowserAddress.parse(location.absoluteString)
+            }
+            return BrowserAddress.destination(input)
+        }
+    }
+
     static func destination(_ input: String?) -> URL? {
         guard let input else { return home }
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines)

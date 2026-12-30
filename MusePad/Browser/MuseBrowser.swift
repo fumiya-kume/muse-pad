@@ -41,6 +41,7 @@ struct BrowserSiteClear: Equatable {
     @Published var videoRecovery = false
     @Published var editing = false
     @Published var draft = ""
+    private var addressEdit: BrowserAddress.Edit?
     @Published var location: URL?
     @Published var message: String?
     @Published var loading = false
@@ -606,24 +607,27 @@ struct BrowserSiteClear: Equatable {
     }
 
     func edit() {
-        guard !recovering, !controlled, decision == nil else { return }
+        guard !editing, !recovering, !controlled, decision == nil else { return }
         activity()
         delivery = nil
         latest = nil
-        draft = location?.absoluteString.removingPercentEncoding ?? location?.absoluteString ?? ""
+        let entry = BrowserAddress.Edit(location: location)
+        addressEdit = entry
+        draft = entry.display
         web?.endEditing(true)
         editing = true
     }
 
     func endEditing() {
         editing = false
+        addressEdit = nil
         draft = ""
         web?.endEditing(true)
     }
 
     func submitAddress() {
-        guard editing, !controlled, decision == nil else { return }
-        guard let url = BrowserAddress.destination(draft) else {
+        guard editing, let addressEdit, !controlled, decision == nil else { return }
+        guard let url = addressEdit.destination(draft) else {
             message = cabinText("Check the address. Only web pages can open here.",
                                 "アドレスを確認してください。ここで開けるのはウェブページだけです。",
                       "请检查网址。这里只能打开网页。", "請檢查網址。這裡只能開啟網頁。")
@@ -641,6 +645,7 @@ struct BrowserSiteClear: Equatable {
         pageChanged()
         requested = url
         loading = true
+        // Address entry always starts a fresh GET, even on a form result.
         web.load(URLRequest(url: url, timeoutInterval: 45))
     }
 
