@@ -771,7 +771,14 @@ extension MuseMedia {
     }
     func endTapped() {
         if permissionWaiting { cancelPendingAccess() }
-        if sound?.invitation == true { settleInvitation(.declined); return }
+        // Generic stop is also used by microphone lock and system handoff.
+        // Only the offer's own Decline button or the owner's answer refuses it.
+        if sound?.invitation == true {
+            if bus?.phoneBusy == true || bus?.phoneCardVisible == true || conditions.phoneBusy {
+                interruptForPhone()
+            } else { settleInvitation(.missed) }
+            return
+        }
         if call != nil { finishCall(cue: true) }
         else if recordingNote { stopNote(send: false) }
         else { stopReply() }

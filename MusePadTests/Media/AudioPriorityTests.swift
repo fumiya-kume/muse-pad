@@ -146,6 +146,7 @@ final class AudioPriorityTests: XCTestCase {
     @MainActor func testInterruptedWakeInputDiscardsPrivateDetectorAndPostPhraseSamples() throws {
         for interruption in ["selection", "connection", "presence", "prompt", "rest"] {
             let bus = RoomBus()
+            defer { withExtendedLifetime(bus) {} }
             bus.link.vaultAccess = .ready
             bus.link.status = .ready
             bus.link.owner = "scope"

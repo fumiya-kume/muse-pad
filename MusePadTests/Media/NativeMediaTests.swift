@@ -126,12 +126,78 @@ final class NativeMediaTests: XCTestCase {
         XCTAssertNil(media.call)
     }
 
+    @MainActor func testVisibleDeclineBeforeAndAfterInterruptionBelongsOnlyToThatOffer() throws {
+        for edge in ["beforeRing", "ring", "afterRing", "thread", "presence", "permission", "expired", "stop"] {
+            let bus = RoomBus()
+            defer { withExtendedLifetime(bus) {} }
+            bus.link.vaultAccess = .ready
+            bus.link.status = .ready
+            bus.link.owner = "scope"
+            bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "scope"))
+            let media = MuseMedia(bus: bus)
+            media.owner = "scope"
+            media.choices.enabled = true
+            media.bind()
+            let start = media.now - (edge == "expired" ? 120 : 0)
+            let op = SoundOperation("muserooms.call", started: start, chat: "Main", pairing: media.generation)
+            media.stageSound(op, invitationTopic: "Same topic")
+            let reply = try XCTUnwrap(bus.answer)
+            switch edge {
+            case "beforeRing":
+                reply(false)
+                bus.phoneBusy = true
+                bus.enforcePhonePriority()
+            case "ring":
+                bus.phoneBusy = true
+                reply(false)
+                bus.enforcePhonePriority()
+            case "afterRing":
+                bus.phoneBusy = true
+                bus.enforcePhonePriority()
+            case "thread":
+                bus.link.selectionID = UUID()
+                bus.link.selectionID = nil
+            case "presence":
+                bus.presenceAllowed = false
+                bus.presenceAllowed = true
+            case "permission":
+                media.choices.enabled = false
+                media.choices.enabled = true
+            case "stop": bus.endCall()
+            default: break
+            }
+            bus.phoneBusy = false
+            reply(false)
+            let decision = try XCTUnwrap(op.result).get()
+            XCTAssertEqual(decision["answer"] as? String, edge == "beforeRing" ? "declined" : "no_answer", edge)
+            if edge == "ring" || edge == "afterRing" {
+                XCTAssertTrue((decision["note"] as? String)?.contains("phone") == true)
+            }
+            XCTAssertNil(bus.answer)
+            XCTAssertNil(media.sound)
+            XCTAssertNil(media.call)
+            let next = SoundOperation("muserooms.call", started: media.now, chat: "Main", pairing: media.generation)
+            media.stageSound(next, invitationTopic: "Same topic")
+            reply(false)
+            reply(true)
+            XCTAssertNil(next.result)
+            let decline = try XCTUnwrap(bus.answer)
+            decline(false)
+            let answer = try XCTUnwrap(next.result).get()
+            XCTAssertEqual(answer["answer"] as? String, "declined")
+            XCTAssertFalse(media.device.capturing)
+        }
+    }
+
     @MainActor func testDeclineCancelsOpenAnswerBeforeAnyOtherDecision() async {
         let bus = RoomBus()
         defer { withExtendedLifetime(bus) {} }
         let media = MuseMedia(bus: bus)
-        let prompt = SoundOperation("muserooms.call", started: 0, chat: "Main", pairing: media.generation)
-        let run = LiveAudioCall(origin: .answer, video: false, now: 0, chat: "Main", previous: [], wait: .standard)
+        let start = media.now
+        let prompt = SoundOperation("muserooms.call", started: start, chat: "Main", pairing: media.generation)
+        prompt.phase = .answering
+        prompt.window.ready(at: start)
+        let run = LiveAudioCall(origin: .answer, video: false, now: start, chat: "Main", previous: [], wait: .standard)
         let wire = RecordedSession()
         run.session = wire
         media.call = run

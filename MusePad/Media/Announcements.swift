@@ -102,6 +102,10 @@ extension MuseMedia {
         if op.invitation {
             guard choices.enabled, !cleanupPending, DeviceAudio.microphoneGranted, !damaged,
                   choices.method != .paused, now >= blockedUntil else { throw RoomFailure("Invitations unavailable.") }
+            op.currentDestination = { [weak self] in
+                guard let self else { return false }
+                return self.canCall && self.choices.enabled
+            }
             guard let raw = params["topic"] as? String else { throw RoomFailure("Missing invitation subject.") }
             let topic = raw.components(separatedBy: .controlCharacters).joined(separator: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -141,6 +145,11 @@ extension MuseMedia {
         device.stop()
         sound = op
         if op.invitation, let invitationTopic {
+            // A decline needs the same offer and its original authority,
+            // never another request for microphone access.
+            let admitted = op.currentDestination
+            let offeredOwner = owner
+            let registration = bus.link.verifiedMediaOwner
             let chat = op.chat
             let thread = bus.link.selectionID
             let revision = bus.link.chatGeneration
@@ -148,7 +157,8 @@ extension MuseMedia {
             let permission = bus.chatPermissionRevision
             let invitations = revisions.invitation
             op.currentDestination = { [weak self] in
-                guard let self, let bus = self.bus, self.canCall, self.choices.enabled, !bus.link.suspended,
+                guard let self, let bus = self.bus, admitted(), self.owner == offeredOwner,
+                      bus.link.verifiedMediaOwner == registration, !bus.link.suspended,
                       !bus.phoneBusy, !bus.phoneCardVisible else { return false }
                 return bus.link.selection == chat && bus.link.selectionID == thread &&
                     bus.link.chatGeneration == revision && bus.chatPermissionRevision == permission &&
@@ -270,10 +280,11 @@ extension MuseMedia {
     func answerByTouch(_ accept: Bool) {
         guard let bus else { return }
         guard let op = sound, op.invitation, op.phase != .connecting, op.result == nil else { return }
-        if op.phase == .answering && op.expired(at: now) { settleInvitation(.missed); return }
+        if bus.phoneBusy || bus.phoneCardVisible || conditions.phoneBusy { interruptForPhone(); return }
+        guard op.pairing == generation, op.currentDestination(), bus.link.selection == op.chat,
+              !op.expired(at: now) else { settleInvitation(.missed); return }
         if !accept { settleInvitation(.declined); return }
-        guard canCall, DeviceAudio.microphoneGranted, choices.enabled, op.currentDestination(),
-              bus.link.selection == op.chat, !op.expired(at: now) else {
+        guard canCall, DeviceAudio.microphoneGranted, choices.enabled else {
             settleInvitation(.missed)
             return
         }
