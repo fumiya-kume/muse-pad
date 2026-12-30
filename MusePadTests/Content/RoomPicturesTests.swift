@@ -405,6 +405,96 @@ final class RoomPicturesTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: archive.file(second.asset).path))
     }
 
+    @MainActor func testRegisteredSceneCommandsKeepTheOtherBackgroundAndActionVariant() async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        let noon = try XCTUnwrap(calendar.date(from: DateComponents(year: 2028, month: 5, day: 12, hour: 12)))
+        var clock = noon
+        let f = RoomFixture(now: { clock })
+        defer { f.close() }
+        // Reuse a single encoded clip as input. Each saved slot must still
+        // be independently removable, even when the incoming bytes match.
+        let original = try inbox().appendingPathComponent("wave.mp4")
+        let movie = try await writeMovie(at: original, moving: true)
+        f.source["wave.mp4"] = movie
+        f.source["night.png"] = try png()
+        let night: RoomCommand.Object = ["time": "night", "path": "night.png"]
+        _ = try await f.command(.background, ["time": "day", "path": "wave.mp4"])
+        _ = try await f.command(.background, night)
+        for name in ["wave-night", "wave"] {
+            _ = try await f.command(.add, ["name": name, "path": "wave.mp4"])
+        }
+        let day = try XCTUnwrap(f.model.library.day)
+        let actions = f.model.library.actions
+        let nightAction = try XCTUnwrap(actions["wave-night"])
+        let daytime = try await f.command(.inventory)
+        XCTAssertEqual(daytime["scene"] as? String, "video")
+        XCTAssertEqual(daytime["now"] as? String, "day")
+        XCTAssertEqual(daytime["day"] as? Bool, true)
+        XCTAssertEqual(daytime["night"] as? Bool, true)
+        XCTAssertEqual(daytime["actions"] as? [String], ["wave", "wave-night"])
+        try await f.assertRejected(.clear, ["time": "twilight"])
+        try await f.assertRejected(.clear, ["time": false])
+        try await f.assertRejected(.forget, [:])
+        try await f.assertRejected(.forget, ["name": "wave/night"])
+
+        clock = try XCTUnwrap(calendar.date(byAdding: .hour, value: 9, to: noon))
+        var state = f.bus.conditions
+        state.night = true
+        f.bus.update(state)
+        let evening = try await f.command(.inventory)
+        XCTAssertEqual(evening["now"] as? String, "night")
+        XCTAssertEqual(evening["scene"] as? String, "image")
+        let clearNight = try await f.command(.clear, ["time": "night"])
+        XCTAssertEqual(clearNight["removed"] as? String, "night")
+        XCTAssertEqual(clearNight["scene"] as? String, "kept")
+        f.model.retry()
+        XCTAssertEqual(f.model.displayedScene, day)
+        XCTAssertEqual(f.model.library.actions, actions)
+        let onlyDay = try await f.command(.inventory)
+        XCTAssertEqual(onlyDay["now"] as? String, "night")
+        XCTAssertEqual(onlyDay["day"] as? Bool, true)
+        XCTAssertEqual(onlyDay["night"] as? Bool, false)
+        XCTAssertEqual(onlyDay["scene"] as? String, "video")
+
+        _ = try await f.command(.background, night)
+        let retained = try XCTUnwrap(f.model.library.night)
+        let clearDay = try await f.command(.clear, ["time": "day"])
+        XCTAssertEqual(clearDay["removed"] as? String, "day")
+        XCTAssertEqual(clearDay["scene"] as? String, "kept")
+        f.model.retry()
+        XCTAssertEqual(f.model.displayedScene, retained)
+        XCTAssertEqual(f.model.library.actions, actions)
+
+        // Nighttime affects playback selection, never the deletion target.
+        let removed = try await f.command(.forget, ["name": " WAVE "])
+        XCTAssertEqual(removed["removed"] as? Bool, true)
+        let absent = try await f.command(.forget, ["name": "wave"])
+        XCTAssertEqual(absent["removed"] as? Bool, false)
+        f.model.retry()
+        let onlyNight = try await f.command(.inventory)
+        XCTAssertEqual(onlyNight["day"] as? Bool, false)
+        XCTAssertEqual(onlyNight["night"] as? Bool, true)
+        XCTAssertEqual(onlyNight["actions"] as? [String], ["wave-night"])
+        XCTAssertEqual(f.model.library.night, retained)
+        XCTAssertEqual(f.model.library.actions["wave-night"], nightAction)
+        let archive = try XCTUnwrap(f.model.archive)
+        XCTAssertEqual(try Data(contentsOf: archive.file(nightAction)), movie)
+
+        _ = try await f.command(.add, ["name": "wave", "path": "wave.mp4"])
+        let ordinary = try XCTUnwrap(f.model.library.actions["wave"])
+        let removedNight = try await f.command(.forget, ["name": "wave-night"])
+        XCTAssertEqual(removedNight["removed"] as? Bool, true)
+        f.model.retry()
+        XCTAssertEqual(f.model.library.night, retained)
+        XCTAssertEqual(f.model.library.actions, ["wave": ordinary])
+        let all = try await f.command(.clear)
+        XCTAssertEqual(all["removed"] as? String, "all")
+        let emptyRoom = try await f.command(.inventory)
+        XCTAssertEqual(emptyRoom["scene"] as? String, "avatar")
+        XCTAssertEqual(emptyRoom["actions"] as? [String], ["wave"])
+    }
+
     @MainActor
     func testRealMotionAndFrozenMovie() async throws {
         let folder = try inbox()

@@ -58,6 +58,20 @@ import XCTest
         return result
     }
 
+    /// Check both the displayed revision and the published index. Do not
+    /// remount or repair the room between the bad request and this check.
+    func assertRejected(_ op: SpaceOperation, _ values: RoomCommand.Object,
+                        file: StaticString = #filePath, line: UInt = #line) async throws {
+        let before = model.library
+        let archive = try XCTUnwrap(model.archive, file: file, line: line)
+        do {
+            _ = try await command(op, values)
+            XCTFail("Unexpected success for \(op.rawValue)", file: file, line: line)
+        } catch is RoomFailure {}
+        XCTAssertEqual(model.library, before, file: file, line: line)
+        XCTAssertTrue(try archive.matchesPublished(before), file: file, line: line)
+    }
+
     func close() {
         bus.discardOwner()
         XCTAssertNoThrow(try bus.eraseOwnerData())
@@ -252,6 +266,75 @@ final class MuseContentTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.root.path))
         try f.bus.eraseOwnerData()
         XCTAssertFalse(FileManager.default.fileExists(atPath: f.root.path))
+    }
+
+    @MainActor func testRegisteredMemoProtectsPlainTextAndDisconnectRetiresTheRoomBrief() async throws {
+        let f = RoomFixture()
+        defer { f.close() }
+        let heading = "朝\n<花>"
+        let accepted = heading + String(repeating: "森", count: 200 - heading.count)
+        let input = "  朝\u{7}\r\n<花>\u{202e}" + String(repeating: "森", count: 201)
+        let receipt = try await f.command(.pin, ["text": input])
+        XCTAssertEqual(receipt["pinned"] as? String, accepted)
+        XCTAssertEqual(f.bus.memo, accepted)
+        try await f.assertRejected(.pin, [:])
+        try await f.assertRejected(.pin, ["text": 42])
+        f.model.retry()
+        XCTAssertEqual(f.bus.memo, accepted)
+
+        let brief = try XCTUnwrap(f.bus.commands[SpaceOperation.brief.rawValue])
+        let pending = try await brief.prepare([:])
+        defer { pending.finish() }
+        XCTAssertTrue(pending.authorized)
+        XCTAssertEqual(pending.payload["brief"] as? String, RoomDesign.brief)
+        f.bus.link.status = .offline
+        XCTAssertFalse(pending.authorized)
+        try await f.assertRejected(.brief, [:])
+        try await f.assertRejected(.pin, ["text": ""])
+        f.bus.link.status = .ready
+        XCTAssertFalse(pending.authorized)
+        let current = try await f.command(.brief)
+        XCTAssertEqual(current["brief"] as? String, RoomDesign.brief)
+        XCTAssertEqual(f.bus.memo, accepted)
+        let cleared = try await f.command(.pin, ["text": " \r\n\t "])
+        XCTAssertEqual(cleared["pinned"] as? String, "")
+        f.model.retry()
+        XCTAssertTrue(f.bus.memo.isEmpty)
+    }
+
+    @MainActor func testRegisteredWordsApplyImmediatelyAndClearOnlyOneWidget() async throws {
+        let f = RoomFixture()
+        defer { f.close() }
+        f.source["card.html"] = Data("<p>Local</p>".utf8)
+        _ = try await f.command(.save, ["name": "sky", "path": "card.html", "words": ["former"]])
+        _ = try await f.command(.save, ["name": "sea", "path": "card.html", "words": ["tide"]])
+        XCTAssertEqual(f.bus.resolveWidget?("former"), "sky")
+        let limit = String(repeating: "雲", count: 16)
+        let tooLong = limit + "山"
+        let input = ["  空 ", "", tooLong, "空", limit, "\t青\n", "red", "緑", "overflow"]
+        let expected = ["空", limit, "青", "red", "緑"]
+        let changed = try await f.command(.aliases, ["name": " SKY ", "words": input])
+        XCTAssertEqual(changed["name"] as? String, "sky")
+        XCTAssertEqual(changed["words"] as? [String], expected)
+        XCTAssertEqual(f.bus.widgets.first { $0.name == "sky" }?.words, expected)
+        for word in expected { XCTAssertEqual(f.bus.resolveWidget?(word), "sky") }
+        for word in [tooLong, "former", "overflow"] { XCTAssertNil(f.bus.resolveWidget?(word)) }
+        XCTAssertEqual(f.bus.resolveWidget?("tide"), "sea")
+
+        try await f.assertRejected(.aliases, ["name": "sky"])
+        try await f.assertRejected(.aliases, ["name": "sky", "words": "cloud"])
+        try await f.assertRejected(.aliases, ["name": "sky", "words": ["cloud", 3] as [Any]])
+        try await f.assertRejected(.aliases, ["name": "missing", "words": ["cloud"]])
+        XCTAssertEqual(f.bus.resolveWidget?("青"), "sky")
+        let cleared = try await f.command(.aliases, ["name": "sky", "words": [String]()])
+        XCTAssertEqual(cleared["name"] as? String, "sky")
+        XCTAssertEqual(cleared["words"] as? [String], [])
+        for word in expected { XCTAssertNil(f.bus.resolveWidget?(word)) }
+        XCTAssertEqual(f.bus.resolveWidget?("sky"), "sky")
+        XCTAssertEqual(f.bus.resolveWidget?("tide"), "sea")
+        f.model.retry()
+        XCTAssertEqual(f.model.library.panel("sky")?.words, [])
+        XCTAssertEqual(f.bus.resolveWidget?("tide"), "sea")
     }
 
     /// Use the registered content commands with RoomController's real
@@ -579,6 +662,42 @@ final class MuseContentTests: XCTestCase {
         XCTAssertTrue(f.model.library.panels.isEmpty)
         XCTAssertTrue(f.bus.widgets.isEmpty)
         XCTAssertNil(f.model.transfer)
+    }
+
+    @MainActor func testRegisteredNoticeListReportsBothWindowsAndRemovalKeepsTheWidget() async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .autoupdatingCurrent
+        let morning = try XCTUnwrap(calendar.date(from: DateComponents(year: 2028, month: 5, day: 12, hour: 7)))
+        let f = RoomFixture(now: { morning })
+        defer { f.close() }
+        f.source["plan.html"] = Data("<p>Plan</p>".utf8)
+        _ = try await f.command(.save, ["name": "daily", "path": "plan.html", "from": "09:15", "to": "12:15"])
+        let widget = try XCTUnwrap(f.model.library.panel("daily"))
+        _ = try await f.command(.schedule, ["name": "Weekly", "time": "23:45", "until": "1:05",
+            "days": "TUE, monday Tuesday", "request": "  Next day  ", "side": "right", "size": "full"])
+        _ = try await f.command(.schedule, ["name": "daily", "time": "9:15", "request": "朝の予定"])
+        try await f.assertRejected(.schedule, ["name": "daily", "time": "09:15", "until": "09:15", "request": "x"])
+        try await f.assertRejected(.cancel, ["name": "absent"])
+        f.model.retry()
+        let daily = ["name": "daily", "time": "09:15", "until": "12:15", "days": "",
+                     "side": "left", "size": "card", "request": "朝の予定"]
+        let weekly = ["name": "weekly", "time": "23:45", "until": "01:05", "days": "mon,tue",
+                      "side": "right", "size": "full", "request": "Next day"]
+        let result = try await f.command(.notices)
+        let rows = try XCTUnwrap(result["notices"] as? [[String: String]])
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertTrue(rows.contains(daily))
+        XCTAssertTrue(rows.contains(weekly))
+        let removed = try await f.command(.cancel, ["name": " DAILY "])
+        XCTAssertEqual(removed["removed"] as? String, "daily")
+        let remaining = try await f.command(.notices)
+        XCTAssertEqual(remaining["notices"] as? [[String: String]], [weekly])
+        try await f.assertRejected(.cancel, ["name": "daily"])
+        _ = try await f.command(.cancel, ["name": "weekly"])
+        f.model.retry()
+        let empty = try await f.command(.notices)
+        XCTAssertEqual(empty["notices"] as? [[String: String]], [])
+        XCTAssertEqual(f.model.library.panel("daily"), widget)
     }
 
     @MainActor
