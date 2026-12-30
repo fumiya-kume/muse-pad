@@ -3,6 +3,21 @@ import Foundation
 import CoreBluetooth
 #endif
 
+/// An owner action opens one ten-minute discovery window. The Bluetooth
+/// permission dialog and peer changes never move its absolute deadline.
+struct LinkPairingWindow {
+    static let duration: TimeInterval = 600
+    let cutoff: Date
+
+    init(start: Date = Date(), previous: Date? = nil) {
+        cutoff = min(start.addingTimeInterval(Self.duration), previous ?? .distantFuture)
+    }
+
+    func limit(_ seconds: TimeInterval, now: Date = Date()) -> Date {
+        min(cutoff, now.addingTimeInterval(seconds))
+    }
+}
+
 /// CoreBluetooth can deliver a write before the phone enables notifications.
 /// Keep its reply in a private queue for that central until delivery is possible.
 struct LinkPeer {
@@ -112,7 +127,7 @@ struct LinkPeer {
     private var central: CBCentral?
     private var status = Data("idle".utf8)
     private var expires = Date.distantPast
-    private var cutoff = Date.distantPast
+    private var window = LinkPairingWindow()
     private var keys: LinkPairingKeys?
     private var confirmed = false
     private var closing: Bool { peer.outcome != nil }
@@ -133,17 +148,18 @@ struct LinkPeer {
         self.ended = ended
     }
 
-    func start() {
+    func start(previousDeadline: Date? = nil) {
         guard manager == nil else { return }
+        window = LinkPairingWindow(previous: previousDeadline)
+        guard window.cutoff > Date() else { ended(LinkPairingAccess.stopped); return }
         requestingAuthorization = CBManager.authorization == .notDetermined
-        cutoff = Date().addingTimeInterval(480)
-        limit(180, cabinText("Checking Bluetooth…", "Bluetoothを確認中です…"))
+        limit(LinkPairingWindow.duration, cabinText("Checking Bluetooth…", "Bluetoothを確認中です…"))
         manager = CBPeripheralManager(delegate: self, queue: .main,
                                       options: [CBPeripheralManagerOptionShowPowerAlertKey: false])
     }
 
     private func limit(_ seconds: Double, _ message: String) {
-        expires = min(cutoff, Date().addingTimeInterval(seconds))
+        expires = window.limit(seconds)
         update(expires, message)
         deadline?.cancel()
         let delay = max(0, expires.timeIntervalSinceNow)
@@ -188,6 +204,8 @@ struct LinkPeer {
         keys = nil
         verify?.cancel()
         verify = nil
+        // Finish the already authorized central’s final notification only.
+        manager?.stopAdvertising()
         peer.finish(outcome)
         scheduleStop()
     }
@@ -230,7 +248,7 @@ struct LinkPeer {
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
-        guard manager === peripheral, service.uuid == serviceID else { return }
+        guard manager === peripheral, !closing, Date() < expires, service.uuid == serviceID else { return }
         guard error == nil else {
             stop(cabinText("Bluetooth setup failed.", "Bluetoothを準備できませんでした。"))
             return
@@ -240,7 +258,7 @@ struct LinkPeer {
     }
 
     func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
-        guard manager === peripheral else { return }
+        guard manager === peripheral, !closing, Date() < expires else { return }
         guard error == nil else {
             stop(cabinText("The iPad could not advertise. Try pairing again.", "端末を公開できませんでした。再度お試しください。"))
             return
@@ -265,7 +283,7 @@ struct LinkPeer {
             return
         }
         resetPeer()
-        limit(120, cabinText("Phone disconnected. Select this device again.", "スマホが切断されました。端末を選択し直してください。"))
+        limit(LinkPairingWindow.duration, cabinText("Phone disconnected. Select this device again.", "スマホが切断されました。端末を選択し直してください。"))
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
@@ -285,7 +303,7 @@ struct LinkPeer {
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         guard let first = requests.first else { return }
         let phone = first.central
-        guard manager === peripheral, !closing, Date() <= expires, requests.allSatisfy({
+        guard manager === peripheral, !closing, Date() < expires, requests.allSatisfy({
             $0.central.identifier == phone.identifier && $0.characteristic.uuid == incoming.uuid &&
             $0.offset == 0 && $0.value?.isEmpty == false
         }), peer.bind(phone.identifier, subscription: false) else {
@@ -359,7 +377,7 @@ struct LinkPeer {
         case "get_version" where keys == nil:
             clearStatus("version:" + LinkRules.version)
         case "pairing_client_hello":
-            guard verify == nil, !confirmed else { return }
+            guard verify == nil, !confirmed, keys == nil else { return }
             do {
                 keys = nil
                 let newKeys = try LinkPairingKeys(hello: fields, identity: identity)
@@ -370,7 +388,7 @@ struct LinkPeer {
         case "pairing_encrypted":
             guard keys != nil else { clearStatus("error_encryption_required"); return }
             do {
-                guard Date() <= expires, let object = try keys?.open(fields) else { throw LinkFailure.authentication }
+                guard Date() < expires, let object = try keys?.open(fields) else { throw LinkFailure.authentication }
                 try accept(object)
             } catch {
                 keys = nil
@@ -422,7 +440,7 @@ struct LinkPeer {
         do { result = .success(try await api.machine(account)) }
         catch { result = .failure(error) }
         guard !Task.isCancelled, manager != nil, central != nil, keys?.session == session,
-              !closing, Date() <= expires else { return }
+              !closing, Date() < expires else { return }
         verify = nil
         switch result {
         case .success(let vm):

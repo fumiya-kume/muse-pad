@@ -118,8 +118,8 @@ struct RoomSettings: View {
                         pairingLink(cabinText("Manage pairing", "ペアリングを管理"))
                         RegistrationRemoval(recovery: false)
                     }
-                    if let suffix = bus.link.tokenSuffix {
-                        LabeledContent(cabinText("SDK token", "SDKトークン"), value: "•••• " + suffix.suffix(4))
+                    if bus.link.tokenSuffix != nil {
+                        Label(cabinText("SDK token saved", "SDKトークンは保存済みです"), systemImage: "checkmark.shield")
                     }
                 }
             } header: {
@@ -522,7 +522,18 @@ struct PairingSteps: View {
     @EnvironmentObject var bus: RoomBus
     @State private var selection = PairingStep.token
     private var step: PairingStep { selection.resolved(in: bus.link) }
-    @State private var value = ""
+    @State private var value = EnrollmentInput.prefix
+    private var hasInput: Bool {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !text.isEmpty && text != EnrollmentInput.prefix
+    }
+    private var tokenEditor: Binding<String> {
+        Binding(get: { value }, set: { raw in
+            value = EnrollmentInput.editing(raw)
+            error = nil
+            cancelTokenReview()
+        })
+    }
     @State private var error: String?
     @State private var waiting = false
     @State private var replacing = false
@@ -597,7 +608,7 @@ struct PairingSteps: View {
             checking = nil
             confirmingPairing = false
             cancelTokenReview()
-            value = ""
+            value = EnrollmentInput.prefix
             editing = false
         }
         .onChange(of: step) { _, current in
@@ -608,14 +619,14 @@ struct PairingSteps: View {
             checking = nil
             waiting = false
             error = nil
-            value = ""
+            value = EnrollmentInput.prefix
             selection = current
         }
         .onDisappear {
             review.cancel()
             checking = nil
             cancelTokenReview()
-            value = ""
+            value = EnrollmentInput.prefix
             room.leavePairingPage(page)
         }
     }
@@ -644,13 +655,27 @@ struct PairingSteps: View {
             Link(cabinText("Get your personal SDK token", "自分のSDKトークンを取得"), destination: URL(string: "https://gadgets.muse.ai/settings/sdk-tokens")!)
         }
         Section {
-            if let suffix = bus.link.tokenSuffix {
-                Label(cabinText("Saved", "保存済み") + " •••• " + suffix.suffix(4), systemImage: "checkmark.shield")
+            if saved {
+                Label(cabinText("Token saved", "トークンは保存済みです"), systemImage: "checkmark.shield")
             }
-            SecureField(cabinText("Paste or type your token", "トークンを入力またはペースト"), text: $value)
+            SecureField(cabinText("Paste or type your token", "トークンを入力またはペースト"), text: tokenEditor)
+                .lineLimit(1).privacySensitive()
                 .focused($editing).textInputAutocapitalization(.never).autocorrectionDisabled()
                 .keyboardType(.asciiCapable)
                 .accessibilityIdentifier("setup.token")
+            HStack {
+                Text("\(EnrollmentInput.count(value)) / 48")
+                    .monospacedDigit().accessibilityIdentifier("setup.tokenCount")
+                if EnrollmentInput.token(value) != nil {
+                    Label(cabinText("Valid format", "形式は正しいです"), systemImage: "checkmark.circle")
+                        .foregroundStyle(.green)
+                } else if EnrollmentInput.count(value) >= 48 {
+                    Label(cabinText("Invalid format", "形式が正しくありません"), systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.red)
+                } else {
+                    Text(cabinText("Incomplete", "入力途中です")).foregroundStyle(.secondary)
+                }
+            }
             Button(cabinText("Save token", "トークンを保存")) {
                 editing = false
                 guard let token = EnrollmentInput.token(value) else {
@@ -658,19 +683,29 @@ struct PairingSteps: View {
                     return
                 }
                 reviewToken(token)
-            }.disabled(value.isEmpty || waiting).accessibilityIdentifier("setup.save")
+            }.disabled(!hasInput || waiting).accessibilityIdentifier("setup.save")
+            if hasInput {
+                Button(cabinText("Cancel editing", "編集を取り消す"), role: .cancel) {
+                    editing = false
+                    checking = nil
+                    waiting = false
+                    cancelTokenReview()
+                    value = EnrollmentInput.prefix
+                    error = nil
+                }
+            }
         } header: {
             Text(cabinText("Personal SDK token", "個人用SDKトークン"))
         } footer: {
-            Text(cabinText("Use the 48 characters beginning with mgst_. Keep this token private.",
-                           "mgst_から始まる48文字です。ほかの人に見せないでください。"))
+            Text(cabinText("The first 5 characters are filled in. Type the remaining 43 or paste all 48. Keep your token private.",
+                           "先頭の5文字は入力済みです。残りの43文字を入力するか、48文字すべてを貼り付けてください。ほかの人に見せないでください。"))
         }
         Section {
             Button(cabinText("Continue", "続ける")) {
                 error = nil
                 selection = PairingStep.token.continued(in: bus.link)
             }
-            .disabled(!saved || !value.isEmpty || waiting || PairingStep.token.continued(in: bus.link) == .token)
+            .disabled(!saved || hasInput || waiting || PairingStep.token.continued(in: bus.link) == .token)
             .accessibilityIdentifier("setup.continue")
             Button(room.local ? cabinText("Use the room without pairing", "接続せずに部屋を使う") :
                    cabinText("Return to the room", "部屋に戻る")) { room.closeOverlay() }
@@ -718,7 +753,7 @@ struct PairingSteps: View {
         }
         do {
             try save(token, choice, approved)
-            value = ""
+            value = EnrollmentInput.prefix
             error = nil
         } catch LinkFailure.busy {
             self.error = registrationBusy
@@ -750,9 +785,12 @@ struct PairingSteps: View {
             Text(cabinText("Start below, then add the matching name in Muse and finish on the phone.",
                            "下のボタンで開始し、Museで同じ名前を追加して、スマートフォンで設定を完了します。"))
             if let detail = bus.link.pairingDetail { Text(detail) }
-            if let end = bus.link.pairingEnds, end > Date.now {
-                Text(timerInterval: Date.now...max(Date.now, end), countsDown: true)
-                    .font(.title.monospacedDigit())
+            if let end = bus.link.pairingEnds, bus.link.status == .enrolling, end > Date.now {
+                LabeledContent(cabinText("Time remaining", "残り時間")) {
+                    Text(timerInterval: Date.now...max(Date.now, end), countsDown: true, showsHours: false)
+                        .font(.title.monospacedDigit())
+                        .accessibilityIdentifier("setup.timeRemaining")
+                }
             }
             if let notice = step.startNotice(in: bus.link, waiting: waiting) {
                 VStack(alignment: .leading, spacing: 8) {

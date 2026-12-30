@@ -32,6 +32,7 @@ import CryptoKit
     private var permission: (attempt: Attempt, deadline: Date)?
     var onStop: (UUID, String?) -> Void = { _, _ in }
     var waitingPermission: Bool { permission != nil }
+    var permissionDeadline: Date? { permission?.deadline }
 
     func present(_ id: UUID, visible: @escaping () -> Bool) {
         guard page != id else { return }

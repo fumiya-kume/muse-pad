@@ -216,7 +216,7 @@ import CoreBluetooth
             identity = device
             sdk = entry.sdk
             bus.link.deviceName = device.name
-            bus.link.tokenSuffix = entry.sdk.map { String($0.suffix(4)) }
+            bus.link.tokenSuffix = entry.sdk.map { _ in "••••" }
             if entry.account != nil {
                 bus.link.pairingDetail = nil
                 try attach(entry, vm: nil)
@@ -295,7 +295,7 @@ import CoreBluetooth
         do { try vault.save(.init(installation: device.installation, sdk: token)) }
         catch { blockRegistration(.locked); throw error }
         sdk = token
-        bus.link.tokenSuffix = String(token.suffix(4))
+        bus.link.tokenSuffix = "••••"
         bus.link.status = .unpaired
         bus.link.pairingDetail = nil
     }
@@ -308,6 +308,7 @@ import CoreBluetooth
               identity.installation == installation, sdk == saved else { throw LinkFailure.locked }
         let credentials = LinkPairingAccess.Binding(identity: identity, sdk: sdk)
         let id: UUID
+        let previousDeadline = approval == nil ? bus.pairingAccess.permissionDeadline : nil
         if let approval {
             id = try bus.pairingAccess.start(approval, binding: credentials, bus: bus)
         } else {
@@ -355,7 +356,7 @@ import CoreBluetooth
             if bus.link.status == .enrolling { bus.link.status = .unpaired }
         })
         pairing = setup
-        setup.start()
+        setup.start(previousDeadline: previousDeadline)
     }
 
     private func attach(_ entry: LinkVault.Entry, vm: LinkVM?) throws {
