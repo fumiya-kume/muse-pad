@@ -37,7 +37,19 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private var chatObservation: AnyCancellable?
     private var chatRecovery: Task<Void, Never>?
     private weak var bus: RoomBus?
-    private var consent: Consent?
+    private var refreshRetryAt: ContinuousClock.Instant?
+    private var consent: Consent? {
+        didSet {
+            guard oldValue?.owner != consent?.owner || oldValue?.thread != consent?.thread ||
+                    oldValue?.retryAfter != consent?.retryAfter else { return }
+            // A persisted deadline can be restored after relaunch. Once we
+            // know the remaining wait, reconnects must use elapsed time.
+            refreshRetryAt = consent?.retryAfter.map { deadline in
+                let remaining = min(3600, max(0, deadline.timeIntervalSince(now())))
+                return instant().advanced(by: .seconds(remaining))
+            }
+        }
+    }
     private typealias Consent = ReleaseConsent
     private var retryOnReconnect = false
     private var connection = UUID()
@@ -218,10 +230,10 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                       self.bus?.link.chatGeneration == generation else { return false }
                 return self.consent?.owner == choice.owner && self.consent?.thread == choice.thread
             }
-            if let retry = choice.retryAfter {
-                let wait = min(3600, retry.timeIntervalSince(self.now()))
-                if wait > 0 {
-                    do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+            if let deadline = self.refreshRetryAt {
+                let wait = self.instant().duration(to: deadline)
+                if wait > .zero {
+                    do { try await Task.sleep(for: wait, clock: .continuous) } catch { return }
                 }
             }
             guard !Task.isCancelled, authorized(), self.versionChanged, self.consent == choice else { return }

@@ -14,6 +14,7 @@ import Foundation
         let deadline: ContinuousClock.Instant
         var checkAfter: ContinuousClock.Instant
         var posting = false
+        var calledSender = false
         var submitted = false
         var rejectedTime: PanelNotice.Timing?
 
@@ -38,9 +39,11 @@ import Foundation
     var zone: () -> TimeZone = { .autoupdatingCurrent }
     var instant: () -> ContinuousClock.Instant = { ContinuousClock.now }
     private var active: Attempt?
+    private var interrupted: Attempt?
     private var task: Task<Void, Never>?
     private var preparation: Task<Void, Never>?
     private var authority: (owner: String, permission: UInt64)?
+    private var serviceDelays = [UUID: (retry: PendingNotice, deadline: ContinuousClock.Instant)]()
     var busy: Bool { active != nil }
 
     deinit {
@@ -49,6 +52,19 @@ import Foundation
     }
 
     func stop() {
+        interrupted = nil
+        cancelWriter()
+    }
+
+    /// A queued sender will fail its final admission once active is cleared.
+    /// Retain proof of non-submission only for this live registration. A new
+    /// process, locked archive or changed owner cannot infer it from silence.
+    func suspend() {
+        if let active, active.posting, !active.submitted { interrupted = active }
+        cancelWriter()
+    }
+
+    private func cancelWriter() {
         active = nil
         task?.cancel()
         task = nil
@@ -57,13 +73,36 @@ import Foundation
     }
 
     func cancelIfChanged(in library: RoomLibrary) {
+        serviceDelays = serviceDelays.filter { library.pendingNotices?.values.contains($0.value.retry) == true }
         if let attempt = active, !attempt.matches(library) { stop() }
+        if let interrupted, !interrupted.matches(library) { self.interrupted = nil }
+    }
+
+    /// The old writer is never resumed. Record a delayed, separately
+    /// authorized retry after returning to readable foreground storage.
+    private func recoverInterruption(in room: MuseContent, bus: RoomBus) throws {
+        guard let old = interrupted else { return }
+        let record = old.record
+        let count = record.attempts + (old.calledSender ? 1 : 0)
+        guard !old.submitted, count < 3, old.epoch == room.epoch, old.owner == room.owner,
+              old.permission == bus.chatPermissionRevision, old.matches(room.library),
+              room.library.pendingNotices?[old.notice.name] == nil,
+              old.rejectedTime != .expired,
+              old.notice.timing(for: record.day, at: room.now(), zone: zone()) != .expired else {
+            interrupted = nil
+            return
+        }
+        let next = PendingNotice(revision: record.revision, day: record.day, previous: record.previous,
+                                 attempts: count, retryAfter: room.now().addingTimeInterval(30))
+        try room.commit { $0.setPending(next, for: old.notice.name) }
+        interrupted = nil
     }
 
     func tick(_ room: MuseContent) {
         guard let bus = room.bus, room.available, let owner = room.owner,
               owner == bus.link.verifiedMediaOwner, bus.postDevice != nil else { stop(); return }
         let changed = authority?.owner == owner && authority?.permission != bus.chatPermissionRevision
+        if authority?.owner != owner || changed || !bus.chatAllowed { serviceDelays.removeAll() }
         if changed || !bus.chatAllowed {
             stop()
             // An off/on cycle cannot restore an earlier queued send.
@@ -75,6 +114,7 @@ import Foundation
         }
         authority = (owner, bus.chatPermissionRevision)
         guard bus.chatAllowed else { return }
+        do { try recoverInterruption(in: room, bus: bus) } catch { return }
         if let attempt = active {
             guard current(attempt, in: room) else { stop(); return }
             if eligible(attempt, in: room) {
@@ -95,7 +135,11 @@ import Foundation
             let record: PendingNotice
             if let retry = room.library.pendingNotices?[notice.name], retry.day == event.day,
                retry.matches(notice, after: last) {
-                guard time >= retry.retryAfter else { continue }
+                // A civil clock correction may move the display window,
+                // but must not change a live server's Retry-After interval.
+                if let hold = serviceDelays[notice.id], hold.retry == retry {
+                    guard instant() >= hold.deadline else { continue }
+                } else if time < retry.retryAfter { continue }
                 record = retry
             } else {
                 guard event.day > (last ?? 0) else { continue }
@@ -194,8 +238,9 @@ import Foundation
         }
         var retiredThread = false
         var retry = false
-        var retryDelay: TimeInterval = 30
+        var retryDelay: TimeInterval?
         if permitted(), let post = room.bus?.postDevice {
+            attempt.calledSender = true
             do {
                 try await post(attempt.notice.instruction, attempt.thread, permitted) {
                     guard !attempt.submitted, permitted() else { throw LinkFailure.refused }
@@ -206,12 +251,12 @@ import Foundation
                 // the message was not accepted. A server error does not.
                 retiredThread = status == 404 || status == 410
                 retry = !attempt.submitted || LinkDevicePost.wasRejected(status)
-                if let delay, delay.isFinite { retryDelay = max(retryDelay, delay) }
+                if let delay, delay.isFinite { retryDelay = min(3600, max(30, delay)) }
             } catch LinkFailure.uncertain {
                 attempt.submitted = true
             } catch LinkFailure.retryAfter(let delay) {
                 retry = !attempt.submitted
-                if delay.isFinite { retryDelay = max(retryDelay, delay) }
+                if delay.isFinite { retryDelay = min(3600, max(30, delay)) }
             } catch {
                 retry = !attempt.submitted
             }
@@ -227,23 +272,27 @@ import Foundation
     }
 
     private func retire(_ attempt: Attempt, in room: MuseContent, retry: Bool,
-                        delay: TimeInterval = 30, clearThread: Bool = false) {
+                        delay: TimeInterval? = nil, clearThread: Bool = false) {
         let record = attempt.record
         let state = timing(attempt, in: room)
-        let count = record.attempts + (attempt.posting ? 1 : 0)
+        let count = record.attempts + (attempt.calledSender ? 1 : 0)
         let again = retry && state != .expired && count < 3
         let undo = again && !attempt.submitted && state == .early
         let worker = task
         task = nil
         stop()
         defer { worker?.cancel() }
+        let interval = delay ?? (undo ? 0 : 30)
+        let pending = PendingNotice(revision: record.revision, day: record.day, previous: record.previous,
+                                    attempts: count, retryAfter: room.now().addingTimeInterval(interval))
         do {
             try room.commit {
                 if undo { $0.attempted[attempt.notice.name] = record.previous }
                 if clearThread { $0.deviceChat = nil }
-                let pending = PendingNotice(revision: record.revision, day: record.day, previous: record.previous,
-                                            attempts: count, retryAfter: room.now().addingTimeInterval(undo ? 0 : delay))
                 $0.setPending(again ? pending : nil, for: attempt.notice.name)
+            }
+            if again, let delay {
+                serviceDelays[record.revision] = (pending, instant().advanced(by: .seconds(delay)))
             }
         } catch {
             // Without a durable replacement, the existing record remains authoritative.

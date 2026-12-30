@@ -369,8 +369,10 @@ final class NoticeDeliveryTests: XCTestCase {
                 throw failure
             }
             _ = try await room.command(.schedule, time.fields)
+            let start = time.elapsed
             for offset in [0.0, 30, 60, 90, 120, 180, 600, 0, 3600] {
                 time.offset = offset
+                time.elapsed = max(time.elapsed, start.advanced(by: .seconds(offset)))
                 room.model.retry()
                 try await settle { !room.model.delivery.busy }
                 if failure == .http(429, 60), offset == 30 { XCTAssertEqual(sends, 1) }
@@ -478,6 +480,122 @@ final class NoticeDeliveryTests: XCTestCase {
     }
 
     @MainActor
+    func testForegroundRecoveryOnlyReservesTheUnsubmittedSameDayForTheSamePermission() async throws {
+        enum Situation: CaseIterable, Equatable { case subscription, submitted, revoked, replaced, expired }
+        for situation in Situation.allCases {
+            let time = NoticeClock()
+            let room = time.room()
+            defer { room.close() }
+            var pending: CheckedContinuation<Void, Never>?
+            defer { pending?.resume() }
+            var calls = [UUID]()
+            var writes = 0
+            var finished = false
+            room.bus.postDevice = { _, thread, allowed, submit in
+                XCTAssertTrue(allowed())
+                calls.append(thread)
+                if calls.count == 1 {
+                    if situation == .submitted {
+                        try submit()
+                        writes += 1
+                    }
+                    await withCheckedContinuation { pending = $0 }
+                    XCTAssertFalse(allowed())
+                    XCTAssertThrowsError(try submit())
+                    finished = true
+                    throw LinkFailure.closed
+                }
+                XCTAssertEqual(situation, .subscription)
+                try submit()
+                writes += 1
+            }
+            _ = try await room.command(.schedule, time.fields)
+            time.offset = 0
+            room.model.tick()
+            try await settle { pending != nil }
+            let active = room.bus.conditions
+            var away = active
+            away.foreground = false
+            room.bus.update(away)
+            XCTAssertFalse(room.model.delivery.busy)
+            if situation == .revoked {
+                room.bus.presenceAllowed = false
+                room.bus.presenceAllowed = true
+            }
+            if situation == .expired { time.offset = 3601 }
+            room.bus.update(active)
+            if situation == .replaced {
+                time.offset = 1
+                var revised = time.fields
+                revised["request"] = "Replacement"
+                _ = try await room.command(.schedule, revised)
+            }
+            pending?.resume()
+            pending = nil
+            try await settle { finished }
+            XCTAssertEqual(calls.count, 1)
+            if situation == .subscription {
+                XCTAssertEqual(room.model.library.pendingNotices?["weekly"]?.attempts, 1)
+            } else {
+                XCTAssertNil(room.model.library.pendingNotices)
+            }
+            time.offset = 29
+            room.model.retry()
+            XCTAssertFalse(room.model.delivery.busy)
+            XCTAssertEqual(calls.count, 1)
+            for seconds in [30.0, 90, 0, 300] {
+                time.offset = seconds
+                room.model.tick()
+                try await settle { !room.model.delivery.busy }
+            }
+            XCTAssertEqual(calls.count, situation == .subscription ? 2 : 1)
+            XCTAssertEqual(Set(calls).count, 1)
+            XCTAssertEqual(writes, situation == .subscription || situation == .submitted ? 1 : 0)
+        }
+    }
+
+    @MainActor
+    func testThreeInterruptedSubscriptionsExhaustTheDayWithoutAuthorizingOldWriters() async throws {
+        let time = NoticeClock()
+        let room = time.room()
+        defer { room.close() }
+        var subscriptions = 0
+        var completed = 0
+        var pending: CheckedContinuation<Void, Never>?
+        defer { pending?.resume() }
+        room.bus.postDevice = { _, _, allowed, submit in
+            XCTAssertTrue(allowed())
+            subscriptions += 1
+            await withCheckedContinuation { pending = $0 }
+            XCTAssertFalse(allowed())
+            XCTAssertThrowsError(try submit())
+            completed += 1
+            throw LinkFailure.closed
+        }
+        _ = try await room.command(.schedule, time.fields)
+        for expected in 1...3 {
+            time.offset = Double(expected - 1) * 30
+            room.model.tick()
+            try await settle { pending != nil }
+            let active = room.bus.conditions
+            var away = active
+            away.foreground = false
+            room.bus.update(away)
+            room.bus.update(active)
+            pending?.resume()
+            pending = nil
+            try await settle { completed == expected }
+            XCTAssertEqual(subscriptions, expected)
+            XCTAssertFalse(room.model.delivery.busy)
+        }
+        XCTAssertNil(room.model.library.pendingNotices)
+        time.offset = 300
+        room.model.retry()
+        XCTAssertFalse(room.model.delivery.busy)
+        XCTAssertEqual(subscriptions, 3)
+    }
+
+    @MainActor
     func testFirstSubscriptionDisconnectPreservesCreationForNextMonday() async throws {
         let time = NoticeClock()
         let room = time.room()
@@ -561,6 +679,41 @@ final class NoticeDeliveryTests: XCTestCase {
 #if os(iOS)
 extension NoticeDeliveryTests {
     @MainActor
+    func testExplicitNoticeDelayDoesNotFollowTheWallClockThroughARemount() async throws {
+        let time = NoticeClock()
+        let room = time.room()
+        defer { room.close() }
+        let start = time.elapsed
+        var sends = 0
+        room.bus.postDevice = { _, _, allowed, submit in
+            XCTAssertTrue(allowed())
+            try submit()
+            sends += 1
+            if sends == 1 { throw LinkFailure.http(429, 90) }
+        }
+        _ = try await room.command(.schedule, time.fields)
+        time.offset = 0
+        room.model.tick()
+        try await settle { !room.model.delivery.busy }
+        XCTAssertEqual(sends, 1)
+        time.offset = 1800
+        time.elapsed = start.advanced(by: .seconds(5))
+        room.model.retry()
+        try await settle { !room.model.delivery.busy }
+        XCTAssertEqual(sends, 1)
+        time.offset = 10
+        time.elapsed = start.advanced(by: .seconds(89))
+        room.model.retry()
+        try await settle { !room.model.delivery.busy }
+        XCTAssertEqual(sends, 1)
+        time.elapsed = start.advanced(by: .seconds(90))
+        room.model.retry()
+        try await settle { !room.model.delivery.busy }
+        XCTAssertEqual(sends, 2)
+        XCTAssertNil(room.model.library.pendingNotices)
+    }
+
+    @MainActor
     func testRealDevicePostHonorsRetryAfterAndNeverRepeatsUncertainDelivery() async throws {
         for code in [429, 403, 410, 408, 409, 503, 200, 0] {
             let time = NoticeClock()
@@ -596,8 +749,10 @@ extension NoticeDeliveryTests {
                                              authorized: permitted, beforeWrite: write)
             }
             _ = try await room.command(.schedule, time.fields)
+            let start = time.elapsed
             for offset in [0.0, 30, 89, 90, 180, 600, 0, 300] {
                 time.offset = offset
+                time.elapsed = max(time.elapsed, start.advanced(by: .seconds(offset)))
                 room.model.retry()
                 try await settle { !room.model.delivery.busy }
                 if code == 429 && (offset == 30 || offset == 89) { XCTAssertEqual(threads.count, 1) }

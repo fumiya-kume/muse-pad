@@ -26,11 +26,12 @@ import XCTest
     }
 
     func launch(_ version: String, connected: Bool = true, now: @escaping () -> Date = { Date() },
+                instant: @escaping () -> ContinuousClock.Instant = { .now },
                 remove: @escaping RoomReleases.Remove = { try FileManager.default.removeItem(at: $0) })
         -> (bus: RoomBus, releases: RoomReleases) {
         let bus = RoomBus()
         let releases = RoomReleases(current: version, record: record, preferences: preferences,
-                                    remove: remove, now: now, load: { [] })
+                                    remove: remove, now: now, instant: instant, load: { [] })
         releases.install(in: bus)
         XCTAssertEqual(bus.ownerEraseAreas, [.updates])
         for area in RoomBus.OwnerDataArea.allCases where area != .updates { bus.onOwnerErase(area) {} }
@@ -419,7 +420,8 @@ extension ReleaseConsentTests {
             defer { store.dispose() }
             try store.grantOriginalVersion()
             var clock = Date(timeIntervalSinceReferenceDate: 500)
-            let upgrade = store.launch("1.1", connected: false, now: { clock })
+            var elapsed = ContinuousClock.now
+            let upgrade = store.launch("1.1", connected: false, now: { clock }, instant: { elapsed })
             let bus = upgrade.bus
             var chatFile: Data?
             let chats = LinkChatStorage(read: { chatFile }, write: { chatFile = $0 })
@@ -469,6 +471,7 @@ extension ReleaseConsentTests {
                 for _ in 0..<6 { await Task.yield() }
                 XCTAssertEqual(threads.count, 1)
                 clock.addTimeInterval(91)
+                elapsed = elapsed.advanced(by: .seconds(91))
             }
             bus.link.status = .reconnecting
             bus.link.status = .ready
@@ -486,6 +489,53 @@ extension ReleaseConsentTests {
 
 #if os(iOS)
 extension ReleaseConsentTests {
+    @MainActor func testUpdateRetryAfterUsesElapsedTimeAcrossReconnectionsAndWithdrawal() async throws {
+        for withdrawn in [false, true] {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            try store.grantOriginalVersion()
+            let origin = ContinuousClock.now
+            var elapsed = origin
+            var wall = Date(timeIntervalSinceReferenceDate: 100_000)
+            let upgrade = store.launch("1.1", connected: false, now: { wall }, instant: { elapsed })
+            let bus = upgrade.bus
+            let refused = expectation(description: "Server requested a delay")
+            let delivered = withdrawn ? nil : expectation(description: "Allowed after the requested wait")
+            var attempts = 0
+            bus.postUpdate = { _, _, allowed, submit in
+                XCTAssertTrue(allowed())
+                attempts += 1
+                try submit()
+                if attempts == 1 {
+                    refused.fulfill()
+                    throw LinkFailure.http(429, 90)
+                }
+                XCTAssertFalse(withdrawn)
+                XCTAssertGreaterThanOrEqual(elapsed, origin.advanced(by: .seconds(90)))
+                delivered?.fulfill()
+            }
+            store.connect(bus)
+            await fulfillment(of: [refused], timeout: 2)
+            for _ in 0..<8 { await Task.yield() }
+            elapsed = origin.advanced(by: .seconds(5))
+            wall.addTimeInterval(3600)
+            bus.link.status = .reconnecting
+            bus.link.status = .ready
+            for _ in 0..<8 { await Task.yield() }
+            XCTAssertEqual(attempts, 1)
+            if withdrawn { upgrade.releases.optIn(false) }
+            elapsed = origin.advanced(by: .seconds(90))
+            wall.addTimeInterval(-7200)
+            bus.link.status = .reconnecting
+            bus.link.status = .ready
+            if let delivered { await fulfillment(of: [delivered], timeout: 2) }
+            for _ in 0..<8 { await Task.yield() }
+            XCTAssertEqual(attempts, withdrawn ? 1 : 2)
+            XCTAssertEqual(upgrade.releases.refreshOptIn, !withdrawn)
+            bus.update(RoomConditions())
+        }
+    }
+
     @MainActor func testLateDefiniteRefusalCannotRecreateWithdrawnPermission() async throws {
         let store = try ConsentSandbox()
         defer { store.dispose() }

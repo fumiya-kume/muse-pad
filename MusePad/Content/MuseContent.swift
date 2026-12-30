@@ -230,7 +230,7 @@ import CryptoKit
         let last = previous
         previous = state
         if !state.foreground {
-            stopWork()
+            stopWork(leavingForeground: true)
             return
         }
         // Link restores protected credentials at its earlier foreground callback.
@@ -256,11 +256,12 @@ import CryptoKit
         }
     }
 
-    private func stopWork() {
+    private func stopWork(leavingForeground: Bool = false) {
         operationCycle = UUID()
         pulse?.cancel()
         pulse = nil
-        delivery.stop()
+        if leavingForeground { delivery.suspend() }
+        else { delivery.stop() }
         network.revoke()
         clearPrompt()
         shot = nil
