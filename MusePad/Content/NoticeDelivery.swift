@@ -1,4 +1,5 @@
 #if os(iOS)
+import CryptoKit
 import Foundation
 
 /// The saved day blocks a second writer even after relaunch. Only a confirmed
@@ -132,6 +133,54 @@ import Foundation
         try room.commit(edit)
     }
 
+    /// These opaque, registration-scoped marks are strictly negative.
+    /// Losing the process loses any unsaved evidence that could allow a retry.
+    private func dayStop(_ record: PendingNotice, owner: String) -> Data {
+        let key = "day/" + record.revision.uuidString + "/" + String(record.day) + "/" + owner
+        return Data(SHA256.hash(data: Data(key.utf8)))
+    }
+
+    private func threadStop(_ id: UUID, generation: UUID?, owner: String) -> Data {
+        let key = "thread/" + id.uuidString + "/" + (generation?.uuidString ?? "") + "/" + owner
+        return Data(SHA256.hash(data: Data(key.utf8)))
+    }
+
+    private func closePending(_ rows: [String: PendingNotice], in room: MuseContent) throws {
+        do {
+            try save(in: room) { library in
+                for name in rows.keys where library.pendingNotices?[name] == rows[name] {
+                    library.closePending(for: name)
+                }
+            }
+        } catch is ReplacedArchive {
+            throw ReplacedArchive()
+        } catch {
+            if let owner = room.owner, let archive = room.archive {
+                try? archive.addNoticeStops(Set(rows.values.map { dayStop($0, owner: owner) }))
+            }
+            throw error
+        }
+    }
+
+    /// Apply the stop to the exact same item, then remove the auxiliary
+    /// record only after the authoritative room is safely published.
+    private func recoverStops(in room: MuseContent, owner: String) throws {
+        guard let archive = room.archive else { throw ReplacedArchive() }
+        let stops = try archive.loadNoticeStops()
+        guard !stops.isEmpty else { return }
+        let rejected = room.library.deviceChat.map {
+            stops.contains(threadStop($0, generation: room.library.deviceChatGeneration, owner: owner))
+        } ?? false
+        if let active, rejected || stops.contains(dayStop(active.record, owner: owner)) { cancelWriter() }
+        try save(in: room) { library in
+            for (name, record) in library.pendingNotices ?? [:] where stops.contains(dayStop(record, owner: owner)) {
+                library.closePending(for: name)
+            }
+            if rejected { library.deviceChat = nil }
+        }
+        try archive.clearNoticeStops(stops)
+    }
+
     /// The old writer is never resumed. Record a delayed, separately
     /// authorized retry after returning to readable foreground storage.
     private func recoverInterruption(in room: MuseContent, bus: RoomBus) throws {
@@ -139,7 +188,8 @@ import Foundation
         let record = old.record
         let count = record.attempts + (old.calledSender ? 1 : 0)
         guard !old.submitted, count < 3, old.epoch == room.epoch, old.owner == room.owner,
-              old.permission == bus.noticePermissionRevision, old.matches(room.library),
+              old.permission == bus.noticePermissionRevision, record.noticePolicyID == bus.noticePolicyID,
+              old.matches(room.library),
               room.library.pendingNotices?[old.notice.name] == nil,
               old.rejectedTime != .expired,
               old.notice.timing(for: record.day, at: room.now(), zone: zone()) != .expired else {
@@ -148,7 +198,8 @@ import Foundation
         }
         let next = PendingNotice(revision: record.revision, day: record.day, previous: record.previous,
                                  attempts: count, retryAfter: room.now().addingTimeInterval(30),
-                                 serviceDelay: LinkCooldown(start: uptime(), duration: 30))
+                                 serviceDelay: LinkCooldown(start: uptime(), duration: 30),
+                                 noticePolicyID: record.noticePolicyID)
         try save(in: room) { $0.setPending(next, for: old.notice.name) }
         interrupted = nil
     }
@@ -159,7 +210,8 @@ import Foundation
         guard let result = unsaved else { return }
         let old = result.attempt
         guard old.epoch == room.epoch, old.owner == room.owner,
-              old.permission == bus.noticePermissionRevision, result.matches(room.library) else {
+              old.permission == bus.noticePermissionRevision, old.record.noticePolicyID == bus.noticePolicyID,
+              result.matches(room.library) else {
             unsaved = nil
             return
         }
@@ -169,7 +221,7 @@ import Foundation
 
     /// The clock still advances while phone policy or chat storage is
     /// unavailable. A later rewind must not reopen an observed expiry.
-    private func closeExpired(in room: MuseContent) throws {
+    private func closeExpired(in room: MuseContent, bus: RoomBus) throws {
         let now = room.now()
         let local = zone()
         func elapsed(_ attempt: Attempt) -> Bool {
@@ -188,15 +240,14 @@ import Foundation
         expired = expired.filter { pending[$0.key] == $0.value }
         for notice in room.library.notices {
             if let record = pending[notice.name],
-               notice.timing(for: record.day, at: now, zone: local) == .expired {
+               notice.timing(for: record.day, at: now, zone: local) == .expired ||
+                (!bus.noticePermissionPending && record.noticePolicyID != bus.noticePolicyID) {
                 expired[notice.name] = record
             }
         }
         guard !expired.isEmpty else { return }
         if let active, expired[active.notice.name] == active.record { cancelWriter() }
-        try save(in: room) { library in
-            for name in expired.keys { library.closePending(for: name) }
-        }
+        try closePending(expired, in: room)
         expired.removeAll()
     }
 
@@ -211,11 +262,7 @@ import Foundation
             stop()
             // An off/on cycle cannot restore an earlier queued send.
             if let pending = room.library.pendingNotices {
-                do {
-                    try save(in: room) { library in
-                        for name in pending.keys { library.closePending(for: name) }
-                    }
-                } catch { return }
+                do { try closePending(pending, in: room) } catch { return }
             }
         }
         authority = (owner, bus.noticePermissionRevision)
@@ -225,13 +272,13 @@ import Foundation
         if let active, !writerAllowed(active, bus: bus) {
             if active.submitted, sameReservation(active, in: room, bus: bus),
                phoneAllows(active, bus: bus) {
-                try? closeExpired(in: room)
+                try? closeExpired(in: room, bus: bus)
                 return
             }
             suspend()
         }
         do {
-            try closeExpired(in: room)
+            try closeExpired(in: room, bus: bus)
             guard !bus.noticePermissionPending, bus.chatAllowed else { return }
             // The schedule file can still record a definite preflight
             // failure while the independent chat file is unavailable.
@@ -239,6 +286,7 @@ import Foundation
             guard bus.link.chatStorage == .ready,
                   room.library.deviceChatGeneration == nil || bus.link.deviceChatGeneration != nil else { return }
             try recoverFailedSave(in: room, bus: bus)
+            try recoverStops(in: room, owner: owner)
         } catch { return }
         let generation = bus.link.deviceChatGeneration
         if let attempt = active {
@@ -268,7 +316,7 @@ import Foundation
             } else {
                 guard event.day > room.library.reservedThrough(notice.name) else { continue }
                 record = PendingNotice(revision: notice.id, day: event.day, previous: last,
-                                       attempts: 0, retryAfter: event.trigger)
+                                       attempts: 0, retryAfter: event.trigger, noticePolicyID: bus.noticePolicyID)
             }
             let thread = room.library.deviceChatGeneration == generation ? (room.library.deviceChat ?? UUID()) : UUID()
             let attempt = Attempt(notice, record: record, thread: thread, owner: owner,
@@ -295,7 +343,8 @@ import Foundation
     }
 
     private func phoneAllows(_ attempt: Attempt, bus: RoomBus) -> Bool {
-        !bus.noticePermissionPending && bus.chatAllowed && bus.chatPermissionRevision == attempt.writerPermission
+        !bus.noticePermissionPending && bus.chatAllowed && bus.chatPermissionRevision == attempt.writerPermission &&
+            bus.noticePolicyID == attempt.record.noticePolicyID
     }
 
     private func writerAllowed(_ attempt: Attempt, bus: RoomBus) -> Bool {
@@ -443,7 +492,8 @@ import Foundation
         let interval = delay ?? (undo ? 0 : 30)
         let pending = PendingNotice(revision: record.revision, day: record.day, previous: record.previous,
                                     attempts: count, retryAfter: room.now().addingTimeInterval(interval),
-                                    serviceDelay: interval > 0 ? LinkCooldown(start: uptime(), duration: interval) : nil)
+                                    serviceDelay: interval > 0 ? LinkCooldown(start: uptime(), duration: interval) : nil,
+                                    noticePolicyID: record.noticePolicyID)
         let result = Retirement(attempt: attempt, pending: again ? pending : nil,
                                 undoDay: undo, clearThread: clearThread)
         do {
@@ -454,7 +504,13 @@ import Foundation
         } catch {
             // The existing day remains closed. Never infer from a lost
             // response that the service did not receive this post.
-            if (again || clearThread), result.matches(room.library) { unsaved = result }
+            if (again || clearThread), result.matches(room.library) {
+                unsaved = result
+                if clearThread, let archive = room.archive {
+                    let stop = threadStop(attempt.thread, generation: attempt.generation, owner: attempt.owner)
+                    try? archive.addNoticeStops([stop])
+                }
+            }
             return false
         }
     }

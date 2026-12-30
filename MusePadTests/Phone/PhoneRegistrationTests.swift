@@ -134,7 +134,7 @@ final class PhoneRegistrationTests: XCTestCase {
     }
 
     @MainActor func testScheduledRetryWaitsForRestoredPhonePolicyWithoutRevivingARevokedGrant() async throws {
-        enum Entry: CaseIterable { case launch, resume, unreadable, requiredPhone }
+        enum Entry: CaseIterable { case launch, resume, unreadable, requiredPhone, restoredPolicy }
         for entry in Entry.allCases {
             let suite = "NoticePhoneTests." + UUID().uuidString
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -146,8 +146,9 @@ final class PhoneRegistrationTests: XCTestCase {
             let date = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-01-04T23:55:00Z"))
             let notice = try PanelNotice(["name": "brief", "request": "Morning", "time": "00:05"],
                                          at: date.addingTimeInterval(-3600))
+            let policyID = entry == .restoredPolicy ? UUID() : nil
             let pending = PendingNotice(revision: notice.id, day: 20260105, previous: nil,
-                                        attempts: 2, retryAfter: date)
+                                        attempts: 2, retryAfter: date, noticePolicyID: policyID)
             let thread = UUID()
             let archive = RoomArchive(root: root, scope: "owner")
             var library = try archive.load()
@@ -160,6 +161,7 @@ final class PhoneRegistrationTests: XCTestCase {
             let bus = RoomBus()
             let source = RegistrationFixture()
             source.failLoad = entry == .unreadable
+            source.record?.noticePolicyID = policyID
             source.record?.preferences.requiresPhone = entry == .requiredPhone
             // Preserve RoomFeatures order. Link restores the owner inside
             // the foreground callback, then Content and finally Phone run.
@@ -185,6 +187,7 @@ final class PhoneRegistrationTests: XCTestCase {
             bus.postDevice = { [weak bus] _, id, allowed, submit in
                 XCTAssertTrue(bus?.chatAllowed == true)
                 XCTAssertTrue(bus?.noticePermissionPending == false)
+                XCTAssertEqual(bus?.noticePolicyID, policyID)
                 XCTAssertTrue(allowed())
                 XCTAssertEqual(id, thread)
                 try submit()
@@ -251,7 +254,10 @@ final class PhoneRegistrationTests: XCTestCase {
     }
 
     @MainActor func testChangingPhoneRestrictionClosesSavedWaitBeforeAnotherPulseOrRestart() async throws {
-        enum Storage: CaseIterable { case writable, temporarilyUnreadable, differentOwner }
+        enum Storage: CaseIterable {
+            case writable, temporarilyUnreadable, unreadableUntilRestart, differentOwner
+            case savedDenial, newRevision, changedPermission, changedReservation
+        }
         for storage in Storage.allCases {
             let suite = "NoticeRevocationTests." + UUID().uuidString
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -285,20 +291,62 @@ final class PhoneRegistrationTests: XCTestCase {
             XCTAssertEqual(try archive.load().pendingNotices?[notice.name]?.attempts, 0)
             let index = root.appending(path: "Library.plist")
             let held = root.appending(path: "held.plist")
-            let other = try PropertyListEncoder().encode(RoomArchive.Envelope(scope: "another", library: library))
+            var replacement: Data?
+            let hosts = ["first.example.org", "second.example.org"]
             switch storage {
             case .writable: break
-            case .temporarilyUnreadable: try FileManager.default.moveItem(at: index, to: held)
-            case .differentOwner: try other.write(to: index, options: .atomic)
+            case .temporarilyUnreadable, .unreadableUntilRestart:
+                try FileManager.default.moveItem(at: index, to: held)
+            case .differentOwner:
+                replacement = try PropertyListEncoder().encode(RoomArchive.Envelope(scope: "another", library: library))
+            case .savedDenial, .newRevision, .changedPermission, .changedReservation:
+                let bytes = Data("<p>Brief</p>".utf8)
+                let widget = try SavedPanel(name: "note", asset: RoomAsset(.html, bytes: bytes.count),
+                                            layout: CardLayout([:]), window: nil, words: [],
+                                            access: WidgetAccess(requesting: hosts))
+                let store = try XCTUnwrap(content.archive)
+                let asset = try store.stage(bytes, as: widget.asset.id)
+                try content.commit { try $0.put(widget) }
+                let question = try XCTUnwrap(content.prompt)
+                var snapshot = content.library
+                // Leave a real pending denial alongside the reservation.
+                // The main index cannot be saved while the asset is absent.
+                try FileManager.default.moveItem(at: asset, to: held)
+                content.promptAppeared(question)
+                content.choose(.decline, for: question)
+                try FileManager.default.moveItem(at: held, to: asset)
+                XCTAssertTrue(content.stopPending(widget, host: hosts[0]))
+                XCTAssertFalse(content.stopPending(widget, host: hosts[1]))
+                XCTAssertFalse(try store.matchesPublished(content.library))
+                switch storage {
+                case .newRevision:
+                    try snapshot.edit("note") { $0.access = WidgetAccess(requesting: hosts) }
+                case .changedPermission:
+                    try snapshot.edit("note") {
+                        try $0.access.decide(.remember, hosts: [hosts[0]], revision: widget.access.revision)
+                    }
+                case .changedReservation:
+                    let prior = try XCTUnwrap(snapshot.pendingNotices?[notice.name])
+                    snapshot.setPending(PendingNotice(revision: prior.revision, day: prior.day,
+                                                      previous: prior.previous, attempts: prior.attempts + 1,
+                                                      retryAfter: prior.retryAfter), for: notice.name)
+                default: break
+                }
+                if storage != .savedDenial {
+                    replacement = try PropertyListEncoder().encode(RoomArchive.Envelope(scope: "owner", library: snapshot))
+                }
             }
+            try replacement?.write(to: index, options: .atomic)
             phone.setGate(false)
             XCTAssertFalse(phone.archive.preferences.requiresPhone)
             XCTAssertTrue(bus.chatAllowed)
             XCTAssertEqual(bus.chatPermissionRevision, oldPermission)
             XCTAssertNotEqual(bus.noticePermissionRevision, oldPolicy)
+            let savedPolicy = try XCTUnwrap(source.record?.noticePolicyID)
+            XCTAssertEqual(bus.noticePolicyID, savedPolicy)
             XCTAssertFalse(content.delivery.busy)
-            if storage == .differentOwner {
-                XCTAssertEqual(try Data(contentsOf: index), other)
+            if let replacement {
+                XCTAssertEqual(try Data(contentsOf: index), replacement)
                 bus.update(RoomConditions())
                 continue
             }
@@ -307,11 +355,29 @@ final class PhoneRegistrationTests: XCTestCase {
                 try FileManager.default.moveItem(at: held, to: index)
                 content.tick()
             }
-            // For writable storage there has been no tick or foreground
-            // change since setGate. A cold launch sees this exact record.
-            let cancelled = try archive.load()
+            // No further pulse in the old process. The room can stay
+            // inaccessible through shutdown, with its original reservation.
+            var cancelled: RoomLibrary
+            if storage == .unreadableUntilRestart {
+                bus.update(RoomConditions())
+                try FileManager.default.moveItem(at: held, to: index)
+                cancelled = try archive.load()
+                let stale = try XCTUnwrap(cancelled.pendingNotices?[notice.name])
+                XCTAssertEqual(stale.attempts, 0)
+                XCTAssertNil(stale.noticePolicyID)
+                cancelled.closePending(for: notice.name)
+            } else {
+                cancelled = try archive.load()
+            }
             XCTAssertNil(cancelled.pendingNotices)
             XCTAssertEqual(cancelled.attempted[notice.name], 20260105)
+            if storage == .savedDenial {
+                XCTAssertFalse(content.widgetStopsPending)
+                let panel = try XCTUnwrap(cancelled.panel("note"))
+                XCTAssertEqual(panel.access.denied, [hosts[0]])
+                XCTAssertEqual(panel.access.pending, [hosts[1]])
+                XCTAssertTrue(panel.access.allowed.isEmpty)
+            }
             bus.update(RoomConditions())
             let (freshBus, restoredPhone) = source.make()
             let reopened = MuseContent(root: root, defaults: defaults, now: { now })
@@ -320,9 +386,11 @@ final class PhoneRegistrationTests: XCTestCase {
             reopened.install(in: freshBus)
             for _ in 0..<6 { await Task.yield() }
             XCTAssertTrue(restoredPhone.usable)
+            XCTAssertEqual(freshBus.noticePolicyID, savedPolicy)
             XCTAssertTrue(freshBus.chatAllowed)
             XCTAssertFalse(reopened.delivery.busy)
             XCTAssertEqual(reopened.library, cancelled)
+            XCTAssertTrue(try archive.matchesPublished(cancelled))
             freshBus.update(RoomConditions())
         }
     }

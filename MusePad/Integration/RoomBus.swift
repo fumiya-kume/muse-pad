@@ -233,6 +233,9 @@ struct RoomWidget: Identifiable, Equatable {
     private enum NoticeCheck { case complete, readingPhone, waitingForRoom }
     private var noticeCheck = NoticeCheck.complete
     private(set) var noticePermissionRevision: UInt64 = 0
+    // Restored with the phone policy. A matching ID can never replace the
+    // live checks above. Legacy reservations and unchanged policies omit it.
+    var noticePolicyID: UUID?
     var noticePermissionPending: Bool { noticeCheck != .complete }
 
     func beginNoticePermissionCheck() {

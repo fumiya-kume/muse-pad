@@ -85,6 +85,9 @@ struct PendingNotice: Codable, Equatable {
     let attempts: Int
     let retryAfter: Date
     var serviceDelay: LinkCooldown? = nil
+    // Legacy reservations have no policy token. They remain eligible only
+    // if the paired phone's original policy is unchanged.
+    var noticePolicyID: UUID? = nil
 
     func restored(at now: LinkInstant) -> Self {
         var copy = self
@@ -499,6 +502,42 @@ final class RoomArchive {
         guard try manager.attributesOfItem(atPath: stopRecord.path)[.type] as? FileAttributeType == .typeRegular
         else { throw Self.storage }
         try manager.removeItem(at: stopRecord)
+    }
+
+    /// Emergency stops can only close a display day or retire the one
+    /// dedicated thread. No recipient, message or retry grant is stored.
+    private var noticeStopRecord: URL { root.appendingPathComponent("NoticeStops.plist") }
+
+    func loadNoticeStops() throws -> Set<Data> {
+        guard try manager.attributesOfItem(atPath: root.path)[.type] as? FileAttributeType == .typeDirectory
+        else { throw Self.storage }
+        guard try manager.contentsOfDirectory(atPath: root.path).contains(noticeStopRecord.lastPathComponent)
+        else { return [] }
+        let attributes = try manager.attributesOfItem(atPath: noticeStopRecord.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber, (1...2048).contains(size.intValue)
+        else { throw Self.storage }
+        let data = try Data(contentsOf: noticeStopRecord)
+        guard data.count == size.intValue,
+              let list = try? PropertyListDecoder().decode([Data].self, from: data),
+              (1...9).contains(list.count), list.allSatisfy({ $0.count == 32 }),
+              Set(list).count == list.count else { throw Self.storage }
+        return Set(list)
+    }
+
+    func addNoticeStops(_ keys: Set<Data>) throws {
+        guard !keys.isEmpty, keys.count <= 9, keys.allSatisfy({ $0.count == 32 }) else { throw Self.storage }
+        let previous = try loadNoticeStops()
+        let next = previous.union(keys)
+        guard next.count <= 9 else { throw Self.storage }
+        if next == previous { return }
+        let data = try PropertyListEncoder().encode(next.sorted { $0.lexicographicallyPrecedes($1) })
+        try write(data, to: noticeStopRecord)
+    }
+
+    func clearNoticeStops(_ expected: Set<Data>) throws {
+        guard !expected.isEmpty, try loadNoticeStops() == expected else { throw Self.storage }
+        try manager.removeItem(at: noticeStopRecord)
     }
 
     func stage(_ data: Data, as id: UUID, movie: Bool = false) throws -> URL {

@@ -12,6 +12,7 @@ struct PhoneArchive: Codable, Equatable {
     var history = PhoneHistory()
     var trust: PhoneTrust?
     var environment: EnvironmentHistory?
+    var noticePolicyID: UUID?
 }
 
 private struct PhoneRecipient: Equatable {
@@ -471,12 +472,17 @@ private final class PhoneRoomLifetime {
             // recurring permission for records the owner was never asked about.
             next.preferences.reads[scope] = archive.preferences.reads[scope]
         }
+        // Commit the revocation marker with the policy itself. The room
+        // archive may be unreadable until after this process has exited.
+        let policyChanged = archive.preferences.requiresPhone != next.preferences.requiresPhone ||
+            (replaced && archive.preferences.requiresPhone)
+        if policyChanged { next.noticePolicyID = UUID() }
         do {
             try archiveStore.save(next, replacing: archive)
-            if archive.preferences.requiresPhone != next.preferences.requiresPhone ||
-                (replaced && archive.preferences.requiresPhone) {
+            if policyChanged {
                 // A live proof can keep conversation access open during a
                 // policy change. It cannot authorize an older queued notice.
+                bus?.noticePolicyID = next.noticePolicyID
                 bus?.invalidateNoticePermission()
             }
             archive = next
@@ -658,6 +664,7 @@ private final class PhoneRoomLifetime {
 
     private func publishAccess() {
         guard let bus else { return }
+        if usable { bus.noticePolicyID = archive.noticePolicyID }
         PhonePriority.apply(usable ? archive : nil, liveProof: radio.verified, busy: calls.busy, to: bus)
         if usable { bus.finishNoticePermissionCheck(requiresPhone: archive.preferences.requiresPhone) }
     }

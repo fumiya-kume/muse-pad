@@ -891,6 +891,187 @@ final class NoticeDeliveryTests: XCTestCase {
     }
 
     @MainActor
+    func testFreshLaunchAfterLockedIndexAndRewindClosesOnlyTheExpiredDayOrRefusedThread() async throws {
+        enum Scenario: CaseIterable { case connection, phone, chat, refused, otherOwner, replacement }
+        for scenario in Scenario.allCases {
+            let time = NoticeClock()
+            let room = time.room()
+            defer { room.close() }
+            let store = try XCTUnwrap(room.model.archive)
+            let thread = UUID()
+            try room.model.commit { $0.deviceChat = thread }
+            var held: HeldIndex?
+            var initial = 0
+            room.bus.postDevice = { message, id, _, submit in
+                XCTAssertTrue(message.contains("Monday brief"))
+                XCTAssertEqual(id, thread)
+                try submit()
+                initial += 1
+                if scenario == .refused {
+                    held = try HeldIndex(root: room.root)
+                    throw LinkFailure.http(410, nil)
+                }
+                throw LinkFailure.http(429, nil)
+            }
+            _ = try await room.command(.schedule, time.fields)
+            var other = time.fields
+            other["name"] = "later"
+            other["request"] = "Later brief"
+            other["time"] = "00:10"
+            _ = try await room.command(.schedule, other)
+            let offline = scenario == .connection || scenario == .otherOwner || scenario == .replacement
+            if offline { room.bus.link.status = .offline }
+            time.offset = 0
+            room.model.tick()
+            if offline { XCTAssertTrue(room.model.delivery.busy) }
+            else { try await settle { !room.model.delivery.busy } }
+            XCTAssertEqual(initial, offline ? 0 : 1)
+            if scenario == .phone {
+                room.bus.beginNoticePermissionCheck()
+                room.bus.presenceAllowed = false
+            } else if !offline { room.bus.link.chatStorage = .unavailable }
+            if held == nil { held = try HeldIndex(root: room.root) }
+            time.offset = 3601
+            time.elapsed = time.elapsed.advanced(by: .seconds(3601))
+            room.model.tick()
+            let index = try XCTUnwrap(held)
+            XCTAssertEqual(try store.loadNoticeStops().count, 1)
+            let file = room.root.appendingPathComponent("NoticeStops.plist")
+            let bytes = try Data(contentsOf: file)
+            XCTAssertNil(bytes.range(of: Data(thread.uuidString.utf8)))
+            XCTAssertNil(bytes.range(of: Data(thread.uuidString.lowercased().utf8)))
+            XCTAssertNil(bytes.range(of: Data("Monday brief".utf8)))
+            XCTAssertTrue(try room.root.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+            // Terminate before the old process can read the index again.
+            room.bus.update(RoomConditions())
+            room.model.delivery.stop()
+            try index.restore()
+            time.offset = 301
+            let owner = scenario == .otherOwner ? "another" : "one"
+            if scenario == .otherOwner || scenario == .replacement {
+                var snapshot = try PropertyListDecoder().decode(RoomArchive.Envelope.self, from: index.bytes).library
+                if scenario == .replacement {
+                    try snapshot.removeNotice("weekly")
+                    var fields = time.fields
+                    fields["request"] = "New revision"
+                    try snapshot.put(PanelNotice(fields, at: time.sunday.addingTimeInterval(-7200)))
+                }
+                let revised = RoomArchive.Envelope(scope: owner, library: snapshot)
+                try PropertyListEncoder().encode(revised).write(to: index.url, options: .atomic)
+            }
+
+            let bus = RoomBus()
+            let fresh = MuseContent(root: room.root, defaults: room.preferences,
+                                    now: { time.sunday.addingTimeInterval(time.offset) })
+            fresh.delivery.zone = { time.zone }
+            fresh.delivery.instant = { time.elapsed }
+            fresh.delivery.uptime = { 5601 }
+            bus.link.owner = owner
+            bus.link.vaultAccess = .ready
+            bus.link.status = .ready
+            var requests = [String]()
+            var ids = [UUID]()
+            bus.postDevice = { message, id, allowed, submit in
+                XCTAssertTrue(allowed())
+                XCTAssertTrue(try store.loadNoticeStops().isEmpty)
+                try submit()
+                requests.append(message)
+                ids.append(id)
+            }
+            fresh.install(in: bus)
+            defer { bus.update(RoomConditions()) }
+            bus.update(RoomConditions(foreground: true, authorized: true, linked: true, ready: true, owner: owner))
+            try await settle { !fresh.delivery.busy }
+            let count = scenario == .otherOwner || scenario == .replacement ? 2 : 1
+            XCTAssertEqual(requests.count, count)
+            XCTAssertTrue(requests.first?.contains("Later brief") == true)
+            XCTAssertEqual(requests.contains { $0.contains("Monday brief") }, scenario == .otherOwner)
+            XCTAssertEqual(requests.contains { $0.contains("New revision") }, scenario == .replacement)
+            XCTAssertEqual(ids.first != thread, scenario == .refused)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            XCTAssertNil(fresh.library.pendingNotices)
+            XCTAssertEqual(fresh.library.attempted["weekly"], 20260105)
+            time.offset = time.week
+            fresh.tick()
+            try await settle { !fresh.delivery.busy }
+            XCTAssertEqual(requests.count, count + 1)
+            XCTAssertEqual(Set(ids).count, 1)
+            XCTAssertEqual(fresh.library.attempted["weekly"], 20260112)
+        }
+    }
+
+    @MainActor
+    func testPersistedPolicyIsInheritedByWaitAndRefusalButNotByAChangedPhonePolicy() async throws {
+        for original: UUID? in [nil, UUID()] {
+            for changed in [false, true] {
+                let time = NoticeClock()
+                let room = time.room()
+                defer { room.close() }
+                let store = try XCTUnwrap(room.model.archive)
+                room.bus.noticePolicyID = original
+                var posts = 0
+                room.bus.postDevice = { _, _, allowed, submit in
+                    XCTAssertTrue(allowed())
+                    try submit()
+                    posts += 1
+                    throw LinkFailure.http(429, nil)
+                }
+                _ = try await room.command(.schedule, time.fields)
+                let start = time.elapsed
+                room.bus.link.status = .offline
+                time.offset = 0
+                room.model.tick()
+                let wait = try XCTUnwrap(store.load().pendingNotices?["weekly"])
+                XCTAssertEqual(wait.attempts, 0)
+                XCTAssertEqual(wait.noticePolicyID, original)
+                room.bus.link.status = .ready
+                room.model.tick()
+                try await settle { !room.model.delivery.busy }
+                let retry = try XCTUnwrap(store.load().pendingNotices?["weekly"])
+                XCTAssertEqual(retry.attempts, 1)
+                XCTAssertEqual(retry.noticePolicyID, original)
+
+                time.offset = 30
+                time.elapsed = start.advanced(by: .seconds(30))
+                room.bus.beginNoticePermissionCheck()
+                room.bus.noticePolicyID = nil
+                room.bus.presenceAllowed = false
+                room.model.retry()
+                XCTAssertEqual(try store.load().pendingNotices?["weekly"], retry)
+                XCTAssertEqual(posts, 1)
+                // Only the saved token changes. No old in-memory policy
+                // revision is needed to reject the stale reservation.
+                let live = room.bus.noticePermissionRevision
+                room.bus.noticePolicyID = changed ? UUID() : original
+                room.bus.presenceAllowed = true
+                room.bus.finishNoticePermissionCheck(requiresPhone: false)
+                XCTAssertEqual(room.bus.noticePermissionRevision, live)
+                for seconds in [30.0, 60, 120] {
+                    time.offset = seconds
+                    time.elapsed = start.advanced(by: .seconds(seconds))
+                    room.model.retry()
+                    try await settle { !room.model.delivery.busy }
+                    if !changed && seconds == 30 {
+                        let second = try XCTUnwrap(store.load().pendingNotices?["weekly"])
+                        XCTAssertEqual(second.noticePolicyID, original)
+                        XCTAssertEqual(second.attempts, 2)
+                    }
+                }
+                XCTAssertEqual(posts, changed ? 1 : 3)
+                XCTAssertNil(room.model.library.pendingNotices)
+                XCTAssertEqual(room.model.library.attempted["weekly"], 20260105)
+                time.offset = time.week
+                room.model.tick()
+                try await settle { !room.model.delivery.busy }
+                let following = try XCTUnwrap(store.load().pendingNotices?["weekly"])
+                XCTAssertEqual(following.day, 20260112)
+                XCTAssertEqual(following.noticePolicyID, room.bus.noticePolicyID)
+                XCTAssertEqual(following.attempts, 1)
+            }
+        }
+    }
+
+    @MainActor
     func testWaitingForVMReleasesOnlyTheUnsentDayOnRollback() async throws {
         let time = NoticeClock()
         let room = time.room()

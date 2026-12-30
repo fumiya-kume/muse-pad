@@ -165,6 +165,48 @@ final class RoomLibraryTests: XCTestCase {
         XCTAssertEqual(try RoomArchive(root: root, scope: "one").load(), library)
     }
 
+    func testNoticeStopsAreBoundedValidatedAndErasedWithTheProtectedRoom() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = RoomArchive(root: root, scope: "one")
+        defer { try? store.erase() }
+        let library = try store.load()
+        try store.publish(library)
+        let path = root.appendingPathComponent("NoticeStops.plist")
+        let keys = Set((0..<9).map { Data(repeating: UInt8($0), count: 32) })
+        XCTAssertThrowsError(try store.addNoticeStops([]))
+        XCTAssertThrowsError(try store.addNoticeStops([Data(repeating: 0, count: 31)]))
+        XCTAssertTrue(try store.loadNoticeStops().isEmpty)
+        for item in keys { try store.addNoticeStops([item]) }
+        try store.addNoticeStops(keys)
+        XCTAssertEqual(try store.loadNoticeStops(), keys)
+        let bytes = try Data(contentsOf: path)
+        XCTAssertLessThanOrEqual(bytes.count, 2048)
+        XCTAssertThrowsError(try store.addNoticeStops([Data(repeating: 99, count: 32)]))
+        XCTAssertThrowsError(try store.clearNoticeStops(Set(keys.dropFirst())))
+        XCTAssertEqual(try Data(contentsOf: path), bytes)
+        XCTAssertTrue(try store.matchesPublished(library))
+        let malformed = [Data([1, 2]), Data(repeating: 0, count: 2049),
+                         try PropertyListEncoder().encode([Data([1])]),
+                         try PropertyListEncoder().encode(Array(repeating: Data(repeating: 7, count: 32), count: 2))]
+        for invalid in malformed {
+            try invalid.write(to: path, options: .atomic)
+            XCTAssertThrowsError(try store.loadNoticeStops())
+            XCTAssertThrowsError(try store.addNoticeStops(keys))
+            XCTAssertThrowsError(try store.clearNoticeStops(keys))
+            XCTAssertEqual(try Data(contentsOf: path), invalid)
+        }
+        try bytes.write(to: path, options: .atomic)
+        try store.clearNoticeStops(keys)
+        XCTAssertTrue(try store.loadNoticeStops().isEmpty)
+        try store.addNoticeStops(keys)
+        let replacement = RoomArchive(root: root, scope: "two")
+        XCTAssertEqual(try replacement.load(), RoomLibrary())
+        XCTAssertTrue(try replacement.loadNoticeStops().isEmpty)
+        try replacement.addNoticeStops(keys)
+        try replacement.erase()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+    }
+
     func testScheduleRecoveryChecksPublishedOwnerAndReservationWithoutChangingTheArchive() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = RoomArchive(root: root, scope: "one")

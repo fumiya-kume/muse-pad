@@ -499,7 +499,11 @@ extension MuseContent {
         guard available, let owner, owner == bus?.link.verifiedMediaOwner,
               let archive, let pending = library.pendingNotices, !pending.isEmpty else { return }
         do {
-            guard try archive.matchesPublished(library) else { return }
+            // A failed widget save can leave a confirmed denial ahead of
+            // the index. Only that exact pending host may join the closure.
+            guard try archive.matchesPublished(library, applyingStops: {
+                self.stopPending($0, host: $1)
+            }) else { return }
             try commit { next in
                 for name in pending.keys { next.closePending(for: name) }
             }
