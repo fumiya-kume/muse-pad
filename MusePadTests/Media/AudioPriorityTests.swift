@@ -196,6 +196,36 @@ final class AudioPriorityTests: XCTestCase {
         }
     }
 
+    @MainActor func testReplacedCallCannotAcceptFramesOrDiscardItsSuccessorsInput() {
+        for video in [false, true] {
+            let bus = RoomBus()
+            defer { withExtendedLifetime(bus) {} }
+            let media = MuseMedia(bus: bus)
+            let previous = LiveAudioCall(origin: .tap, video: video, now: 0, chat: "Main", previous: [], wait: .standard)
+            let current = LiveAudioCall(origin: .tap, video: video, now: 1, chat: "Main", previous: [], wait: .standard)
+            previous.ready = true
+            current.ready = true
+            media.call = previous
+            media.call = current
+            let wire = PrivacyTestCall()
+            current.session = wire
+            let fresh = [Int16](repeating: 64, count: 480)
+            let stale = [Int16](repeating: 800, count: 480)
+            media.microphone(fresh, in: current)
+            XCTAssertEqual(current.pacer.count, 1)
+            media.microphone(stale, in: previous)
+            XCTAssertEqual(previous.pacer.count, 0)
+            media.synchronizePrivacy(previous, held: true)
+            XCTAssertFalse(previous.privacyHeld)
+            XCTAssertTrue(media.call === current)
+            XCTAssertFalse(current.privacyHeld)
+            XCTAssertEqual(wire.discarded, 0)
+            XCTAssertEqual(current.pacer.packet(now: 2), VoicePCM.bytes(fresh))
+            XCTAssertEqual(current.pacer.count, 0)
+            XCTAssertEqual(wire.ended, 0)
+        }
+    }
+
     @MainActor func testPrivatePromptFlushesBothInputQueuesWithoutInterruptingReply() async {
         for video in [true, false] {
             let bus = RoomBus()
