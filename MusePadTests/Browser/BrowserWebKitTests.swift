@@ -1075,7 +1075,142 @@ final class BrowserWebKitTests: XCTestCase {
     }
 
     #if DEBUG
+    @MainActor private func unlockedBrowserScene() async throws -> UIWindowScene {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+        repeat {
+            if UIApplication.shared.isProtectedDataAvailable,
+               let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                    .first(where: { $0.activationState == .foregroundActive }) {
+                return scene
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        } while ContinuousClock.now < deadline
+        throw Failure(description: "Browser review requires a foreground, unlocked scene")
+    }
+
+    @MainActor func testValidUnlockOnlyReachesPageReviewAndRefusalLeavesTheBrowserPrivate() async throws {
+        let scene = try await unlockedBrowserScene()
+        let previousKey = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let browser = MuseBrowser(stores: BrowserStores(directory: directory))
+        let room = RoomController(display: RoomPreviewScreen(), defaults: RoomPreviewDefaults.isolated(),
+                                  installFeatures: { bus, _ in browser.install(in: bus) })
+        let bus = room.bus
+        defer {
+            room.phaseChanged(.background)
+            browser.close()
+            XCTAssertNoThrow(try browser.stores.erase())
+            let restore = window.isKeyWindow
+            window.isHidden = true
+            window.rootViewController = nil
+            if restore, let previousKey, !previousKey.isHidden { previousKey.makeKey() }
+        }
+        room.foreground = true
+        bus.link.owner = "synthetic-browser"
+        bus.link.status = .ready
+        bus.link.vaultAccess = .ready
+        bus.link.activeChat = "Main"
+        bus.link.activeChatID = UUID()
+        bus.passcodeSet = true
+        room.sync()
+        let recipient = BrowserRecipient(bus.link)
+        let url = "https://reading.example/blue"
+        let open = try XCTUnwrap(bus.commands["display.open_browser"])
+        let read = try XCTUnwrap(bus.commands["browser.read"])
+        @MainActor func cannotRead(_ reason: String? = nil) async {
+            XCTAssertFalse(browser.access.sharing)
+            XCTAssertFalse(browser.controlled)
+            do {
+                _ = try await read.run([:])
+                XCTFail("The browser disclosed a page before approval")
+            } catch {
+                XCTAssertTrue(error is RoomFailure)
+                if let reason { XCTAssertEqual((error as? RoomFailure)?.reason, reason) }
+            }
+            XCTAssertNil(browser.latest)
+            XCTAssertNil(browser.delivery)
+        }
+        let opening = Task { @MainActor in
+            do {
+                _ = try await open.run(["url": url])
+                return "opened"
+            } catch let failure as RoomFailure { return failure.reason }
+            catch { return "unexpected failure" }
+        }
+        defer { opening.cancel() }
+        let first = ContinuousClock.now.advanced(by: .seconds(3))
+        while room.approval == nil && ContinuousClock.now < first {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let unlock = try XCTUnwrap(room.unlockTarget)
+        let request = try XCTUnwrap(room.approval)
+        XCTAssertEqual(request.question?.kind, .browser)
+        XCTAssertEqual(request.message, url)
+        XCTAssertEqual(room.destination(for: .consent), .unlock)
+        await cannotRead()
+
+        // Enter the same .allowed branch as AccessGate, without setting,
+        // checking or changing any real passcode or device credentials.
+        XCTAssertTrue(room.acceptUnlock(unlock))
+        room.sync()
+        XCTAssertTrue(room.unlocked)
+        XCTAssertEqual(room.destination(for: .consent), .consent)
+        XCTAssertEqual(room.approval?.id, request.id)
+        XCTAssertNil(browser.web)
+        await cannotRead()
+        room.resolveApproval(true, id: request.id)
+        room.sync()
+        XCTAssertFalse(room.unlocked)
+        XCTAssertNil(room.approval)
+        XCTAssertFalse(room.acceptUnlock(unlock))
+
+        let second = ContinuousClock.now.advanced(by: .seconds(3))
+        while browser.web == nil && ContinuousClock.now < second {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let page = try XCTUnwrap(browser.web)
+        page.frame = host.view.bounds
+        host.view.addSubview(page)
+        window.layoutIfNeeded()
+        host.view.layoutIfNeeded()
+        room.sync()
+        XCTAssertTrue(browser.visible)
+        let third = ContinuousClock.now.advanced(by: .seconds(3))
+        while browser.decision == nil && ContinuousClock.now < third {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        room.sync()
+        let review = try XCTUnwrap(browser.decision)
+        XCTAssertEqual(review.detail, url)
+        XCTAssertNotEqual(review.id, request.id)
+        XCTAssertEqual(BrowserRecipient(bus.link), recipient)
+        XCTAssertTrue(bus.browserDecisionVisible)
+        XCTAssertTrue(bus.conditions.browserDecisionOnly)
+        XCTAssertNil(browser.requested)
+        XCTAssertNotEqual(page.url?.absoluteString, url)
+        await cannotRead("Person controls browser")
+        XCTAssertEqual(browser.decision?.id, review.id)
+
+        browser.respond(false, id: review.id)
+        let result = await opening.value
+        room.sync()
+        XCTAssertEqual(result, "Open declined or canceled")
+        browser.respond(true, id: review.id)
+        XCTAssertFalse(bus.browserVisible)
+        XCTAssertFalse(bus.browserDecisionVisible)
+        XCTAssertNil(browser.web)
+        XCTAssertNil(browser.operation)
+        XCTAssertNil(browser.requested)
+        XCTAssertNotEqual(page.url?.absoluteString, url)
+        await cannotRead()
+    }
+
     @MainActor func testActiveThreadChangeClosesTheActualBrowserUnlockAndRejectsItsLatePIN() async throws {
+        _ = try await unlockedBrowserScene()
         let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         let browser = MuseBrowser(stores: BrowserStores(directory: directory))
         let room = RoomController(display: RoomPreviewScreen(), defaults: RoomPreviewDefaults.isolated(),
