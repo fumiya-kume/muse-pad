@@ -553,7 +553,9 @@ struct PairingSteps: View {
     }
     private var tokenEditor: Binding<String> {
         Binding(get: { value }, set: { raw in
-            value = EnrollmentInput.editing(raw)
+            let next = EnrollmentInput.editing(raw)
+            guard next != value else { return }
+            value = next
             error = nil
             cancelTokenReview()
         })
@@ -569,6 +571,29 @@ struct PairingSteps: View {
     private var saved: Bool { bus.link.tokenSuffix != nil }
 
     var body: some View {
+        ScrollViewReader { scroll in
+            setupForm
+                .scrollDismissesKeyboard(.interactively)
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                    if step == .token, editing {
+                        scroll.scrollTo("setup.tokenStatus", anchor: .center)
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+                    if error != nil { scroll.scrollTo("setup.error", anchor: .center) }
+                }
+                .task(id: error) {
+                    // Wait for the inserted Form row to acquire its frame.
+                    // Also covers a hardware keyboard with no hide event.
+                    guard error != nil else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled, error != nil else { return }
+                    scroll.scrollTo("setup.error", anchor: .center)
+                }
+        }
+    }
+
+    private var setupForm: some View {
         Form {
             Section {
                 HStack(spacing: 14) {
@@ -592,8 +617,12 @@ struct PairingSteps: View {
             }
             if let error {
                 Section {
-                    Label(error, systemImage: "exclamationmark.circle")
-                        .foregroundStyle(.red).accessibilityIdentifier("setup.error")
+                    Text(verbatim: error)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("setup.error")
+                        .id("setup.error")
                 }
             }
         }
@@ -687,6 +716,8 @@ struct PairingSteps: View {
                 .lineLimit(1).privacySensitive()
                 .focused($editing).textInputAutocapitalization(.never).autocorrectionDisabled()
                 .keyboardType(.asciiCapable)
+                .submitLabel(.done)
+                .onSubmit { submitToken() }
                 .accessibilityIdentifier("setup.token")
             HStack {
                 Text("\(EnrollmentInput.count(value)) / 48")
@@ -701,14 +732,9 @@ struct PairingSteps: View {
                     Text(cabinText("Incomplete", "入力途中です")).foregroundStyle(.secondary)
                 }
             }
-            Button(cabinText("Save token", "トークンを保存")) {
-                editing = false
-                guard let token = EnrollmentInput.token(value) else {
-                    error = cabinText("Check all 48 characters, starting with mgst_.", "mgst_で始まる48文字すべてを確認してください。")
-                    return
-                }
-                reviewToken(token)
-            }.disabled(!hasInput || waiting).accessibilityIdentifier("setup.save")
+            .id("setup.tokenStatus")
+            Button(cabinText("Save token", "トークンを保存"), action: submitToken)
+                .disabled(!hasInput || waiting).accessibilityIdentifier("setup.save")
             if hasInput {
                 Button(cabinText("Cancel editing", "編集を取り消す"), role: .cancel) {
                     editing = false
@@ -736,6 +762,16 @@ struct PairingSteps: View {
                    cabinText("Return to the room", "部屋に戻る")) { room.closeOverlay() }
                 .accessibilityIdentifier("setup.defer")
         }
+    }
+
+    private func submitToken() {
+        editing = false
+        guard hasInput, !waiting, step == .token else { return }
+        guard let token = EnrollmentInput.token(value) else {
+            error = cabinText("Check all 48 characters, starting with mgst_.", "mgst_で始まる48文字すべてを確認してください。")
+            return
+        }
+        reviewToken(token)
     }
 
     private func reviewToken(_ token: String) {

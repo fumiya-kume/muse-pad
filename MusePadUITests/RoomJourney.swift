@@ -228,6 +228,16 @@ final class RoomJourney: XCTestCase {
         XCTAssertTrue(reveal(app.buttons["setup.save"], forTap: true), "Reach Save token")
         tap("setup.save")
 
+        // A validation failure must reveal itself. Do not scroll on behalf
+        // of the owner until we have observed the post-submit layout.
+        let alert = app.staticTexts["setup.error"]
+        XCTAssertTrue(eventually(5) {
+            guard alert.exists, !alert.frame.isEmpty else { return false }
+            let bounds = alert.frame
+            let keyboard = self.app.keyboards.firstMatch
+            return self.app.frame.contains(bounds) &&
+                (!keyboard.exists || !keyboard.frame.intersects(bounds)) && alert.isHittable
+        }, "Show the validation message above the keyboard without manual scrolling")
         let next = app.buttons["setup.continue"]
         XCTAssertTrue(reveal(next), "Continue must remain present after invalid input")
         XCTAssertFalse(next.isEnabled, "An invalid token must never allow pairing")
@@ -236,6 +246,8 @@ final class RoomJourney: XCTestCase {
         let message = "mgst_で始まる48文字すべてを確認してください。"
         XCTAssertTrue(error.label.contains(message) || app.staticTexts[message].exists,
                       "Explain the invalid token format in Japanese")
+        XCTAssertTrue(eventually(3) { error.label.contains(message) },
+                      "The error row itself must explain what to correct")
         tap("sheet.close")
         XCTAssertTrue(eventually(5) { !self.app.buttons["sheet.close"].exists })
     }
