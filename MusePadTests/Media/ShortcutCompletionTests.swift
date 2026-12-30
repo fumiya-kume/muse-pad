@@ -83,6 +83,7 @@ final class ShortcutCompletionTests: XCTestCase {
 
     @MainActor func testACompletionIsBoundToOneCallPairingAndUtterance() async throws {
         let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
         let media = MuseMedia(bus: bus)
         let first = try wake(media)
         let obsolete = try XCTUnwrap(media.observeRemoteAction("media.next", input: [:]))
@@ -114,6 +115,7 @@ final class ShortcutCompletionTests: XCTestCase {
 
     @MainActor func testOneRemoteStepDoesNotDiscardTheRestOfTheSequence() async throws {
         let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
         let media = MuseMedia(bus: bus)
         let call = try wake(media)
         var changes = [Int]()
@@ -140,13 +142,15 @@ final class ShortcutCompletionTests: XCTestCase {
         enum Change: CaseIterable { case same, nextChat, roundTrip, sameNameOtherThread, repair, reconnect }
         for change in Change.allCases {
             let bus = RoomBus()
+            defer { withExtendedLifetime(bus) {} }
             let media = MuseMedia(bus: bus)
             let call = try wake(media)
             bus.link.activeChat = "Main"
             var changes = [Int]()
             bus.setBrightness = { changes.append($0); return $0 }
             try repeatedSteps(media)
-            call.session = ShortcutClosingSession {
+            call.session = ShortcutClosingSession { [weak bus] in
+                guard let bus else { return XCTFail("The test room must stay live while closing the call") }
                 bus.link.activeChat = nil
                 switch change {
                 case .same: break
@@ -172,6 +176,7 @@ final class ShortcutCompletionTests: XCTestCase {
         }
         for change in Change.allCases {
             let bus = RoomBus()
+            defer { withExtendedLifetime(bus) {} }
             let media = MuseMedia(bus: bus)
             let call = try wake(media)
             var changes = [Int]()
@@ -207,6 +212,7 @@ final class ShortcutCompletionTests: XCTestCase {
 
     @MainActor func testLateRemoteReceiptsAndQuestionCannotSilentlyFinishAShortRequest() throws {
         let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
         let media = MuseMedia(bus: bus)
         let call = try wake(media)
         try repeatedSteps(media)

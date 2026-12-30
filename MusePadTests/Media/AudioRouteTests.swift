@@ -59,6 +59,7 @@ final class AudioRouteTests: XCTestCase {
     @MainActor func testRouteLossStopsVoiceAndVideoAndCannotRestartOldInput() {
         for video in [false, true] {
             let bus = RoomBus()
+            defer { withExtendedLifetime(bus) {} }
             bus.link.vaultAccess = .ready
             bus.link.status = .ready
             bus.link.owner = "test"
@@ -128,6 +129,7 @@ extension AudioRouteTests {
     #if os(iOS)
     @MainActor func testSystemInputMuteDoesNotAlterUserLockOrRedial() {
         let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
         bus.link.vaultAccess = .ready
         bus.link.status = .ready
         bus.link.owner = "test"

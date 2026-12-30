@@ -55,6 +55,7 @@ final class AudioPriorityTests: XCTestCase {
     @MainActor func testPrivatePromptFlushesBothInputQueuesWithoutInterruptingReply() async {
         for video in [true, false] {
             let bus = RoomBus()
+            defer { withExtendedLifetime(bus) {} }
             let media = MuseMedia(bus: bus)
             let run = LiveAudioCall(origin: .wake, video: video, now: 0, chat: "Main", previous: [], wait: .standard)
             let wire = PrivacyTestCall()
@@ -79,6 +80,7 @@ final class AudioPriorityTests: XCTestCase {
 
     @MainActor func testClosingGuardDoesNotReportFailureOrPreventAnExplicitCall() {
         let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
         let media = MuseMedia(bus: bus)
         bus.link.vaultAccess = .ready
         bus.link.status = .ready
@@ -292,6 +294,7 @@ extension AudioPriorityTests {
 extension AudioPriorityTests {
     @MainActor func testCallEndReleaseReevaluatesEveryCurrentStandbyPermission() {
         let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
         let media = MuseMedia(bus: bus)
         bus.link.vaultAccess = .ready
         bus.link.status = .ready

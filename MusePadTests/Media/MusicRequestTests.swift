@@ -74,6 +74,7 @@ extension MusicRequestTests {
         enum Change: CaseIterable { case unchanged, destination, activeThread, presence, playback, master, newCall }
         for change in Change.allCases {
             let bus = RoomBus()
+            defer { withExtendedLifetime(bus) {} }
             let media = MuseMedia(bus: bus)
             let thread = UUID()
             bus.link.selectionID = thread

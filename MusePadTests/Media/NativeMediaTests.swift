@@ -43,6 +43,7 @@ final class NativeMediaTests: XCTestCase {
 
     @MainActor func testInstallationAvoidsPermissionRequestsAndUnsupportedCommands() async throws {
         let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
         MuseMedia.install(in: bus)
         XCTAssertFalse(bus.media.wakeEnabled)
         XCTAssertFalse(bus.media.wakeListening)
@@ -127,6 +128,7 @@ final class NativeMediaTests: XCTestCase {
 
     @MainActor func testDeclineCancelsOpenAnswerBeforeAnyOtherDecision() async {
         let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
         let media = MuseMedia(bus: bus)
         let prompt = SoundOperation("muserooms.call", started: 0, chat: "Main", pairing: media.generation)
         let run = LiveAudioCall(origin: .answer, video: false, now: 0, chat: "Main", previous: [], wait: .standard)
@@ -168,6 +170,7 @@ final class NativeMediaTests: XCTestCase {
 
     @MainActor func testNoNestedOrLateConsent() async {
         let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
         let media = MuseMedia(bus: bus)
         let run = LiveAudioCall(origin: .tap, video: false, now: 0, chat: "Main", previous: [], wait: .standard)
         run.ready = true

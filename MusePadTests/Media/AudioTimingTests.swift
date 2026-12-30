@@ -100,6 +100,7 @@ final class AudioTimingTests: XCTestCase {
     #if os(iOS)
     @MainActor func testMutedVoiceIsNotQueuedAndMuteFlushesPreviouslyAudibleVoice() throws {
         let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
         let media = MuseMedia(bus: bus)
         let old = UserDefaults.standard.object(forKey: "voice.gain")
         defer { UserDefaults.standard.set(old, forKey: "voice.gain") }

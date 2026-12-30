@@ -154,6 +154,7 @@ final class PlayerPresentationTests: XCTestCase {
 
     @MainActor func testRejectedPlayerDisplayAndEmptyHideDoNotCloseVoice() {
         let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
         bus.player = { AnyView(EmptyView()) }
         bus.link.vaultAccess = .ready
         bus.link.status = .ready

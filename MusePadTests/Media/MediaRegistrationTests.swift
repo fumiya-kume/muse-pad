@@ -261,6 +261,7 @@ final class MediaRegistrationTests: XCTestCase {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
         let (bus, media, saved) = try room(path)
+        defer { withExtendedLifetime(bus) {} }
         let owner = try XCTUnwrap(bus.link.owner)
         bus.conditions.modal = true
         bus.registeredTraining = ["wakeword.status"]

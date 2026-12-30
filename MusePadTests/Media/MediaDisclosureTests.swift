@@ -77,6 +77,7 @@ final class MediaDisclosureTests: XCTestCase {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
         let (bus, media) = room(path)
+        defer { withExtendedLifetime(bus) {} }
         let previous = media.music.queueRevision
         media.music.title = "Sample"
         media.music.artist = "Example"
@@ -99,6 +100,7 @@ final class MediaDisclosureTests: XCTestCase {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
         let (bus, media) = room(path)
+        defer { withExtendedLifetime(bus) {} }
         let add = try XCTUnwrap(bus.commands["quick.add"])
         let list = try XCTUnwrap(bus.commands["quick.list"])
         let remove = try XCTUnwrap(bus.commands["quick.remove"])
@@ -123,6 +125,7 @@ final class MediaDisclosureTests: XCTestCase {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
         let (bus, media) = room(path)
+        defer { withExtendedLifetime(bus) {} }
         media.choices.method = .text
         media.choices.personalText = "Morning test"
         let status = try XCTUnwrap(bus.commands["wakeword.status"])
