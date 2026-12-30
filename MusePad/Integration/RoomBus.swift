@@ -60,6 +60,7 @@ struct RoomLinkState: Equatable {
     var chatDestinations = [LinkDestination.main]
     var chatStorage = LinkChatStorage.State.ready
     var chatCreating = false
+    var chatCreationNotice: ChatCreationNotice?
     var chatGeneration: UInt64 = 0
     var selection = "Main"
     var selectionID: UUID?

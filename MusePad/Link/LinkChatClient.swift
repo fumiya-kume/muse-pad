@@ -29,6 +29,10 @@ enum LinkDevicePost {
     }
 }
 
+/// Only a completed, empty rejection on the initial POST can provide this
+/// local explanation. A receipt with conflicting evidence stays uncertain.
+struct LinkGreetingRefusal: Error {}
+
 @MainActor struct LinkChatClient {
     let mux: LinkMultiplexer
     let node: String
@@ -100,6 +104,9 @@ enum LinkDevicePost {
             let reply = try await mux.request(request, timeout: 60, rejection: refusal,
                                               admission: admission, authorized: maySend)
             guard authorized?() != false else { throw LinkFailure.uncertain }
+            if creating, !devicePost, reply.body.isEmpty, LinkDevicePost.wasRejected(reply.status) {
+                throw LinkGreetingRefusal()
+            }
             let receipt = try LinkReceipt(reply.checked(), destination: post.destination)
             if subscription == nil {
                 // The post is already acknowledged. A missing reply stream must
@@ -112,7 +119,7 @@ enum LinkDevicePost {
             subscription?.stream.cancel()
             // A scheduled request still waiting in the writer did not reach
             // the transport. Once handed off its delivery can be uncertain.
-            if admission?.started == false { throw error }
+            if admission?.started == false || error is LinkGreetingRefusal { throw error }
             // The exact stream can carry a refusal just before disconnect.
             // Other streams and transport errors cannot authorize a retry.
             if let refusal, let code = refusal.status, LinkDevicePost.wasRejected(code) {
@@ -223,6 +230,9 @@ extension LinkChatStorage {
             preview?.stream.cancel()
             try Task.checkCancellation()
         } catch {
+            // Only Settings holds a local reservation. The public chat.create
+            // result codes stay unchanged for requests from a connection.
+            if reserved != nil, error is LinkGreetingRefusal { throw error }
             if admission.started { throw LinkChatIssue.unconfirmed }
             throw error
         }

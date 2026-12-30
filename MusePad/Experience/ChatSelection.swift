@@ -1,6 +1,60 @@
 #if os(iOS)
 import SwiftUI
 
+/// A closed settings sheet cannot show a transient error. Keep only the
+/// request ID and registration, never the chat name, greeting or credentials.
+struct ChatCreationNotice: Equatable, Identifiable {
+    let id: UUID
+    private let owner: String
+
+    func message(in language: CabinLanguage = .current) -> String {
+        language.select(
+            "An earlier chat may already exist. Check Muse on your phone for its first message before creating it again.",
+            "前の会話がすでに作成された可能性があります。もう一度作成する前に、スマートフォンのMuseで最初の投稿を確認してください。",
+            "之前的对话可能已创建。请先在手机上的 Muse 中查看是否收到了第一条消息，再决定是否重新创建。",
+            "之前的對話可能已建立。請先在手機上的 Muse 中查看是否已收到第一則訊息，再決定是否重新建立。")
+    }
+
+    @MainActor static func record(_ error: Error, for review: LinkChatStorage.Confirmation, in bus: RoomBus) {
+        guard error as? LinkChatIssue == .unconfirmed, review.owner == bus.link.owner else { return }
+        bus.link.chatCreationNotice = Self(id: review.id, owner: review.owner)
+    }
+
+    static func immediateMessage(_ error: Error, state: LinkChatStorage.State,
+                                 in language: CabinLanguage = .current) -> String {
+        if error is LinkGreetingRefusal {
+            return language.select("Muse did not accept the first message.",
+                                   "最初の投稿はMuseに受け付けられませんでした。",
+                                   "Muse 未接受第一条消息。", "Muse 未接受第一則訊息。")
+        }
+        let issue = LinkChatIssue.classify(error, state: state)
+        if issue == .disconnected {
+            return language.select("The first message was not sent. Reconnect to create a chat.",
+                                   "最初の投稿は送信されていません。再接続してから会話を作成してください。",
+                                   "第一条消息未发送。请重新连接后再创建对话。",
+                                   "第一則訊息未傳送。請重新連線後再建立對話。")
+        }
+        return issue.explanation
+    }
+
+    @MainActor static func current(in bus: RoomBus) -> Self? {
+        // The dedicated Next Chat sheet itself sets pendingDecision to hold
+        // the microphone. Only competing prompts should hide this advice.
+        guard let notice = bus.link.chatCreationNotice, notice.owner == bus.link.verifiedMediaOwner,
+              bus.conditions.owner == notice.owner, bus.conditions.foreground, bus.conditions.modal,
+              bus.conditions.authorized, !bus.conditions.phoneBusy,
+              !bus.phoneBusy, !bus.phoneCardVisible, !bus.phonePromptVisible, bus.spokenPromptID == nil,
+              !bus.browserVisible, !bus.trainingVisible, bus.media.invitation == nil
+        else { return nil }
+        return notice
+    }
+
+    @MainActor func dismiss(in bus: RoomBus) {
+        guard Self.current(in: bus) == self else { return }
+        bus.link.chatCreationNotice = nil
+    }
+}
+
 struct ChatSelection: View {
     @EnvironmentObject var bus: RoomBus
     @State private var name = ""
@@ -8,6 +62,7 @@ struct ChatSelection: View {
     @State private var working = false
     @State private var confirm: LinkChatStorage.Confirmation?
     @State private var operation: Task<Void, Never>?
+    @State private var attempt: UUID?
     @State private var issue: String?
     private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var valid: Bool {
@@ -22,6 +77,7 @@ struct ChatSelection: View {
             if bus.link.chatStorage == .ready {
                 destinations
             } else {
+                creationNotice
                 ChatRecovery()
             }
             if let issue { Text(issue).foregroundStyle(.red) }
@@ -31,9 +87,10 @@ struct ChatSelection: View {
             Alert(title: Text(cabinText("Send this first message?", "この挨拶を送信しますか？", "要发送首条消息吗？", "要傳送首則訊息嗎？")),
                   message: Text(item.request.room.name + "\n\n" + item.greeting),
                   primaryButton: .default(Text(cabinText("Send and create", "送信して作成", "发送并创建", "傳送並建立"))) {
-                perform {
+                perform(review: item) {
                     guard let approve = bus.approveChat else { throw LinkChatIssue.unpaired }
                     try await approve(item)
+                    guard !Task.isCancelled, bus.link.verifiedMediaOwner == item.owner else { return }
                     name = ""
                 }
             }, secondaryButton: .cancel { bus.cancelChat(item) })
@@ -53,7 +110,20 @@ struct ChatSelection: View {
     private func cancel() {
         operation?.cancel()
         operation = nil
+        attempt = nil
+        working = false
+        issue = nil
         dismissReview()
+    }
+
+    @ViewBuilder private var creationNotice: some View {
+        if let notice = ChatCreationNotice.current(in: bus) {
+            Text(verbatim: notice.message()).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("chat.creationUnconfirmed")
+            Button(cabinText("I checked Muse", "Museで確認しました", "已在 Muse 中查看", "已在 Muse 中查看")) {
+                notice.dismiss(in: bus)
+            }.accessibilityIdentifier("chat.creationChecked")
+        }
     }
 
     @ViewBuilder private var destinations: some View {
@@ -95,6 +165,7 @@ struct ChatSelection: View {
                 .accessibilityIdentifier("chat.name")
             Toggle(cabinText("Use for next conversation", "次の会話で使う", "用于下次对话", "用於下次對話"), isOn: $choice)
             Text(bus.link.greeting).italic()
+            creationNotice
             Button(cabinText("Review first message", "最初のメッセージを確認", "查看首条消息", "檢視首則訊息")) {
                 guard let review = bus.reviewChat else { return }
                 issue = nil
@@ -120,16 +191,32 @@ struct ChatSelection: View {
         }
     }
 
-    private func perform(_ operation: @escaping @MainActor () async throws -> Void) {
+    private func perform(review: LinkChatStorage.Confirmation? = nil,
+                         _ operation: @escaping @MainActor () async throws -> Void) {
         guard !working else { return }
+        let id = UUID()
+        attempt = id
         working = true
         issue = nil
         self.operation = Task { @MainActor in
-            defer { working = false; self.operation = nil }
+            defer {
+                if attempt == id { working = false; self.operation = nil; attempt = nil }
+            }
             do { try await operation() }
             catch {
-                guard !Task.isCancelled else { return }
-                issue = LinkChatIssue.classify(error, state: bus.link.chatStorage).explanation
+                // Cancellation after the POST is different from withdrawing a
+                // review before it was sent. The old task owns no other UI.
+                if let review, error as? LinkChatIssue == .unconfirmed {
+                    ChatCreationNotice.record(error, for: review, in: bus)
+                    return
+                }
+                guard !Task.isCancelled, attempt == id else { return }
+                if let review {
+                    guard bus.link.verifiedMediaOwner == review.owner else { return }
+                    issue = ChatCreationNotice.immediateMessage(error, state: bus.link.chatStorage)
+                } else {
+                    issue = LinkChatIssue.classify(error, state: bus.link.chatStorage).explanation
+                }
             }
         }
     }
