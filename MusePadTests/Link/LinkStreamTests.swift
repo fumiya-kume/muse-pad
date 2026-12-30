@@ -196,7 +196,7 @@ final class LinkStreamTests: XCTestCase {
     }
 
     @MainActor func testServiceCooldownSurvivesEarlyReplyAndResetAndBlocksManualWake() async throws {
-        let now = Date(timeIntervalSince1970: 0)
+        let now: TimeInterval = 0
         for status in [429, 503] {
             for step in [2, 4] {
                 for interrupted in [false, true] {
@@ -218,11 +218,11 @@ final class LinkStreamTests: XCTestCase {
                         var schedule = LinkBackoff()
                         let seconds = schedule.delay(for: received, vm: "sample", retry: retry, uptime: 31)
                         XCTAssertEqual(seconds, 120)
-                        let deadline = now.addingTimeInterval(seconds)
+                        let deadline = now + seconds
                         var plan = LinkReconnect()
                         plan.wait()
                         XCTAssertFalse(plan.request(running: true, deadline: deadline,
-                                                    now: now.addingTimeInterval(119)))
+                                                    now: now + 119))
                         XCTAssertNil(plan.takeWake(status: received, vm: "sample", retry: retry))
                         XCTAssertTrue(plan.request(running: true, deadline: deadline, now: deadline))
                     }

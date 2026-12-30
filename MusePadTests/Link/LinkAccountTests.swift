@@ -88,12 +88,12 @@ final class LinkAccountTests: XCTestCase {
             sends += 1
             throw LinkFailure.http(502, nil)
         }
-        let prior = LinkAuthority(entry: stored, api: api, now: { time }) { stored = $0 }
+        let prior = LinkAuthority(entry: stored, api: api, now: { time }, uptime: { time.timeIntervalSince1970 }) { stored = $0 }
         await prior.wakeIfNeeded("fixture")
         XCTAssertEqual(sends, 1)
         prior.invalidate()
         let restored = try JSONDecoder().decode(LinkVault.Entry.self, from: JSONEncoder().encode(stored))
-        let next = LinkAuthority(entry: restored, api: api, now: { time }) { stored = $0 }
+        let next = LinkAuthority(entry: restored, api: api, now: { time }, uptime: { time.timeIntervalSince1970 }) { stored = $0 }
         time.addTimeInterval(29)
         await next.wakeIfNeeded("fixture")
         XCTAssertEqual(sends, 1)
@@ -104,7 +104,7 @@ final class LinkAccountTests: XCTestCase {
         XCTAssertEqual(sends, 2)
         next.invalidate()
         time.addTimeInterval(31)
-        let locked = LinkAuthority(entry: stored, api: api, now: { time }) { _ in throw LinkFailure.locked }
+        let locked = LinkAuthority(entry: stored, api: api, now: { time }, uptime: { time.timeIntervalSince1970 }) { _ in throw LinkFailure.locked }
         await locked.wakeIfNeeded("fixture")
         XCTAssertEqual(sends, 2)
     }

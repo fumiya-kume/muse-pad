@@ -131,24 +131,28 @@ struct LinkAvatarCatalog: Equatable {
     }
 }
 
+/// These deadlines live only for this registration. Elapsed time includes
+/// device sleep and cannot be extended or bypassed by changing the civil clock.
 struct LinkAvatarCadence {
     enum Reason { case connection, theme, activity, periodic, manual }
     let owner: String
     private(set) var active: UUID?
-    private var lastCheck = Date.distantPast
-    private var retryAt: Date?
+    private var lastCheck: ContinuousClock.Instant?
+    private var retryAt: ContinuousClock.Instant?
     private var failures = 0
 
     init(owner: String) { self.owner = owner }
 
-    mutating func begin(_ reason: Reason, owner current: String?, inCall: Bool, now: Date) -> UUID? {
+    mutating func begin(_ reason: Reason, owner current: String?, inCall: Bool, now: ContinuousClock.Instant) -> UUID? {
         guard owner == current, active == nil else { return nil }
-        let elapsed = now.timeIntervalSince(lastCheck)
         if reason != .manual {
             if let retryAt {
                 guard now >= retryAt else { return nil }
-            } else if reason == .periodic && elapsed < (inCall ? 30 : 300) { return nil }
-            else if reason == .activity && elapsed < 30 { return nil }
+            } else if let lastCheck {
+                let elapsed = lastCheck.duration(to: now)
+                if reason == .periodic && elapsed < .seconds(inCall ? 30 : 300) { return nil }
+                if reason == .activity && elapsed < .seconds(30) { return nil }
+            }
         }
         let request = UUID()
         active = request
@@ -158,10 +162,10 @@ struct LinkAvatarCadence {
 
     mutating func stop() { active = nil }
 
-    mutating func finish(_ request: UUID, success: Bool, now: Date) {
+    mutating func finish(_ request: UUID, success: Bool, now: ContinuousClock.Instant) {
         guard active == request else { return }
         active = nil
         failures = success ? 0 : min(6, failures + 1)
-        retryAt = success ? nil : now.addingTimeInterval(min(900, 15 * pow(2, Double(failures))))
+        retryAt = success ? nil : now.advanced(by: .seconds(min(900, 15 << failures)))
     }
 }

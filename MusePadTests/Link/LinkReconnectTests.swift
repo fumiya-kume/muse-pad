@@ -4,12 +4,12 @@ import XCTest
 
 final class LinkReconnectTests: XCTestCase {
     func testAnIntentWakesOnlyOneSelectedServiceAndDoesNotRestartAHandshake() {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let now: TimeInterval = 10_000
         for gateway in [502, 503, 504] {
             var plan = LinkReconnect()
             XCTAssertNil(plan.takeWake(status: gateway, vm: "vm"))
             for _ in 0..<6 {
-                XCTAssertFalse(plan.request(running: true, deadline: .distantPast, now: now))
+                XCTAssertFalse(plan.request(running: true, deadline: 0, now: now))
             }
             XCTAssertNil(plan.takeWake(status: 401, vm: "vm"))
             XCTAssertNil(plan.takeWake(status: gateway, vm: nil))
@@ -21,21 +21,21 @@ final class LinkReconnectTests: XCTestCase {
     }
 
     func testAUserCanShortenOrdinaryBackoffWithoutOverridingServerCooldownOrSpinning() {
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let now: TimeInterval = 10_000
         var plan = LinkReconnect()
         plan.wait()
-        let deadline = now.addingTimeInterval(300)
+        let deadline = now + 300
         XCTAssertFalse(plan.request(running: true, deadline: deadline, now: now))
-        XCTAssertFalse(plan.request(running: true, deadline: deadline, now: deadline.addingTimeInterval(-0.1)))
+        XCTAssertFalse(plan.request(running: true, deadline: deadline, now: deadline - 0.1))
         XCTAssertTrue(plan.request(running: true, deadline: deadline, now: deadline))
         XCTAssertFalse(plan.request(running: true, deadline: deadline, now: deadline))
         plan.attempt()
         plan.wait()
-        XCTAssertFalse(plan.request(running: true, deadline: deadline, now: deadline.addingTimeInterval(1)))
-        XCTAssertTrue(plan.request(running: true, deadline: deadline, now: deadline.addingTimeInterval(2)))
+        XCTAssertFalse(plan.request(running: true, deadline: deadline, now: deadline + 1))
+        XCTAssertTrue(plan.request(running: true, deadline: deadline, now: deadline + 2))
         plan = LinkReconnect()
         XCTAssertNil(plan.takeWake(status: 502, vm: "vm"))
-        XCTAssertTrue(plan.request(running: false, deadline: .distantPast, now: deadline))
+        XCTAssertTrue(plan.request(running: false, deadline: 0, now: deadline))
     }
 }
 

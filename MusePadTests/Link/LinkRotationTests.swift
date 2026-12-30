@@ -60,7 +60,7 @@ final class LinkRotationTests: XCTestCase {
                 case .serverError: throw LinkFailure.http(500, nil)
                 }
             }
-            let auth = LinkAuthority(entry: stored, api: api, now: { time }) { entry in
+            let auth = LinkAuthority(entry: stored, api: api, now: { time }, uptime: { time.timeIntervalSince1970 }) { entry in
                 if result == .saveFailure && count > 0 { throw LinkFailure.storage }
                 stored = entry
             }
@@ -68,11 +68,76 @@ final class LinkRotationTests: XCTestCase {
             XCTAssertTrue(stored.account?.refresh == old)
             XCTAssertNotNil(stored.account?.rotation)
             time.addTimeInterval(299)
-            let restored = LinkAuthority(entry: stored, api: api, now: { time }) { stored = $0 }
+            let restored = LinkAuthority(entry: stored, api: api, now: { time }, uptime: { time.timeIntervalSince1970 }) { stored = $0 }
             do { try await restored.rotate(); XCTFail() }
             catch LinkFailure.retryAfter(let interval) { XCTAssertGreaterThanOrEqual(interval, 1) }
             XCTAssertEqual(count, 1)
         }
+    }
+
+    @MainActor func testWallClockCannotReleaseAnUnconfirmedRotationOrExtendItPastItsInterval() async throws {
+        for shift: TimeInterval in [3_600, -3_600] {
+            var stored = try paired()
+            var wall = Date(timeIntervalSince1970: 1_850_000_000)
+            var elapsed: TimeInterval = 50_000
+            var attempts = 0
+            let api = LinkAPI { _ in
+                attempts += 1
+                if attempts == 1 { throw LinkFailure.timeout }
+                return ["access_token": UUID().uuidString, "refresh_token": UUID().uuidString]
+            }
+            let auth = LinkAuthority(entry: stored, api: api, now: { wall }, uptime: { elapsed }) { stored = $0 }
+            do { try await auth.rotate(); XCTFail() } catch LinkFailure.timeout {}
+            auth.invalidate()
+            wall.addTimeInterval(shift)
+            elapsed += 5
+            let reloaded = try JSONDecoder().decode(LinkVault.Entry.self, from: JSONEncoder().encode(stored))
+            let resumed = LinkAuthority(entry: reloaded, api: api, now: { wall }, uptime: { elapsed }) { stored = $0 }
+            do { try await resumed.rotate(); XCTFail() }
+            catch LinkFailure.retryAfter(let delay) { XCTAssertEqual(delay, 295) }
+            XCTAssertEqual(attempts, 1)
+            elapsed += 295
+            try await resumed.rotate()
+            XCTAssertEqual(attempts, 2)
+            XCTAssertNil(stored.account?.rotation)
+            wall.addTimeInterval(-shift)
+            elapsed += 5
+            XCTAssertEqual(resumed.nextRotation, 10_795)
+        }
+    }
+
+    @MainActor func testWakeRequestHonorsElapsedAccountAndServerHoldsAfterRestore() async throws {
+        var stored = try paired()
+        var wall = Date(timeIntervalSince1970: 1_850_000_000)
+        var elapsed: TimeInterval = 44_000
+        var attempts = 0
+        let api = LinkAPI { _ in
+            attempts += 1
+            if attempts == 1 { throw LinkFailure.timeout }
+            throw LinkFailure.http(503, 180)
+        }
+        let first = LinkAuthority(entry: stored, api: api, now: { wall }, uptime: { elapsed }) { stored = $0 }
+        await first.wakeIfNeeded("studio")
+        XCTAssertEqual(attempts, 1)
+        first.invalidate()
+        elapsed += 5
+        wall.addTimeInterval(3_600)
+        let second = LinkAuthority(entry: stored, api: api, now: { wall }, uptime: { elapsed }) { stored = $0 }
+        await second.wakeIfNeeded("studio")
+        XCTAssertEqual(attempts, 1)
+        elapsed += 25
+        await second.wakeIfNeeded("studio")
+        XCTAssertEqual(attempts, 2)
+        second.invalidate()
+        elapsed += 5
+        wall.addTimeInterval(3_600)
+        let third = LinkAuthority(entry: stored, api: api, now: { wall }, uptime: { elapsed }) { stored = $0 }
+        await third.wakeIfNeeded("studio")
+        XCTAssertEqual(attempts, 2)
+        wall.addTimeInterval(-7_200)
+        elapsed += 175
+        await third.wakeIfNeeded("studio")
+        XCTAssertEqual(attempts, 3)
     }
 
     @MainActor func testParallelCallersShareRefreshAndStale401DoesNotAffectReplacement() async throws {

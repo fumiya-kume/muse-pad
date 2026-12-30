@@ -32,7 +32,7 @@ import CoreBluetooth
     private var control: LinkControl?
     private var avatar: LinkAvatar?
     private var downloading = false
-    private var retryDate = Date.distantPast
+    private var retryAt = TimeInterval.zero
     private var backoff = LinkBackoff()
     private var reconnect = LinkReconnect()
     private var recovery = LinkNetworkRecovery()
@@ -222,7 +222,7 @@ import CoreBluetooth
     private func advanceControl(first: LinkVM? = nil) {
         guard active, online != false, registered == nil else { return }
         if connection == nil { launch(first: first) }
-        else if Date() >= retryDate { delayTask?.cancel() }
+        else if LinkInstant.uptime >= retryAt { delayTask?.cancel() }
     }
 
     func mediaConnected(scope owner: String) {
@@ -302,12 +302,13 @@ import CoreBluetooth
             defer { if self.probeID == id { self.probe = nil } }
             while self.active, self.probeID == id, !Task.isCancelled, self.authority === authority,
                   self.scope == owner, self.registered == nil, self.online != false || manual {
-                let delay = max(self.recovery.delay(at: Date()), self.retryDate.timeIntervalSinceNow)
+                let tick = LinkInstant.uptime
+                let delay = max(self.recovery.delay(at: tick), self.retryAt - tick)
                 if delay > 0 {
                     do { try await Task.sleep(for: .seconds(delay)) } catch { return }
                     continue
                 }
-                guard self.recovery.beginCheck(at: Date()) else { continue }
+                guard self.recovery.beginCheck(at: LinkInstant.uptime) else { continue }
                 var selected: LinkVM?
                 do { selected = try await authority.discover() }
                 catch {
@@ -318,11 +319,11 @@ import CoreBluetooth
                         self.report(.serviceUnavailable, suspended: true)
                     case LinkFailure.http(let code, let wait):
                         if let wait, [429, 503].contains(code) {
-                            self.retryDate = max(self.retryDate, Date().addingTimeInterval(min(3600, max(30, wait))))
+                            self.retryAt = max(self.retryAt, LinkInstant.uptime + min(3600, max(30, wait)))
                         }
                         self.report(.reconnecting)
                     case LinkFailure.retryAfter(let seconds):
-                        self.retryDate = max(self.retryDate, Date().addingTimeInterval(seconds))
+                        self.retryAt = max(self.retryAt, LinkInstant.uptime + seconds)
                         continue
                     case is URLError:
                         if self.online == false || self.bus?.link.status == .offline {
@@ -344,9 +345,9 @@ import CoreBluetooth
                       self.scope == owner, self.registered == nil,
                       authority.entry.account?.boundVM == vm, selected == nil || selected?.id == vm else { return }
                 self.online = true
-                self.recovery.confirmed(at: Date())
+                self.recovery.confirmed(at: LinkInstant.uptime)
                 if self.recovery.expedite(waiting: self.connection == nil || self.reconnect.isWaiting,
-                                          deadline: self.retryDate, at: Date()) {
+                                          deadline: self.retryAt, at: LinkInstant.uptime) {
                     self.advanceControl(first: selected)
                 } else if self.connection == nil {
                     self.launch()
@@ -586,9 +587,12 @@ import CoreBluetooth
         }
         var linked = bus.link
         if linked.owner != owner {
+            linked.avatar = nil
+            linked.avatarVideo = nil
             linked.unavailableSince = nil
             linked.suspended = false
             recovery = LinkNetworkRecovery()
+            retryAt = 0
             suspendedPoll = LinkSuspendedPoll()
         }
         linked.owner = owner
@@ -598,7 +602,8 @@ import CoreBluetooth
         bus.link = linked
         chats.load(scope: owner, newPairing: vm != nil)
         calls.load(scope: owner)
-        avatar = try? LinkAvatar(bus: bus, scope: owner)
+        avatar?.stop()
+        avatar = LinkAvatar(bus: bus, scope: owner)
         launch(first: vm)
     }
 
@@ -621,7 +626,7 @@ import CoreBluetooth
             identity = nil
             disconnect()
             avatar = nil
-            retryDate = .distantPast
+            retryAt = 0
             backoff = LinkBackoff()
             reconnect = LinkReconnect()
             bus.discardOwner()
@@ -715,7 +720,7 @@ import CoreBluetooth
             checkRoute(manual: true)
             return
         }
-        guard reconnect.request(running: connection != nil, deadline: retryDate) else { return }
+        guard reconnect.request(running: connection != nil, deadline: retryAt) else { return }
         advanceControl()
     }
 
@@ -743,11 +748,13 @@ import CoreBluetooth
         guard let bus, let node = authority.entry.account?.node else { return }
         var prepared = first
         while active && epoch == id && !Task.isCancelled {
-            var started: Date?
+            var started: TimeInterval?
             var selected: String?
             do {
-                let cooloff = retryDate.timeIntervalSinceNow
-                if cooloff > 0 {
+                // A route probe can extend a server cooldown during this sleep.
+                while true {
+                    let cooloff = retryAt - LinkInstant.uptime
+                    guard cooloff > 0 else { break }
                     prepared = nil
                     try await Task.sleep(for: .seconds(cooloff))
                 }
@@ -777,7 +784,7 @@ import CoreBluetooth
                     guard Self.failureStatus(bus.link, account: authority.entry.account, selected: vmID) != .unavailable
                     else { self.blockRegistration(.locked); return }
                     bus.registeredTraining = channel.offeredTraining
-                    started = Date()
+                    started = LinkInstant.uptime
                     self.reconnect = LinkReconnect()
                     self.report(.ready)
                     self.ready(connected.mux, authority: authority)
@@ -795,8 +802,8 @@ import CoreBluetooth
                     // task before the catch below. Record the deadline now.
                     guard let self, self.epoch == id, self.authority === authority,
                           let channel, self.control === channel else { return }
-                    let deadline = Date().addingTimeInterval(min(3600, max(30, interval)))
-                    self.retryDate = max(self.retryDate, deadline)
+                    let deadline = LinkInstant.uptime + min(3600, max(30, interval))
+                    self.retryAt = max(self.retryAt, deadline)
                 }
                 channel.onRemoval = { [weak self, weak channel] in
                     guard let self, self.epoch == id, self.authority === authority,
@@ -818,14 +825,14 @@ import CoreBluetooth
                     delay = wait
                 }
                 var wait = sleeping == nil ? backoff.delay(for: status, vm: selected, retry: delay,
-                    uptime: started.map { Date().timeIntervalSince($0) } ?? 0) : suspendedPoll.delay()
+                    uptime: started.map { LinkInstant.uptime - $0 } ?? 0) : suspendedPoll.delay()
                 var required = (status == 429 || status == 503) && delay != nil
                 if case LinkFailure.retryAfter(let remaining) = error {
                     wait = max(wait, min(3600, remaining))
                     required = true
                 }
                 if required || ([401, 403, 404].contains(status ?? 0) && wait >= 30) {
-                    retryDate = max(retryDate, Date().addingTimeInterval(wait))
+                    retryAt = max(retryAt, LinkInstant.uptime + wait)
                 }
                 guard online != false else { report(.offline); return }
                 let noRoute = (error as? URLError)?.code == .notConnectedToInternet
@@ -836,7 +843,7 @@ import CoreBluetooth
                     guard active, epoch == id, !Task.isCancelled, self.authority === authority else { return }
                 }
                 reconnect.wait()
-                if recovery.expedite(waiting: true, deadline: retryDate, at: Date()) { continue }
+                if recovery.expedite(waiting: true, deadline: retryAt, at: LinkInstant.uptime) { continue }
                 let pause = wait
                 let sleeper = Task<Void, Never> { try? await Task.sleep(for: .seconds(pause)) }
                 delayTask = sleeper
@@ -857,8 +864,8 @@ import CoreBluetooth
             self?.bus?.link.name = name
         }
         rotation = Task { [weak self] in
-            while !Task.isCancelled, self?.registered === mux, let state = authority.entry.account {
-                let seconds = max(1, state.saved.addingTimeInterval(10_800).timeIntervalSinceNow)
+            while !Task.isCancelled, self?.registered === mux, authority.entry.account != nil {
+                let seconds = max(1, authority.nextRotation)
                 do {
                     try await Task.sleep(for: .seconds(seconds))
                     try await authority.rotate()

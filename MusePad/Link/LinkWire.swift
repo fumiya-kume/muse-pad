@@ -172,19 +172,23 @@ struct LinkAccount: Codable {
     let preferred: String?
     var access: String
     var refresh: String
-    var saved: Date
-    var rotation: Date?
+    private(set) var saved: Date
+    private(set) var rotation: Date?
     private(set) var lastWake: Date?
+    private var periodic: LinkCooldown?
+    private var rotationHold: LinkCooldown?
+    private var wakeHold: LinkCooldown?
     private struct WakeDelay: Codable {
         let until: Date
         let next: TimeInterval
+        let timer: LinkCooldown?
     }
     private var wakeDelays: [String: WakeDelay]?
     var boundVM: String?
     /// A hostname fallback is adequate for routing, never for migrating data.
     var explicitVM: String?
 
-    init(provision: LinkObject, node: String, now: Date = Date()) throws {
+    init(provision: LinkObject, node: String, now: Date = Date(), uptime: TimeInterval = LinkInstant.uptime) throws {
         guard provision["ssid"] is String, provision["password"] is String,
               provision["token_type"] as? String == "device",
               let access = LinkRules.token(provision["access_token"]),
@@ -199,6 +203,7 @@ struct LinkAccount: Codable {
         self.owner = UUID()
         self.node = node
         self.saved = now
+        self.periodic = LinkCooldown(start: uptime, duration: 10_800)
         self.access = access
         self.refresh = refresh
         self.host = LinkRules.noiseHost
@@ -207,20 +212,61 @@ struct LinkAccount: Codable {
         self.preferred = LinkRules.vmID(provision["preferred_vm_id"])
     }
 
+    /// Legacy records have only a civil date. Begin a bounded hold when
+    /// no reliable elapsed-time marker exists. Never infer a completed
+    /// cooldown from a user-adjustable clock.
+    mutating func restoreTimers(at time: LinkInstant) {
+        let elapsed = time.elapsed
+        periodic = periodic?.restored(at: elapsed) ??
+            LinkCooldown(start: elapsed, duration: min(10_800, max(0, 10_800 - time.wall.timeIntervalSince(saved))))
+        if rotation != nil {
+            rotationHold = rotationHold?.restored(at: elapsed) ?? LinkCooldown(start: elapsed, duration: 315)
+        }
+        if lastWake != nil {
+            wakeHold = wakeHold?.restored(at: elapsed) ?? LinkCooldown(start: elapsed, duration: 30)
+        }
+        wakeDelays = wakeDelays?.mapValues { record in
+            let timer = record.timer?.restored(at: elapsed) ?? LinkCooldown(start: elapsed, duration: 3_600)
+            return WakeDelay(until: record.until, next: record.next, timer: timer)
+        }
+    }
+
+    func refreshIn(at time: LinkInstant) -> TimeInterval {
+        if rotation != nil { return rotationHold?.remaining(at: time.elapsed) ?? 315 }
+        return periodic?.remaining(at: time.elapsed) ??
+            min(10_800, max(0, 10_800 - time.wall.timeIntervalSince(saved)))
+    }
+
+    mutating func markRotation(at time: LinkInstant, timeout: TimeInterval = 0) {
+        rotation = time.wall.addingTimeInterval(timeout)
+        rotationHold = LinkCooldown(start: time.elapsed, duration: 300 + timeout)
+    }
+
+    mutating func clearRotation() {
+        rotation = nil
+        rotationHold = nil
+    }
+
+    mutating func recordTokenTime(at time: LinkInstant) {
+        saved = time.wall
+        periodic = LinkCooldown(start: time.elapsed, duration: 10_800)
+    }
+
     /// Store the attempt with the paired account so foreground restoration and
     /// access-token rotation cannot reset the account-wide wake interval.
-    mutating func reserveWake(_ vm: String, at now: Date) -> Bool {
-        guard boundVM == vm, now.timeIntervalSince(lastWake ?? .distantPast) >= 30,
-              now >= (wakeDelays?[vm]?.until ?? .distantPast) else { return false }
-        lastWake = now
+    mutating func reserveWake(_ vm: String, at time: LinkInstant) -> Bool {
+        guard boundVM == vm, (lastWake == nil || wakeHold?.remaining(at: time.elapsed) == 0) else { return false }
+        if let delay = wakeDelays?[vm], delay.timer?.remaining(at: time.elapsed) != 0 { return false }
+        lastWake = time.wall
+        wakeHold = LinkCooldown(start: time.elapsed, duration: 30)
         return true
     }
 
     /// Only the response for the current reservation can affect this VM.
     /// Keep the unjittered interval so variation does not compound on each try.
-    mutating func finishWake(_ vm: String, reserved: Date, status: Int?, retry: TimeInterval?, now: Date,
+    mutating func finishWake(_ vm: String, reserved: LinkInstant, status: Int?, retry: TimeInterval?, now: LinkInstant,
                              jitter: Double = .random(in: 1...1.25)) -> Bool {
-        guard boundVM == vm, reserved == lastWake else { return false }
+        guard boundVM == vm, reserved.wall == lastWake, reserved.elapsed == wakeHold?.start else { return false }
         var records = wakeDelays ?? [:]
         let delay: TimeInterval
         let next: TimeInterval
@@ -242,7 +288,8 @@ struct LinkAccount: Codable {
             wakeDelays = records.isEmpty ? nil : records
             return true
         }
-        records[vm] = WakeDelay(until: now.addingTimeInterval(delay), next: next)
+        records[vm] = WakeDelay(until: now.wall.addingTimeInterval(delay), next: next,
+                                timer: LinkCooldown(start: now.elapsed, duration: delay))
         wakeDelays = records
         return true
     }
@@ -251,7 +298,7 @@ struct LinkAccount: Codable {
         "Bearer hatch_refresh:" + (refresh.components(separatedBy: ":").last ?? "")
     }
 
-    mutating func commitRefresh(_ object: LinkObject, now: Date) throws {
+    mutating func commitRefresh(_ object: LinkObject, now: Date, uptime: TimeInterval = LinkInstant.uptime) throws {
         guard LinkWire.validReply(object) else { throw LinkFailure.authentication }
         let payload = object["payload"] as? LinkObject ?? object
         guard let newAccess = LinkRules.token(payload["access_token"]),
@@ -259,8 +306,8 @@ struct LinkAccount: Codable {
               !newRefresh.hasSuffix(":") else { throw LinkFailure.authentication }
         access = newAccess
         refresh = newRefresh
-        saved = now
-        rotation = nil
+        recordTokenTime(at: LinkInstant(wall: now, elapsed: uptime))
+        clearRotation()
     }
 }
 

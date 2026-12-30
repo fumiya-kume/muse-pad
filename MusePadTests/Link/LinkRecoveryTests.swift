@@ -6,33 +6,57 @@ final class LinkRecoveryTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
     func testActualProofIsSingleUseExpiresAndCannotBypassServerOrAnActiveAttempt() {
+        let now: TimeInterval = 10_000
         var recovery = LinkNetworkRecovery()
         XCTAssertTrue(recovery.beginCheck(at: now))
-        XCTAssertFalse(recovery.expedite(waiting: true, deadline: .distantPast, at: now))
+        XCTAssertFalse(recovery.expedite(waiting: true, deadline: 0, at: now))
         recovery.confirmed(at: now)
-        XCTAssertFalse(recovery.expedite(waiting: false, deadline: .distantPast, at: now))
-        XCTAssertFalse(recovery.expedite(waiting: true, deadline: now.addingTimeInterval(15), at: now))
-        XCTAssertTrue(recovery.expedite(waiting: true, deadline: .distantPast, at: now.addingTimeInterval(120)))
-        XCTAssertFalse(recovery.expedite(waiting: true, deadline: .distantPast, at: now.addingTimeInterval(131)))
-        recovery.confirmed(at: now.addingTimeInterval(132))
-        XCTAssertFalse(recovery.expedite(waiting: true, deadline: .distantPast, at: now.addingTimeInterval(253)))
+        XCTAssertFalse(recovery.expedite(waiting: false, deadline: 0, at: now))
+        XCTAssertFalse(recovery.expedite(waiting: true, deadline: now + 15, at: now))
+        XCTAssertTrue(recovery.expedite(waiting: true, deadline: 0, at: now + 120))
+        XCTAssertFalse(recovery.expedite(waiting: true, deadline: 0, at: now + 131))
+        recovery.confirmed(at: now + 132)
+        XCTAssertFalse(recovery.expedite(waiting: true, deadline: 0, at: now + 253))
     }
 
     func testFlappingCannotAccumulateCreditOrExpediteTwiceWithinTenSeconds() {
+        let now: TimeInterval = 10_000
         var recovery = LinkNetworkRecovery()
         XCTAssertTrue(recovery.beginCheck(at: now))
         recovery.confirmed(at: now)
         recovery.lost()
-        XCTAssertFalse(recovery.expedite(waiting: true, deadline: .distantPast, at: now))
-        XCTAssertFalse(recovery.beginCheck(at: now.addingTimeInterval(9.99)))
-        let second = now.addingTimeInterval(10)
+        XCTAssertFalse(recovery.expedite(waiting: true, deadline: 0, at: now))
+        XCTAssertFalse(recovery.beginCheck(at: now + 9.99))
+        let second = now + 10
         XCTAssertTrue(recovery.beginCheck(at: second))
         recovery.confirmed(at: second)
-        XCTAssertTrue(recovery.expedite(waiting: true, deadline: .distantPast, at: second))
+        XCTAssertTrue(recovery.expedite(waiting: true, deadline: 0, at: second))
         recovery.lost()
-        recovery.confirmed(at: second.addingTimeInterval(1))
-        XCTAssertFalse(recovery.expedite(waiting: true, deadline: .distantPast, at: second.addingTimeInterval(9)))
-        XCTAssertTrue(recovery.expedite(waiting: true, deadline: .distantPast, at: second.addingTimeInterval(10)))
+        recovery.confirmed(at: second + 1)
+        XCTAssertFalse(recovery.expedite(waiting: true, deadline: 0, at: second + 9))
+        XCTAssertTrue(recovery.expedite(waiting: true, deadline: 0, at: second + 10))
+    }
+
+    func testWallClockCorrectionsCannotSpendRecoveryProofOrOverrideManualCooldown() {
+        for shift: TimeInterval in [3_600, -3_600] {
+            let before = LinkInstant(wall: now, elapsed: 240)
+            let after = LinkInstant(wall: now.addingTimeInterval(shift), elapsed: 245)
+            var route = LinkNetworkRecovery()
+            XCTAssertTrue(route.beginCheck(at: before.elapsed))
+            route.confirmed(at: before.elapsed)
+            XCTAssertTrue(route.expedite(waiting: true, deadline: 0, at: before.elapsed))
+            route.lost()
+            XCTAssertFalse(route.beginCheck(at: after.elapsed))
+            XCTAssertEqual(route.delay(at: after.elapsed), 5)
+            XCTAssertTrue(route.beginCheck(at: after.elapsed + 5))
+            route.confirmed(at: after.elapsed + 5)
+            XCTAssertTrue(route.expedite(waiting: true, deadline: 0, at: after.elapsed + 125))
+            var reconnect = LinkReconnect()
+            reconnect.wait()
+            let until = before.elapsed + 30
+            XCTAssertFalse(reconnect.request(running: true, deadline: until, now: after.elapsed))
+            XCTAssertTrue(reconnect.request(running: true, deadline: until, now: after.elapsed + 25))
+        }
     }
 
     func testOnlyExplicitSuspensionOfTheAuthenticatedBoundVMCounts() throws {

@@ -344,17 +344,22 @@ enum LinkRotationIssue: Error { case notSent }
     private let save: (LinkVault.Entry) throws -> Void
     private let api: LinkAPI
     private let now: () -> Date
+    private let uptime: () -> TimeInterval
+    private var instant: LinkInstant { LinkInstant(wall: now(), elapsed: uptime()) }
+    var nextRotation: TimeInterval { entry.account?.refreshIn(at: instant) ?? 10_800 }
     private var refreshTask: Task<Void, Error>?
     private var waking = false
     private var valid = true
     var revoked: (() -> Void)?
 
     init(entry: LinkVault.Entry, api: LinkAPI = LinkAPI(), now: @escaping () -> Date = Date.init,
-         save: @escaping (LinkVault.Entry) throws -> Void) {
+         uptime: @escaping () -> TimeInterval = { LinkInstant.uptime }, save: @escaping (LinkVault.Entry) throws -> Void) {
         self.entry = entry
         self.api = api
         self.now = now
+        self.uptime = uptime
         self.save = save
+        self.entry.account?.restoreTimers(at: LinkInstant(wall: now(), elapsed: uptime()))
     }
 
     func invalidate() {
@@ -380,7 +385,7 @@ enum LinkRotationIssue: Error { case notSent }
 
     func discover() async throws -> LinkVM {
         let before = try account()
-        let rotated = before.rotation != nil || now().timeIntervalSince(before.saved) >= 10_800
+        let rotated = before.rotation != nil || nextRotation <= 0
         if rotated { try await rotate() }
         let current = try account()
         let selected: LinkVM
@@ -410,7 +415,7 @@ enum LinkRotationIssue: Error { case notSent }
     }
 
     func wakeIfNeeded(_ vm: String) async {
-        let reserved = now()
+        let reserved = instant
         guard !Task.isCancelled, !waking, var current = try? account(),
               current.reserveWake(vm, at: reserved), let request = try? api.request(.wake(vm), for: current)
         else { return }
@@ -425,7 +430,7 @@ enum LinkRotationIssue: Error { case notSent }
         catch { return }
         // A token rotation may have completed while the request was in flight.
         guard var latest = try? account(), latest.owner == current.owner,
-              latest.finishWake(vm, reserved: reserved, status: status, retry: retry, now: now()) else { return }
+              latest.finishWake(vm, reserved: reserved, status: status, retry: retry, now: instant) else { return }
         do { try commit(latest) }
         catch {
             // Retain the stricter limit in this session until a later write
@@ -439,8 +444,8 @@ enum LinkRotationIssue: Error { case notSent }
         try Task.checkCancellation()
         let current = try account()
         guard let sdk = entry.sdk else { throw LinkFailure.authentication }
-        if let previous = current.rotation {
-            let remaining = 300 - now().timeIntervalSince(previous)
+        if current.rotation != nil {
+            let remaining = nextRotation
             if remaining > 0 { throw LinkFailure.retryAfter(remaining) }
         }
         let request = try api.request(.rotate(sdk), for: current)
@@ -451,7 +456,7 @@ enum LinkRotationIssue: Error { case notSent }
             guard paired.owner == current.owner, paired.refresh == current.refresh else { throw LinkFailure.closed }
             // If a response arrives but we can no longer write Keychain, the
             // original durable marker still covers the entire request timeout.
-            paired.rotation = self.now().addingTimeInterval(request.timeoutInterval)
+            paired.markRotation(at: self.instant, timeout: request.timeoutInterval)
             try self.commit(paired)
             self.credentialRevision = UUID()
             let response: LinkObject
@@ -465,9 +470,9 @@ enum LinkRotationIssue: Error { case notSent }
                     self.invalidate()
                     throw LinkFailure.revoked
                 case LinkFailure.http(503, _), LinkRotationIssue.notSent:
-                    latest.rotation = nil
+                    latest.clearRotation()
                 default:
-                    latest.rotation = self.now()
+                    latest.markRotation(at: self.instant)
                 }
                 try self.commit(latest)
                 throw error
@@ -475,13 +480,13 @@ enum LinkRotationIssue: Error { case notSent }
             var latest = try self.account()
             guard latest.owner == current.owner, latest.refresh == current.refresh else { throw LinkFailure.closed }
             do {
-                try latest.commitRefresh(response, now: self.now())
+                try latest.commitRefresh(response, now: self.now(), uptime: self.uptime())
                 try self.commit(latest)
             } catch {
                 // A successful response with unusable data or an unsaved
                 // replacement does not authorize reusing the old pair.
                 if var failed = try? self.account() {
-                    failed.rotation = self.now()
+                    failed.markRotation(at: self.instant)
                     try? self.commit(failed)
                 }
                 throw error

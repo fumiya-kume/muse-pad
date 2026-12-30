@@ -453,7 +453,7 @@ struct LinkPeer {
             var verified = account
             verified.boundVM = vm.id
             verified.explicitVM = vm.explicitID
-            verified.saved = Date()
+            verified.recordTokenTime(at: LinkInstant(wall: Date(), elapsed: LinkInstant.uptime))
             do { try commit(verified, vm) }
             catch {
                 try? protectedStatus("error_storage")

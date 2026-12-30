@@ -1,4 +1,47 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
+
+/// Keep civil time for records and HTTP dates. All intervals use a clock
+/// which runs while the iPad sleeps and is independent of clock corrections.
+struct LinkInstant: Equatable {
+    let wall: Date
+    let elapsed: TimeInterval
+
+    #if canImport(Darwin)
+    private static let secondsPerTick: Double = {
+        var scale = mach_timebase_info_data_t()
+        mach_timebase_info(&scale)
+        return Double(scale.numer) / Double(scale.denom) / 1_000_000_000
+    }()
+    #endif
+
+    static var uptime: TimeInterval {
+        #if canImport(Darwin)
+        return Double(mach_continuous_time()) * secondsPerTick
+        #else
+        return ProcessInfo.processInfo.systemUptime
+        #endif
+    }
+}
+
+/// Stored in the same protected registration as the operation. Across a
+/// device reboot the new uptime is a lower bound on elapsed time. If a
+/// restart is indistinguishable, subtracting the former uptime is conservative.
+struct LinkCooldown: Codable {
+    let start: TimeInterval
+    let duration: TimeInterval
+
+    func restored(at time: TimeInterval) -> Self {
+        start > time ? Self(start: 0, duration: duration) : self
+    }
+
+    func remaining(at time: TimeInterval) -> TimeInterval {
+        let age = time >= start ? time - start : time
+        return max(0, duration - max(0, age))
+    }
+}
 
 /// Both the service API and the control stream use HTTP Retry-After.
 /// Parse delta-seconds without overflow and honor HTTP dates in UTC.
@@ -31,12 +74,12 @@ struct LinkReconnect {
     private var waiting = false
     var isWaiting: Bool { waiting }
     private var wakeRequested = false
-    private var nextManualStart = Date.distantPast
+    private var nextManualStart = TimeInterval.zero
 
-    mutating func request(running: Bool, deadline: Date, now: Date = Date()) -> Bool {
+    mutating func request(running: Bool, deadline: TimeInterval, now: TimeInterval = LinkInstant.uptime) -> Bool {
         wakeRequested = true
         if running && (!waiting || now < deadline || now < nextManualStart) { return false }
-        nextManualStart = now.addingTimeInterval(2)
+        nextManualStart = now + 2
         waiting = false
         return true
     }
@@ -55,30 +98,30 @@ struct LinkReconnect {
 /// A path change can trigger a check. Only a response from the configured
 /// service can shorten a wait. A proof can be consumed at most once.
 struct LinkNetworkRecovery {
-    private var verified: Date?
-    private var checkAfter = Date.distantPast
-    private var expediteAfter = Date.distantPast
+    private var verified: TimeInterval?
+    private var checkAfter = TimeInterval.zero
+    private var expediteAfter = TimeInterval.zero
 
     mutating func lost() { verified = nil }
 
-    func delay(at time: Date) -> TimeInterval {
-        max(0, max(checkAfter, expediteAfter).timeIntervalSince(time))
+    func delay(at time: TimeInterval) -> TimeInterval {
+        max(0, max(checkAfter, expediteAfter) - time)
     }
 
-    mutating func beginCheck(at time: Date) -> Bool {
+    mutating func beginCheck(at time: TimeInterval) -> Bool {
         guard delay(at: time) == 0 else { return false }
-        checkAfter = time.addingTimeInterval(10)
+        checkAfter = time + 10
         return true
     }
 
-    mutating func confirmed(at time: Date) { verified = time }
+    mutating func confirmed(at time: TimeInterval) { verified = time }
 
-    mutating func expedite(waiting: Bool, deadline: Date, at time: Date) -> Bool {
+    mutating func expedite(waiting: Bool, deadline: TimeInterval, at time: TimeInterval) -> Bool {
         guard let proof = verified else { return false }
-        guard (0...120).contains(time.timeIntervalSince(proof)) else { verified = nil; return false }
+        guard (0...120).contains(time - proof) else { verified = nil; return false }
         guard waiting, time >= deadline, time >= expediteAfter else { return false }
         verified = nil
-        expediteAfter = time.addingTimeInterval(10)
+        expediteAfter = time + 10
         return true
     }
 }
