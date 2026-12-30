@@ -56,9 +56,10 @@ private enum PhoneAction: Identifiable {
                              "将删除配对、备忘、来源、通话和测量历史及持续授权，并停止保存通话状态。若已设为需要 iPhone，须重新配对或关闭该限制。",
                              "將刪除配對、備忘、來源、通話和測量歷史及持續授權，並停止儲存通話狀態。若已設為需要 iPhone，須重新配對或關閉該限制。")
         case .enableNotes:
-            return cabinText("Everyone in the room may see notes sent manually from your iPhone. Notes stay encrypted on this iPad for up to seven days. This does not grant Muse read access.",
-                             "iPhoneから手動で送ったメモが部屋にいる人に見えることがあります。メモはこのiPadで暗号化して最長7日間保存します。Museの読み取りは別に許可します。",
-                      "房间里的任何人都可能看到你从 iPhone 手动发送的备忘录。备忘录会在这台 iPad 上加密保存最多 7 天。Muse 的读取权限需另行授予。", "房間裡的任何人都可能看到你從 iPhone 手動傳送的備忘錄。備忘錄會在這部 iPad 上加密儲存最多 7 天。Muse 的讀取權限需另外授予。")
+            return cabinText("Anyone nearby may see notes you send manually from your iPhone, even on the dimmed room screen during manual rest. MusePad does not collect other apps’ notifications. Notes stay encrypted on this iPad for up to seven days. Muse needs separate permission to read them.",
+                             "iPhoneから手動で送ったメモは、手動休止中も部屋の暗い画面に表示され、周囲の人に見えることがあります。他のアプリの通知は取得しません。メモはこのiPadで暗号化して最長7日間保存します。Museの読み取りには別途許可が必要です。",
+                             "你从 iPhone 手动发送的备忘录即使在手动休息时也可能显示在调暗的房间屏幕上，附近的人都能看到。MusePad 不会获取其他应用的通知。备忘录会在这台 iPad 上加密保存最多 7 天。Muse 需要单独获得读取权限。",
+                             "你從 iPhone 手動傳送的備忘錄即使在手動休息時也可能顯示在調暗的房間畫面上，附近的人都能看到。MusePad 不會取得其他 App 的通知。備忘錄會在這部 iPad 上加密儲存最多 7 天。Muse 需要另外取得讀取權限。")
         case .voice:
             return cabinText("Anyone nearby could say yes to share private data once or open a single number in the system dialer. The iPad listens only while a request is visible in an active voice conversation. Recognition stays on this iPad. Use touch for ongoing access and when a settings passcode is set.",
                              "近くの人の「はい」でも、個人情報を一度だけ共有したり、候補が1件の発信画面を開いたりできます。音声で会話中に確認画面を表示している間だけ、このiPad内で認識します。継続許可と、設定用パスコードがある場合の確認にはタッチが必要です。",
