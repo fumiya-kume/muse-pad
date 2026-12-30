@@ -27,9 +27,11 @@ final class AssemblyTests: XCTestCase {
             "scene.list", "scene.remove_action", "display.card", "widget.save", "widget.save_data",
             "widget.show", "widget.hide", "widget.list", "widget.words", "widget.remove",
             "notice.schedule", "notice.list", "notice.remove",
-            "phone.call", "phone.calls", "phone.contacts", "phone.notifications"
+            "phone.call", "phone.calls", "phone.contacts", "phone.notifications",
+            "phone.nearby", "phone.nearby_log", "light.now", "light.log"
         ]
-        XCTAssertEqual(registered.count, 60)
+        XCTAssertEqual(registered.count, 64)
+        XCTAssertNotNil(bus.prepareAnnouncement)
         XCTAssertEqual(Set(registered.keys), required)
         XCTAssertNotNil(bus.saveToken)
         XCTAssertNotNil(bus.startPairing)

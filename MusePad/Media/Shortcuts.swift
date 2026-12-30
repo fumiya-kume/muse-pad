@@ -111,6 +111,8 @@ struct QuickStep: Codable, Equatable {
 struct SavedQuick: Codable, Equatable {
     let phrase: String
     let steps: [QuickStep]
+    // Missing on earlier records, which were enabled by default.
+    var disabled: Bool?
     var object: [String: Any] { ["phrase": phrase, "steps": steps.map(\.object)] }
 }
 
@@ -136,8 +138,9 @@ struct QuickBook: Codable, Equatable {
         let key = Self.key(display)
         guard !key.isEmpty, display.count <= 24, display.rangeOfCharacter(from: .controlCharacters) == nil,
               (1...5).contains(rules.count) else { throw RoomFailure("Choose a short phrase and 1 to 5 steps.") }
-        let new = SavedQuick(phrase: display, steps: try rules.map { try QuickStep.parse($0, widgets: widgets) })
+        var new = SavedQuick(phrase: display, steps: try rules.map { try QuickStep.parse($0, widgets: widgets) })
         if let i = saved.firstIndex(where: { Self.key($0.phrase) == key }) {
+            new.disabled = saved[i].disabled
             saved[i] = new
         } else {
             guard saved.count < 100 else { throw RoomFailure("Remove a saved phrase first.") }
@@ -145,6 +148,11 @@ struct QuickBook: Codable, Equatable {
         }
         return new
     }
+    mutating func setEnabled(_ value: Bool, phrase: String) {
+        guard let index = saved.firstIndex(where: { $0.phrase == phrase }) else { return }
+        saved[index].disabled = value ? nil : true
+    }
+
     mutating func remove(_ phrase: String) throws -> String {
         let key = Self.key(phrase)
         guard let i = saved.firstIndex(where: { Self.key($0.phrase) == key }) else {
@@ -157,7 +165,9 @@ struct QuickBook: Codable, Equatable {
         guard enabled else { return nil }
         let key = Self.key(phrase)
         guard !key.isEmpty else { return nil }
-        if let saved = saved.first(where: { Self.key($0.phrase) == key }) { return saved.steps }
+        if let saved = saved.first(where: { Self.key($0.phrase) == key }) {
+            return saved.disabled == true ? nil : saved.steps
+        }
         guard key.count <= 24, !SpokenText.question(phrase) else { return nil }
         var body = key
         let soft = ["少し", "ちょっと", "すこし", "alittle", "abit"]

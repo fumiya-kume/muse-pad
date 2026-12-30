@@ -221,23 +221,15 @@ private final class LinkNoticeCancellation: @unchecked Sendable {
 
     func postUpdate(_ message: String, thread: UUID, client: LinkChatClient,
                     authorized: @escaping @MainActor () -> Bool,
-                    beforePost: @MainActor () throws -> Void) async throws {
+                    beforePost: @escaping @MainActor () throws -> Void) async throws {
         guard authorized() else { throw LinkFailure.refused }
         guard !creating else { throw LinkFailure.busy }
-        let first = try needsDeviceChat(thread)
-        let permitted = { [weak self] in
-            guard let self, authorized(), !self.creating else { return false }
-            return (try? self.active()) != nil
-        }
-        let post = LinkPost(destination: LinkDestination(name: "", id: thread), text: message)
-        let (_, subscription) = try await client.post(post, creating: first, authorized: permitted, beforePost: {
-            guard permitted() else { throw LinkFailure.closed }
-            try self.reserve(thread, first: first) {
-                guard permitted() else { throw LinkFailure.refused }
-                try beforePost()
-            }
-        })
-        subscription?.stream.cancel()
+        // A check at enqueue time would consume the version even when a
+        // waiting POST is withdrawn before the socket writer can run.
+        try await postNotice(message, thread: thread, client: client, authorized: { [weak self] in
+            guard let self else { return false }
+            return !self.creating && authorized()
+        }, beforeWrite: beforePost)
     }
 
     func beginCreation(_ name: String) throws -> Creation {

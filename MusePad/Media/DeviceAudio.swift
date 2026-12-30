@@ -69,13 +69,16 @@ private struct CapturedBlock {
     /// Reject delayed buffers whose hardware interval began before the gate
     /// reopened. A partial block held by the converter is excluded as well.
     func discardCaptured(before instant: Double) { boundary.discard(before: instant) }
-    private(set) var ducking = false
+    private var mix = AudioMix()
+    var ducking: Bool { mix.ducking }
     private(set) var installed = false
     private(set) var lastInput = 0.0
-    var gain: Float = 1 {
-        didSet {
-            player?.volume = gain
-            shortPlayer?.volume = gain
+    var gain: Float {
+        get { mix.gain }
+        set {
+            mix.gain = min(1, max(0, newValue))
+            player?.volume = mix.gain
+            shortPlayer?.volume = mix.gain
         }
     }
     var capturing: Bool { installed && engine?.isRunning == true }
@@ -117,7 +120,7 @@ private struct CapturedBlock {
         route.outputs.contains { $0.portType != .builtInReceiver && $0.portType != .builtInSpeaker }
     }
 
-    private func configure(input: Bool, duck: Bool) throws {
+    private func configure(input: Bool, purpose: AudioMix.Purpose) throws {
         let privateOutput = Self.external(session.currentRoute)
         var options: AVAudioSession.CategoryOptions = [.mixWithOthers]
         if input {
@@ -134,7 +137,7 @@ private struct CapturedBlock {
             options.insert(.allowBluetooth)
             #endif
         }
-        if duck { options.insert(.duckOthers) }
+        if purpose.duckOthers { options.insert(.duckOthers) }
         try session.setCategory(input ? .playAndRecord : .playback, mode: .default, options: options)
         try session.setActive(true)
         configured = true
@@ -146,22 +149,22 @@ private struct CapturedBlock {
             throw RoomFailure("Audio route changed.")
         }
         route.set(active)
-        ducking = duck
+        mix.activate(purpose)
     }
 
     /// The caller decides if it may keep a running input across a standby-to-call
     /// transition. On any error the caller tears it down synchronously.
-    func capture(duck: Bool, receive: @escaping @MainActor ([Int16]) -> Void) throws {
+    func capture(_ purpose: AudioMix.Purpose, receive: @escaping @MainActor ([Int16]) -> Void) throws {
         guard Self.microphoneGranted, !AVAudioApplication.shared.isInputMuted else {
             throw RoomFailure("Allow microphone access.")
         }
         if capturing {
-            if duck != ducking { try configure(input: true, duck: duck) }
+            if purpose != self.mix.purpose { try configure(input: true, purpose: purpose) }
             guard capturing, currentRoute() == route.active else { throw RoomFailure("Audio route changed.") }
             return
         }
         if installed { stop() }
-        try configure(input: true, duck: duck)
+        try configure(input: true, purpose: purpose)
         guard session.isInputAvailable, !session.currentRoute.inputs.isEmpty else {
             throw RoomFailure("No microphone input is available.")
         }
@@ -258,14 +261,14 @@ private struct CapturedBlock {
         installed = false
     }
 
-    func playClip(_ clip: AVAudioPlayer, duck: Bool = true) throws {
-        if !capturing { try configure(input: false, duck: duck) }
+    func playClip(_ clip: AVAudioPlayer, purpose: AudioMix.Purpose) throws {
+        if !capturing { try configure(input: false, purpose: purpose) }
         shortPlayer?.stop()
         shortPlayer = clip
         clip.volume = gain
         guard clip.prepareToPlay(), clip.play() else { throw RoomFailure("Cannot play this sound.") }
     }
-    func prepareSpeech() throws { try configure(input: false, duck: true) }
+    func prepareSpeech() throws { try configure(input: false, purpose: .reply) }
     func stopEffect() { shortPlayer?.stop(); shortPlayer = nil }
 
     /// Two original short filtered noise puffs form a nonmusical UI cue.
@@ -285,7 +288,7 @@ private struct CapturedBlock {
         }
         guard let data = VoicePCM.note(line),
               let clip = try? AVAudioPlayer(data: data) else { return 0 }
-        do { try playClip(clip); return clip.duration }
+        do { try playClip(clip, purpose: .cue); return clip.duration }
         catch { stopEffect(); return 0 }
     }
     func stop() {
@@ -301,7 +304,7 @@ private struct CapturedBlock {
         playbackFormat = nil
         if configured { try? session.setActive(false, options: .notifyOthersOnDeactivation) }
         configured = false
-        ducking = false
+        mix.release()
     }
 }
 #endif

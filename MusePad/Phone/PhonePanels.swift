@@ -29,6 +29,8 @@ extension PhoneScope {
         case .calls: return cabinText("Observed calls", "確認できた通話")
         case .notifications: return cabinText("Received iPhone notes", "iPhoneから受け取ったメモ")
         case .contacts: return cabinText("Selected contacts", "選択した連絡先")
+        case .light: return cabinText("Brightness", "明るさ", "亮度", "亮度")
+        case .proximity: return cabinText("iPhone proximity", "iPhoneの近さ", "iPhone 远近", "iPhone 遠近")
         }
     }
 }
@@ -262,6 +264,47 @@ struct PhoneDecisionPanel: View {
         Text(cabinText("Share these details with your paired Muse?", "接続中のMuseに次の情報を共有しますか？"))
             .font(.headline)
         switch request {
+        case .candidates(let query, let matches):
+            Text(cabinText(
+                "Share the names, number types and phone numbers of these matches with Muse to choose one? This does not place a call. Opening a number requires another confirmation.",
+                "1件に絞るため、以下の候補の名前、番号の種類、電話番号をMuseに共有しますか？ここでは発信しません。発信画面を開く前に改めて確認します。",
+                "要与 Muse 共享以下候选人的姓名、号码类型和电话号码以便选择吗？此操作不会拨号。打开拨号界面之前会再次确认。",
+                "要與 Muse 分享以下候選人的姓名、號碼類型和電話號碼以便選擇嗎？此操作不會撥號。開啟撥號畫面之前會再次確認。"))
+            LabeledContent(cabinText("Search", "検索", "搜索", "搜尋")) { Text(verbatim: query) }
+            ForEach(matches) { item in
+                LabeledContent {
+                    Text(item.kind.title)
+                } label: {
+                    Text(verbatim: item.name)
+                }
+            }
+            .accessibilityIdentifier("phone.candidates")
+        case .lightNow:
+            Text(cabinText("Current screen brightness. Ambient light is unavailable on this iPad.",
+                           "現在の画面の明るさを共有します。このiPadでは周囲の照度は取得できません。",
+                           "共享当前屏幕亮度。这台 iPad 无法读取环境光照度。",
+                           "分享目前的螢幕亮度。這部 iPad 無法讀取環境光照度。"))
+        case .nearby:
+            Text(cabinText("Share the selected iPhone’s connection, estimated proximity and measured signal strength.",
+                           "登録したiPhoneの接続状態、おおよその近さ、測定した電波強度を共有します。",
+                           "共享所选 iPhone 的连接状态、大致远近和实测信号强度。",
+                           "分享所選 iPhone 的連線狀態、大致遠近和實測訊號強度。"))
+        case .lightLog, .nearbyLog:
+            if !phone.archive.preferences.logging {
+                Text(cabinText("Only the fact that logging is off will be shared.",
+                               "記録がオフであることだけを共有します。",
+                               "只会共享记录功能已关闭的状态。", "只會分享記錄功能已關閉的狀態。"))
+            } else if request == .lightLog {
+                Text(cabinText("Share the last 24 hours of times and screen brightness. Ambient light is unavailable.",
+                               "過去24時間の時刻と画面の明るさを共有します。周囲の照度は取得できません。",
+                               "共享过去 24 小时的时间和屏幕亮度。无法读取环境光照度。",
+                               "分享過去 24 小時的時間和螢幕亮度。無法讀取環境光照度。"))
+            } else {
+                Text(cabinText("Share the last 24 hours of times, proximity and signal readings for the selected iPhone.",
+                               "登録したiPhoneについて過去24時間の時刻、近さ、電波強度を共有します。",
+                               "共享所选 iPhone 过去 24 小时的时间、远近和信号强度。",
+                               "分享所選 iPhone 過去 24 小時的時間、遠近和訊號強度。"))
+            }
         case .contacts(let query):
             Text(cabinText("Up to ten matching selected contacts, including names, readings and phone numbers.",
                            "選択した連絡先のうち一致した最大10件の名前、読み、電話番号を共有します。"))
@@ -275,6 +318,12 @@ struct PhoneDecisionPanel: View {
             Text(cabinText("Up to \(limit) recent notes sent from the iPhone helper. Includes message text, app ID and receipt time.",
                            "iPhoneから送信したメモの本文、アプリID、受信日時を最新\(limit)件まで共有します。"))
         default: EmptyView()
+        }
+        if scope == .light || scope == .proximity {
+            Text(cabinText("Ongoing access includes current readings and history in this category.",
+                           "継続許可は、この種類の現在値と履歴の両方に適用されます。",
+                           "持续允许包括本类别的当前读数和历史记录。", "持續允許包括此類別的目前讀數和歷史記錄。"))
+                .font(.callout.weight(.medium))
         }
         Text(cabinText("Muse may retain shared data. Ongoing access covers future requests in this category, including new entries. You can revoke it in Phone settings. Declining or timing out blocks further requests until you enable them again.",
                        "Muse側にデータが残る場合があります。継続許可は新しい項目を含む同じ種類の今後の依頼にも適用されます。「スマートフォン」設定で解除できます。拒否または時間切れの後は、設定で再開するまで依頼を停止します。"))
@@ -327,6 +376,9 @@ struct PhoneDecisionPanel: View {
                 .buttonStyle(.borderedProminent)
                 .tint(Color(red: 0.04, green: 0.38, blue: 0.35))
                 .accessibilityIdentifier("phone.handoff")
+            } else if phone.archive.preferences.systemDialing == false {
+                Text(cabinText("System handoff is off in Phone settings.", "発信の引き継ぎは設定でオフになっています。",
+                               "电话设置已关闭系统拨号。", "電話設定已關閉系統撥號。")).font(.callout)
             } else {
                 Text(phone.handoffUnavailable).font(.callout)
             }

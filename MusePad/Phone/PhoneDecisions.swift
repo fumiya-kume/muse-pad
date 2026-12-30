@@ -66,8 +66,9 @@ extension MusePhone {
         finish(.cancelled)
     }
 
-    func perform(_ request: PhoneOperation) async throws -> RoomReply {
-        try request.requireProvider()
+    func perform(_ incoming: PhoneOperation) async throws -> RoomReply {
+        try incoming.requireProvider()
+        if case .candidates = incoming { throw RoomFailure("Unknown phone operation.") }
         guard admitted, operationID == nil, !settingsVisible, !bus.conditions.modal,
               !bus.conditions.pendingDecision, !bus.phonePromptVisible, review == nil, !dialInProgress else {
             throw RoomFailure("busy: keep the room open and check the current phone connection.")
@@ -80,10 +81,10 @@ extension MusePhone {
         defer { if !queued { retire(ticket) } }
         purge()
         try check(ticket)
-        if case .call(let target) = request {
-            try await requestHandoff(target, ticket: ticket)
-            throw RoomFailure("System handoff only. No call placement confirmed. Do not retry.")
-        }
+        let request: PhoneOperation
+        if case .call(let target) = incoming {
+            request = try await requestHandoff(target, ticket: ticket)
+        } else { request = incoming }
         guard let scope = request.readScope else { throw RoomFailure("Operation unavailable.") }
         let preferences = archive.preferences
         let policy = preferences.reads[scope]
@@ -91,6 +92,8 @@ extension MusePhone {
             throw RoomFailure("Read access disabled. The owner can review Phone settings. Do not repeat.")
         }
         switch scope {
+        case .light, .proximity:
+            break
         case .contacts:
             guard device.contacts().canLookUp, !preferences.selectedContacts.isEmpty else {
                 throw RoomFailure("No authorized contacts selected on this iPad.")
@@ -105,14 +108,34 @@ extension MusePhone {
             }
         }
 
+        let readingDevice = archive.trust?.identity
+        let measurementRevision = environment.revision
         let question = PhoneReview(operation: request, choices: [], locked: ownerCheckNeeded)
         var approvedOnce = false
+        let privacy = bus.trainingPolicyRevision
+        let proof = bus.trainingPhoneRevision
         if policy == .ask || ownerCheckNeeded {
             let answer = await decide(question)
             try check(ticket)
+            guard bus.trainingPolicyRevision == privacy, bus.trainingPhoneRevision == proof,
+                  archive.preferences.selectedContacts == preferences.selectedContacts else {
+                throw RoomFailure("Owner authorization changed.")
+            }
+            if scope == .light || scope == .proximity {
+                guard readingDevice == archive.trust?.identity, measurementRevision == environment.revision else {
+                    throw RoomFailure("Measurement request changed.")
+                }
+            }
             switch answer {
             case .once: approvedOnce = true
             case .ongoing:
+                if case .candidates(let query, let choices) = request {
+                    let fresh = try await people(query, for: ticket)
+                    guard PhoneChoice.options(fresh) == choices, question.current,
+                          bus.trainingPolicyRevision == privacy, bus.trainingPhoneRevision == proof else {
+                        throw RoomFailure("Contact details changed. No handoff.")
+                    }
+                }
                 guard commit({ $0.preferences.reads.record(.ongoing, for: scope) }) else {
                     throw RoomFailure("Unable to save the permission.")
                 }
@@ -124,10 +147,35 @@ extension MusePhone {
         purge()
         try check(ticket)
         let permit = PhoneReadPermit(state: readState, scope: scope, review: question, approvedOnce: approvedOnce)
+        let authorized: @MainActor () -> Bool = { [weak self] in
+            guard let self, self.admitted, !self.settingsVisible, self.review == nil,
+                  !self.bus.phonePromptVisible else { return false }
+            return permit.permits(self.readState, admitted: self.admitted,
+                                  contactsAllowed: scope != .contacts || self.device.contacts().canLookUp)
+        }
         let payload: RoomCommand.Object
         let revalidate: (@MainActor () async -> Bool)?
+        let finalCheck: @MainActor () -> Bool
         switch request {
+        case .candidates(let query, let choices):
+            let refreshed = try await people(query, for: ticket)
+            guard PhoneChoice.options(refreshed) == choices else {
+                throw RoomFailure("Contact details changed. No handoff.")
+            }
+            payload = try PhoneResults.candidates(choices)
+            finalCheck = authorized
+            revalidate = { [weak self] in
+                guard let self, let fresh = try? await self.people(query, for: ticket) else { return false }
+                return PhoneChoice.options(fresh) == choices
+            }
+        case .lightNow, .lightLog, .nearby, .nearbyLog:
+            let value = try await readEnvironment(request, authorized: authorized)
+            try check(ticket)
+            payload = value.result
+            finalCheck = value.valid
+            revalidate = nil
         case .contacts(let query):
+            finalCheck = authorized
             let records = try await people(query, for: ticket)
             try check(ticket)
             payload = PhoneResults.contacts(records)
@@ -139,26 +187,27 @@ extension MusePhone {
                 return fresh.sorted { $0.identifier < $1.identifier } == records.sorted { $0.identifier < $1.identifier }
             }
         case .notifications(let limit):
+            finalCheck = authorized
             payload = PhoneResults(now: .now).notifications(archive.history.notices, limit: limit)
             revalidate = nil
         case let .calls(kind, query, limit):
+            finalCheck = authorized
             let calls = archive.history.selectedCalls(kind: kind, query: query)
             payload = PhoneResults(now: .now).calls(calls, limit: limit)
             revalidate = nil
         default: throw RoomFailure("Phone source unavailable.")
         }
-        let reply = RoomReply(payload, authorized: { [weak self] in
-            guard let self, self.admitted, !self.settingsVisible, self.review == nil,
-                  !self.bus.phonePromptVisible else { return false }
-            return permit.permits(self.readState, admitted: self.admitted,
-                                  contactsAllowed: scope != .contacts || self.device.contacts().canLookUp)
-        }, revalidate: revalidate, retire: { [weak self] in self?.retire(ticket) })
+        let reply = RoomReply(payload, authorized: { finalCheck() }, revalidate: revalidate,
+                              retire: { [weak self] in self?.retire(ticket) })
         guard reply.authorized else { throw RoomFailure("Phone authorization changed.") }
         queued = true
         return reply
     }
 
-    private func requestHandoff(_ target: String, ticket: UUID) async throws {
+    private func requestHandoff(_ target: String, ticket: UUID) async throws -> PhoneOperation {
+        guard archive.preferences.systemDialing != false else {
+            throw RoomFailure("System handoff is disabled in Phone settings.")
+        }
         deniedDestinations = deniedDestinations.filter { $0.value > .now }
         if deniedDestinations[PhoneText.nameKey(target)] != nil {
             throw RoomFailure("declined: wait for the owner to initiate a new request.")
@@ -174,9 +223,12 @@ extension MusePhone {
             choices = PhoneChoice.options(matches)
         }
         try check(ticket)
-        guard !choices.isEmpty else { throw RoomFailure("No match with a valid destination.") }
-        guard choices.count <= 8 else { throw RoomFailure("Too many candidates. Ask for a more specific name.") }
+        guard !choices.isEmpty else { throw RoomFailure("not_found: no match with a valid destination.") }
+        guard choices.count <= 8 else { throw RoomFailure("ambiguous: ask for a more specific name.") }
         guard choices.contains(where: available) else { throw RoomFailure("System dialer unavailable on this iPad.") }
+        if choices.count > 1 { return .candidates(query: target, matches: choices) }
+        let privacy = bus.trainingPolicyRevision
+        let proof = bus.trainingPhoneRevision
         let question = PhoneReview(operation: .call(to: target), choices: choices, locked: ownerCheckNeeded)
         let answer = await decide(question)
         try check(ticket)
@@ -192,8 +244,13 @@ extension MusePhone {
         }
         try check(ticket)
         guard question.current else { throw failure(.timeout) }
+        guard bus.trainingPolicyRevision == privacy, bus.trainingPhoneRevision == proof,
+              !bus.phonePromptVisible, !settingsVisible else {
+            throw RoomFailure("Owner authorization changed.")
+        }
         let result = try await open(choice)
         guard result else { throw RoomFailure("System handoff cancelled or unavailable. No confirmed call.") }
+        throw RoomFailure("System handoff only. No call placement confirmed. Do not retry.")
     }
 
     private func failure(_ answer: PhoneAnswer) -> RoomFailure {
@@ -398,19 +455,28 @@ extension MusePhone {
     }
 
     func available(_ choice: PhoneChoice) -> Bool {
-        guard let safe = PhoneDestination(choice.destination.number), let url = safe.url else { return false }
+        guard archive.preferences.systemDialing != false,
+              let safe = PhoneDestination(choice.destination.number), let url = safe.url else { return false }
         return device.canDial(url)
     }
 
     private func open(_ choice: PhoneChoice) async throws -> Bool {
-        guard usable, !bus.phoneBusy, !calls.busy, !dialInProgress, !Task.isCancelled,
+        guard usable, archive.preferences.systemDialing != false, !bus.phoneBusy, !calls.busy,
+              !bus.phoneCardVisible, !dialInProgress, !Task.isCancelled,
               let safe = PhoneDestination(choice.destination.number), let url = safe.url,
               device.foreground(), device.canDial(url) else {
             throw RoomFailure("No authorized system dialing handoff is available here.")
         }
         dialInProgress = true
         defer { dialInProgress = false }
+        let session = sessionRevision
+        let ticket = operationID
         if bus.media.inCall || bus.media.invitation != nil { bus.endCall() }
+        guard !Task.isCancelled, usable, session == sessionRevision, operationID == ticket,
+              !bus.phoneBusy, !calls.busy, !bus.phoneCardVisible, device.foreground(), device.canDial(url),
+              archive.preferences.systemDialing != false else {
+            throw RoomFailure("System handoff cancelled.")
+        }
         return await device.handoff(url)
     }
 }

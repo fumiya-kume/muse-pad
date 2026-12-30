@@ -16,6 +16,7 @@ import XCTest
     var permissionChecks = 0
     var contactAccess: PhoneBook.Permission = .limited
     var fetches = 0
+    var addressBook: [PhonePerson]?
     var protectedData = true
     var failLoad = false
     var failSave = false
@@ -97,6 +98,7 @@ import XCTest
             self.fetches += 1
             let end = ContinuousClock.now.advanced(by: .seconds(2))
             while self.delayFetch && ContinuousClock.now < end { await Task.yield() }
+            if let book = self.addressBook { return book }
             guard ids == ["selection"] else { return [] }
             return [PhonePerson(identifier: "selection", name: "Sample", numbers: [
                 .init(number: "+12025550100", kind: .mobile)])]

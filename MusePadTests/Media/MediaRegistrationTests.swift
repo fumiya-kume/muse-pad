@@ -336,3 +336,31 @@ extension MediaRegistrationTests {
     }
 }
 #endif
+
+#if os(iOS)
+extension MediaRegistrationTests {
+    @MainActor func testInterruptedShortcutReplacementRetainsTheLastCommittedBookOnRelaunch() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let original = MediaStorage(container: path)
+        var before = MediaChoices()
+        for name in ["one", "two", "three"] {
+            _ = try before.shortcuts.register(name, rules: [["command": "media.next"]], widgets: [])
+        }
+        try original.save(before, owner: "sample")
+        var updated = before
+        _ = try updated.shortcuts.register("two", rules: [["command": "media.pause"]], widgets: [])
+        let interrupted = MediaStorage(container: path, commit: { bytes, url in
+            // Simulate an interrupted staging write, before atomic replacement.
+            try bytes.prefix(20).write(to: url.appendingPathExtension("partial"))
+            throw LinkFailure.storage
+        })
+        XCTAssertThrowsError(try interrupted.save(updated, owner: "sample"))
+        let reopened = MediaStorage(container: path)
+        XCTAssertEqual(try reopened.read(owner: "sample"), before)
+        try reopened.save(updated, owner: "sample")
+        XCTAssertEqual(try reopened.read(owner: "sample"), updated)
+        XCTAssertEqual(updated.shortcuts.saved.map(\.phrase), ["one", "two", "three"])
+    }
+}
+#endif

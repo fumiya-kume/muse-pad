@@ -83,7 +83,7 @@ final class ReleaseConsentTests: XCTestCase {
             let submitted = expectation(description: "One update on chat repair")
             bus.postUpdate = { text, id, allowed, markSubmitted in
                 XCTAssertTrue(allowed())
-                XCTAssertEqual(text, "MusePad 1.1")
+                XCTAssertEqual(text, "MusePad 1.1 (previously 1.0). Please check device.guide again for supported capabilities.")
                 XCTAssertEqual(id.uuidString, original)
                 XCTAssertEqual(try store.lastVersion(), "1.0")
                 try markSubmitted()
@@ -322,6 +322,53 @@ final class ReleaseConsentTests: XCTestCase {
         try Data([42]).write(to: unrelated)
         XCTAssertThrowsError(try cold.bus.eraseOwnerData())
         XCTAssertEqual(try Data(contentsOf: unrelated), Data([42]))
+    }
+}
+#endif
+
+#if os(iOS)
+extension ReleaseConsentTests {
+    @MainActor func testExplicitThreadRefusalRotatesOnlyTheDedicatedThreadOnReconnect() async throws {
+        for previouslySubmitted in [true, false] {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            try store.grantOriginalVersion()
+            let original = try store.thread()
+            let upgrade = store.launch("1.1", connected: false)
+            let bus = upgrade.bus
+            bus.link.selection = "Private"
+            bus.link.selectionID = UUID()
+            let selection = bus.link.selectionID
+            var requests = 0
+            let refusal = expectation(description: "Explicit refusal")
+            let recovery = expectation(description: "New device thread")
+            bus.postUpdate = { _, thread, authorized, submitted in
+                requests += 1
+                XCTAssertTrue(authorized())
+                if requests == 1 {
+                    XCTAssertEqual(thread.uuidString, original)
+                    if previouslySubmitted { try submitted() }
+                    refusal.fulfill()
+                    throw LinkFailure.http(410, nil)
+                }
+                XCTAssertEqual(requests, 2)
+                XCTAssertNotEqual(thread.uuidString, original)
+                XCTAssertNotEqual(thread, selection)
+                try submitted()
+                recovery.fulfill()
+            }
+            store.connect(bus)
+            await fulfillment(of: [refusal], timeout: 2)
+            XCTAssertEqual(try store.lastVersion(), "1.0")
+            XCTAssertNotEqual(try store.thread(), original)
+            bus.link.status = .reconnecting
+            bus.update(RoomConditions(foreground: true, linked: true, ready: false, owner: store.owner))
+            store.connect(bus)
+            await fulfillment(of: [recovery], timeout: 2)
+            XCTAssertEqual(try store.lastVersion(), "1.1")
+            XCTAssertEqual(bus.link.selectionID, selection)
+            bus.update(RoomConditions())
+        }
     }
 }
 #endif

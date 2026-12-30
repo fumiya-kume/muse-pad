@@ -9,6 +9,7 @@ struct PhoneRestriction: Codable, Equatable {
         case clearContacts, removeContact(String), mute(String)
         case clearCalls, clearNotes, forget, requirePhone
         case stopSaving, stopNotes, stopReconnecting, stopOwnerAccess, stopVoice
+        case stopEnvironment, requireNearPhone, stopDialing
     }
 
     let owner: String?
@@ -40,6 +41,11 @@ struct PhoneRestriction: Codable, Equatable {
         if old.autoConnect && !new.autoConnect { changes.append(.stopReconnecting) }
         if old.allowOwnerAccess && !new.allowOwnerAccess { changes.append(.stopOwnerAccess) }
         if old.spokenDecisions == true && new.spokenDecisions != true { changes.append(.stopVoice) }
+        if old.logging && !new.logging { changes.append(.stopEnvironment) }
+        if old.systemDialing != false && new.systemDialing == false { changes.append(.stopDialing) }
+        if old.announcementsNearOnly != true && new.announcementsNearOnly == true {
+            changes.append(.requireNearPhone)
+        }
         guard !changes.isEmpty else { return nil }
         owner = prior.owner
         rules = changes
@@ -64,6 +70,11 @@ struct PhoneRestriction: Codable, Equatable {
             case .stopReconnecting: archive.preferences.autoConnect = false
             case .stopOwnerAccess: archive.preferences.allowOwnerAccess = false
             case .stopVoice: archive.preferences.spokenDecisions = false
+            case .stopEnvironment:
+                archive.preferences.recordsEnvironment = false
+                archive.environment = nil
+            case .requireNearPhone: archive.preferences.announcementsNearOnly = true
+            case .stopDialing: archive.preferences.systemDialing = false
             }
         }
     }
@@ -72,12 +83,15 @@ struct PhoneRestriction: Codable, Equatable {
 extension PhoneArchive {
     mutating func forgetPhone() {
         trust = nil
+        environment = nil
         preferences.autoConnect = false
         preferences.allowOwnerAccess = false
         preferences.receivesNotes = false
+        preferences.savesCalls = false
         preferences.knownSources.removeAll()
         preferences.mutedSources.removeAll()
         history.eraseNotices()
+        history.eraseCalls()
         for scope in PhoneScope.allCases where preferences.reads[scope] == .ongoing {
             preferences.reads[scope] = .ask
         }

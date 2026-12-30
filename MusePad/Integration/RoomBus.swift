@@ -54,6 +54,7 @@ struct RoomLinkState: Equatable {
     var suspended = false
     var unavailableSince: Date?
     var awaitingCallEnd = false
+    var closingCall = false
     var chatNames = ["Main"]
     var chatDestinations = [LinkDestination.main]
     var chatStorage = LinkChatStorage.State.ready
@@ -143,6 +144,7 @@ struct RoomWidget: Identifiable, Equatable {
     var name: String
     var full = false
     var right = false
+    var words: [String] = []
 }
 
 /// One instance per process. Modules install callbacks before the foreground
@@ -205,6 +207,10 @@ struct RoomWidget: Identifiable, Equatable {
     // A phone reconnect cannot revive an earlier pending send.
     private(set) var chatPermissionRevision: UInt64 = 0
     var chatAllowed: Bool { presenceAllowed && conditions.presenceAllowed }
+    /// A local, optional veto on unsolicited speech. It provides no owner,
+    /// microphone or conversation authorization and exposes no radio data.
+    typealias AnnouncementCheck = @MainActor () -> Bool
+    var prepareAnnouncement: (@MainActor () async -> AnnouncementCheck)?
     /// An audio route, unlocked screen or disabled call gate never proves companion identity.
     @Published var trustedDevicePresent = false {
         didSet {
@@ -406,7 +412,7 @@ struct RoomWidget: Identifiable, Equatable {
     /// before the first POST bytes can leave, even after a subscription delay.
     var postDevice: ((String, UUID, @escaping @MainActor () -> Bool,
                       @escaping @MainActor () throws -> Void) async throws -> Void)?
-    var postUpdate: ((String, UUID, @escaping @MainActor () -> Bool, @MainActor () throws -> Void) async throws -> Void)?
+    var postUpdate: ((String, UUID, @escaping @MainActor () -> Bool, @escaping @MainActor () throws -> Void) async throws -> Void)?
 
     // Media
     var mediaRegistrationChanged: () -> Void = {}

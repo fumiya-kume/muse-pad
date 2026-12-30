@@ -82,7 +82,13 @@ import UIKit
     var scanner: OfflineListener?
     var bridge: WakeBridge?
     var call: LiveAudioCall? {
-        didSet { if call != nil && call !== oldValue { music.newConversation() } }
+        didSet {
+            if call != nil && call !== oldValue {
+                pendingAction?.cancel()
+                pendingAction = nil
+                music.newConversation()
+            }
+        }
     }
     var sound: SoundOperation?
     var note = VoiceNoteBuffer()
@@ -542,8 +548,8 @@ import UIKit
         return call == nil && sound == nil ? 65_000_000 : 5_000_000
     }
 
-    func capture(duck: Bool) throws {
-        try device.capture(duck: duck) { [weak self] samples in self?.receive(samples) }
+    func capture(_ purpose: AudioMix.Purpose) throws {
+        try device.capture(purpose) { [weak self] samples in self?.receive(samples) }
     }
 
     func receive(_ block: [Int16]) {

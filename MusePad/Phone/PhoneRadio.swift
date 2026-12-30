@@ -10,6 +10,11 @@ struct PhoneTrust: Codable, Equatable {
     var lastProof: Date
 }
 
+enum MeasurementLink: Equatable {
+    case unavailable, unknown, disconnected
+    case connected(UUID)
+}
+
 /// Foreground central. Discovery names and identifiers help find a candidate,
 /// but can never satisfy either the conversation gate or owner verification.
 /// The central is initialized on the main queue. Its discovered peripherals
@@ -32,6 +37,7 @@ struct PhoneTrust: Codable, Equatable {
 
     var admit: (PhoneTrust) -> Bool = { _ in false }
     var mayReceive: () -> Bool = { false }
+    var noteScope: () -> UUID? = { nil }
     var receive: (NearbyNote) -> Bool = { _ in false }
     var withdraw: (UUID) -> Void = { _ in }
     var stopped: () -> Void = {}
@@ -55,9 +61,66 @@ struct PhoneTrust: Codable, Equatable {
     private var watch: Task<Void, Never>?
     private var nextPoll: Task<Void, Never>?
     private var receipt: UUID?
+    private var requestedScope: UUID?
+    private var rangeSession = UUID()
+    private var measurement: UUID?
+    private var outstandingRead: UUID?
+    private var samples: [Int] = []
+    private var rangeUnsupported = false
 
     var verified: Bool {
         live && running && lease.present(at: .now) && UIApplication.shared.isProtectedDataAvailable
+    }
+
+    func link(for selected: PhoneTrust?) -> MeasurementLink {
+        guard let selected, !rangeUnsupported, CBManager.authorization == .allowedAlways else {
+            return .unavailable
+        }
+        guard running else { return .disconnected }
+        guard verified, valid, let peer = candidate, peer.state == .connected,
+              session?.identity == selected.identity, peer.identifier == selected.routingHint else { return .unknown }
+        return .connected(rangeSession)
+    }
+
+    /// Read only an established, verified connection. Bluetooth discovery
+    /// advertisements are never a measurement source.
+    func readings(_ selected: PhoneTrust, session token: UUID,
+                  allowed: @escaping @MainActor () -> Bool) async -> [Int] {
+        let limit = ContinuousClock.now.advanced(by: .seconds(6))
+        while measurement != nil {
+            guard !Task.isCancelled, allowed(), link(for: selected) == .connected(token),
+                  ContinuousClock.now < limit else { return [] }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return [] }
+        }
+        let request = UUID()
+        measurement = request
+        samples = []
+        defer {
+            if measurement == request {
+                samples.removeAll()
+                measurement = nil
+            }
+        }
+        let start = ContinuousClock.now
+        for index in 1...5 {
+            guard !Task.isCancelled, allowed(), measurement == request, let peer = candidate,
+                  link(for: selected) == .connected(token) else { return [] }
+            if outstandingRead == nil {
+                outstandingRead = request
+                peer.readRSSI()
+            }
+            do { try await Task.sleep(until: start.advanced(by: .seconds(index)), clock: .continuous) }
+            catch { return [] }
+        }
+        guard allowed(), measurement == request, link(for: selected) == .connected(token) else { return [] }
+        return samples
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard peripheral === candidate, let request = outstandingRead else { return }
+        outstandingRead = nil
+        guard error == nil, measurement == request, verified, samples.count < 5 else { return }
+        samples.append(RSSI.intValue)
     }
 
     private var valid: Bool {
@@ -94,6 +157,10 @@ struct PhoneTrust: Codable, Equatable {
         let wasRunning = running
         running = false
         live = false
+        rangeSession = UUID()
+        measurement = nil
+        outstandingRead = nil
+        samples.removeAll()
         lease.revoke()
         if forget { lastSeen = nil }
         watch?.cancel()
@@ -122,6 +189,7 @@ struct PhoneTrust: Codable, Equatable {
         sentAcceptance = false
         sent = nil
         receipt = nil
+        requestedScope = nil
         permittedUntil = nil
         deadline = nil
         status = reason ?? cabinText("Disconnected", "未接続")
@@ -161,6 +229,7 @@ struct PhoneTrust: Codable, Equatable {
         guard central === manager, running else { return }
         switch central.state {
         case .poweredOn:
+            rangeUnsupported = false
             if candidate == nil { central.scanForPeripherals(withServices: [serviceID], options: nil) }
         case .poweredOff:
             stop(cabinText("Turn on Bluetooth and reconnect.", "Bluetoothをオンにして再接続してください。"))
@@ -168,6 +237,7 @@ struct PhoneTrust: Codable, Equatable {
             needsSettings = true
             stop(cabinText("Allow Bluetooth in iPad Settings.", "iPadの設定でBluetoothを許可してください。"))
         case .unsupported:
+            rangeUnsupported = true
             stop(cabinText("This device does not provide Bluetooth LE.", "この端末ではBluetooth LEを使えません。"))
         case .unknown, .resetting:
             if candidate != nil { stop(cabinText("Bluetooth interrupted.", "Bluetoothが中断されました。")) }
@@ -297,11 +367,14 @@ struct PhoneTrust: Codable, Equatable {
                 live = true
                 lastSeen = proof.lastProof
                 guard admit(proof), valid else { throw NearbyWire.Problem.wrongPeer }
-                if let note = frame.note, mayReceive(), receive(note) { receipt = note.id }
+                if let note = frame.note, mayReceive(), let requestedScope,
+                   requestedScope == noteScope(), receive(note) { receipt = note.id }
                 if let id = frame.withdrawn { withdraw(id) }
             }
+            // Advance one confirmed note at a time during a short recovery.
+            let wait = frame.note?.recovery != nil && receipt != nil ? Duration.milliseconds(100) : NearbyWire.interval
             nextPoll = Task { [weak self] in
-                do { try await Task.sleep(for: NearbyWire.interval) } catch { return }
+                do { try await Task.sleep(for: wait) } catch { return }
                 guard let self, self.valid else { return }
                 do { try self.poll() } catch { self.fail() }
             }
@@ -311,7 +384,10 @@ struct PhoneTrust: Codable, Equatable {
     private func poll() throws {
         guard var link = session, valid else { throw NearbyWire.Problem.expired }
         sentAcceptance = accepted
-        let request = NearbyFrame(accepted: accepted, acceptsNotes: live && mayReceive(), receipt: receipt)
+        let enabled = live && mayReceive()
+        requestedScope = enabled ? noteScope() : nil
+        let request = NearbyFrame(accepted: accepted, acceptsNotes: enabled, receipt: receipt,
+                                  noteScope: requestedScope)
         let bytes = try link.seal(request)
         session = link
         receipt = nil

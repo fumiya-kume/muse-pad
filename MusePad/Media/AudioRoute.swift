@@ -83,3 +83,24 @@ struct AudioInputRecovery {
 
     mutating func reset() { self = AudioInputRecovery() }
 }
+
+/// iPadOS controls gain on the separate Music output. Keep the user's local
+/// speech gain independent of this session's request to duck other audio.
+struct AudioMix {
+    enum Purpose {
+        case standby, recording, conversation, announcement, invitation, reply, cue, effect
+        var duckOthers: Bool {
+            switch self {
+            case .standby, .effect: return false
+            case .recording, .conversation, .announcement, .invitation, .reply, .cue: return true
+            }
+        }
+    }
+
+    private(set) var purpose: Purpose?
+    var gain: Float = 1
+    var ducking: Bool { purpose?.duckOthers == true }
+
+    mutating func activate(_ purpose: Purpose) { self.purpose = purpose }
+    mutating func release() { purpose = nil }
+}

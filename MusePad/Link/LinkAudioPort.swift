@@ -36,6 +36,8 @@ extension LinkVoiceSession {
     var video: (any MediaVideoAdapter)?
     typealias Events = (LinkVoiceEvent) -> Void
     /// Owned by Link. False = user speaks first. Throws before any resources were allocated.
+    /// Set only during the synchronous reservation after an explicit Talk press.
+    var manualCall = false
     var openVoice: ((Bool, @escaping Events) throws -> any LinkVoiceSession)?
     var reserveVideo: (@escaping Events) throws -> LinkVideoTicket = { _ in throw LinkFailure.unavailable }
     var speechItemBegan: ((String) -> Void)?

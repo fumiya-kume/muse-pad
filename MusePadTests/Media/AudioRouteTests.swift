@@ -156,3 +156,38 @@ extension AudioRouteTests {
     }
     #endif
 }
+
+extension AudioRouteTests {
+    func testSystemDuckingIsLimitedToSpeechCuesAndIntentionalCapture() {
+        var mix = AudioMix()
+        XCTAssertFalse(mix.ducking)
+        for purpose: AudioMix.Purpose in [.standby, .effect] {
+            mix.activate(purpose)
+            XCTAssertFalse(mix.ducking)
+        }
+        for purpose: AudioMix.Purpose in [.conversation, .invitation, .announcement, .recording, .reply, .cue] {
+            mix.activate(purpose)
+            XCTAssertTrue(mix.ducking)
+            mix.gain = 0.12
+            mix.release()
+            XCTAssertFalse(mix.ducking)
+            XCTAssertEqual(mix.gain, 0.12)
+        }
+    }
+
+    func testInterruptingAReplyTwiceKeepsTheMostRecentOwnerLevelIncludingMute() {
+        var mix = AudioMix()
+        mix.activate(.conversation)
+        mix.gain = 0.24
+        mix.activate(.reply)
+        mix.gain = 0
+        mix.release()
+        mix.release()
+        XCTAssertFalse(mix.ducking)
+        XCTAssertEqual(mix.gain, 0)
+        mix.gain = 0.33
+        mix.activate(.standby)
+        XCTAssertFalse(mix.ducking)
+        XCTAssertEqual(mix.gain, 0.33)
+    }
+}

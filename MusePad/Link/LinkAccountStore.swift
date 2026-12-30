@@ -340,10 +340,12 @@ enum LinkRotationIssue: Error { case notSent }
 /// All callers share one authority for refresh. The marker is durable before the first byte is sent.
 @MainActor final class LinkAuthority {
     private(set) var entry: LinkVault.Entry
+    private(set) var credentialRevision = UUID()
     private let save: (LinkVault.Entry) throws -> Void
     private let api: LinkAPI
     private let now: () -> Date
     private var refreshTask: Task<Void, Error>?
+    private var waking = false
     private var valid = true
     var revoked: (() -> Void)?
 
@@ -357,6 +359,7 @@ enum LinkRotationIssue: Error { case notSent }
 
     func invalidate() {
         valid = false
+        credentialRevision = UUID()
         refreshTask?.cancel()
         entry.account = nil
         entry.sdk = nil
@@ -381,14 +384,17 @@ enum LinkRotationIssue: Error { case notSent }
         if rotated { try await rotate() }
         let current = try account()
         let selected: LinkVM
+        var revision = credentialRevision
         do {
             selected = try await api.machine(current)
         } catch LinkFailure.http(401, _) where !rotated {
             if try account().refresh == current.refresh { try await rotate() }
+            revision = credentialRevision
             selected = try await api.machine(account())
         }
         try Task.checkCancellation()
         var latest = try account()
+        guard revision == credentialRevision, latest.rotation == nil else { throw LinkFailure.closed }
         if let bound = latest.boundVM {
             guard bound == selected.id else { throw LinkFailure.unavailable }
         } else {
@@ -404,11 +410,28 @@ enum LinkRotationIssue: Error { case notSent }
     }
 
     func wakeIfNeeded(_ vm: String) async {
-        guard !Task.isCancelled, var current = try? account(), current.reserveWake(vm, at: now()),
-              let request = try? api.request(.wake(vm), for: current) else { return }
+        let reserved = now()
+        guard !Task.isCancelled, !waking, var current = try? account(),
+              current.reserveWake(vm, at: reserved), let request = try? api.request(.wake(vm), for: current)
+        else { return }
         // A lost response or suspension may follow a successful wake command.
         do { try commit(current) } catch { return }
-        _ = try? await api.send(request)
+        waking = true
+        defer { waking = false }
+        var status: Int?
+        var retry: TimeInterval?
+        do { _ = try await api.send(request) }
+        catch LinkFailure.http(let code, let after) { status = code; retry = after }
+        catch { return }
+        // A token rotation may have completed while the request was in flight.
+        guard var latest = try? account(), latest.owner == current.owner,
+              latest.finishWake(vm, reserved: reserved, status: status, retry: retry, now: now()) else { return }
+        do { try commit(latest) }
+        catch {
+            // Retain the stricter limit in this session until a later write
+            // can persist it. The global reservation is already durable.
+            if valid && entry.account?.owner == latest.owner { entry.account = latest }
+        }
     }
 
     func rotate() async throws {
@@ -430,6 +453,7 @@ enum LinkRotationIssue: Error { case notSent }
             // original durable marker still covers the entire request timeout.
             paired.rotation = self.now().addingTimeInterval(request.timeoutInterval)
             try self.commit(paired)
+            self.credentialRevision = UUID()
             let response: LinkObject
             do { response = try await self.api.send(request) }
             catch {

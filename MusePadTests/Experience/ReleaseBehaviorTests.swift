@@ -86,3 +86,43 @@ final class ReleaseBehaviorTests: XCTestCase {
         XCTAssertEqual(CabinPercentage.level(100), 255)
     }
 }
+
+extension ReleaseBehaviorTests {
+    func testFailureRetriesAfterTenMinutesAndEveryHandoffReportsInstallationOff() throws {
+        let launch = Date(timeIntervalSince1970: 1_800_000_000)
+        let attempted = launch.addingTimeInterval(180)
+        XCTAssertEqual(ReleaseCadence.next(launch: launch, lastAttempt: attempted, failed: true),
+                       attempted.addingTimeInterval(600))
+        let build = PublishedBuild(version: try XCTUnwrap(CabinVersion("2.1")), date: "2025-06-01", changes: [])
+        let report = ReleaseReport(current: "1", catalog: [build])
+        for state in [ReleasePageState.idle, .waiting, .opening, .opened, .failed, .cancelled] {
+            let request = report.response(installRequested: true, handoff: state)
+            let check = report.response(installRequested: false, handoff: state)
+            XCTAssertEqual(request["automatic"] as? String, "off")
+            XCTAssertEqual(request["installing"] as? Bool, false)
+            XCTAssertEqual(check["installing"] as? Bool, false)
+            XCTAssertNotEqual(request["note"] as? String, check["note"] as? String)
+            XCTAssertEqual(request["available"] as? String, "2.1.0")
+            if state != .idle {
+                XCTAssertTrue(try XCTUnwrap(request["note"] as? String).contains(state.report))
+            }
+        }
+    }
+
+    func testVersionReceiptSurvivesRollbackAndOlderConsentWithoutAHistory() throws {
+        let grant = ReleaseConsent(owner: "unit", last: "1.0", thread: UUID())
+        let original = try JSONEncoder().encode(grant)
+        XCTAssertNil(try LinkWire.object(original)["announced"])
+        let restored = try JSONDecoder().decode(ReleaseConsent.self, from: original)
+        XCTAssertFalse(restored.needsNotice(for: "v1.0.0"))
+        XCTAssertFalse(restored.needsNotice(for: "other"))
+        let first = try XCTUnwrap(restored.submitted("1.1"))
+        let later = try XCTUnwrap(first.submitted("1.2"))
+        let cold = try JSONDecoder().decode(ReleaseConsent.self, from: JSONEncoder().encode(later))
+        XCTAssertNil(cold.submitted("v1.1.0"))
+        XCTAssertNil(cold.submitted("1.2"))
+        XCTAssertTrue(cold.needsNotice(for: "1.3"))
+        XCTAssertEqual(cold.thread, grant.thread)
+        XCTAssertFalse(cold.notice("1.3").contains("unit"))
+    }
+}

@@ -45,7 +45,7 @@ extension MuseMedia {
         guard (try? currentPreflight(for: run.route)) != nil else { cancelTraining(run, error: .expired); return }
         guard DeviceAudio.microphoneGranted else { cancelTraining(run, error: .unavailable); return }
         do {
-            try capture(duck: true)
+            try capture(.recording)
         } catch {
             device.stop()
             run.hint = cabinText("Waiting for the microphone. Check your input device.",

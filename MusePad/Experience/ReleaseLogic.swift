@@ -46,7 +46,9 @@ struct ReleaseReport {
         return installedDate == nil ? .unpublished : .current
     }
 
-    var update: [String: Any] {
+    var update: [String: Any] { response(installRequested: false, handoff: .idle) }
+
+    func response(installRequested: Bool, handoff: ReleasePageState) -> [String: Any] {
         let note: String
         switch status {
         case .current: note = "This is the latest published version."
@@ -58,14 +60,16 @@ struct ReleaseReport {
             "available": available?.id as Any? ?? NSNull(),
             "available_date": available?.date as Any? ?? NSNull(),
             "automatic": "off", "installing": false,
-            "note": note + " No in-app installation. Review MusePad releases in Settings and obtain a signed build from your distributor or build with Xcode."
+            "note": note + (installRequested ? " Installation was requested but this build cannot install updates." :
+                            " Release check only.") + handoff.report +
+                    " No automatic install schedule. Obtain a signed build from your distributor or build with Xcode."
         ]
     }
 }
 
 enum ReleaseCadence {
-    static func next(launch: Date, lastAttempt: Date?) -> Date {
-        lastAttempt?.addingTimeInterval(6 * 3600) ?? launch.addingTimeInterval(180)
+    static func next(launch: Date, lastAttempt: Date?, failed: Bool = false) -> Date {
+        lastAttempt?.addingTimeInterval(failed ? 600 : 6 * 3600) ?? launch.addingTimeInterval(180)
     }
 
     static func reuse(completion: Date?, now: Date) -> Bool {
@@ -112,7 +116,7 @@ enum ReleaseCatalog {
     }
 
     static func history(_ versions: [PublishedBuild], exact: String?, since: String?) throws -> [PublishedBuild] {
-        var result = versions
+        var result = versions.sorted { $0.version > $1.version }
         if let since {
             guard let lower = CabinVersion(since), versions.contains(where: { $0.version == lower }) else {
                 throw RoomFailure("Unknown release")
@@ -137,4 +141,53 @@ enum CabinPercentage {
         return number.intValue
     }
     static func level(_ percent: Int) -> Int { min(255, max(1, Int((Double(percent) * 2.55).rounded()))) }
+}
+
+enum ReleasePageState: Equatable {
+    case idle, waiting, opening, opened, failed, cancelled
+
+    var report: String {
+        switch self {
+        case .idle: return ""
+        case .waiting: return " Waiting for a safe time to open the release page."
+        case .opening: return " Requested the external release page."
+        case .opened: return " The system accepted the release page handoff."
+        case .failed: return " The release page could not be opened."
+        case .cancelled: return " The release page handoff was cancelled."
+        }
+    }
+}
+
+/// Protected with the grant. Store the exact version at the writer boundary
+/// even if its receipt is lost. A rollback cannot replay an older notice.
+struct ReleaseConsent: Codable, Equatable {
+    let owner: String
+    var last: String
+    var thread: UUID
+    private(set) var announced: Set<String>?
+
+    init(owner: String, last: String, thread: UUID) {
+        self.owner = owner
+        self.last = last
+        self.thread = thread
+    }
+
+    func needsNotice(for current: String) -> Bool {
+        guard let installed = CabinVersion(current), let previous = CabinVersion(last),
+              installed != previous else { return false }
+        return announced?.contains(installed.text) != true
+    }
+
+    func submitted(_ current: String) -> Self? {
+        guard needsNotice(for: current), let version = CabinVersion(current) else { return nil }
+        var copy = self
+        copy.last = current
+        copy.announced = (announced ?? []).union([version.text])
+        return copy
+    }
+
+    func notice(_ current: String) -> String {
+        // Both version strings have already passed the strict numeric parser.
+        "MusePad " + current + " (previously " + last + "). Please check device.guide again for supported capabilities."
+    }
 }

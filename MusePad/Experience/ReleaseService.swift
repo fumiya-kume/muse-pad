@@ -18,11 +18,15 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     @Published private(set) var state = State.initial
     @Published private(set) var refreshOptIn = false
     @Published private(set) var cleanupPending = false
+    @Published private(set) var pageState = ReleasePageState.idle
+    private var pageTicket = UUID()
+    private var pageTask: Task<Void, Never>?
     private var result: ReleaseReport?
     private let launched: Date
     private let now: () -> Date
     private let load: Loader
     private var lastAttempt: Date?
+    private var lastFailed = false
     private var lastCompletion: Date?
     private var check: Task<ReleaseReport?, Never>?
     private var checkID = UUID()
@@ -33,7 +37,8 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private var chatRecovery: Task<Void, Never>?
     private weak var bus: RoomBus?
     private var consent: Consent?
-    private struct Consent: Codable, Equatable { let owner: String; var last: String; let thread: UUID }
+    private typealias Consent = ReleaseConsent
+    private var retryOnReconnect = false
     private struct ChatAvailability: Equatable {
         let owner: String?
         let generation: UInt64
@@ -42,7 +47,8 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         init(_ value: RoomLinkState) {
             owner = value.verifiedMediaOwner
             generation = value.chatGeneration
-            available = value.status == .ready && value.chatStorage == .ready &&
+            available = value.status == .ready && !value.suspended && !value.awaitingCallEnd &&
+                !value.closingCall && value.chatStorage == .ready &&
                 !value.chatCreating && !value.sending && value.activeChat == nil
         }
     }
@@ -100,10 +106,10 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         }
         bus.register(RoomCommand("muserooms.update", "Check official MusePad release notes. Installation stays with the owner.",
                                  optional: ["install": .init(.boolean, "Ask about installation options")],
-                                 timeoutMS: 60_000) { [weak self] _ in
+                                 timeoutMS: 60_000) { [weak self] fields in
             guard let self else { throw RoomFailure("Updates unavailable") }
             let report = try await self.checkedReport()
-            return report.update
+            return report.response(installRequested: LinkWire.bool(fields["install"]) == true, handoff: self.pageState)
         })
         bus.register(RoomCommand("muserooms.history", "Read published MusePad changes, newest version first.",
                                  optional: ["version": .init(.string, "Exact published version"),
@@ -136,6 +142,8 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         chatRecovery = nil
         let ownerChanged = owner != status.owner
         owner = status.owner
+        if ownerChanged || !status.foreground || !status.ready { retryOnReconnect = false }
+        if ownerChanged || !status.foreground { cancelPage() }
         if ownerChanged || !canCheck {
             interrupt()
             cancelRefresh()
@@ -164,8 +172,15 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                 refreshOptIn = true
             }
         }
+        if var observed = consent, let installed = CabinVersion(current), installed != CabinVersion(observed.last),
+           observed.announced?.contains(installed.text) == true, recordMatches(observed) {
+            // A rollback to a previously announced version needs no notice,
+            // but supplies the correct previous version for the next change.
+            observed.last = current
+            do { try persist(observed); consent = observed } catch { return }
+        }
         guard maySend else { cancelRefresh(); return }
-        guard refresh == nil, versionChanged, let choice = consent, let bus,
+        guard !retryOnReconnect, refresh == nil, versionChanged, let choice = consent, let bus,
               let send = bus.postUpdate else { return }
         let ticket = UUID()
         let permission = bus.chatPermissionRevision
@@ -188,21 +203,41 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                 return self.consent?.owner == choice.owner && self.consent?.thread == choice.thread
             }
             guard !Task.isCancelled, authorized(), self.versionChanged else { return }
-            try? await send("MusePad " + self.current, choice.thread, authorized) {
-                try Task.checkCancellation()
-                guard authorized(), self.versionChanged, self.consent == choice,
-                      try self.recordExists(),
-                      try JSONDecoder().decode(Consent.self, from: Data(contentsOf: self.record)) == choice
-                else { throw CancellationError() }
-                // Link has checked local storage and the subscription. Mark the
-                // version only at the POST boundary. A lost reply is not proof
-                // of non-delivery, so never undo this marker on failure.
-                var sent = choice
-                sent.last = self.current
-                try self.persist(sent)
-                self.consent = sent
+            guard let sent = choice.submitted(self.current) else { return }
+            do {
+                try await send(choice.notice(self.current), choice.thread, authorized) {
+                    try Task.checkCancellation()
+                    guard authorized(), self.versionChanged, self.consent == choice,
+                          self.recordMatches(choice) else { throw CancellationError() }
+                    // The writer has reached this POST. An uncertain result
+                    // must never cause an automatic repeat on reconnect.
+                    try self.persist(sent)
+                    self.consent = sent
+                }
+            } catch {
+                guard !Task.isCancelled, authorized() else { return }
+                self.retryOnReconnect = true
+                // Only an explicit invalid-thread response can revoke the
+                // writer's marker. A fresh device-only destination will be
+                // verified on the next connection through the same checks.
+                guard case LinkFailure.http(let code, _) = error, [404, 410].contains(code),
+                      let saved = self.consent, saved == choice || saved == sent,
+                      self.recordMatches(saved) else { return }
+                var replacement = choice
+                replacement.thread = UUID()
+                do {
+                    try self.persist(replacement)
+                    self.consent = replacement
+                } catch { return }
             }
         }
+    }
+
+    private func recordMatches(_ value: Consent) -> Bool {
+        guard (try? recordExists()) == true,
+              let data = try? Data(contentsOf: record),
+              let saved = try? JSONDecoder().decode(Consent.self, from: data) else { return false }
+        return saved == value
     }
 
     private func cancelRefresh() {
@@ -220,9 +255,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     }
 
     private var versionChanged: Bool {
-        guard let choice = consent, let last = CabinVersion(choice.last),
-              let installed = CabinVersion(current) else { return false }
-        return last != installed
+        consent?.needsNotice(for: current) == true
     }
 
     private var maySend: Bool {
@@ -237,7 +270,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private func schedule() {
         wakeup?.cancel()
         guard eligible, check == nil else { return }
-        let deadline = ReleaseCadence.next(launch: launched, lastAttempt: lastAttempt)
+        let deadline = nextAutomaticCheck
         let delay = max(0, deadline.timeIntervalSince(now()))
         wakeup = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
@@ -247,11 +280,81 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         }
     }
 
-    /// Only the visible owner's button uses this handoff. No command or
-    /// timer can open another application or launch an installer.
-    func openReleasePage(_ open: (URL) -> Void) {
-        guard canCheck, let page = URL(string: ReleaseCatalog.page) else { return }
-        open(page)
+    var nextCheck: Date? {
+        guard let lastCompletion, ReleaseCadence.reuse(completion: lastCompletion, now: now()) else { return nil }
+        return lastCompletion.addingTimeInterval(60)
+    }
+
+    var nextAutomaticCheck: Date {
+        ReleaseCadence.next(launch: launched, lastAttempt: lastAttempt, failed: lastFailed)
+    }
+
+    private var safeToLeave: Bool {
+        guard canCheck, let bus else { return false }
+        let state = bus.conditions
+        return !state.preparingConversation && !state.pendingDecision && !state.preserveCall &&
+            !bus.phoneCardVisible && !bus.phonePromptVisible && !bus.browserDecisionVisible &&
+            !bus.trainingVisible && !bus.media.announcement && bus.spokenPromptID == nil &&
+            bus.media.invitation == nil && bus.media.phase != .incoming && !bus.media.noteRecording &&
+            !bus.link.sending && !bus.link.chatCreating && bus.link.activeChat == nil &&
+            !bus.link.closingCall && !bus.link.awaitingCallEnd
+    }
+
+    typealias OpenPage = @MainActor (URL, @escaping @MainActor (Bool) -> Void) -> Void
+
+    /// Only the visible owner's button can request an external page. There
+    /// is no installer or managed schedule in this distribution.
+    func requestPage(authorized: @escaping @MainActor () -> Bool, open: @escaping OpenPage) {
+        guard let bus, bus.conditions.foreground, authorized(), pageState != .waiting, pageState != .opening,
+              let page = URL(string: ReleaseCatalog.page) else { return }
+        let owner = bus.link.owner
+        let permission = bus.chatPermissionRevision
+        let token = UUID()
+        pageTicket = token
+        let attempt: @MainActor () -> Bool = { [weak self, weak bus] in
+            guard let self, self.pageTicket == token else { return true }
+            guard let bus, bus.conditions.foreground, owner == bus.link.owner,
+                  permission == bus.chatPermissionRevision, authorized() else {
+                self.pageState = .cancelled
+                return true
+            }
+            guard self.safeToLeave else { return false }
+            self.pageState = .opening
+            open(page) { [weak self] accepted in
+                guard let self, self.pageTicket == token, self.pageState == .opening else { return }
+                self.pageState = accepted ? .opened : .failed
+            }
+            return true
+        }
+        guard !attempt() else { return }
+        pageState = .waiting
+        pageTask = Task { @MainActor in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                if attempt() { return }
+            }
+        }
+    }
+
+    func cancelPage() {
+        guard pageState == .waiting else { return }
+        pageTicket = UUID()
+        pageTask?.cancel()
+        pageTask = nil
+        pageState = .cancelled
+    }
+
+    var pageMessage: String {
+        switch pageState {
+        case .idle: return ""
+        case .waiting:
+            return cabinText("Waiting for calls, recording, speech and approvals to finish. Stay on this screen to open the release page.",
+                             "通話、録音、読み上げ、確認操作が終了するのを待っています。この画面のままお待ちください。")
+        case .opening: return cabinText("Opening the release page…", "公開版ページを開いています…")
+        case .opened: return cabinText("Release page opened. No installation was started.", "公開版ページを開きました。インストールは開始していません。")
+        case .failed: return cabinText("The release page could not be opened.", "公開版ページを開けませんでした。")
+        case .cancelled: return cabinText("Opening the page was cancelled.", "公開版ページへの移動を取り消しました。")
+        }
     }
 
     func lookup() async {
@@ -293,6 +396,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
                 self.check = nil
                 self.lastAttempt = self.now()
                 self.lastCompletion = self.lastAttempt
+                self.lastFailed = outcome == nil
                 self.result = outcome
                 switch outcome?.status {
                 case .newer: self.state = .newer
@@ -326,6 +430,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         // Never cache cancellation as a result. A manual retry can run now,
         // but a timer already due must not immediately undo the user's choice.
         lastAttempt = now()
+        lastFailed = false
         schedule()
     }
 
@@ -396,6 +501,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
     private func resetOwner() {
         eligible = false
         owner = nil
+        cancelPage()
         wakeup?.cancel()
         interrupt()
         awaitingOwnerErase = true
@@ -404,6 +510,7 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 
     private func forgetConsent() {
         cancelRefresh()
+        retryOnReconnect = false
         consent = nil
         if refreshOptIn { refreshOptIn = false }
     }
@@ -445,7 +552,28 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
 struct VersionPage: View {
     @ObservedObject var releases: RoomReleases
     @EnvironmentObject var bus: RoomBus
+    @EnvironmentObject private var room: RoomController
     @Environment(\.openURL) private var openURL
+    @State private var criterion = Filter.all
+    @State private var selectedVersion = ""
+    private enum Filter { case all, exact, newer }
+
+    private var history: [PublishedBuild] {
+        guard criterion != .all else { return releases.catalog }
+        let version = releases.catalog.contains { $0.id == selectedVersion } ? selectedVersion : releases.catalog.first?.id
+        return (try? ReleaseCatalog.history(releases.catalog, exact: criterion == .exact ? version : nil,
+                                            since: criterion == .newer ? version : nil)) ?? []
+    }
+
+    private func openPage() {
+        let session = room.accessSession
+        releases.requestPage(authorized: { [weak room] in
+            guard let room else { return false }
+            return room.foreground && room.settingsAllowed && room.accessSession == session && room.overlay != nil
+        }) { url, complete in
+            openURL(url) { accepted in Task { @MainActor in complete(accepted) } }
+        }
+    }
 
     var body: some View {
         Form {
@@ -459,20 +587,43 @@ struct VersionPage: View {
                         releases.cancelLookup()
                     }.accessibilityIdentifier("releases.cancel")
                 } else {
-                    Button(cabinText("Check for updates", "アップデートを確認")) {
-                        Task { await releases.lookup() }
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        VStack(alignment: .leading) {
+                            Button(cabinText("Check for updates", "アップデートを確認")) {
+                                Task { await releases.lookup() }
+                            }
+                            .disabled(bus.media.inCall || bus.phoneBusy || releases.nextCheck != nil)
+                            .accessibilityIdentifier("releases.check")
+                            if let next = releases.nextCheck {
+                                HStack {
+                                    Text(cabinText("Check again in", "再確認まで"))
+                                    Text(next, style: .timer).monospacedDigit()
+                                }.font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                     }
-                    .disabled(bus.media.inCall || bus.phoneBusy)
-                    .accessibilityIdentifier("releases.check")
                 }
-                Button(cabinText("View MusePad releases", "MusePadの公開版を確認")) {
-                    releases.openReleasePage { openURL($0) }
-                }
-                .disabled(bus.media.inCall || bus.phoneBusy)
-                .accessibilityIdentifier("releases.open")
             } footer: {
-                Text(cabinText("Automatic installation is off. Install a signed build through your distributor or build this app in Xcode. Release checks contact GitHub without credentials.",
-                               "自動インストールはオフです。配布元から署名済みのアプリを導入するか、Xcodeでビルドしてください。公開版の確認では認証情報を使わずにGitHubに接続します。"))
+                Text(cabinText("Release checks contact GitHub without credentials.", "公開版の確認では認証情報を使わずにGitHubに接続します。"))
+            }
+            Section {
+                LabeledContent(cabinText("Automatic installation", "自動インストール"),
+                               value: cabinText("Unavailable", "利用不可"))
+                if releases.pageState == .waiting {
+                    Button(cabinText("Cancel opening the release page", "公開版ページへの移動を取り消す"), role: .cancel) {
+                        releases.cancelPage()
+                    }.accessibilityIdentifier("releases.cancelOpen")
+                } else {
+                    Button(cabinText("Open MusePad releases in browser", "ブラウザでMusePadの公開版を見る"), action: openPage)
+                        .disabled(releases.pageState == .opening)
+                        .accessibilityIdentifier("releases.open")
+                }
+                if !releases.pageMessage.isEmpty { Text(releases.pageMessage) }
+            } header: {
+                Text(cabinText("Installation options", "更新方法"))
+            } footer: {
+                Text(cabinText("This build cannot install or schedule updates. Obtain a signed build from your distributor or build with Xcode. Opening release notes only shows information.",
+                               "このビルドではインストールや時刻指定はできません。配布元から署名済みアプリを導入するか、Xcodeでビルドしてください。公開版ページでは情報を確認できます。"))
             }
             if bus.link.verifiedMediaOwner != nil {
                 Section {
@@ -485,8 +636,8 @@ struct VersionPage: View {
                             .accessibilityIdentifier("releases.retryDeletion")
                     }
                 } footer: {
-                    Text(cabinText("After an update, send the app name and version once to a dedicated conversation.",
-                                   "更新後にアプリ名とバージョンだけを、専用の会話に一度送信します。"))
+                    Text(cabinText("After a version change, send the app name and previous and current versions once to a dedicated device conversation. Ask Muse to check supported features again.",
+                                   "版が変わると、端末専用の会話にアプリ名と変更前後の版を一度だけ送り、対応機能の再確認をMuseに依頼します。"))
                 }
             }
             Section(cabinText("Release history", "更新履歴")) {
@@ -494,13 +645,31 @@ struct VersionPage: View {
                     Text(cabinText("No published changes loaded.", "公開済みの変更は読み込まれていません。"))
                         .foregroundStyle(.secondary)
                 }
-                ForEach(releases.catalog) { release in
+                if !releases.catalog.isEmpty {
+                    Picker(cabinText("Show", "表示範囲"), selection: $criterion) {
+                        Text(cabinText("All releases", "すべての公開版")).tag(Filter.all)
+                        Text(cabinText("One version", "指定した版のみ")).tag(Filter.exact)
+                        Text(cabinText("Newer versions", "指定した版より新しいもの")).tag(Filter.newer)
+                    }
+                    if criterion != .all {
+                        Picker(cabinText("Version", "版"), selection: $selectedVersion) {
+                            ForEach(releases.catalog) { version in Text(version.id).tag(version.id) }
+                        }
+                    }
+                    if history.isEmpty { Text(cabinText("No matching releases.", "該当する公開版はありません。")) }
+                }
+                ForEach(history) { release in
                     DisclosureGroup(release.id + "  ·  " + release.date) {
                         ForEach(release.changes.indices, id: \.self) { row in Text(release.changes[row]) }
                     }
                 }
             }
-        }.navigationTitle(cabinText("Versions and updates", "バージョンと更新"))
+        }
+        .navigationTitle(cabinText("Versions and updates", "バージョンと更新"))
+        .onChange(of: releases.catalog, initial: true) { _, versions in
+            if !versions.contains(where: { $0.id == selectedVersion }) { selectedVersion = versions.first?.id ?? "" }
+        }
+        .onDisappear { releases.cancelPage() }
     }
 }
 #endif

@@ -247,7 +247,9 @@ import UIKit
         if !state.ready, transfer?.remote == true { transfer = nil }
         if state.night != last.night || state.phase != last.phase { refreshScene() }
         updatePrompt()
-        if pulse == nil || last.ready != state.ready { reschedule() }
+        if pulse == nil || last.ready != state.ready || last.presenceAllowed != state.presenceAllowed {
+            reschedule()
+        }
     }
 
     private func stopWork() {
@@ -375,7 +377,7 @@ import UIKit
         guard let bus else { return }
         if bus.memo != library.memo { bus.memo = library.memo }
         let widgets = library.panels.map {
-            RoomWidget(id: $0.name, name: $0.name, full: $0.layout.size == "full", right: $0.layout.side == "right")
+            RoomWidget(id: $0.name, name: $0.name, full: $0.layout.size == "full", right: $0.layout.side == "right", words: $0.words)
         }
         if bus.widgets != widgets { bus.widgets = widgets }
         updateWindow()

@@ -177,7 +177,14 @@ import UIKit
     }
 
     fileprivate func markAdmission(_ lease: LinkMediaLease) throws {
-        guard active === lease, link?.scope == lease.call.scope else { throw LinkFailure.closed }
+        guard active === lease, !lease.admitted, !Task.isCancelled, let link, let authority = link.authority,
+              authority.entry.account?.rotation == nil, let vm = authority.entry.account?.boundVM,
+              let owner = link.scope, owner == lease.call.scope, link.registered != nil,
+              lease.preparation?.matches(scope: owner, vm: vm, call: lease.call.id,
+                                         revision: authority.credentialRevision, at: Date()) == true else {
+            throw LinkFailure.closed
+        }
+        lease.preparation = nil
         try wake.markAdmission(lease.call.scope)
     }
 
@@ -186,6 +193,8 @@ import UIKit
         // On failure establish the durable pause before lifting the temporary
         // one. This leaves no window for unattended microphone activation.
         let unresolved = wake.paused
+        let closing = endings.closing || !cleanups.isEmpty
+        if let bus = link?.bus, bus.link.closingCall != closing { bus.link.closingCall = closing }
         if let bus = link?.bus, bus.link.awaitingCallEnd != unresolved { bus.link.awaitingCallEnd = unresolved }
         if notifiedPause != wake.paused {
             notifiedPause = wake.paused
@@ -207,7 +216,8 @@ import UIKit
         let destination = try link.chats.destination()
         try wake.prepare(scope)
         let call = LinkAdmission(scope: scope, node: account.node, destination: destination)
-        let lease = LinkMediaLease(origin: self, call: call, video: video, events: events)
+        let lease = LinkMediaLease(origin: self, call: call, video: video,
+                                   manual: bus.linkAudio.manualCall, events: events)
         active = lease
         var starting = bus.link
         starting.activeChatID = destination.id
@@ -222,17 +232,56 @@ import UIKit
         try await endings.prepare(control, scope: scope) { [weak link, weak control] in
             control != nil && link?.registered === control && link?.scope == scope
         }
-        guard active === lease, let authority = link.authority, let account = authority.entry.account,
-              scope == link.scope, link.registered === control else { throw LinkFailure.closed }
-        let vm = try await authority.discover()
-        try Task.checkCancellation()
-        guard vm.id == account.boundVM, active === lease, link.registered === control else { throw LinkFailure.closed }
-        let socket = try await LinkSocket.connect(vm: vm, media: true)
-        guard active === lease, lease.call.scope == link.scope, link.registered === control, !Task.isCancelled else {
-            socket.close()
-            throw LinkFailure.closed
+        guard active === lease, let authority = link.authority, let bound = authority.entry.account?.boundVM,
+              let bus = link.bus, scope == link.scope, link.registered === control else { throw LinkFailure.closed }
+        let valid = {
+            self.active === lease && !lease.admitted && link.authority === authority &&
+                authority.entry.account?.boundVM == bound && link.scope == scope && link.registered === control &&
+                bus.conditions.foreground && bus.conditions.presenceAllowed && bus.presenceAllowed &&
+                !bus.conditions.muted && !bus.conditions.manualRest && !bus.phoneBusy &&
+                AVAudioApplication.shared.recordPermission == .granted
         }
-        return socket
+        var retry = LinkMediaRetry()
+        while true {
+            try Task.checkCancellation()
+            guard valid() else { throw LinkFailure.closed }
+            var connecting = false
+            do {
+                let vm = try await authority.discover()
+                try Task.checkCancellation()
+                guard vm.id == bound, valid() else { throw LinkFailure.closed }
+                guard !vm.suspended else { throw LinkSuspension(vm: bound) }
+                var preparation = LinkMediaPreparation(scope: scope, vm: bound, call: lease.call.id,
+                                                        revision: authority.credentialRevision, checked: Date())
+                connecting = true
+                let socket = try await LinkSocket.connect(vm: vm, media: true)
+                guard valid(), !Task.isCancelled, authority.entry.account?.rotation == nil,
+                      preparation.take(scope: scope, vm: bound, call: lease.call.id,
+                                       revision: authority.credentialRevision, connected: !socket.mux.closed,
+                                       admitted: lease.admitted, at: Date()) else {
+                    socket.close()
+                    throw LinkFailure.closed
+                }
+                lease.preparation = preparation
+                link.mediaConnected(scope: scope)
+                return socket
+            } catch {
+                try Task.checkCancellation()
+                guard valid() else { throw LinkFailure.closed }
+                let sleeping = (error as? LinkSuspension)?.vm == bound
+                if sleeping { link.observedSuspension(scope: scope, vm: bound) }
+                guard (connecting || sleeping),
+                      retry.reserve(error, manual: lease.manual, admitted: lease.admitted) else { throw error }
+                if case LinkFailure.http(let code, _) = error, [401, 403].contains(code) {
+                    // The upgrade rejected its VM token. Refresh discovery,
+                    // without assuming this means the machine is asleep.
+                    continue
+                }
+                await authority.wakeIfNeeded(bound)
+                guard valid() else { throw LinkFailure.closed }
+                try await Task.sleep(for: .seconds(sleeping ? 15 : 2))
+            }
+        }
     }
 
     func disconnected() {
@@ -249,6 +298,7 @@ import UIKit
         notifiedPause = false
         notifiedClosing = false
         link?.bus?.link.awaitingCallEnd = false
+        link?.bus?.link.closingCall = false
         link?.bus?.linkAudio.wakePaused(false)
         link?.bus?.linkAudio.wakeClosing(false)
     }
@@ -266,7 +316,12 @@ import UIKit
             bus.link = finished
         }
         link?.bus?.reconcileChatLines()
-        guard let media, admissionSent else { media?.close(); publishEndState(); return }
+        guard let media, admissionSent else {
+            media?.close()
+            publishEndState()
+            link?.checkSuspendedControl(scope: lease.call.scope)
+            return
+        }
         let call = lease.call
         let fallback = link?.registered
         guard let notice = try? LinkEndNotice(call: call, thread: thread, now: Date()),
@@ -284,7 +339,7 @@ import UIKit
             defer {
                 media.close()
                 if background != .invalid { app.endBackgroundTask(background) }
-                self?.cleanups.removeValue(forKey: notice.token)
+                if self?.cleanups.removeValue(forKey: notice.token) != nil { self?.publishEndState() }
             }
             let channel = media.mux.closed ? fallback : media.mux
             let reply: LinkReply?
@@ -348,17 +403,20 @@ typealias LinkVideoTicket = LinkMediaLease
     private var deadline: Task<Void, Never>?
     private var started = false
     private var authorized = false
-    private var admitted = false
+    fileprivate let manual: Bool
+    fileprivate var preparation: LinkMediaPreparation?
+    fileprivate private(set) var admitted = false
     private var ready = false
     private var ended = false
     private var thread: String?
     var onStop: (() -> Void)?
 
-    fileprivate init(origin: LinkCalls, call: LinkAdmission, video: Bool,
+    fileprivate init(origin: LinkCalls, call: LinkAdmission, video: Bool, manual: Bool,
                      events: @escaping LinkAudioPort.Events) {
         self.origin = origin
         self.call = call
         self.video = video
+        self.manual = manual
         self.notify = events
     }
 

@@ -55,6 +55,43 @@ struct SavedPanel: Codable, Equatable, Identifiable {
     }
 }
 
+/// Preserve the array in existing archives. A malformed entry cannot hide
+/// other schedules, or grant a second lease for the same schedule name.
+@propertyWrapper
+struct StoredNotices: Codable, Equatable {
+    var wrappedValue: [PanelNotice]
+    init(wrappedValue: [PanelNotice]) { self.wrappedValue = wrappedValue }
+
+    init(from decoder: Decoder) throws {
+        var rows = try decoder.unkeyedContainer()
+        wrappedValue = []
+        while !rows.isAtEnd, wrappedValue.count < 8 {
+            let row = try rows.superDecoder()
+            guard let notice = try? PanelNotice(from: row), notice.validStoredNotice,
+                  !wrappedValue.contains(where: { $0.name == notice.name || $0.id == notice.id }) else { continue }
+            wrappedValue.append(notice)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws { try wrappedValue.encode(to: encoder) }
+}
+
+/// A day in 'attempted' is closed unless this matching record explicitly
+/// proves it can be retried. It is removed atomically before a sender starts.
+struct PendingNotice: Codable, Equatable {
+    let revision: UUID
+    let day: Int
+    let previous: Int?
+    let attempts: Int
+    let retryAfter: Date
+
+    func matches(_ notice: PanelNotice, after lastDay: Int?) -> Bool {
+        revision == notice.id && (0..<3).contains(attempts) &&
+            (lastDay == day || lastDay == previous) && day > (previous ?? 0) &&
+            retryAfter.timeIntervalSinceReferenceDate.isFinite
+    }
+}
+
 struct RoomLibrary: Codable, Equatable {
     var memo = ""
     var day: RoomAsset?
@@ -62,9 +99,16 @@ struct RoomLibrary: Codable, Equatable {
     var actions: [String: RoomAsset] = [:]
     // Oldest to newest full save. A data-only refresh leaves the order intact.
     var panels: [SavedPanel] = []
-    var notices: [PanelNotice] = []
+    @StoredNotices var notices: [PanelNotice] = []
     var deviceChat: UUID?
     var attempted: [String: Int] = [:]
+    var pendingNotices: [String: PendingNotice]?
+
+    mutating func setPending(_ pending: PendingNotice?, for name: String) {
+        var next = pendingNotices ?? [:]
+        next[name] = pending
+        pendingNotices = next.isEmpty ? nil : next
+    }
 
     var assets: [RoomAsset] {
         [day, night].compactMap { $0 } + Array(actions.values) + panels.map(\.asset)
@@ -157,7 +201,18 @@ struct RoomLibrary: Codable, Equatable {
     mutating func put(_ notice: PanelNotice) throws {
         let existing = notices.firstIndex { $0.name == notice.name }
         guard existing != nil || notices.count < 8 else { throw RoomFailure("Eight notices already scheduled") }
-        if let existing { notices[existing] = notice }
+        if let existing {
+            if notices[existing] != notice {
+                // A replacement may have a later window on the same day.
+                // Release only a reservation that is still provably unsent.
+                if let pending = pendingNotices?[notice.name],
+                   pending.matches(notices[existing], after: attempted[notice.name]) {
+                    attempted[notice.name] = pending.previous
+                }
+                setPending(nil, for: notice.name)
+            }
+            notices[existing] = notice
+        }
         else { notices.append(notice) }
     }
 
@@ -165,12 +220,14 @@ struct RoomLibrary: Codable, Equatable {
         guard let i = notices.firstIndex(where: { $0.name == name }) else { throw RoomFailure("Notice not found") }
         notices.remove(at: i)
         attempted[name] = nil
+        setPending(nil, for: name)
     }
 
     mutating func claim(_ notice: PanelNotice, at now: Date, zone: TimeZone = .autoupdatingCurrent) -> Bool {
         guard notices.contains(notice),
               let event = notice.due(at: now, after: attempted[notice.name], zone: zone) else { return false }
         attempted[notice.name] = event.day
+        setPending(nil, for: notice.name)
         return true
     }
 }

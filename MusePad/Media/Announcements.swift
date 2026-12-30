@@ -26,6 +26,7 @@ import Foundation
     var window = InvitationWindow()
     var handoff: InvitationHandoff?
     var currentDestination: () -> Bool = { true }
+    var localPermission: RoomBus.AnnouncementCheck = { true }
 
     func expired(at time: Double) -> Bool {
         // Bound actual incoming operations. No answer window exists during
@@ -80,6 +81,19 @@ extension MuseMedia {
             throw RoomFailure("Audio busy.")
         }
         let op = SoundOperation(command, started: now, chat: bus.link.selection, pairing: generation)
+        if (op.announcement || op.invitation), let prepare = bus.prepareAnnouncement {
+            let revision = bus.link.chatGeneration
+            let gate = bus.chatPermissionRevision
+            op.localPermission = await prepare()
+            guard !Task.isCancelled, op.localPermission(), op.pairing == generation,
+                  bus.link.selection == op.chat, revision == bus.link.chatGeneration,
+                  gate == bus.chatPermissionRevision, canCall, volume > 0, !conditions.muted,
+                  sound == nil, call == nil, speechID == nil, practice == nil, !bus.link.sending,
+                  !recordingNote, !testing, bridge == nil, !permissionWaiting, pendingAction == nil,
+                  !practicing, training == nil, !bus.trainingVisible else {
+                throw RoomFailure("Announcement unavailable. Do not repeat.")
+            }
+        }
         if op.invitation {
             guard choices.enabled, !cleanupPending, DeviceAudio.microphoneGranted, !damaged,
                   choices.method != .paused, now >= blockedUntil else { throw RoomFailure("Invitations unavailable.") }
@@ -135,7 +149,7 @@ extension MuseMedia {
     }
 
     func beginSound(_ data: Data, for op: SoundOperation) async throws {
-        guard op.pairing == generation, sound === op, canCall,
+        guard op.pairing == generation, sound === op, canCall, op.localPermission(),
               !op.invitation || (choices.enabled && op.currentDestination() && bus.link.selection == op.chat) else {
             throw RoomFailure("Audio session changed.")
         }
@@ -150,10 +164,11 @@ extension MuseMedia {
             output = adjusted
         }
         guard !Task.isCancelled, op.pairing == generation, sound === op, op.phase == .preparing,
-              canCall, volume > 0, !op.invitation || (choices.enabled && op.currentDestination()) else {
+              canCall, volume > 0, op.localPermission(),
+              !op.invitation || (choices.enabled && op.currentDestination()) else {
             throw RoomFailure("Audio session changed.")
         }
-        try device.playClip(output, duck: spoken)
+        try device.playClip(output, purpose: op.invitation ? .invitation : op.announcement ? .announcement : .effect)
         op.phase = .playing
         op.playsUntil = now + length
         if op.invitation {

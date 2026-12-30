@@ -46,6 +46,8 @@ final class ReleaseServiceTests: XCTestCase {
         time.addTimeInterval(1)
         await expectFailure(update)
         XCTAssertEqual(service.state, .unavailable)
+        XCTAssertEqual(service.nextAutomaticCheck, time.addingTimeInterval(600))
+        XCTAssertEqual(service.nextCheck, time.addingTimeInterval(60))
         XCTAssertNil(service.installedDate)
         XCTAssertTrue(service.catalog.isEmpty)
         await expectFailure(history)
@@ -58,16 +60,17 @@ final class ReleaseServiceTests: XCTestCase {
         let offered = try await update.run(["install": true])
         XCTAssertEqual(reads, 4)
         XCTAssertEqual(service.state, .newer)
+        XCTAssertEqual(service.nextAutomaticCheck, time.addingTimeInterval(21_600))
         XCTAssertEqual(offered["available"] as? String, "1.3.0")
         XCTAssertEqual(offered["installing"] as? Bool, false)
         XCTAssertEqual(offered["automatic"] as? String, "off")
         XCTAssertTrue((offered["note"] as? String)?.contains("Xcode") == true)
         var external: [URL] = []
-        service.openReleasePage { external.append($0) }
+        service.requestPage(authorized: { true }) { url, complete in external.append(url); complete(true) }
         bus.update(RoomConditions(foreground: true, inCall: true))
-        service.openReleasePage { external.append($0) }
+        service.requestPage(authorized: { true }) { url, complete in external.append(url); complete(true) }
         bus.update(RoomConditions())
-        service.openReleasePage { external.append($0) }
+        service.requestPage(authorized: { true }) { url, complete in external.append(url); complete(true) }
         XCTAssertEqual(external.map(\.absoluteString), [ReleaseCatalog.page])
         bus.update(RoomConditions(foreground: true))
         let past = try await history.run(["since": "v1.2"])
@@ -198,7 +201,9 @@ final class ReleaseServiceTests: XCTestCase {
             room.bus.presenceAllowed = true
             room.sync()
             await fulfillment(of: [firstPost], timeout: 2)
-            XCTAssertEqual(posts.map { $0.0 }, ["MusePad 1.1"])
+            XCTAssertEqual(posts.map { $0.0 }, [
+                "MusePad 1.1 (previously 1.0). Please check device.guide again for supported capabilities."
+            ])
             room.phaseChanged(.background, protectedData: true)
             room.phaseChanged(.active, protectedData: true)
             for _ in 0..<5 { await Task.yield() }
@@ -216,7 +221,10 @@ final class ReleaseServiceTests: XCTestCase {
             let upgraded = launch("1.2")
             defer { upgraded.room.phaseChanged(.background, protectedData: true) }
             await fulfillment(of: [secondPost], timeout: 2)
-            XCTAssertEqual(posts.map { $0.0 }, ["MusePad 1.1", "MusePad 1.2"])
+            XCTAssertEqual(posts.map { $0.0 }, [
+                "MusePad 1.1 (previously 1.0). Please check device.guide again for supported capabilities.",
+                "MusePad 1.2 (previously 1.1). Please check device.guide again for supported capabilities."
+            ])
             XCTAssertEqual(Set(posts.map { $0.1 }).count, 1)
             upgraded.service.optIn(false)
             XCTAssertFalse(upgraded.service.refreshOptIn)
@@ -226,6 +234,53 @@ final class ReleaseServiceTests: XCTestCase {
         XCTAssertFalse(afterRevocation.service.refreshOptIn)
         for _ in 0..<5 { await Task.yield() }
         XCTAssertEqual(posts.count, 2)
+    }
+}
+#endif
+
+#if os(iOS)
+extension ReleaseServiceTests {
+    @MainActor func testPageWaitsForAllCurrentHoldsAndKeepsCancellationFinal() async throws {
+        let bus = RoomBus()
+        let service = RoomReleases(current: "1", load: { [] })
+        service.install(in: bus)
+        bus.update(RoomConditions(foreground: true))
+        var requests = 0
+        let blockers: [@MainActor (Bool) -> Void] = [
+            { bus.link.closingCall = $0 }, { bus.link.awaitingCallEnd = $0 },
+            { bus.phoneBusy = $0 }, { bus.phonePromptVisible = $0 }, { bus.phoneCardVisible = $0 },
+            { bus.media.announcement = $0 }, { bus.trainingVisible = $0 }, { bus.media.noteRecording = $0 },
+            { bus.media.invitation = $0 ? "invitation" : nil },
+            { bus.media.phase = $0 ? .connect : .idle },
+            { bus.update(RoomConditions(foreground: true, pendingDecision: $0)) },
+            { bus.update(RoomConditions(foreground: true, preparingConversation: $0)) }
+        ]
+        for block in blockers {
+            block(true)
+            service.requestPage(authorized: { true }) { _, accepted in requests += 1; accepted(true) }
+            XCTAssertEqual(service.pageState, .waiting)
+            service.cancelPage()
+            block(false)
+            XCTAssertEqual(service.pageState, .cancelled)
+        }
+        XCTAssertEqual(requests, 0)
+        bus.link.closingCall = true
+        let opened = expectation(description: "Deferred external handoff only after the next call")
+        service.requestPage(authorized: { true }) { url, accepted in
+            XCTAssertEqual(url.absoluteString, ReleaseCatalog.page)
+            requests += 1
+            accepted(false)
+            opened.fulfill()
+        }
+        bus.media.phase = .listen
+        bus.link.closingCall = false
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(requests, 0)
+        bus.media.phase = .idle
+        await fulfillment(of: [opened], timeout: 2)
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(service.pageState, .failed)
+        bus.update(RoomConditions())
     }
 }
 #endif

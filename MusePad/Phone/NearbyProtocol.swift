@@ -65,13 +65,18 @@ struct NearbyLease {
     mutating func revoke() { confirmed = nil }
 }
 
-struct NearbyNote: Codable, Equatable {
+struct NearbyNote: Codable, Equatable, Identifiable {
     var id: UUID
     var text: String
     var source: String
+    // Set together only for an explicitly queued note from a short outage.
+    var recovery: UUID?
+    var created: Date?
+    var silent: Bool?
 
     var valid: Bool {
-        guard !source.isEmpty, source.utf8.count <= 100,
+        guard (recovery == nil) == (created == nil), created?.timeIntervalSince1970.isFinite != false,
+              !source.isEmpty, source.utf8.count <= 100,
               source.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
                   (97...122).contains($0) || $0 == 45 || $0 == 46 }),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -88,15 +93,135 @@ struct NearbyFrame: Codable, Equatable {
     var note: NearbyNote?
     var receipt: UUID?
     var withdrawn: UUID?
+    var noteScope: UUID?
 
     enum CodingKeys: String, CodingKey {
-        case accepted = "a", acceptsNotes = "b", note = "n", receipt = "r", withdrawn = "w"
+        case accepted = "a", acceptsNotes = "b", note = "n", receipt = "r", withdrawn = "w", noteScope = "s"
     }
 
     func valid(fromTablet: Bool) -> Bool {
+        if noteScope != nil && (!fromTablet || !acceptsNotes) { return false }
         if !accepted && (acceptsNotes || note != nil || receipt != nil || withdrawn != nil) { return false }
         if fromTablet { return note == nil && withdrawn == nil }
         return !acceptsNotes && receipt == nil && !(note != nil && withdrawn != nil) && (note?.valid ?? true)
+    }
+}
+
+/// An opt-in, foreground-only queue on iPhone. A new session must prove
+/// continuity of the iPad's note permission before it gets any text.
+struct NoteOutbox: Equatable {
+    private(set) var notes = [NearbyNote]()
+    private var scope: UUID?
+    private var lost: ContinuousClock.Instant?
+    private var resumed: ContinuousClock.Instant?
+
+    mutating func interrupted(scope: UUID, at now: ContinuousClock.Instant) {
+        self = Self()
+        self.scope = scope
+        lost = now
+    }
+
+    func waiting(at now: ContinuousClock.Instant) -> Bool {
+        guard let lost else { return false }
+        return resumed == nil && now >= lost && now <= lost.advanced(by: .seconds(120))
+    }
+
+    func candidate(_ item: NearbyNote, date: Date, at now: ContinuousClock.Instant) -> NearbyNote? {
+        guard waiting(at: now), notes.count < 40, let scope, item.silent != true else { return nil }
+        var queued = item
+        queued.recovery = scope
+        queued.created = date
+        return queued.valid ? queued : nil
+    }
+
+    mutating func queue(_ item: NearbyNote, date: Date, at now: ContinuousClock.Instant) -> Bool {
+        guard let queued = candidate(item, date: date, at: now),
+              !notes.contains(where: { $0.id == queued.id }) else { return false }
+        notes.append(queued)
+        return true
+    }
+
+    mutating func remove(_ id: UUID) { notes.removeAll { $0.id == id } }
+
+    mutating func next(scope current: UUID?, at now: ContinuousClock.Instant) -> NearbyNote? {
+        guard let current, current == scope, !notes.isEmpty,
+              waiting(at: now) || delivering(at: now) else {
+            self = Self()
+            return nil
+        }
+        if resumed == nil { resumed = now }
+        return notes.first
+    }
+
+    func delivering(at now: ContinuousClock.Instant) -> Bool {
+        guard let resumed else { return false }
+        return resumed <= now && now < resumed.advanced(by: .seconds(15))
+    }
+}
+
+/// In-memory iPad recovery window for exactly one selected sender. Long
+/// absences, permission changes and restarts create a different scope.
+struct NoteRecovery: Equatable {
+    enum Decision: Equatable { case accept, duplicate, ignore }
+    private struct Moment: Equatable {
+        let date: Date
+        let elapsed: ContinuousClock.Instant
+    }
+    private var scope: UUID?
+    private var lost: Moment?
+    private var resumed: Moment?
+    private var delivered = [NearbyNote]()
+    private var withdrawn = Set<UUID>()
+
+    mutating func disconnected(date: Date, at now: ContinuousClock.Instant) {
+        guard scope != nil, lost == nil || resumed != nil else { return }
+        lost = Moment(date: date, elapsed: now)
+        resumed = nil
+        delivered.removeAll()
+        withdrawn.removeAll()
+    }
+
+    mutating func connected(date: Date, at now: ContinuousClock.Instant) -> UUID {
+        if let resumed, now >= resumed.elapsed.advanced(by: .seconds(15)) {
+            self.resumed = nil
+            lost = nil
+            delivered.removeAll()
+            withdrawn.removeAll()
+        }
+        if let lost, resumed == nil {
+            let seconds = date.timeIntervalSince(lost.date)
+            if (-5...125).contains(seconds), now >= lost.elapsed, now <= lost.elapsed.advanced(by: .seconds(120)) {
+                resumed = Moment(date: date, elapsed: now)
+            } else { self = Self() }
+        }
+        if let scope { return scope }
+        let value = UUID()
+        scope = value
+        return value
+    }
+
+    mutating func withdraw(_ id: UUID) {
+        if withdrawn.count < 80 { withdrawn.insert(id) }
+    }
+
+    func check(_ note: NearbyNote, date: Date, at now: ContinuousClock.Instant) -> Decision {
+        guard note.valid, note.silent != true, !withdrawn.contains(note.id) else { return .ignore }
+        guard let origin = note.recovery else { return .accept }
+        guard origin == scope, let lost, let resumed, let event = note.created,
+              now >= resumed.elapsed, now < resumed.elapsed.advanced(by: .seconds(15)),
+              (-5...20).contains(date.timeIntervalSince(resumed.date)),
+              event >= lost.date.addingTimeInterval(-5), event <= resumed.date.addingTimeInterval(5) else {
+            return .ignore
+        }
+        if delivered.contains(where: {
+            $0.id == note.id || ($0.text == note.text && $0.source == note.source &&
+                                  abs(event.timeIntervalSince($0.created ?? .distantPast)) <= 5)
+        }) { return .duplicate }
+        return delivered.count < 40 ? .accept : .ignore
+    }
+
+    mutating func published(_ note: NearbyNote) {
+        if note.recovery == scope, scope != nil, delivered.count < 40 { delivered.append(note) }
     }
 }
 

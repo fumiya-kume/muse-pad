@@ -10,6 +10,7 @@ import XCTest
     var versionSent = false
     var revision = UUID()
     var approvals = 0
+    var onValidation: () -> Void = {}
     let thread = UUID()
     var storage: LinkChatStorage!
 
@@ -31,7 +32,10 @@ import XCTest
         let grant = revision
         let client = LinkChatClient(mux: peer.mux, node: "test")
         try await storage.postUpdate("Version", thread: thread, client: client,
-                                     authorized: { [weak self] in self?.revision == grant }) {
+                                     authorized: { [weak self] in
+            self?.onValidation()
+            return self?.revision == grant
+        }) {
             self.approvals += 1
             guard self.savingVersion, !self.versionSent else { throw LinkFailure.storage }
             self.versionSent = true
@@ -168,6 +172,7 @@ final class LinkChatUpdateTests: XCTestCase {
             var released = false
             var checked = false
             let approval = device.revision
+            device.onValidation = { if released { checked = true } }
             peer.handle = { [weak peer] request in
                 if request.path == "/chat/subscribe" {
                     stream = request.stream
@@ -195,14 +200,17 @@ final class LinkChatUpdateTests: XCTestCase {
                 catch { XCTFail("Could not release synthetic subscription"); return false }
                 let limit = ContinuousClock.now.advanced(by: .seconds(2))
                 while !checked && device.approvals == 0 && ContinuousClock.now < limit { await Task.yield() }
-                XCTAssertTrue(checked || device.versionSent)
+                XCTAssertTrue(checked)
+                XCTAssertFalse(device.versionSent)
                 if condition == "storage" { device.bytes = nil }
                 else { device.revision = UUID() }
                 return true
             })
             do { try await job.value; XCTFail() } catch {}
             XCTAssertFalse(peer.seen.contains { $0.path == "/chat/stream" })
-            XCTAssertEqual(device.approvals, condition == "voice" ? 0 : 1)
+            // U07: revocation while queued is a provably unsent request.
+            XCTAssertEqual(device.approvals, 0)
+            XCTAssertFalse(device.versionSent)
         }
     }
 }

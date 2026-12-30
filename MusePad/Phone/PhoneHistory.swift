@@ -184,8 +184,54 @@ struct ObservedCalls: Equatable {
     }
 }
 
+/// Observation can briefly lose the system identifier when an audio route
+/// changes. Only that identifier can resume its card. No terminal call or
+/// historical outcome is inferred from a missed callback.
+struct ObservationWindow {
+    private struct Entry {
+        let started: ContinuousClock.Instant
+        let connected: Bool
+        var missing: ContinuousClock.Instant?
+    }
+    private var entries: [UUID: Entry] = [:]
+
+    mutating func observe(_ event: PhoneObservation, at now: ContinuousClock.Instant) {
+        if event.ended { entries[event.id] = nil; return }
+        let connected = event.connected || event.held
+        if entries[event.id]?.connected != connected {
+            entries[event.id] = Entry(started: now, connected: connected)
+        }
+        entries[event.id]?.missing = nil
+    }
+
+    mutating func refresh(_ current: Set<UUID>, at now: ContinuousClock.Instant,
+                          calls: inout ObservedCalls) {
+        var keep = Set(calls.active.map(\.id))
+        for observed in calls.active {
+            let id = observed.id
+            guard var entry = entries[id] else { continue }
+            if current.contains(id) {
+                entry.missing = nil
+            } else if let since = entry.missing {
+                if now >= since.advanced(by: .seconds(8)) {
+                    entries[id] = nil
+                    keep.remove(id)
+                    continue
+                }
+            } else { entry.missing = now }
+            entries[id] = entry
+            let maximum = entry.connected ? 4 * 3600 : 180
+            if now >= entry.started.advanced(by: .seconds(maximum)) {
+                // Never reopen the microphone while the system still reports a call.
+                calls.dismiss(id)
+            }
+        }
+        calls.retain(keep)
+    }
+}
+
 enum PhoneScope: String, CaseIterable, Codable, Sendable {
-    case notifications, calls, contacts
+    case notifications, calls, contacts, light, proximity
 }
 
 enum PhoneAccess: String, Codable, Sendable {
@@ -196,6 +242,8 @@ struct PhonePermissions: Codable, Equatable, Sendable {
     var notifications = PhoneAccess.ask
     var calls = PhoneAccess.ask
     var contacts = PhoneAccess.ask
+    var light: PhoneAccess?
+    var proximity: PhoneAccess?
 
     subscript(scope: PhoneScope) -> PhoneAccess {
         get {
@@ -203,6 +251,8 @@ struct PhonePermissions: Codable, Equatable, Sendable {
             case .notifications: return notifications
             case .calls: return calls
             case .contacts: return contacts
+            case .light: return light ?? .ask
+            case .proximity: return proximity ?? .ask
             }
         }
         set {
@@ -210,6 +260,8 @@ struct PhonePermissions: Codable, Equatable, Sendable {
             case .notifications: notifications = newValue
             case .calls: calls = newValue
             case .contacts: contacts = newValue
+            case .light: light = newValue == .ask ? nil : newValue
+            case .proximity: proximity = newValue == .ask ? nil : newValue
             }
         }
     }
@@ -219,6 +271,10 @@ struct PhonePreferences: Codable, Equatable, Sendable {
     var reads = PhonePermissions()
     // Absent in older archives means disabled. A Speech grant alone is never consent.
     var spokenDecisions: Bool?
+    var recordsEnvironment: Bool?
+    var announcementsNearOnly: Bool?
+    var systemDialing: Bool?
+    var logging: Bool { recordsEnvironment != false }
     var selectedContacts = Set<String>()
     var savesCalls = false
     var receivesNotes = false

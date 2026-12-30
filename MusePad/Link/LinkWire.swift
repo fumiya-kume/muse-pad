@@ -175,6 +175,11 @@ struct LinkAccount: Codable {
     var saved: Date
     var rotation: Date?
     private(set) var lastWake: Date?
+    private struct WakeDelay: Codable {
+        let until: Date
+        let next: TimeInterval
+    }
+    private var wakeDelays: [String: WakeDelay]?
     var boundVM: String?
     /// A hostname fallback is adequate for routing, never for migrating data.
     var explicitVM: String?
@@ -205,8 +210,40 @@ struct LinkAccount: Codable {
     /// Store the attempt with the paired account so foreground restoration and
     /// access-token rotation cannot reset the account-wide wake interval.
     mutating func reserveWake(_ vm: String, at now: Date) -> Bool {
-        guard boundVM == vm, now.timeIntervalSince(lastWake ?? .distantPast) >= 30 else { return false }
+        guard boundVM == vm, now.timeIntervalSince(lastWake ?? .distantPast) >= 30,
+              now >= (wakeDelays?[vm]?.until ?? .distantPast) else { return false }
         lastWake = now
+        return true
+    }
+
+    /// Only the response for the current reservation can affect this VM.
+    /// Keep the unjittered interval so variation does not compound on each try.
+    mutating func finishWake(_ vm: String, reserved: Date, status: Int?, retry: TimeInterval?, now: Date,
+                             jitter: Double = .random(in: 1...1.25)) -> Bool {
+        guard boundVM == vm, reserved == lastWake else { return false }
+        var records = wakeDelays ?? [:]
+        let delay: TimeInterval
+        let next: TimeInterval
+        switch status {
+        case 401, 403, 404:
+            delay = 600
+            next = 60
+        case 429, 503:
+            if let retry, retry.isFinite {
+                delay = min(3600, max(30, retry))
+                next = 60
+            } else {
+                let base = min(3600, max(60, records[vm]?.next ?? 60))
+                delay = min(3600, base * min(1.25, max(1, jitter)))
+                next = min(3600, base * 2)
+            }
+        default:
+            guard records.removeValue(forKey: vm) != nil else { return false }
+            wakeDelays = records.isEmpty ? nil : records
+            return true
+        }
+        records[vm] = WakeDelay(until: now.addingTimeInterval(delay), next: next)
+        wakeDelays = records
         return true
     }
 
@@ -246,7 +283,7 @@ struct LinkVM {
         else { return nil }
         self.id = id
         explicitID = LinkRules.vmID(entry["vm_id"])
-        suspended = entry["vm_state"] as? String == "SUSPENDED"
+        suspended = explicitID != nil && entry["vm_state"] as? String == "SUSPENDED"
         auth = token
         isDefault = LinkWire.bool(entry["default"]) ?? LinkWire.bool(entry["is_default"]) ?? false
     }
@@ -257,6 +294,15 @@ struct LinkVM {
         }
         let machines = list.compactMap { ($0 as? LinkObject).flatMap(LinkVM.init) }
         if let bound {
+            // A suspended VM may have no usable socket parameters. Its
+            // exact authenticated identifier still proves its status, never
+            // the right to substitute a different machine or to send data.
+            if let row = list.compactMap({ $0 as? LinkObject }).first(where: {
+                LinkRules.vmID($0["vm_id"]) == bound && $0["vm_state"] as? String == "SUSPENDED"
+            }) {
+                guard let machine = LinkVM(row) else { throw LinkSuspension(vm: bound) }
+                return machine
+            }
             guard let match = machines.first(where: { $0.id == bound }) else { throw LinkFailure.unavailable }
             return match
         }

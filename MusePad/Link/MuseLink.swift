@@ -35,6 +35,11 @@ import CoreBluetooth
     private var retryDate = Date.distantPast
     private var backoff = LinkBackoff()
     private var reconnect = LinkReconnect()
+    private var recovery = LinkNetworkRecovery()
+    private var suspendedPoll = LinkSuspendedPoll()
+    private var probe: Task<Void, Never>?
+    private var probeID = UUID()
+    private var delayTask: Task<Void, Never>?
 
     var scope: String? { bus?.link.owner }
     var registered: LinkMultiplexer? {
@@ -88,6 +93,13 @@ import CoreBluetooth
             try self.remove(action)
         }
         bus.reconnect = { [weak self] in self?.retry() }
+        bus.prepareConversation = { [weak self] in
+            guard let self else { throw LinkFailure.closed }
+            try await self.prepareConversation()
+        }
+        bus.prepareNotice = { [weak self] scope, eligible in
+            await self?.prepareNotice(scope, eligible: eligible)
+        }
         bus.finishRemoval = { [weak self, weak bus] ticket in
             guard let self, let bus, self.active, bus.canRetryRemoval(ticket), self.erasure.pending != nil,
                   UIApplication.shared.isProtectedDataAvailable, UIApplication.shared.applicationState == .active
@@ -165,15 +177,182 @@ import CoreBluetooth
                 self.online = available
                 guard self.authority != nil else { return }
                 if !available {
-                    self.reconnect = LinkReconnect()
-                    self.disconnect()
-                    self.bus?.link.status = .offline
-                } else if old == false || self.connection == nil {
+                    self.recovery.lost()
+                    self.cancelProbe()
+                    // Do not tear down an established media session solely
+                    // because the route changed. The live socket owns its end.
+                    guard self.registered == nil else { return }
+                    if self.reconnect.isWaiting { self.disconnect() }
+                    self.report(.offline)
+                } else if old == false {
+                    self.checkRoute()
+                } else if self.connection == nil && self.probe == nil {
                     self.launch()
                 }
             }
         }
         watcher.start(queue: DispatchQueue(label: "MusePad.link.path"))
+    }
+
+    private func report(_ status: LinkStatus, suspended: Bool = false) {
+        guard let bus, bus.link.verifiedMediaOwner != nil else { return }
+        var state = bus.link
+        state.status = status
+        if status == .ready {
+            state.unavailableSince = nil
+            state.suspended = false
+            suspendedPoll = LinkSuspendedPoll()
+            recovery.lost()
+            cancelProbe()
+        } else {
+            state.unavailableSince = state.unavailableSince ?? Date()
+            if suspended { state.suspended = true }
+        }
+        if state != bus.link { bus.link = state }
+    }
+
+    private func cancelProbe() {
+        probeID = UUID()
+        probe?.cancel()
+        probe = nil
+    }
+
+    /// Cancel only an ordinary wait, never an ongoing socket or admission.
+    private func advanceControl(first: LinkVM? = nil) {
+        guard active, online != false, registered == nil else { return }
+        if connection == nil { launch(first: first) }
+        else if Date() >= retryDate { delayTask?.cancel() }
+    }
+
+    func mediaConnected(scope owner: String) {
+        guard active, bus?.link.verifiedMediaOwner == owner else { return }
+        if registered != nil {
+            socket?.checkNow()
+            if bus?.link.suspended == true { report(.ready) }
+        } else { advanceControl() }
+    }
+
+    func observedSuspension(scope owner: String, vm: String) {
+        guard active, scope == owner, authority?.entry.account?.boundVM == vm,
+              bus?.link.verifiedMediaOwner == owner else { return }
+        bus?.link.suspended = true
+    }
+
+    func checkSuspendedControl(scope owner: String) {
+        guard active, scope == owner, bus?.link.suspended == true, registered != nil else { return }
+        report(.serviceUnavailable, suspended: true)
+        disconnect()
+        launch()
+    }
+
+    private func prepareNotice(_ owner: String, eligible: @escaping @MainActor () -> Bool) async {
+        guard active, !Task.isCancelled, eligible(), scope == owner,
+              let bus, bus.link.verifiedMediaOwner == owner, (bus.link.waitingForService || bus.link.suspended),
+              let authority, let vm = authority.entry.account?.boundVM else { return }
+        guard online != false, bus.link.status != .offline else { return }
+        await authority.wakeIfNeeded(vm)
+        guard active, !Task.isCancelled, eligible(), bus.link.verifiedMediaOwner == owner,
+              self.authority === authority, authority.entry.account?.boundVM == vm else { return }
+        advanceControl()
+    }
+
+    /// Only a deliberate Talk request waits for a connection. The room
+    /// rechecks its own access and intent before starting the single call.
+    private func prepareConversation() async throws {
+        guard let bus, let owner = bus.link.verifiedMediaOwner, let authority,
+              let vm = authority.entry.account?.boundVM else { throw LinkFailure.unavailable }
+        let initial = bus.link
+        let revision = bus.chatPermissionRevision
+        let valid: @MainActor () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return self.active && self.authority === authority && authority.entry.account?.boundVM == vm &&
+                bus.link.verifiedMediaOwner == owner && bus.link.chatGeneration == initial.chatGeneration &&
+                bus.link.selectionID == initial.selectionID && bus.link.selection == initial.selection &&
+                bus.chatPermissionRevision == revision && bus.link.status != .offline &&
+                bus.presenceAllowed && bus.conditions.foreground && !bus.conditions.muted &&
+                !bus.conditions.manualRest && !bus.phoneBusy && !bus.link.sending && bus.link.activeChat == nil
+        }
+        let clock = ContinuousClock()
+        let until = clock.now.advanced(by: .seconds(90))
+        var check = clock.now
+        while clock.now < until {
+            try Task.checkCancellation()
+            guard valid() else { throw LinkFailure.closed }
+            if registered != nil, !bus.link.suspended { return }
+            if clock.now >= check {
+                check = clock.now.advanced(by: .seconds(15))
+                await prepareNotice(owner, eligible: valid)
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw LinkFailure.timeout
+    }
+
+    /// NWPath describes a possible route. Verify it using the paired API,
+    /// without opening a call, waking a VM or resetting unrelated notices.
+    private func checkRoute(manual: Bool = false) {
+        guard active, probe == nil, registered == nil, let authority,
+              let owner = scope, let vm = authority.entry.account?.boundVM,
+              bus?.link.verifiedMediaOwner == owner else { return }
+        let id = UUID()
+        probeID = id
+        probe = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if self.probeID == id { self.probe = nil } }
+            while self.active, self.probeID == id, !Task.isCancelled, self.authority === authority,
+                  self.scope == owner, self.registered == nil, self.online != false || manual {
+                let delay = max(self.recovery.delay(at: Date()), self.retryDate.timeIntervalSinceNow)
+                if delay > 0 {
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                    continue
+                }
+                guard self.recovery.beginCheck(at: Date()) else { continue }
+                var selected: LinkVM?
+                do { selected = try await authority.discover() }
+                catch {
+                    guard self.active, self.probeID == id, !Task.isCancelled, self.authority === authority,
+                          self.scope == owner, self.registered == nil else { return }
+                    switch error {
+                    case let sleeping as LinkSuspension where sleeping.vm == vm:
+                        self.report(.serviceUnavailable, suspended: true)
+                    case LinkFailure.http(let code, let wait):
+                        if let wait, [429, 503].contains(code) {
+                            self.retryDate = max(self.retryDate, Date().addingTimeInterval(min(3600, max(30, wait))))
+                        }
+                        self.report(.reconnecting)
+                    case LinkFailure.retryAfter(let seconds):
+                        self.retryDate = max(self.retryDate, Date().addingTimeInterval(seconds))
+                        continue
+                    case is URLError:
+                        if self.online == false || self.bus?.link.status == .offline {
+                            self.report(.offline)
+                            if self.online == false { return }
+                            continue
+                        }
+                        return
+                    case LinkFailure.refused, LinkFailure.unavailable:
+                        self.report(.reconnecting)
+                    default:
+                        // A local error cannot prove recovery. Leave the
+                        // automatic probe eligible on the next interval.
+                        if self.online == false { return }
+                        continue
+                    }
+                }
+                guard self.active, self.probeID == id, !Task.isCancelled, self.authority === authority,
+                      self.scope == owner, self.registered == nil,
+                      authority.entry.account?.boundVM == vm, selected == nil || selected?.id == vm else { return }
+                self.online = true
+                self.recovery.confirmed(at: Date())
+                if self.recovery.expedite(waiting: self.connection == nil || self.reconnect.isWaiting,
+                                          deadline: self.retryDate, at: Date()) {
+                    self.advanceControl(first: selected)
+                } else if self.connection == nil {
+                    self.launch()
+                }
+                return
+            }
+        }
     }
 
     private func readRegistration() throws -> (LinkIdentity, LinkVault.Entry)? {
@@ -203,6 +382,8 @@ import CoreBluetooth
         blocked.removalTicket = erasure.pending.map { _ in UUID() }
         blocked.vaultAccess = blocked.removalTicket == nil ? access : .locked
         blocked.status = .unavailable
+        blocked.unavailableSince = nil
+        blocked.suspended = false
         blocked.tokenSuffix = nil
         blocked.pairingDetail = access == .corrupt
             ? cabinText("The saved registration is damaged. Review recovery in Settings.",
@@ -401,7 +582,14 @@ import CoreBluetooth
             self.revoke(repair: true)
         }
         var linked = bus.link
+        if linked.owner != owner {
+            linked.unavailableSince = nil
+            linked.suspended = false
+            recovery = LinkNetworkRecovery()
+            suspendedPoll = LinkSuspendedPoll()
+        }
         linked.owner = owner
+        linked.unavailableSince = linked.unavailableSince ?? Date()
         linked.status = online == false ? .offline : .reconnecting
         linked.vaultAccess = .ready
         bus.link = linked
@@ -436,6 +624,8 @@ import CoreBluetooth
             bus.discardOwner()
             var blocked = RoomLinkState()
             blocked.status = .unavailable
+        blocked.unavailableSince = nil
+        blocked.suspended = false
             blocked.vaultAccess = .locked
             bus.link = blocked
         }
@@ -472,6 +662,10 @@ import CoreBluetooth
     }
 
     private func disconnect() {
+        cancelProbe()
+        delayTask?.cancel()
+        delayTask = nil
+        recovery.lost()
         epoch = UUID()
         connection?.cancel()
         connection = nil
@@ -509,11 +703,14 @@ import CoreBluetooth
     private func retry() {
         guard active, erasure.pending == nil else { return }
         if authority == nil { restore(); return }
-        guard registered == nil, online != false, let bus else { return }
+        guard registered == nil, let bus else { return }
         guard bus.link.registrationVerified else { blockRegistration(.locked); return }
+        if online == false || bus.link.status == .offline {
+            checkRoute(manual: true)
+            return
+        }
         guard reconnect.request(running: connection != nil, deadline: retryDate) else { return }
-        disconnect()
-        launch()
+        advanceControl()
     }
 
     /// Discovery and service loss are different display states. Both require
@@ -544,12 +741,16 @@ import CoreBluetooth
             var selected: String?
             do {
                 let cooloff = retryDate.timeIntervalSinceNow
-                if cooloff > 0 { try await Task.sleep(for: .seconds(cooloff)) }
+                if cooloff > 0 {
+                    prepared = nil
+                    try await Task.sleep(for: .seconds(cooloff))
+                }
                 guard active, epoch == id, !Task.isCancelled, self.authority === authority else { return }
                 guard Self.failureStatus(bus.link, account: authority.entry.account, selected: nil) == .reconnecting
                 else { blockRegistration(.locked); return }
+                guard online != false else { report(.offline); return }
                 reconnect.attempt()
-                bus.link.status = .reconnecting
+                report(.reconnecting)
                 let vm: LinkVM
                 if let initial = prepared { vm = initial; prepared = nil }
                 else { vm = try await authority.discover() }
@@ -558,6 +759,7 @@ import CoreBluetooth
                 try Task.checkCancellation()
                 guard active, epoch == id, self.authority === authority else { return }
                 guard authority.entry.account?.boundVM == vmID else { blockRegistration(.locked); return }
+                guard !vm.suspended else { throw LinkSuspension(vm: vmID) }
                 let connected = try await LinkSocket.connect(vm: vm, media: false)
                 guard epoch == id, active, !Task.isCancelled else { connected.close(); return }
                 socket = connected
@@ -571,7 +773,7 @@ import CoreBluetooth
                     bus.registeredTraining = channel.offeredTraining
                     started = Date()
                     self.reconnect = LinkReconnect()
-                    bus.link.status = .ready
+                    self.report(.ready)
                     self.ready(connected.mux, authority: authority)
                 }
                 channel.onAction = { [weak self, weak bus] name, arguments in
@@ -598,6 +800,8 @@ import CoreBluetooth
                 try await channel.run(connected.mux, node: node)
             } catch {
                 guard active, epoch == id, !Task.isCancelled, self.authority === authority else { return }
+                let sleeping = error as? LinkSuspension
+                if let sleeping { selected = sleeping.vm }
                 let next = Self.failureStatus(bus.link, account: authority.entry.account, selected: selected)
                 guard next != .unavailable else { blockRegistration(.locked); return }
                 stopServices()
@@ -607,19 +811,31 @@ import CoreBluetooth
                     status = code
                     delay = wait
                 }
-                var wait = backoff.delay(for: status, vm: selected, retry: delay,
-                                         uptime: started.map { Date().timeIntervalSince($0) } ?? 0)
-                if case LinkFailure.retryAfter(let remaining) = error { wait = max(wait, min(3600, remaining)) }
-                if (status == 429 || status == 503) && delay != nil || wait >= 30 {
-                    retryDate = Date().addingTimeInterval(wait)
+                var wait = sleeping == nil ? backoff.delay(for: status, vm: selected, retry: delay,
+                    uptime: started.map { Date().timeIntervalSince($0) } ?? 0) : suspendedPoll.delay()
+                var required = (status == 429 || status == 503) && delay != nil
+                if case LinkFailure.retryAfter(let remaining) = error {
+                    wait = max(wait, min(3600, remaining))
+                    required = true
                 }
-                bus.link.status = next
+                if required || ([401, 403, 404].contains(status ?? 0) && wait >= 30) {
+                    retryDate = max(retryDate, Date().addingTimeInterval(wait))
+                }
+                guard online != false else { report(.offline); return }
+                let noRoute = (error as? URLError)?.code == .notConnectedToInternet
+                report(noRoute ? .offline : next, suspended: sleeping != nil)
+                if bus.link.suspended { wait = max(15, wait) }
                 if let vm = reconnect.takeWake(status: status, vm: selected, retry: delay) {
                     await authority.wakeIfNeeded(vm)
                     guard active, epoch == id, !Task.isCancelled, self.authority === authority else { return }
                 }
                 reconnect.wait()
-                do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+                if recovery.expedite(waiting: true, deadline: retryDate, at: Date()) { continue }
+                let pause = wait
+                let sleeper = Task<Void, Never> { try? await Task.sleep(for: .seconds(pause)) }
+                delayTask = sleeper
+                await sleeper.value
+                if epoch == id { delayTask = nil }
             }
         }
     }

@@ -98,7 +98,7 @@ extension MuseMedia {
         guard target.matches(bus, generation: generation) else { return }
         requestAccess(microphone: true, transcription: false) { [weak self] in
             guard let self else { return }
-            self.startNote(target) { try self.capture(duck: true) }
+            self.startNote(target) { try self.capture(.recording) }
         }
     }
 
@@ -205,7 +205,7 @@ extension MuseMedia {
                 }
                 guard speechID == id, !Task.isCancelled, volume > 0, canCall, call == nil,
                       sound == nil, !recordingNote, practice == nil else { return }
-                try device.playClip(output)
+                try device.playClip(output, purpose: .reply)
                 while device.effectPlaying && speechID == id && !Task.isCancelled {
                     try await Task.sleep(nanoseconds: 50_000_000)
                 }

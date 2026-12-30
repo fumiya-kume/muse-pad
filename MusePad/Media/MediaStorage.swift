@@ -47,12 +47,17 @@ struct MediaStorage {
         let checksum: Data
     }
     private let root: URL
+    private let commit: (Data, URL) throws -> Void
     private let remove: (URL) throws -> Void
     private var file: URL { root.appendingPathComponent("choices") }
     init(container: URL? = nil,
+         commit: @escaping (Data, URL) throws -> Void = {
+             try $0.write(to: $1, options: [.atomic, .completeFileProtection])
+         },
          remove: @escaping (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }) {
         let base = container ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         root = base.appendingPathComponent("Voice", isDirectory: true)
+        self.commit = commit
         self.remove = remove
     }
 
@@ -81,7 +86,7 @@ struct MediaStorage {
         try directory.setResourceValues(policy)
         let bytes = try encoder.encode(record)
         guard bytes.count <= 12 * 1024 * 1024 else { throw RoomFailure("Audio preferences exceed storage budget.") }
-        try bytes.write(to: file, options: [.atomic, .completeFileProtection])
+        try commit(bytes, file)
     }
 
     func read(owner: String, requireExisting: Bool = false) throws -> MediaChoices {

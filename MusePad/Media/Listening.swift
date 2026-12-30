@@ -217,7 +217,7 @@ extension MuseMedia {
                 bus.stopTextListener = { [weak self] in self?.stopStandby() }
             }
             startingCapture = true
-            try capture(duck: false)
+            try capture(.standby)
             inputRecovery.reset()
             if warning == inputUnavailableMessage { warning = nil }
             listeningStarted = now
@@ -375,7 +375,7 @@ extension MuseMedia {
               !practicing, !testing else { return }
         practiceSample = VoiceSample()
         do {
-            try capture(duck: false)
+            try capture(.standby)
             practicing = true
             sampleStarts = now + 0.55
             practiceHint = cabinText("A moment of quiet…", "少し静かにしてください…")
@@ -436,7 +436,7 @@ extension MuseMedia {
             guard let self, self.canPractice else { return }
             do {
                 self.scanner = OfflineListener(profile: profile, sensitivity: self.sensitivity)
-                try self.capture(duck: false)
+                try self.capture(.standby)
                 self.testing = true
                 self.testDeadline = self.now + 15
                 self.practiceHint = cabinText("Testing locally. Say your phrase.", "端末内でテスト中です。呼びかけてください。")

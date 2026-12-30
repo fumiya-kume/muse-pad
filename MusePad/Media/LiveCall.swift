@@ -161,6 +161,8 @@ extension MuseMedia {
                 self.event(event, for: run)
             }
             let opened: any LinkVoiceSession
+            bus.linkAudio.manualCall = origin == .tap
+            defer { bus.linkAudio.manualCall = false }
             if video, let adapter = installedVideo {
                 bus.videoSurface = { adapter.surface() }
                 opened = try adapter.open(events: events)
@@ -222,7 +224,7 @@ extension MuseMedia {
         switch event {
         case .ready:
             guard canCall, !run.ready, DeviceAudio.microphoneGranted else { finishCall(cue: false); return }
-            do { try capture(duck: true) }
+            do { try capture(.conversation) }
             catch {
                 bus.notify(cabinText("Microphone unavailable. You can still type.",
                                      "マイクを利用できません。文字で会話できます。"))

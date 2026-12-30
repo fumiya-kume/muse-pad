@@ -66,10 +66,11 @@ final class PhoneDomainTests: XCTestCase {
 
     func testOnlySupportedPhoneCommandsAreAdvertised() throws {
         let options = PhoneOperation.commands { _ in RoomReply([:]) }
-        let supported: Set<String> = ["phone.calls", "phone.contacts", "phone.notifications", "phone.call"]
+        let supported: Set<String> = ["phone.calls", "phone.contacts", "phone.notifications", "phone.call",
+                                      "phone.nearby", "phone.nearby_log", "light.now", "light.log"]
         XCTAssertEqual(options.count, supported.count)
         XCTAssertEqual(Set(options.map(\.name)), supported)
-        XCTAssertTrue(options.allSatisfy { $0.timeoutMS == 50_000 })
+        XCTAssertTrue(options.allSatisfy { $0.timeoutMS == ($0.name == "phone.nearby" ? 60_000 : 50_000) })
         let commands = Dictionary(uniqueKeysWithValues: options.map { ($0.name, $0) })
         let envelope = LinkCommands.register(id: UUID().uuidString, node: "test-ipad", commands: commands)
         let params = try XCTUnwrap(envelope["params"] as? RoomCommand.Object)
@@ -77,7 +78,7 @@ final class PhoneDomainTests: XCTestCase {
         XCTAssertEqual(Set(wire.keys), supported)
         for name in supported {
             let descriptor = try XCTUnwrap(wire[name] as? RoomCommand.Object, name)
-            XCTAssertEqual(descriptor["timeout_ms"] as? Int, 50_000, name)
+            XCTAssertEqual(descriptor["timeout_ms"] as? Int, name == "phone.nearby" ? 60_000 : 50_000, name)
         }
     }
 

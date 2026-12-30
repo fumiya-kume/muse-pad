@@ -272,3 +272,33 @@ extension AudioPriorityTests {
     }
 }
 #endif
+
+#if os(iOS)
+extension AudioPriorityTests {
+    @MainActor func testPrivateOutputLossCancelsDownloadsBeforeLatePlaybackCanStart() async {
+        let bus = RoomBus()
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
+        bus.link.owner = "scope"
+        bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "scope"))
+        let media = MuseMedia(bus: bus)
+        media.owner = "scope"
+        media.bind()
+        for kind in ["sound.speak", "muserooms.call"] {
+            let pending = SoundOperation(kind, started: media.now, chat: "Main", pairing: media.generation)
+            media.sound = pending
+            media.audioRouteChanged()
+            XCTAssertNil(media.sound)
+            guard case .failure? = pending.result else { return XCTFail("Not cancelled") }
+            do {
+                try await media.beginSound(Data(), for: pending)
+                XCTFail("A retired operation must never reach playback")
+            } catch {}
+            XCTAssertNil(media.sound)
+            XCTAssertFalse(media.device.effectPlaying)
+            XCTAssertFalse(media.device.ducking)
+            XCTAssertFalse(bus.media.announcement)
+        }
+    }
+}
+#endif

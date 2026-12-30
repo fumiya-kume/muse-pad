@@ -26,6 +26,7 @@ extension LinkAssemblies {
     private var assemblies = LinkAssemblies()
     var hasPartialEnvelope: Bool { assemblies.retained > 0 }
     private var pingID: UUID?
+    private var pingDeadline: Task<Void, Never>?
     private var stopped = false
     private(set) lazy var mux = LinkMultiplexer(authorizedSink: { [weak self] data, authorized in
         guard let self else { throw LinkFailure.closed }
@@ -87,17 +88,29 @@ extension LinkAssemblies {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(20)) } catch { return }
                 guard let self, !self.stopped else { return }
-                guard self.pingID == nil else { self.close(LinkFailure.timeout); return }
                 self.assemblies.expire(now: Date())
-                let token = UUID()
-                self.pingID = token
-                self.task.sendPing { [weak self] error in
-                    Task { @MainActor in
-                        guard self?.pingID == token else { return }
-                        if error != nil { self?.close() }
-                        self?.pingID = nil
-                    }
-                }
+                self.checkNow()
+            }
+        }
+    }
+
+    /// A newly connected media path can prompt an immediate health check
+    /// of the existing control channel without disturbing a healthy stream.
+    func checkNow() {
+        guard !stopped, pingID == nil else { return }
+        let token = UUID()
+        pingID = token
+        pingDeadline = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            if self?.pingID == token { self?.close(LinkFailure.timeout) }
+        }
+        task.sendPing { [weak self] error in
+            Task { @MainActor in
+                guard let self, self.pingID == token else { return }
+                self.pingDeadline?.cancel()
+                self.pingDeadline = nil
+                self.pingID = nil
+                if error != nil { self.close() }
             }
         }
     }
@@ -134,6 +147,9 @@ extension LinkAssemblies {
         receiving = nil
         ping?.cancel()
         ping = nil
+        pingDeadline?.cancel()
+        pingDeadline = nil
+        pingID = nil
         writeTimer?.cancel()
         task.cancel(with: .goingAway, reason: nil)
         session.invalidateAndCancel()

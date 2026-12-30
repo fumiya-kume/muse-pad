@@ -48,7 +48,11 @@ struct QuickSettings: View {
                 }
                 ForEach(book.saved, id: \.phrase) { saved in
                     VStack(alignment: .leading, spacing: 7) {
-                        Text(saved.phrase).font(.headline)
+                        Toggle(isOn: Binding(get: { saved.disabled != true }, set: { value in
+                            media.edit { $0.shortcuts.setEnabled(value, phrase: saved.phrase) }
+                        })) {
+                            Text(verbatim: saved.phrase).font(.headline)
+                        }
                         ForEach(saved.steps.indices, id: \.self) { index in
                             Text("\(index + 1). " + explain(saved.steps[index])).font(.subheadline)
                         }
@@ -90,14 +94,22 @@ private struct WidgetQuickSettings: View {
     @ObservedObject var bus: RoomBus
     var body: some View {
         ForEach(bus.widgets) { widget in
-            Toggle(cabinText("Show \(widget.name)", "\(widget.name)を見せて"),
-                   isOn: Binding(get: { !media.choices.shortcuts.disabledWidgets.contains(widget.name) },
+            Toggle(isOn: Binding(get: { !media.choices.shortcuts.disabledWidgets.contains(widget.name) },
                                  set: { enabled in
                 media.edit { next in
                     if enabled { next.shortcuts.disabledWidgets.remove(widget.name) }
                     else { next.shortcuts.disabledWidgets.insert(widget.name) }
                 }
-            }))
+            })) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(cabinText("Show \(widget.name)", "\(widget.name)を見せて",
+                                   "显示\(widget.name)", "顯示\(widget.name)"))
+                    if !widget.words.isEmpty {
+                        Text(verbatim: widget.words.joined(separator: " · "))
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }.privacySensitive()
+            }
         }
     }
 }

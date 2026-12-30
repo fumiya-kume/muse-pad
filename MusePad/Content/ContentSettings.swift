@@ -219,7 +219,7 @@ struct ContentSettings: View {
     }
 
     private func panelDescription(_ panel: SavedPanel) -> String {
-        let schedule: String = panel.window?.description ?? cabinText("Manual", "手動")
+        let schedule: String = panel.window?.localized ?? cabinText("Manual", "手動")
         let side: String = panel.layout.side == "left" ? cabinText("Left", "左") : cabinText("Right", "右")
         let canvas: String = panel.layout.canvas
         return [schedule, side, canvas].joined(separator: " · ")
@@ -257,7 +257,7 @@ struct ContentSettings: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(notice.name).font(.headline)
-                            Text(notice.span.description + " · " + localizedDays(notice.weekdays))
+                            Text(notice.span.localized + " · " + localizedDays(notice.weekdays))
                                 .font(.subheadline).foregroundStyle(.secondary)
                             Text(verbatim: notice.request).lineLimit(2).font(.callout)
                         }
@@ -438,8 +438,7 @@ struct WidgetApproval: View {
 
 private func localizedDays(_ values: [Int]) -> String {
     if values.isEmpty { return cabinText("Every day", "毎日") }
-    let symbols = Calendar.autoupdatingCurrent.shortWeekdaySymbols
-    return values.map { symbols[$0 % 7] }.joined(separator: " · ")
+    return values.map { PanelNotice.weekday($0, short: true) }.joined(separator: " · ")
 }
 #endif
 
@@ -517,10 +516,11 @@ private struct NoticeForm: View {
                     .environment(\.timeZone, zone)
                 DisclosureGroup(localizedDays(weekdays.sorted())) {
                     ForEach(1...7, id: \.self) { index in
-                        Toggle(Calendar.autoupdatingCurrent.weekdaySymbols[index % 7], isOn: Binding(
+                        Toggle(PanelNotice.weekday(index), isOn: Binding(
                             get: { weekdays.contains(index) }, set: { value in
                                 if value { weekdays.insert(index) } else { weekdays.remove(index) }
                             }))
+                            .accessibilityIdentifier("content.notice.day.\(index)")
                     }
                 }
                 Picker(cabinText("Side", "表示位置"), selection: $side) {
@@ -553,7 +553,7 @@ private struct NoticeForm: View {
         guard canSave, model.available else { return }
         var fields: RoomCommand.Object = ["name": name, "request": request, "side": side, "size": size,
                                            "time": time(start), "until": time(end)]
-        if !weekdays.isEmpty { fields["days"] = weekdays.sorted().map { PanelNotice.dayNames[$0 - 1] }.joined(separator: ",") }
+        if !weekdays.isEmpty { fields["days"] = PanelNotice.dayList(weekdays.sorted()) }
         do {
             let revised = try PanelNotice(fields, at: model.now())
             guard model.library.notices.first(where: { $0.name == revised.name }) == original else {

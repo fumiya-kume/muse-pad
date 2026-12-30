@@ -70,3 +70,24 @@ final class ShortcutTests: XCTestCase {
         }
     }
 }
+
+extension ShortcutTests {
+    func testDisabledSavedPhraseDoesNotFallThroughAndKeepsItsPlaceOnReplacement() throws {
+        var book = QuickBook()
+        for word in ["one", "next", "three"] {
+            _ = try book.register(word, rules: [["command": "media.play"]], widgets: [])
+        }
+        book.setEnabled(false, phrase: "next")
+        XCTAssertNil(book.match("next", widget: { _ in nil }))
+        _ = try book.register("Next", rules: [["command": "media.previous"]], widgets: [])
+        let restored = try JSONDecoder().decode(QuickBook.self, from: JSONEncoder().encode(book))
+        XCTAssertEqual(restored.saved.map(\.phrase), ["one", "Next", "three"])
+        XCTAssertNil(restored.match("Next", widget: { _ in nil }))
+        XCTAssertThrowsError(try book.register("Next", rules: [["command": "invalid"]], widgets: []))
+        XCTAssertEqual(book, restored)
+        book.setEnabled(true, phrase: "Next")
+        XCTAssertEqual(book.match("next", widget: { _ in nil })?.first?.action, .previous)
+        _ = try book.remove("Next")
+        XCTAssertEqual(book.match("next", widget: { _ in nil })?.first?.action, .next)
+    }
+}

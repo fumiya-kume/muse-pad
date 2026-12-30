@@ -19,7 +19,8 @@ final class PhoneDisclosureTests: XCTestCase {
         let instant = ContinuousClock.now
         let original = context(date)
         let operations: [PhoneOperation] = [.calls(kind: nil, query: nil, limit: 1),
-                                            .notifications(limit: 1), .contacts(query: "test")]
+                                            .notifications(limit: 1), .contacts(query: "test"),
+                                            .lightNow, .lightLog, .nearby, .nearbyLog]
         for request in operations {
             let scope = try XCTUnwrap(request.readScope)
             let review = PhoneReview(operation: request, choices: [], locked: false, created: date, instant: instant)
@@ -57,8 +58,13 @@ final class PhoneDisclosureTests: XCTestCase {
             XCTAssertTrue(ongoing.permits(changed, admitted: true, contactsAllowed: true, date: date, instant: instant))
             XCTAssertFalse(ongoing.permits(original, admitted: true, contactsAllowed: true, date: date, instant: instant))
             XCTAssertFalse(permit.permits(original, admitted: false, contactsAllowed: true, date: date, instant: instant))
-            XCTAssertFalse(permit.permits(original, admitted: true, contactsAllowed: true, date: review.deadline, instant: instant))
-            XCTAssertFalse(permit.permits(original, admitted: true, contactsAllowed: true, date: date, instant: review.limit))
+            let total = request == .nearby ? 60 : (scope == .light || scope == .proximity ? 50 : 40)
+            XCTAssertFalse(review.permits(.ongoing, id: review.id, date: review.deadline, instant: instant))
+            XCTAssertFalse(review.permits(.once, id: review.id, date: date, instant: review.limit))
+            XCTAssertFalse(permit.permits(original, admitted: true, contactsAllowed: true,
+                                          date: date.addingTimeInterval(Double(total)), instant: instant))
+            XCTAssertFalse(permit.permits(original, admitted: true, contactsAllowed: true, date: date,
+                                          instant: instant.advanced(by: .seconds(total))))
             changed = original
             switch scope {
             case .contacts:
@@ -66,9 +72,10 @@ final class PhoneDisclosureTests: XCTestCase {
                 XCTAssertFalse(permit.permits(original, admitted: true, contactsAllowed: false, date: date, instant: instant))
             case .calls: changed.history.eraseCalls()
             case .notifications: changed.history.eraseNotices()
+            case .light, .proximity: changed.preferences.recordsEnvironment = false
             }
             XCTAssertFalse(allows(changed))
-            if scope != .contacts {
+            if scope == .notifications || scope == .calls {
                 XCTAssertFalse(permit.permits(original, admitted: true, contactsAllowed: true,
                                               date: date.addingTimeInterval(1), instant: instant))
             }

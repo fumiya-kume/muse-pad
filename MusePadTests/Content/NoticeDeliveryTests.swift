@@ -170,10 +170,206 @@ final class NoticeDeliveryTests: XCTestCase {
             room.bus.link.status = .ready
             room.model.tick()
             try await settle { !room.model.delivery.busy }
+            XCTAssertEqual(sent, week == 0 ? 0 : (week == 3 ? 2 : 1))
             time.offset = start
             room.model.tick()
+            // An elapsed connection timeout leaves a never-sent day open.
+            // Jumping beyond the one-hour window permanently closes it.
+            try await settle { !room.model.delivery.busy }
             XCTAssertFalse(room.model.delivery.busy)
-            XCTAssertEqual(sent, week == 3 ? 1 : 0)
+            XCTAssertEqual(sent, week == 3 ? 2 : 1)
+        }
+    }
+
+    @MainActor
+    func testWaitingRechecksBothSilentAndSuspendedOwnerAndDoesNotSpendAttempts() async throws {
+        let time = NoticeClock()
+        let room = time.room()
+        defer { room.close() }
+        var checks = 0
+        var posts = 0
+        var previous: (@MainActor () -> Bool)?
+        room.bus.prepareNotice = { owner, allowed in
+            XCTAssertEqual(owner, "one")
+            XCTAssertTrue(allowed())
+            checks += 1
+            previous = allowed
+        }
+        room.bus.postDevice = { _, _, allowed, beforeWrite in
+            XCTAssertTrue(allowed())
+            XCTAssertFalse(previous?() ?? true)
+            try beforeWrite()
+            posts += 1
+        }
+        _ = try await room.command(.schedule, time.fields)
+        time.offset = 0
+        room.bus.link.status = .offline
+        room.model.tick()
+        try await settle { checks == 1 }
+        time.elapsed = time.elapsed.advanced(by: .seconds(14))
+        room.model.tick()
+        await Task.yield()
+        XCTAssertEqual(checks, 1)
+        room.bus.link.suspended = true
+        room.bus.link.status = .ready
+        time.elapsed = time.elapsed.advanced(by: .seconds(1))
+        room.model.tick()
+        try await settle { checks == 2 }
+        XCTAssertEqual(posts, 0)
+        time.offset = 240
+        time.elapsed = time.elapsed.advanced(by: .seconds(225))
+        room.model.tick()
+        XCTAssertFalse(room.model.delivery.busy)
+        XCTAssertFalse(previous?() ?? true)
+        XCTAssertEqual(room.model.library.pendingNotices?["weekly"]?.attempts, 0)
+        room.bus.link.suspended = false
+        time.offset += 30
+        room.model.retry()
+        try await settle { !room.model.delivery.busy }
+        XCTAssertEqual(posts, 1)
+        XCTAssertNil(room.model.library.pendingNotices)
+        time.offset = 0
+        room.model.retry()
+        XCTAssertFalse(room.model.delivery.busy)
+        XCTAssertEqual(posts, 1)
+    }
+
+    @MainActor
+    func testPermissionOffAndOnInvalidatesWaiterAndItsSavedRetry() async throws {
+        let time = NoticeClock()
+        let room = time.room()
+        defer { room.close() }
+        var previous: (@MainActor () -> Bool)?
+        room.bus.prepareNotice = { _, allowed in previous = allowed }
+        room.bus.postDevice = { _, _, _, _ in XCTFail("Permission changed during the wait") }
+        _ = try await room.command(.schedule, time.fields)
+        time.offset = 0
+        room.bus.link.status = .reconnecting
+        room.model.tick()
+        try await settle { previous != nil }
+        let stillAllowed = try XCTUnwrap(previous)
+        XCTAssertTrue(stillAllowed())
+        room.bus.presenceAllowed = false
+        room.bus.presenceAllowed = true
+        XCTAssertFalse(stillAllowed())
+        room.model.tick()
+        room.bus.link.status = .ready
+        time.offset = 310
+        room.model.retry()
+        XCTAssertFalse(room.model.delivery.busy)
+        XCTAssertNil(room.model.library.pendingNotices)
+    }
+
+    @MainActor
+    func testLostSubscriptionThenRejectedDestinationThenOneAcknowledgementAcrossRestarts() async throws {
+        let time = NoticeClock()
+        let room = time.room()
+        defer { room.close() }
+        let store = RoomArchive(root: room.root, scope: "one")
+        var threads = [UUID]()
+        var accepted = 0
+        room.bus.postDevice = { message, thread, allowed, submit in
+            let disk = try store.load()
+            XCTAssertEqual(disk.attempted["weekly"], 20260105)
+            XCTAssertNil(disk.pendingNotices)
+            XCTAssertEqual(disk.deviceChat, thread)
+            XCTAssertTrue(message.contains("Monday brief"))
+            XCTAssertTrue(allowed())
+            threads.append(thread)
+            if threads.count == 1 { throw LinkFailure.closed }
+            try submit()
+            if threads.count == 2 { throw LinkFailure.http(410, nil) }
+            accepted += 1
+        }
+        _ = try await room.command(.schedule, time.fields)
+        for index in 1...3 {
+            time.offset = Double(index - 1) * 30
+            room.model.retry()
+            try await settle { !room.model.delivery.busy }
+            XCTAssertEqual(threads.count, index)
+            let disk = try store.load()
+            if index < 3 {
+                XCTAssertEqual(disk.pendingNotices?["weekly"]?.attempts, index)
+                XCTAssertEqual(disk.deviceChat, index == 1 ? threads.first : nil)
+            } else {
+                XCTAssertNil(disk.pendingNotices)
+            }
+        }
+        XCTAssertEqual(threads.first, threads.dropFirst().first)
+        XCTAssertNotEqual(threads.first, threads.last)
+        for offset in [0.0, 90, 300, 3600] {
+            time.offset = offset
+            room.model.retry()
+            XCTAssertFalse(room.model.delivery.busy)
+        }
+        XCTAssertEqual(threads.count, 3)
+        XCTAssertEqual(accepted, 1)
+        XCTAssertEqual(room.bus.link.selection, "Main")
+    }
+
+    @MainActor
+    func testPreflightRetryLimitAndUncertainDeliverySurviveRestartAndRollback() async throws {
+        for failure: LinkFailure in [.busy, .uncertain, .timeout, .http(502, nil), .http(429, 60)] {
+            let time = NoticeClock()
+            let room = time.room()
+            defer { room.close() }
+            var sends = 0
+            room.bus.postDevice = { _, _, _, submit in
+                sends += 1
+                if failure != .busy && failure != .uncertain { try submit() }
+                throw failure
+            }
+            _ = try await room.command(.schedule, time.fields)
+            for offset in [0.0, 30, 60, 90, 120, 180, 600, 0, 3600] {
+                time.offset = offset
+                room.model.retry()
+                try await settle { !room.model.delivery.busy }
+                if failure == .http(429, 60), offset == 30 { XCTAssertEqual(sends, 1) }
+            }
+            let retryable = failure == .busy || failure == .http(429, 60)
+            XCTAssertEqual(sends, retryable ? 3 : 1)
+            XCTAssertNil(room.model.library.pendingNotices)
+            XCTAssertEqual(room.model.library.attempted["weekly"], 20260105)
+        }
+    }
+
+    @MainActor
+    func testReplacedOrRemovedScheduleDoesNotInheritRejectedMessage() async throws {
+        for remove in [false, true] {
+            let time = NoticeClock()
+            let room = time.room()
+            defer { room.close() }
+            var messages = [String]()
+            room.bus.postDevice = { message, _, _, _ in
+                messages.append(message)
+                throw LinkFailure.closed
+            }
+            _ = try await room.command(.schedule, time.fields)
+            time.offset = 0
+            room.model.tick()
+            try await settle { !room.model.delivery.busy }
+            XCTAssertEqual(room.model.library.pendingNotices?["weekly"]?.attempts, 1)
+            time.offset = 1
+            if remove {
+                _ = try await room.command(.cancel, ["name": "weekly"])
+            } else {
+                var fields = time.fields
+                fields["request"] = "Revised request"
+                _ = try await room.command(.schedule, fields)
+            }
+            time.offset = 60
+            room.model.retry()
+            XCTAssertNil(room.model.library.pendingNotices)
+            XCTAssertFalse(room.model.delivery.busy)
+            XCTAssertEqual(messages.count, 1)
+            time.offset = time.week
+            room.model.tick()
+            try await settle { !room.model.delivery.busy }
+            XCTAssertEqual(messages.count, remove ? 1 : 2)
+            if !remove {
+                XCTAssertTrue(messages.last?.contains("Revised request") == true)
+                XCTAssertFalse(messages.last?.contains("Monday brief") == true)
+            }
         }
     }
 

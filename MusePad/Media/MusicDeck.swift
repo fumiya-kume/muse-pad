@@ -52,9 +52,9 @@ struct MusicPauseReceipt {
     private var listedRevision: UUID?
     private var acceptingUntil = 0.0
     private var missingSince: Double?
-    private var pausedSince: Double?
+    private var presentation = MusicPresentation()
     private var lastUpdate = 0.0
-    private var lastPlaying = -Double.infinity
+    private var playhead = MusicPlayhead()
     private var externalChangePending = false
     private struct PendingChange {
         let id = UUID()
@@ -83,10 +83,20 @@ struct MusicPauseReceipt {
     @Published var accessProblem: String?
     @Published var ownerBusy = false
     var playing: Bool { state == "playing" }
+    var labels: MusicCardLabels {
+        MusicCardLabels(selected: identity != nil, playing: playing, title: title, artist: artist,
+                        queueIndex: current, queueCount: selected.count)
+    }
+    var hasSelection: Bool { labels.hasSelection }
+    var clockPosition: Double? {
+        guard let duration, let media else { return nil }
+        return playhead.displayed(at: media.now, duration: duration)
+    }
+    var displayTitle: String { labels.title ?? "" }
     var canControl: Bool {
         player != nil && identity != nil && authorized && media?.choices.controlMusic == true
     }
-    var canList: Bool { player != nil && missingSince == nil && current != nil && !selected.isEmpty }
+    var canList: Bool { player != nil && missingSince == nil && labels.queueIndex != nil && !selected.isEmpty }
     var libraryPermitted: Bool { MPMediaLibrary.authorizationStatus() == .authorized }
     var selection: [MPMediaItem] { selected }
     var hasCurrentOwner: Bool { media?.hasCurrentOwner == true }
@@ -102,6 +112,7 @@ struct MusicPauseReceipt {
     }
 
     func newConversation() {
+        switching = nil
         conversation = UUID()
         echoes = MusicEchoes()
     }
@@ -197,6 +208,13 @@ struct MusicPauseReceipt {
     func phonePriority(_ busy: Bool) {
         guard busy != phoneActive else { return }
         phoneActive = busy
+        if let media {
+            presentation.phone(active: busy, at: media.now)
+            if busy {
+                media.bus.media.playing = false
+                externalChangePending = false
+            }
+        }
         if busy {
             // A short gap between observations can schedule a resume.
             // Keep the original receipt only while the exact pause still holds.
@@ -242,9 +260,10 @@ struct MusicPauseReceipt {
         duration = nil
         state = "unknown"
         missingSince = nil
-        pausedSince = nil
+        presentation = MusicPresentation()
+        playhead = MusicPlayhead()
+        if phoneActive, let media { presentation.phone(active: true, at: media.now) }
         externalChangePending = false
-        lastPlaying = -.infinity
         switching = nil
         accessProblem = nil
         ownerBusy = false
@@ -299,7 +318,6 @@ struct MusicPauseReceipt {
             (time - pause.pausedAt > 0.5 && player.playbackState != .paused) {
             cancelResume()
         }
-        let priorState = state
         let newState: String
         switch player.playbackState {
         case .playing: newState = "playing"
@@ -309,15 +327,20 @@ struct MusicPauseReceipt {
         default: newState = "unknown"
         }
         if state != newState { state = newState }
-        if playing { lastPlaying = time; pausedSince = nil }
-        else if pausedSince == nil { pausedSince = time }
-        let pose = !media.bus.phoneBusy && !media.conditions.phoneBusy && (playing || time - lastPlaying < 4)
-        if media.bus.media.playing != pose { media.bus.media.playing = pose }
-        guard let item = player.nowPlayingItem else {
+        if media.bus.player == nil {
+            media.bus.player = { [unowned self] in AnyView(MusicCard(deck: self)) }
+        }
+        let nowPlaying = player.nowPlayingItem
+        let appearance = presentation.update(song: nowPlaying?.persistentID, playing: playing, at: time)
+        let motion = appearance.motion && !media.bus.phoneBusy && !media.conditions.phoneBusy
+        if media.bus.media.playing != motion { media.bus.media.playing = motion }
+        if appearance.relinquishFocus { media.bus.dismissPlayer() }
+        guard let item = nowPlaying else {
             if missingSince == nil { missingSince = time }
             position = nil
             duration = nil
-            if time - (missingSince ?? time) >= 3 {
+            playhead = MusicPlayhead()
+            if time - (missingSince ?? time) >= 3 && (identity != nil || !selected.isEmpty) {
                 identity = nil
                 title = nil
                 artist = nil
@@ -325,7 +348,6 @@ struct MusicPauseReceipt {
                 artwork = nil
                 discardQueue()
                 media.bus.media.playerTitle = nil
-                if media.bus.player != nil { media.bus.dismissPlayer(); media.bus.player = nil }
             }
             return
         }
@@ -339,8 +361,10 @@ struct MusicPauseReceipt {
             identity = nextID
             artwork = item.artwork?.image(at: CGSize(width: 500, height: 500))
         }
-        let seconds = player.currentPlaybackTime
-        position = seconds.isFinite && seconds >= 0 ? seconds : nil
+        if songChanged { playhead = MusicPlayhead() }
+        playhead.observe(position: player.currentPlaybackTime, rate: Double(player.currentPlaybackRate),
+                         playing: playing, at: time)
+        position = playhead.position
         let length = item.playbackDuration
         duration = length.isFinite && length > 0 ? length : nil
         if !selected.isEmpty {
@@ -353,22 +377,12 @@ struct MusicPauseReceipt {
             } else { current = nil }
         }
         if showingQueue && time >= queueUntil { showingQueue = false }
-        let timeout = pausedSince.map { time - $0 >= 120 } ?? false
-        if timeout {
-            if media.bus.player != nil { media.bus.dismissPlayer(); media.bus.player = nil }
-            if media.bus.media.playerTitle != nil { media.bus.media.playerTitle = nil }
-            return
-        }
-        if media.bus.player == nil {
-            media.bus.player = { [unowned self] in AnyView(MusicCard(deck: self)) }
-        }
-        let label = [title, artist].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-        let strip = label.isEmpty ? source : label
+        let label = [displayTitle, labels.artist].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let strip: String? = appearance.allowAutomaticFocus ? label : nil
         if media.bus.media.playerTitle != strip { media.bus.media.playerTitle = strip }
-        if songChanged || (priorState != "playing" && playing) || externalChangePending {
-            externalChangePending = false
-            if !showingQueue { spotlight(touch: false) }
-        }
+        let automatic = songChanged || appearance.resumed || externalChangePending
+        externalChangePending = false
+        if appearance.allowAutomaticFocus && automatic && !showingQueue { spotlight(touch: false) }
     }
 
     func spotlight(touch: Bool) {
@@ -535,7 +549,12 @@ struct MusicPauseReceipt {
                 player.play()
             }
         }
-        if action == .play { showingQueue = false; pausedSince = nil }
+        if action == .pause {
+            presentation.pause(at: media.now)
+            media.bus.media.playing = false
+            externalChangePending = false
+        }
+        if action == .play { showingQueue = false; presentation.play() }
         if selectedID != nil { showingQueue = false }
         if origin != .remote && dispatch.outcome == .sent {
             echoes.dispatchedLocally(action, scope: context, now: media.now)
@@ -549,7 +568,9 @@ struct MusicPauseReceipt {
             for _ in 0..<20 {
                 try await Task.sleep(nanoseconds: 100_000_000)
                 guard media.generation == token, media.owner == media.bus.link.owner, authorized,
-                      origin != .remote || media.choices.controlMusic else {
+                      active?() != false, switching?.id == pending.id, scope(media) == context,
+                      !media.bus.phoneBusy, !media.conditions.phoneBusy, !media.interrupted,
+                      origin == .touch || media.choices.controlMusic else {
                     throw RoomFailure("Music permission or session changed.")
                 }
                 if dispatch.confirmed(player.nowPlayingItem.map { Self.track($0) }) != nil { break }

@@ -49,7 +49,8 @@ struct PhoneReadPermit {
               !state.nearby || now.nearby, !now.trusted || now.nearby,
               state.preferences == now.preferences, !now.preferences.requiresPhone || now.nearby,
               review.operation?.readScope == scope, date >= review.created,
-              date < review.deadline, instant < review.limit else { return false }
+              date < review.deadline.addingTimeInterval(Double(review.measurementSeconds)),
+              instant < review.limit.advanced(by: .seconds(review.measurementSeconds)) else { return false }
         switch now.preferences.reads[scope] {
         case .blocked: return false
         case .ask: guard approvedOnce else { return false }
@@ -57,6 +58,10 @@ struct PhoneReadPermit {
         }
         let earliest = date.addingTimeInterval(-PhoneHistory.maximumAge)
         switch scope {
+        case .light, .proximity:
+            // The owner, data revision, sample age and device session are
+            // additionally checked by the environment provider at the write.
+            return true
         case .contacts:
             return contactsAllowed && (1...32).contains(now.preferences.selectedContacts.count)
         case .notifications:
@@ -78,6 +83,15 @@ struct PhoneReview: Identifiable {
     var locked: Bool
     var deadline: Date { created.addingTimeInterval(40) }
     var current: Bool { ContinuousClock.now < limit && Date.now < deadline }
+    /// Applies after a valid answer only. The decision itself always expires
+    /// at forty seconds, including when owner verification is in progress.
+    var measurementSeconds: Int {
+        switch operation {
+        case .nearby: return 20
+        case .nearbyLog, .lightNow, .lightLog: return 10
+        default: return 0
+        }
+    }
     var local: Bool { operation == nil }
 
     init(operation: PhoneOperation?, choices: [PhoneChoice], locked: Bool,
@@ -99,7 +113,7 @@ struct PhoneReview: Identifiable {
             return choices.isEmpty && operation?.readScope != nil
         case .dial(let selected):
             guard (1...8).contains(choices.count), choices.contains(selected) else { return false }
-            if case .call? = operation { return true }
+            if case .call? = operation { return choices.count == 1 }
             return local
         default: return false
         }
