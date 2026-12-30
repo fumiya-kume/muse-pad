@@ -122,17 +122,26 @@ struct CardLayout: Codable, Equatable {
 }
 
 struct SpacePixels: Codable, Equatable {
+    static let displayLimit = 4_096
     let width: Int
     let height: Int
 
-    init(_ width: Int, _ height: Int, panorama: Bool) throws {
-        guard (1...16_384).contains(width), (1...16_384).contains(height),
-              width * height <= 32_000_000 else { throw RoomFailure("Excessive or invalid dimensions") }
+    init(_ width: Int, _ height: Int, panorama: Bool, movie: Bool = false) throws {
+        guard width > 0, height > 0 else { throw RoomFailure("Invalid dimensions") }
+        // Compare before multiplying. Even an invalid header that names
+        // two machine-sized dimensions must be safe to inspect.
+        let budget = movie ? 32_000_000 : 40_000_000
+        guard width <= budget / height, max(width, height) <= 16_384 else { throw SpaceInput.tooLarge }
         self.width = width
         self.height = height
         if panorama, ![2.0, 3.0].contains(where: { abs(ratio - $0) <= 0.030001 }) {
             throw RoomFailure("Expected a 2:1 or 3:1 panorama")
         }
+    }
+
+    /// Decoded property lists bypass the validating initializer.
+    func safeForDisplay(panorama: Bool) -> Bool {
+        (try? SpacePixels(width, height, panorama: panorama)) != nil
     }
 
     var ratio: Double { Double(width) / Double(height) }

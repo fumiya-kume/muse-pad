@@ -67,7 +67,7 @@ enum SpaceOperation: String, CaseIterable {
             optional = ["side": side, "size": size, "words": words,
                         "from": Field(.string, "Daily start HH:MM, supplied with to"),
                         "to": Field(.string, "Daily end HH:MM, supplied with from"),
-                        "hosts": Field(.array, "At most eight exact public host names")]
+                        "hosts": Field(.array, "Up to eight exact public host names as strings. Legacy comma-separated text is accepted.")]
             budget = 120
         case .refresh:
             description = "Replace only data.json inside a saved ZIP. Supply a JSON object or array up to 256 KiB."
@@ -107,26 +107,19 @@ enum SpaceOperation: String, CaseIterable {
 }
 
 enum RoomDesign {
-    static func dimensions(half: Bool) -> String { half ? "1024x512" : "2048x1024" }
+    static let screen = "2:1 panorama, 2048x1024 reference canvas, 1366x1024 center crop, swipe to pan left and right"
 
-    static func screen(half: Bool) -> String {
-        let crop = half ? "682x512" : "1366x1024"
-        return "\(dimensions(half: half)) panorama, center crop \(crop), swipe to pan left and right"
-    }
-
-    static func brief(half: Bool) -> String {
-        func px(_ n: Int) -> Int { half ? Int((Double(n) / 2).rounded()) : n }
-        return """
-        MusePad room design · \(screen(half: half)).
-        Draw a unified landscape in full color, at a stable 2:1 size. All positions are pixels from the upper left.
-        At rest the visible region is x \(px(341))–\(half ? 853 : 1707), full height. Put Muse on x \(px(1024)), head near y \(px(92)), feet near y \(px(963)). Keep natural movement inside x \(px(830))–\(px(1218)). Keep face and body recognizable in a narrow center crop.
-        Reserve upper left x \(px(341))–\(px(855)), y 0–\(px(260)) for time and date, upper right x \(px(1530))–\(px(1707)), y 0–\(px(170)) for settings, and y \(px(875))–\(px(1024)) for the lower controls. A pan puts Muse on the open half. Keep left x 0–\(px(740)) and right x \(px(1308))–\(px(2048)) quiet for glass panels, conversation and tall cards. Avoid detailed objects behind captions, especially in the lower half of narrow views.
-        Agree on setting, mood, light, furniture and first actions. Explain cost and get agreement before every generation or remake. First review the empty interior, then review the current avatar and room painted as one scene. Keep both stills for the owner. Wait for approval of both before making movies. Leave all UI, writing, captions, labels and reflections of controls out.
-        Use the same full-color reference for each shot. Begin with no more than six daytime clips, usually a seamless 5–10 second H.264 MP4 idle loop plus connect, listen, think, speak and sleep. Later batches of six or fewer may add music, incoming, actions or -night variants on request. A new day background retires the night background.
-        Keep identity, scale, clothes, furniture, palette, horizon and camera fixed. Start and finish in a common neutral pose. Animate genuine centered movement with head and feet in frame. Avoid reversal, zooming stills, cutouts or extra figures.
-        Inspect first, middle and last frames for alignment, body proportions and colors. Allow about 6% of subject height for measurement variation. Correct a slight constant offset across the entire shot only. Redesign visible mismatches with at most two retries, then explain deviations and identify the closest result. Never stretch playback. Review again after an avatar change.
-        """
-    }
+    static let brief = """
+    MusePad room design · \(screen).
+    Use one unified full-color landscape. These pixel coordinates describe framing from the upper left. Confirm available output and price with the creator before ordering.
+    Center view x 341–1707 shows the full height. Put Muse on x 1024, head near y 92, feet near y 963. Keep natural movement inside x 830–1218 and the face recognizable in a narrow center crop.
+    The left view spans x 0–1366 with Muse on its right. The right view spans x 682–2048 with Muse on its left. Leave x 0–740 and x 1308–2048 quiet for glass cards and conversation captions. Leave the lower half clear behind portrait captions.
+    Reserve upper left x 341–855, y 0–260 for the clock and date, upper right x 1530–1707, y 0–170 for settings, and y 875–1024 for lower controls.
+    Agree on setting, mood, light, furniture and first actions. Explain cost and get agreement before every generation or remake. First review the empty interior, then review the current avatar and room painted as one scene. Keep both stills for the owner. Wait for approval of both before making movies. Leave all UI, writing, captions, labels and reflections of controls out.
+    Use the same full-color reference for each shot. Begin with no more than six daytime clips, usually a seamless 5–10 second H.264 MP4 idle loop plus connect, listen, think, speak and sleep. Later batches of six or fewer may add music, incoming, actions or -night variants on request. A new day background retires the night background.
+    Keep identity, scale, clothes, furniture, palette, horizon and camera fixed. Start and finish in a common neutral pose. Animate genuine centered movement with head and feet in frame. Avoid reversal, zooming stills, cutouts or extra figures.
+    Compare the first, middle and last frames of the motion sample and delivered movie against the same reference. Check round objects stay round, furniture shape and position, head-to-body proportions, colors and the margins above and below Muse. Allow about 6% of subject height for measurement variation. Reject stretched axes or unexpected clipping of the ceiling, floor, head or feet. Correct a slight constant offset across the entire shot only. Limit corrections to two retries, with separate owner consent before each paid attempt. Then stop, identify the closest result and explain deviations. Never stretch playback. Review again after an avatar change.
+    """
 
     static let widgets = """
     Use display.card for a short pinned note. Use widget.save for a 448x280 CSS card, or size full for 448x360. Make short white text on transparent glass in a system font with Japanese support. The iPad draws edges and handles swipes. Avoid buttons, scrolling and multiple viewport declarations. Use a PNG, JPEG or WebP up to 4 MiB, UTF-8 HTML up to 2 MiB or ZIP up to 4 MiB with index.html and local files (100 entries, 12 MiB expanded). Fetch relative data.json and update via widget.save_data with a JSON object or array up to 256 KiB. Use from and to together for local hours. Add up to five short words for speech. Right-side scheduled panels leave active conversations alone. widget.show and widget.hide control temporary display. A user widget called music_player takes precedence over the native player.

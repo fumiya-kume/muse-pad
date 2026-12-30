@@ -2,6 +2,24 @@ import XCTest
 @testable import MusePad
 
 final class WidgetAccessTests: XCTestCase {
+    func testLegacyListUsesExactSameHostPolicyAsArray() throws {
+        let eight = (1...8).map { "data\($0).example.org" }
+        let list = eight + ["DATA3.EXAMPLE.ORG.", "https://data4.example.org/path"]
+        XCTAssertEqual(try WidgetHost.parse(list), eight)
+        XCTAssertEqual(try WidgetHost.parse(list.joined(separator: ", ")), eight)
+        for bad in ["extra.example.org", "local", "host.local", "*.example.org", "", "bad@a.example.org"] {
+            let invalid = list + [bad]
+            XCTAssertThrowsError(try WidgetHost.parse(invalid))
+            XCTAssertThrowsError(try WidgetHost.parse(invalid.joined(separator: ",")))
+        }
+        XCTAssertThrowsError(try WidgetHost.parse(["a.example.org,b.example.org"]))
+        XCTAssertThrowsError(try WidgetHost.parse("a.example.org,,b.example.org"))
+        var grant = WidgetAccess(requesting: eight)
+        XCTAssertThrowsError(try grant.decide(.remember, hosts: [eight[0], "other.example.org"],
+                                             revision: grant.revision))
+        XCTAssertTrue(grant.allowed.isEmpty)
+    }
+
     func testHostControls() throws {
         XCTAssertEqual(try WidgetHost.parse(["Cloud.Example.org.", "https://cloud.example.org/data"]), ["cloud.example.org"])
         let invalid = ["*", "*.example.org", "bare", ".example.org", "d..example.org",

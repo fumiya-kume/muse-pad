@@ -7,6 +7,7 @@ struct WidgetCanvas: View {
     let url: URL
     let network: WidgetNetwork
     let current: @MainActor () -> Bool
+    @Environment(\.displayScale) private var displayScale
     @State private var page: WidgetPage?
     @State private var image: CGImage?
     @State private var failed = false
@@ -41,7 +42,9 @@ struct WidgetCanvas: View {
         .accessibilityLabel(panel.name)
         .task(id: panel.asset.id) {
             if panel.asset.kind == .image {
-                let result = await RoomPictures.image(url, maximum: 1536)
+                guard panel.asset.pixels?.safeForDisplay(panorama: false) != false else { failed = true; return }
+                let maximum = min(CGFloat(SpacePixels.displayLimit), CGFloat(CardLayout.width) * displayScale)
+                let result = await RoomPictures.image(url, maximum: Int(maximum.rounded(.up)), panorama: false)
                 guard !Task.isCancelled, current() else { return }
                 image = result
                 failed = result == nil

@@ -8,6 +8,39 @@ import CoreGraphics
 /// Author-supplied pictures and local movies are verified before any index commit.
 /// Playback receives only the video track, even when a source also contains audio.
 enum RoomPictures {
+    private static func source(_ data: Data) throws -> CGImageSource {
+        // Check the fixed PNG header first. ImageIO can decline extremely
+        // long rows before making metadata available to the caller.
+        if data.count >= 24,
+           data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]) {
+            func number(_ offset: Int) -> Int {
+                data.dropFirst(offset).prefix(4).reduce(0) { $0 << 8 | Int($1) }
+            }
+            _ = try SpacePixels(number(16), number(20), panorama: false)
+        }
+        guard let source = CGImageSourceCreateWithData(data as CFData,
+                [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) > 0, CGImageSourceGetStatus(source) == .statusComplete
+        else { throw SpaceInput.unsupported }
+        return source
+    }
+
+    private static func dimensions(_ source: CGImageSource, panorama: Bool) throws -> SpacePixels {
+        guard let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = info[kCGImagePropertyPixelWidth] as? Int,
+              let h = info[kCGImagePropertyPixelHeight] as? Int else { throw SpaceInput.unsupported }
+        let rotated = (5...8).contains(info[kCGImagePropertyOrientation] as? Int ?? 1)
+        return try SpacePixels(rotated ? h : w, rotated ? w : h, panorama: panorama)
+    }
+
+    static func inspectSiteImages(_ files: [String: Data]) throws {
+        for (file, data) in files {
+            let ext = (file as NSString).pathExtension.lowercased()
+            guard ext == "gif" || SpaceInput.imageFormats.contains(ext) else { continue }
+            _ = try dimensions(source(data), panorama: false)
+        }
+    }
+
     static func inspectImage(_ data: Data, ext: String, panorama: Bool) async throws -> RoomAsset {
         let limit = try SpaceInput.limit(for: ext, widget: !panorama)
         try SpaceInput.checkSize(data, max: limit)
@@ -18,15 +51,11 @@ enum RoomPictures {
         case "webp": expected = .webP
         default: throw SpaceInput.unsupported
         }
-        guard let source = CGImageSourceCreateWithData(data as CFData,
-                                                      [kCGImageSourceShouldCache: false] as CFDictionary),
-              CGImageSourceGetCount(source) == 1, CGImageSourceGetStatus(source) == .statusComplete,
-              let type = CGImageSourceGetType(source), type as String == expected.identifier,
-              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let w = info[kCGImagePropertyPixelWidth] as? Int,
-              let h = info[kCGImagePropertyPixelHeight] as? Int else { throw SpaceInput.unsupported }
-        let rotated = (5...8).contains(info[kCGImagePropertyOrientation] as? Int ?? 1)
-        let pixels = try SpacePixels(rotated ? h : w, rotated ? w : h, panorama: panorama)
+        let source = try Self.source(data)
+        guard CGImageSourceGetCount(source) == 1,
+              let type = CGImageSourceGetType(source), type as String == expected.identifier
+        else { throw SpaceInput.unsupported }
+        let pixels = try dimensions(source, panorama: panorama)
         try Task.checkCancellation()
         guard thumbnail(source, maximum: 2048) != nil, CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
         else { throw RoomFailure("Damaged picture") }
@@ -34,17 +63,25 @@ enum RoomPictures {
     }
 
     private static func thumbnail(_ source: CGImageSource, maximum: Int) -> CGImage? {
-        let options: [CFString: Any] = [kCGImageSourceThumbnailMaxPixelSize: maximum,
+        let bound = min(SpacePixels.displayLimit, max(1, maximum))
+        let options: [CFString: Any] = [kCGImageSourceThumbnailMaxPixelSize: bound,
                                         kCGImageSourceCreateThumbnailFromImageAlways: true,
                                         kCGImageSourceCreateThumbnailWithTransform: true,
                                         kCGImageSourceShouldCacheImmediately: true]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        guard let result = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              max(result.width, result.height) <= bound else { return nil }
+        return result
     }
 
-    static func image(_ url: URL, maximum: Int) async -> CGImage? {
-        guard url.isFileURL, !Task.isCancelled, let source = CGImageSourceCreateWithURL(
-            url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
-        return thumbnail(source, maximum: min(6144, max(128, maximum)))
+    static func image(_ url: URL, maximum: Int, panorama: Bool = true) async -> CGImage? {
+        let limit = (panorama ? 8 : 4) * SpaceInput.mib
+        guard url.isFileURL, !Task.isCancelled,
+              let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        guard let data = try? file.read(upToCount: limit + 1), data.count <= limit,
+              let source = try? Self.source(data), CGImageSourceGetCount(source) == 1,
+              (try? dimensions(source, panorama: panorama)) != nil, !Task.isCancelled else { return nil }
+        return thumbnail(source, maximum: maximum)
     }
 
     static func movie(_ url: URL) -> AVURLAsset {
@@ -73,7 +110,7 @@ enum RoomPictures {
             else { throw RoomFailure("Use an H.264 movie") }
             for description in formats {
                 let native = CMVideoFormatDescriptionGetDimensions(description)
-                _ = try SpacePixels(Int(native.width), Int(native.height), panorama: false)
+                _ = try SpacePixels(Int(native.width), Int(native.height), panorama: false, movie: true)
             }
             let (natural, transform) = try await track.load(.naturalSize, .preferredTransform)
             let rotated = natural.applying(transform)
@@ -82,7 +119,7 @@ enum RoomPictures {
                 throw RoomFailure("Invalid movie dimensions")
             }
             let shape = try SpacePixels(Int(abs(rotated.width).rounded()), Int(abs(rotated.height).rounded()),
-                                        panorama: true)
+                                        panorama: true, movie: true)
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: 192, height: 96)

@@ -24,7 +24,7 @@ extension MuseContent {
         }
         switch operation {
         case .brief:
-            return ["brief": RoomDesign.brief(half: half)]
+            return ["brief": RoomDesign.brief]
         case .background, .add:
             let path = try SpaceInput.string(fields["path"])
             let slot: RoomSlot
@@ -37,10 +37,8 @@ extension MuseContent {
                                               "width": shape.width, "height": shape.height]
             if operation == .background {
                 values["kind"] = asset.kind.rawValue
-                values["shown_now"] = library.background(dark: bus.conditions.night) == asset &&
-                    shot == nil && library.loop(phase: bus.conditions.phase, dark: bus.conditions.night) == asset &&
-                    !bus.media.video && !bus.browserVisible
-                values["screen"] = RoomDesign.screen(half: half)
+                values["shown_now"] = displayedScene == asset && !bus.media.video && !bus.browserVisible
+                values["screen"] = RoomDesign.screen
             }
             return values
         case .clear:

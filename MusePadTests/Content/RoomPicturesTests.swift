@@ -52,17 +52,80 @@ final class RoomPicturesTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: control), data)
     }
 
-    private func png() throws -> Data {
+    private func png(width: Int = 320, height: Int = 160) throws -> Data {
         let bytes = NSMutableData()
-        let canvas = try XCTUnwrap(CGContext(data: nil, width: 320, height: 160, bitsPerComponent: 8,
+        let canvas = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         canvas.setFillColor(red: 0.2, green: 0.42, blue: 0.38, alpha: 1)
-        canvas.fill(CGRect(x: 0, y: 0, width: 320, height: 160))
+        canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
         let output = try XCTUnwrap(CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(output, try XCTUnwrap(canvas.makeImage()), nil)
         XCTAssertTrue(CGImageDestinationFinalize(output))
         return bytes as Data
+    }
+
+    func testStoredPictureUsesScaleBoundAndNeverExceeds4096() async throws {
+        let file = try inbox().appendingPathComponent("large.room")
+        try png(width: 4_200, height: 2_100).write(to: file, options: [.atomic, .completeFileProtection])
+        let big = await RoomPictures.image(file, maximum: Int.max)
+        XCTAssertEqual(big?.width, 4_096)
+        XCTAssertEqual(big?.height, 2_048)
+        let small = await RoomPictures.image(file, maximum: 512)
+        XCTAssertEqual(small?.width, 512)
+        XCTAssertEqual(small?.height, 256)
+    }
+
+    @MainActor
+    func testOversizedHeadersKeepCurrentSceneAndWidgetAndAreSafeToRemoveOnRestart() async throws {
+        let f = RoomFixture()
+        defer { f.close() }
+        let original = try png()
+        f.source["room.png"] = original
+        _ = try await f.command(.background, ["path": "room.png"])
+        _ = try await f.command(.save, ["path": "room.png", "name": "sky"])
+        let previous = f.model.library
+        for (width, height) in [(9_000, 4_500), (1, 40_000_001), (4_294_967_295, 4_294_967_295)] {
+            // Only the size declaration is needed. The pixel check precedes all decoding.
+            var bytes = original
+            for (i, number) in [width, height].enumerated() {
+                let offset = 16 + i * 4
+                bytes.replaceSubrange(offset..<(offset + 4), with:
+                    [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: number >> $0) })
+            }
+            f.source["bad.png"] = bytes
+            XCTAssertThrowsError(try RoomPictures.inspectSiteImages(["nested/image.png": bytes])) { error in
+                XCTAssertEqual((error as? RoomFailure)?.reason, SpaceInput.tooLarge.reason)
+            }
+            for op in [SpaceOperation.background, .save] {
+                var args: RoomCommand.Object = ["path": "bad.png"]
+                if op == .save { args["name"] = "sky" }
+                do {
+                    _ = try await f.command(op, args)
+                    XCTFail("Oversized picture replaced valid content")
+                } catch let error as RoomFailure {
+                    XCTAssertEqual(error.reason, SpaceInput.tooLarge.reason)
+                }
+                XCTAssertEqual(f.model.library, previous)
+            }
+        }
+
+        let unsafe = try JSONDecoder().decode(SpacePixels.self, from: Data(#"{"width":9000,"height":4500}"#.utf8))
+        let bytes = try XCTUnwrap(f.source["bad.png"])
+        let old = RoomAsset(.image, bytes: bytes.count, pixels: unsafe)
+        let archive = try XCTUnwrap(f.model.archive)
+        let file = try archive.stage(bytes, as: old.id)
+        try f.model.commit { $0.day = old }
+        f.model.retry()
+        XCTAssertFalse(f.bus.customScene)
+        XCTAssertTrue(f.model.available)
+        XCTAssertNotNil(f.bus.contentSettings)
+        let picture = await RoomPictures.image(file, maximum: 512)
+        XCTAssertNil(picture)
+        try f.model.clear("day")
+        XCTAssertNil(f.model.library.day)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(f.model.library.panel("sky"), previous.panel("sky"))
     }
 
     func testStillFormatAndDisguisedMovie() async throws {
@@ -90,6 +153,56 @@ final class RoomPicturesTests: XCTestCase {
         try bytes.write(to: url, options: [.atomic, .completeFileProtection])
         XCTAssertEqual(try Data(contentsOf: url), bytes)
         return bytes
+    }
+
+    @MainActor
+    func testRoomReplacementDuringOneShotUsesLatestActivityAndOwner() async throws {
+        let f = RoomFixture()
+        defer { f.close() }
+        let archive = try XCTUnwrap(f.model.archive)
+        let epoch = f.model.epoch
+        f.source["day.png"] = try png()
+        _ = try await f.command(.background, ["path": "day.png", "time": "night"])
+        let old = try XCTUnwrap(f.model.library.night)
+        var state = f.bus.conditions
+        state.night = true
+        state.phase = .music
+        f.bus.update(state)
+        let actions = ["music", "connect", "speak", "wave"]
+        // Exercise selection independently of the video encoder and audio route.
+        for name in actions {
+            let asset = RoomAsset(.video, bytes: 1, pixels: try SpacePixels(1024, 512, panorama: true))
+            _ = try archive.stage(Data([1]), as: asset.id, movie: true)
+            try f.model.commit { try $0.putAction(asset, as: name) }
+        }
+        XCTAssertEqual(f.model.displayedScene, f.model.library.actions["music"])
+        _ = try await f.command(.play, ["name": "wave"])
+        let request = try XCTUnwrap(f.model.shot)
+        let saved = try await f.command(.background, ["path": "day.png"])
+        XCTAssertEqual(saved["shown_now"] as? Bool, false)
+        XCTAssertNil(f.model.library.night)
+        XCTAssertEqual(f.model.displayedScene, request.asset)
+        state.phase = .connect
+        f.bus.update(state)
+        state.phase = .speak
+        f.bus.update(state)
+        f.model.sceneEnded(request.asset, request: request.id, epoch: epoch, success: true)
+        XCTAssertEqual(f.model.displayedScene, f.model.library.actions["speak"])
+        for phase in [RoomPhase.music, .connect, .speak] {
+            state.phase = phase
+            f.bus.update(state)
+            _ = try await f.command(.background, ["path": "day.png"])
+            XCTAssertEqual(f.model.displayedScene, f.model.library.actions[phase.rawValue])
+        }
+        state.phase = .idle
+        f.bus.update(state)
+        f.model.sceneEnded(old, request: nil, epoch: epoch, success: false)
+        XCTAssertEqual(f.model.displayedScene, f.model.library.day)
+        XCTAssertNotEqual(f.model.displayedScene, old)
+        f.change(owner: "replacement")
+        f.model.sceneEnded(request.asset, request: request.id, epoch: epoch, success: true)
+        XCTAssertNil(f.model.displayedScene)
+        XCTAssertFalse(f.bus.customScene)
     }
 
     @MainActor

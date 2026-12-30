@@ -23,6 +23,9 @@ struct WidgetSite: Codable, Equatable {
         guard let index = contents["index.html"] else { throw RoomFailure("Missing index.html") }
         try SpaceInput.validateHTML(index)
         if let json = contents["data.json"] { try SpaceInput.validateJSON(json) }
+        #if os(iOS)
+        try RoomPictures.inspectSiteImages(contents)
+        #endif
         files = contents
     }
 
@@ -49,6 +52,9 @@ struct WidgetSite: Codable, Equatable {
         guard let data = try? Data(contentsOf: url), data.count <= 13 * SpaceInput.mib,
               let site = try? PropertyListDecoder().decode(Self.self, from: data),
               site.files["index.html"] != nil else { throw RoomFailure("Missing widget content") }
+        #if os(iOS)
+        try RoomPictures.inspectSiteImages(site.files)
+        #endif
         return site
     }
 

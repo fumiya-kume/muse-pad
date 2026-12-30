@@ -30,6 +30,17 @@ final class RoomLibraryTests: XCTestCase {
     }
 
     func testPictureLimitsAndMotion() throws {
+        _ = try SpacePixels(1024, 512, panorama: true)
+        _ = try SpacePixels(8_000, 5_000, panorama: false)
+        _ = try SpacePixels(8_800, 4_400, panorama: true)
+        XCTAssertThrowsError(try SpacePixels(8_800, 4_400, panorama: true, movie: true))
+        for (width, height) in [(8_000, 5_001), (1, 40_000_001), (Int.max, Int.max), (Int.max, 1)] {
+            XCTAssertThrowsError(try SpacePixels(width, height, panorama: false)) { error in
+                XCTAssertEqual((error as? RoomFailure)?.reason, SpaceInput.tooLarge.reason)
+            }
+        }
+        XCTAssertThrowsError(try SpacePixels(0, 10, panorama: false))
+        XCTAssertThrowsError(try SpacePixels(1, Int.min, panorama: false))
         _ = try SpacePixels(1440, 480, panorama: true)
         _ = try SpacePixels(2047, 1024, panorama: true)
         XCTAssertThrowsError(try SpacePixels(720, 720, panorama: true))

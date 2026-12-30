@@ -44,7 +44,6 @@ import UIKit
     private var awaitingErasure = false
     private let defaults: UserDefaults
     private let resetKey = "content.pendingErase"
-    private let halfKey = "content.half"
     private var previous = RoomConditions()
     private var pulse: Task<Void, Never>?
     let delivery = NoticeDelivery()
@@ -67,7 +66,6 @@ import UIKit
     @Published private(set) var problem = false
     @Published private(set) var prompt: Prompt?
     @Published private(set) var transfer: Transfer?
-    @Published private(set) var half: Bool
     private(set) var shot: Shot?
 
     init(root: URL = URL.applicationSupportDirectory.appending(path: "RoomContents", directoryHint: .isDirectory),
@@ -77,13 +75,12 @@ import UIKit
         self.erasure = erasure
         self.defaults = defaults
         self.now = now
-        half = defaults.bool(forKey: halfKey)
     }
 
     func install(in bus: RoomBus) {
         self.bus = bus
         bus.retain(self)
-        bus.guides["scene"] = RoomDesign.brief(half: half)
+        bus.guides["scene"] = RoomDesign.brief
         bus.guides["widgets"] = RoomDesign.widgets
         bus.guides["notices"] = RoomDesign.notices
         bus.offlineContents = { [weak self] in
@@ -219,13 +216,6 @@ import UIKit
         bus.selectedWidget = nil
         bus.customScene = false
         bus.contentRevision = UUID()
-    }
-
-    func selectHalf(_ value: Bool) {
-        guard available else { return }
-        defaults.set(value, forKey: halfKey)
-        half = value
-        bus?.guides["scene"] = RoomDesign.brief(half: value)
     }
 
     private func changed(_ state: RoomConditions) {
@@ -405,17 +395,26 @@ import UIKit
         refreshScene()
     }
 
+    // A one-shot owns only its playback token. Re-evaluate the live room,
+    // light and activity on completion, even if the base changed meanwhile.
+    var displayedScene: RoomAsset? {
+        guard available, let state = bus?.conditions else { return nil }
+        return visible(phase: state.phase, dark: state.night)
+    }
+
     private func visible(phase: RoomPhase, dark: Bool) -> RoomAsset? {
         if let shot { return shot.asset }
         let day = library.day, night = library.night
         let alternate = dark ? day : night
         let candidates = [library.loop(phase: phase, dark: dark), library.background(dark: dark), alternate]
-        return candidates.compactMap { $0 }.first { !sceneWarnings.contains($0.id) }
+        return candidates.compactMap { $0 }.first {
+            !sceneWarnings.contains($0.id) && ($0.kind != .image || $0.pixels?.safeForDisplay(panorama: true) != false)
+        }
     }
 
     private func refreshScene() {
         guard let bus else { return }
-        let show = available && visible(phase: bus.conditions.phase, dark: bus.conditions.night) != nil
+        let show = displayedScene != nil
         if bus.customScene != show { bus.customScene = show }
         bus.contentRevision = UUID()
     }
@@ -435,7 +434,7 @@ import UIKit
 
     func sceneEnded(_ asset: RoomAsset, request: UUID?, epoch captured: UUID, success: Bool) {
         guard available, epoch == captured, request == shot?.id else { return }
-        if let shot, shot.asset != asset { return }
+        guard displayedScene == asset else { return }
         if !success { sceneWarnings.insert(asset.id) }
         shot = nil
         refreshScene()

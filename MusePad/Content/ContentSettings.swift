@@ -57,7 +57,7 @@ struct ContentSettings: View {
                     Button(cabinText("Retry", "再試行")) { if session == model.epoch { model.retry() } }
                 }
             } else {
-                resolution
+                design
                 importer
                 collection
                 panels
@@ -95,22 +95,17 @@ struct ContentSettings: View {
                isPresented: $failure) { Button("OK") {} }
     }
 
-    private var resolution: some View {
+    private var design: some View {
         Section {
-            Picker(cabinText("New movies", "新しく作る動画"),
-                   selection: Binding(get: { model.half }, set: { value in
-                guard session == model.epoch else { return }
-                model.selectHalf(value)
-            })) {
-                Text(cabinText("Full · 2048 × 1024", "標準 · 2048 × 1024")).tag(false)
-                Text(cabinText("Half · 1024 × 512", "半分 · 1024 × 512")).tag(true)
-            }
-            .accessibilityIdentifier("content.resolution")
+            Label(cabinText("2:1 room panorama", "2:1 のパノラマ"), systemImage: "pano")
+                .accessibilityIdentifier("content.panorama")
+            Text(cabinText("Review the empty room, then the room with Muse. Confirm the price before each movie or remake.",
+                           "まず背景だけの絵、次にMuseがいる部屋の絵を確認してください。動画の作成や作り直しは、その都度料金を確認してから依頼します。"))
         } header: {
             Text(cabinText("Ask Muse to design a room", "Museに部屋を作ってもらう"))
         } footer: {
-            Text(cabinText("Full size gives sharper detail. Half size can cost less to generate. Existing files keep their original resolution.",
-                           "標準はより鮮明です。半分にすると生成費用を抑えられる場合があります。保存済みの画像や動画には影響しません。"))
+            Text(cabinText("Compare the start, middle and end with the motion sample. Check the furniture, circles, proportions and color. Look for missing edges near the ceiling, floor, head and feet. Stop after two retries.",
+                           "動きの見本と完成動画の冒頭・中盤・末尾で、家具や円の形、頭身、色を比べ、天井・床・頭・足先の欠けを確認します。やり直しは2回までにします。"))
         }
     }
 
@@ -164,10 +159,11 @@ struct ContentSettings: View {
         } footer: {
             VStack(alignment: .leading, spacing: 5) {
                 if destination != 2 {
-                    Text(cabinText("PNG, JPEG or WebP up to 8 MiB.", "PNG・JPEG・WebP は8 MiBまで。"))
+                    Text(cabinText("PNG, JPEG or WebP up to 8 MiB and 40 megapixels.",
+                                   "PNG・JPEG・WebP は8 MiBかつ4,000万画素まで。"))
                 }
-                Text(cabinText("H.264 MP4, M4V or 3GP up to 24 MiB and 15 minutes. Playback is silent. Use a 2:1 or 3:1 panorama up to 32 megapixels. MusePad keeps a private copy.",
-                               "H.264のMP4・M4V・3GPは24 MiBかつ15分まで。音声は再生しません。比率2:1か3:1の3200万画素までの素材をこのiPadにコピーします。"))
+                Text(cabinText("H.264 MP4, M4V or 3GP up to 24 MiB, 32 megapixels and 15 minutes. Playback is silent. MusePad keeps a private copy of your 2:1 or 3:1 panorama.",
+                               "H.264のMP4・M4V・3GPは24 MiB、3,200万画素、15分まで。音声は再生しません。比率2:1か3:1の素材をこのiPadにコピーします。"))
             }
         }
     }
