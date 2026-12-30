@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import Combine
 import WebKit
 
 struct BrowserTargets {
@@ -185,15 +186,31 @@ extension MuseBrowser {
         let recipient = BrowserRecipient(bus.link)
         let permission = bus.chatPermissionRevision
         let policy = bus.trainingPolicyRevision
+        // A phone can unlock Settings independently of the conversation gate.
+        // Bind only the initial review that actually uses this live proof.
+        let phoneProof = initial && bus.passcodeSet && bus.conditions.authorized && bus.trustedDevicePresent
+            ? bus.trainingPhoneRevision : nil
+        var proofObservation: AnyCancellable?
+        if phoneProof != nil {
+            proofObservation = bus.$trustedDevicePresent.removeDuplicates().dropFirst()
+                .sink { [weak self] present in
+                    guard !present, let self, self.operation == id else { return }
+                    self.decline()
+                }
+        }
+        defer { proofObservation?.cancel() }
         let stillCurrent: @MainActor () -> Bool = { [weak self, weak bus] in
             guard let self, let bus else { return false }
+            if let phoneProof, !bus.trustedDevicePresent || bus.trainingPhoneRevision != phoneProof {
+                return false
+            }
             return self.operation == id && !self.requestsPaused && bus.chatAllowed &&
                 bus.chatPermissionRevision == permission && bus.trainingPolicyRevision == policy &&
                 BrowserRecipient(bus.link) == recipient
         }
         if initial {
             guard !bus.conditions.modal else { throw RoomFailure("Display busy") }
-            if bus.passcodeSet && !bus.conditions.authorized {
+            if bus.passcodeSet && phoneProof == nil {
                 let question = OwnerQuestion(id: id, kind: .browser,
                     title: cabinText("Review a shared browser request?", "ブラウザ共有の依頼を確認しますか？",
                                      "要查看浏览器共享请求吗？", "要檢視瀏覽器分享要求嗎？"),
@@ -231,7 +248,7 @@ extension MuseBrowser {
         }
         if initial { grant(control: true) }
         else { try beginControl() }
-        guard access.sharing, access.allowsChanges else { throw RoomFailure("Person controls browser") }
+        guard stillCurrent(), access.sharing, access.allowsChanges else { throw RoomFailure("Person controls browser") }
         navigate(target)
         opened = true
         return ["opened": BrowserPrivacy.address(target), "note": "Visible browser. Each disclosure and action needs approval."]

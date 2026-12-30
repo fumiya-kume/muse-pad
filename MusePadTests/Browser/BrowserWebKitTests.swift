@@ -1042,6 +1042,114 @@ final class BrowserWebKitTests: XCTestCase {
         XCTAssertFalse(allowed.isEmpty)
     }
 
+    /// No navigation is expected. Also cancel it at WebKit's boundary if a
+    /// future regression accepts an expired answer before the assertion.
+    @MainActor private final class InitialPageStop: NSObject, WKNavigationDelegate {
+        private(set) var attempted = 0
+
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            if let scheme = action.request.url?.scheme, ["http", "https"].contains(scheme) { attempted += 1 }
+            decisionHandler(.cancel)
+        }
+    }
+
+    @MainActor func testFirstPageRequiresTheSamePhoneProofEvenWhenConversationsStayAllowed() async throws {
+        enum Loss: CaseIterable { case gone, anotherProof, afterTap }
+        let f = try await readyFixture()
+        let bus = f.bus
+        f.service.close()
+        bus.passcodeSet = true
+        bus.trustedDevicePresent = true
+        var snapshot = bus.conditions
+        snapshot.authorized = true
+        bus.update(snapshot)
+        let gate = bus.chatPermissionRevision
+        let blocker = InitialPageStop()
+        let url = "https://reading.example/blue"
+        var questions: [UUID] = []
+        bus.authorizeQuestion = { question in
+            XCTAssertEqual(question.kind, .browser)
+            XCTAssertEqual(question.message, url)
+            XCTAssertTrue(question.valid())
+            questions.append(question.id)
+            return true
+        }
+
+        @MainActor func requestPage() async throws -> BrowserDecision {
+            try f.begin("display.open_browser", ["url": url])
+            let limit = ContinuousClock.now.advanced(by: .seconds(4))
+            while f.service.web == nil && ContinuousClock.now < limit {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let page = try XCTUnwrap(f.service.web)
+            page.navigationDelegate = blocker
+            try f.attachCurrentPage()
+            let review = try await f.prompt("initial page after identity check")
+            XCTAssertEqual(review.detail, url)
+            XCTAssertFalse(f.service.access.sharing)
+            XCTAssertNil(f.service.requested)
+            return review
+        }
+
+        for loss in Loss.allCases {
+            bus.trustedDevicePresent = true
+            let review = try await requestPage()
+            XCTAssertTrue(questions.isEmpty)
+            if loss == .afterTap {
+                // The continuation is still queued on this main actor.
+                f.service.respond(true, id: review.id)
+            }
+            bus.trustedDevicePresent = false
+            if loss != .gone { bus.trustedDevicePresent = true }
+            XCTAssertEqual(bus.chatPermissionRevision, gate)
+            XCTAssertTrue(bus.chatAllowed)
+            XCTAssertNil(f.service.decision)
+            XCTAssertFalse(bus.browserDecisionVisible)
+            f.service.respond(true, id: review.id)
+            try await f.expectRejection("a former phone must not open this page")
+            XCTAssertNil(f.service.web)
+            XCTAssertNil(f.service.requested)
+            XCTAssertNil(f.service.operation)
+            XCTAssertFalse(f.service.access.sharing)
+            XCTAssertFalse(bus.browserVisible)
+        }
+
+        // The display snapshot still says authorized. A fresh scoped owner
+        // check must precede the next page, whose own review can still be denied.
+        bus.trustedDevicePresent = false
+        XCTAssertTrue(bus.conditions.authorized)
+        let fresh = try await requestPage()
+        XCTAssertEqual(questions.count, 1)
+        XCTAssertNotEqual(questions.first, fresh.id)
+        bus.trustedDevicePresent = true
+        bus.trustedDevicePresent = false
+        XCTAssertEqual(f.service.decision?.id, fresh.id)
+        f.service.respond(false, id: fresh.id)
+        try await f.expectRejection("a verified owner can still refuse sharing")
+        XCTAssertFalse(f.service.access.sharing)
+        XCTAssertNil(f.service.web)
+        XCTAssertEqual(blocker.attempted, 0)
+    }
+
+    @MainActor func testIndependentPhoneProofDoesNotRetireAnAlreadySharedPage() async throws {
+        let f = try await readyFixture()
+        f.bus.passcodeSet = true
+        f.bus.trustedDevicePresent = true
+        f.service.grant(control: false)
+        let lease = f.service.access.lease
+        try f.begin("browser.read")
+        let review = try await f.prompt("owner review on an existing page")
+        f.bus.trustedDevicePresent = false
+        XCTAssertTrue(f.bus.chatAllowed)
+        XCTAssertTrue(f.service.access.sharing)
+        XCTAssertEqual(f.service.access.lease, lease)
+        XCTAssertEqual(f.service.decision?.id, review.id)
+        f.service.respond(true, id: review.id)
+        let result = try await f.result()
+        XCTAssertEqual(result["title"] as? String, "Garden book")
+    }
+
     @MainActor func testInitialBrowserPINIsBoundBeforePageExistsEvenOnSameNameRoundTrip() async throws {
         let f = try await readyFixture()
         f.service.close()
