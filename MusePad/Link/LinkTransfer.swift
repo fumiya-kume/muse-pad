@@ -232,9 +232,9 @@ extension MuseLink {
                           systemImage: "waveform.badge.plus")
                 }
             } footer: {
-                Text(cabinText("For existing Ogg audio only. Choose the files and review the call details and destination separately.",
-                               "お持ちのOgg音声専用です。ファイルを選び、日時・長さと会話先を確認してから送ります。",
-                          "仅限已有的 Ogg 音频。选择文件后，请单独核对通话详情和接收方。", "僅限已有的 Ogg 音訊。選擇檔案後，請另外核對通話詳情和接收者。"))
+                Text(cabinText("For existing Ogg Opus audio only. Choose the files and review the call details and destination separately.",
+                               "お持ちのOgg Opus音声専用です。ファイルを選び、日時・長さと会話先を確認してから送ります。",
+                          "仅限已有的 Ogg Opus 音频。选择文件后，请单独核对通话详情和接收方。", "僅限已有的 Ogg Opus 音訊。選擇檔案後，請另外核對通話詳情和接收者。"))
             }
             Section {
                 Button {

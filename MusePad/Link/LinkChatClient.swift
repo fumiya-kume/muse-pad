@@ -499,7 +499,9 @@ extension RoomBus {
               !bus.conditions.phoneBusy, !bus.conditions.manualRest, bus.conditions.ready,
               bus.conditions.owner == scope, bus.link.owner == scope else { throw LinkFailure.closed }
         let chat = try destination()
-        guard bus.link.selection == chat.name else { throw LinkFailure.closed }
+        guard bus.link.verifiedChatSelection == chat,
+              bus.link.activeChat == nil || (bus.link.activeChat == chat.name && bus.link.activeChatID == chat.id)
+        else { throw LinkFailure.closed }
         return LinkTrainingTarget(scope: scope, chat: chat, revision: selectionRevision, client: try client())
     }
 

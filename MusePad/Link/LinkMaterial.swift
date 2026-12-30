@@ -69,6 +69,9 @@ extension LinkChatClient {
             throw error
         }
         guard authorized(), !Task.isCancelled else { throw LinkFailure.uncertain }
+        // An upstream timeout or server failure does not prove that the
+        // submitted attachment failed to reach the selected chat.
+        if !reply.success && !LinkDevicePost.wasRejected(reply.status) { throw LinkFailure.uncertain }
         try document.check(reply)
     }
 }

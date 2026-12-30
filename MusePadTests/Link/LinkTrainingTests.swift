@@ -103,6 +103,31 @@ final class LinkTrainingTests: XCTestCase {
         XCTAssertTrue(channel.peer.seen.isEmpty)
     }
 
+    @MainActor func testMainAndSimilarlyNamedSidesKeepDistinctTrainingReviewsAndBindings() throws {
+        let channel = EnrollmentChannel()
+        let check = try channel.check()
+        let label = try channel.label()
+        channel.destination = .main
+        let primary = try channel.service.route(label, check)
+        XCTAssertEqual(primary.chatDestination, .main)
+        for name in ["Main", "メイン", "主对话", "主對話"] {
+            channel.destination = LinkDestination(name: name, id: UUID())
+            let side = try channel.service.route(label, check)
+            let saved = try JSONDecoder().decode(LinkTrainingRoute.self, from: JSONEncoder().encode(side))
+            XCTAssertFalse(channel.service.matchesCurrentChat(primary))
+            XCTAssertTrue(channel.service.matchesCurrentChat(saved))
+            XCTAssertEqual(saved.chatDestination, channel.destination)
+            XCTAssertNotEqual(saved.chatDestination.label, primary.chatDestination.label)
+            XCTAssertNotEqual(saved.chatDestination.label, name)
+            channel.destination = .main
+            XCTAssertFalse(channel.service.matchesCurrentChat(saved))
+            XCTAssertTrue(channel.service.matchesCurrentChat(primary))
+        }
+        channel.destination = LinkDestination(name: "Study", id: nil)
+        XCTAssertThrowsError(try channel.service.route(label, check))
+        XCTAssertTrue(channel.peer.seen.isEmpty)
+    }
+
     @MainActor func testManualTransferAndPreflightBoundaries() async throws {
         let channel = EnrollmentChannel()
         let check = try channel.check(.ownerComputer)

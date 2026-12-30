@@ -33,6 +33,9 @@ import UniformTypeIdentifiers
                   owner == bus.link.verifiedMediaOwner, room.settingsAllowed, room.foreground else { return }
             load(urls)
         }
+        .onChange(of: parts.map(\.id)) { _, _ in permitted = false }
+        .onChange(of: duration) { _, _ in permitted = false }
+        .onChange(of: start) { _, _ in permitted = false }
         .onChange(of: bus.link.owner) { _, _ in clear() }
         .onChange(of: bus.conditions.foreground) { _, active in if !active && owner != nil { clear() } }
         .onChange(of: bus.conditions.authorized) { _, active in if !active && owner != nil { clear() } }
@@ -43,6 +46,18 @@ import UniformTypeIdentifiers
         .onDisappear { clear() }
     }
 
+    private var minimumSeconds: Int {
+        let samples = parts.reduce(0) { $0 + $1.samples }
+        return (samples + LinkOggOpus.rate - 1) / LinkOggOpus.rate
+    }
+
+    private var limitsText: String {
+        cabinText("Select existing Ogg Opus files from the first 64 minutes of one call, in order. Each file may be up to 8 minutes and 2 MiB. Up to 128 files and 32 MiB in total. MusePad leaves your originals intact and cannot record phone calls or read system call history.",
+                  "同じ通話の最初の64分以内に収まる既存のOgg Opus音声を順番に選んでください。1件8分・2 MiBまで、合計128件・32 MiBまでです。元のファイルは変更しません。MusePadは電話の録音やシステムの通話履歴の読み取りはできません。",
+                  "请按顺序选择同一次通话前 64 分钟内已有的 Ogg Opus 音频。每个文件不超过 8 分钟和 2 MiB，合计不超过 128 个文件和 32 MiB。MusePad 不会改动原文件，也无法录制电话通话或读取系统通话记录。",
+                  "請依序選擇同一次通話前 64 分鐘內已有的 Ogg Opus 音訊。每個檔案不超過 8 分鐘和 2 MiB，合計不超過 128 個檔案和 32 MiB。MusePad 不會改動原始檔案，也無法錄製電話通話或讀取系統通話記錄。")
+    }
+
     @ViewBuilder private var editing: some View {
         Section {
             Button(cabinText("Verify and choose files", "本人確認してファイルを選ぶ", "验证身份并选择文件", "驗證身分並選擇檔案"), action: choose)
@@ -51,7 +66,7 @@ import UniformTypeIdentifiers
                 HStack {
                     VStack(alignment: .leading) {
                         Text("\(index + 1). " + part.source.name)
-                        Text(CabinLanguage.current.byteCount(part.source.bytes.count)).font(.caption.monospacedDigit())
+                        Text(part.length + " · " + CabinLanguage.current.byteCount(part.source.bytes.count)).font(.caption.monospacedDigit())
                     }
                     Spacer()
                     if index > 0 {
@@ -64,19 +79,26 @@ import UniformTypeIdentifiers
                 }
             }
         } footer: {
-            Text(cabinText("Select existing Ogg audio for one call, in order. Up to 128 files, 2 MiB each and 32 MiB in total. MusePad cannot record phone calls or access the system call history.",
-                           "同じ通話のOgg音声を順番に選択してください。128件まで、1件2 MiB、合計32 MiBが上限です。MusePadは電話の録音やシステムの通話履歴の読み取りはできません。",
-                      "请按顺序选择同一次通话已有的 Ogg 音频。最多 128 个文件，每个不超过 2 MiB，合计不超过 32 MiB。MusePad 无法录制电话通话，也无法读取系统通话记录。", "請依序選擇同一次通話已有的 Ogg 音訊。最多 128 個檔案，每個不超過 2 MiB，合計不超過 32 MiB。MusePad 無法錄製電話通話，也無法讀取系統通話記錄。"))
+            Text(limitsText)
         }
         Section {
             DatePicker(cabinText("Call started", "開始日時", "通话开始时间", "通話開始時間"), selection: $start, in: ...Date.now)
             TextField(cabinText("Total duration in seconds", "通話全体の長さ（秒）", "总时长（秒）", "總長度（秒）"), text: $duration)
                 .keyboardType(.numberPad)
-            Toggle(cabinText("I have permission to share every part of this call.",
-                             "この通話のすべての部分を共有する許可があります。",
-                      "我已获得分享这次通话所有录音片段的许可。", "我已獲得分享這次通話所有錄音片段的許可。"), isOn: $permitted)
+            if !parts.isEmpty {
+                Text(cabinText("Enter at least \(minimumSeconds) seconds to cover the selected files. Round up to a whole second.",
+                               "選択分を含む通話全体の長さを、端数を切り上げて\(minimumSeconds)秒以上で入力してください。",
+                               "请输入包括所选文件在内的通话总时长，向上取整，至少 \(minimumSeconds) 秒。",
+                               "請輸入包括所選檔案在內的通話總長度，無條件進位，至少 \(minimumSeconds) 秒。"))
+                    .font(.footnote)
+            }
+            Toggle(cabinText("Both parties were informed and I have permission to share all selected parts. They are from the first 64 minutes of this call.",
+                             "双方に知らせたうえで、選んだ全件の共有許可を得ています。すべて通話開始から64分以内の記録です。",
+                             "双方均已知情，我已获得分享所有所选片段的许可。所有片段均来自此次通话的前 64 分钟。",
+                             "雙方均已知情，我已取得分享所有選取片段的許可。所有片段均來自此次通話的前 64 分鐘。"), isOn: $permitted)
+                .disabled(parts.isEmpty || (Int(duration) ?? 0) < minimumSeconds)
             Button(cabinText("Review this submission", "提出先と内容を確認", "核对提交内容", "核對提交內容"), action: prepare)
-                .disabled(!permitted || parts.isEmpty || (Int(duration) ?? 0) <= 0 || bus.link.sending ||
+                .disabled(!permitted || parts.isEmpty || (Int(duration) ?? 0) < minimumSeconds || bus.link.sending ||
                           !bus.chatAllowed || bus.link.status != .ready || bus.link.chatStorage != .ready)
         }
     }
@@ -85,9 +107,10 @@ import UniformTypeIdentifiers
         Section {
             LabeledContent(cabinText("Recipient", "相手", "接收方", "接收者"), value: bus.link.name)
             LabeledContent(cabinText("Chat", "会話先", "对话", "對話"), value: item.destination.label)
-            Text(cabinText("These files will become part of this chat. Removing a file here cannot delete remote copies.",
-                           "ファイルはこの会話に保存されます。この端末で削除しても、送信先のコピーは削除できません。",
-                      "这些文件将保存在此对话中。在这里移除文件不会删除远端副本。", "這些檔案將儲存於此對話。在此移除檔案不會刪除遠端副本。"))
+            Text(cabinText("These files will be shared in this chat. We ask the recipient to delete copies after use. Remote deletion is not guaranteed and summaries may remain. Receiving a file does not confirm transcription.",
+                           "この会話でファイルを共有し、使用後にコピーを削除するよう依頼します。送信先での削除は保証できず、要約が残る場合があります。受領されても文字起こしができるとは限りません。",
+                           "文件会在此对话中分享，并请求接收方在使用后删除副本。无法保证远端删除，摘要也可能保留。接收文件并不代表能完成转写。",
+                           "檔案會在此對話中分享，並請求接收者在使用後刪除副本。無法保證遠端刪除，摘要也可能保留。接收檔案並不代表能完成轉錄。"))
         } header: { Text(cabinText("Review before sending", "送信前の確認", "发送前核对", "傳送前核對")) }
         ForEach(item.documents.indices, id: \.self) { index in
             let document = item.documents[index]
@@ -131,9 +154,9 @@ import UniformTypeIdentifiers
                 var limits = LinkRecordingLimits()
                 for url in urls {
                     try Task.checkCancellation()
-                    let file = try await LinkTransferFile.read(url, maximum: min(LinkRecordingLimits.part, limits.remaining))
-                    try limits.include(file.bytes.count)
-                    selected.append(try LinkRecordingPart(file))
+                    let file = try await LinkRecordingPart.read(url, maximum: min(LinkRecordingLimits.part, limits.remaining))
+                    try limits.include(file)
+                    selected.append(file)
                 }
                 guard !Task.isCancelled, id == attempt, room.foreground, room.settingsAllowed,
                       owner != nil, owner == bus.link.verifiedMediaOwner else { return }
@@ -141,9 +164,10 @@ import UniformTypeIdentifiers
                 status = ""
             } catch {
                 if attempt == id {
-                    status = cabinText("Select readable Ogg Opus or Vorbis audio. Up to 128 parts, 2 MiB each and 32 MiB in total.",
-                                       "読み取り可能なOgg OpusまたはVorbis音声を選択してください。128件まで、1件2 MiB、合計32 MiBが上限です。",
-                              "请选择可读取的 Ogg Opus 或 Vorbis 音频。最多 128 个片段，每个不超过 2 MiB，合计不超过 32 MiB。", "請選擇可讀取的 Ogg Opus 或 Vorbis 音訊。最多 128 個片段，每個不超過 2 MiB，合計不超過 32 MiB。")
+                    status = cabinText("Nothing was selected. Check the format, length and size of each file and the totals. ",
+                                       "選択を取りやめました。各ファイルの形式・長さ・容量と全体の合計を確認してください。",
+                                       "未选择任何文件。请检查各文件的格式、时长、大小及合计。",
+                                       "未選取任何檔案。請檢查各檔案的格式、長度、大小及總計。") + limitsText
                 }
             }
         }

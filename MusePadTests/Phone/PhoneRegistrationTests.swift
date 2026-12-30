@@ -147,6 +147,7 @@ final class PhoneRegistrationTests: XCTestCase {
         try book.insert(room, select: true)
         let selection = try book.active()
         var next = bus.link
+        next.chatDestinations = book.all
         next.chatNames = book.all.map { $0.name }
         next.selection = selection.name
         next.selectionID = selection.id
@@ -191,6 +192,61 @@ final class PhoneRegistrationTests: XCTestCase {
             XCTAssertNil(phone.operationID)
             XCTAssertFalse(bus.phonePromptVisible)
         }
+    }
+
+    @MainActor func testLegacyNamesRequireExactMainSideAndActiveIdentitiesForPhoneAccess() async throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        let main = bus.link
+        for name in ["Main", "メイン", "主对话", "主對話"] {
+            let old = LinkDestination(name: name, id: UUID())
+            var state = main
+            state.chatDestinations = [.main, old]
+            state.chatNames = state.chatDestinations.map(\.name)
+            state.activeChat = "Main"
+            bus.link = state
+            let primary = try await phone.perform(.contacts(query: "Sample"))
+            XCTAssertTrue(primary.authorized)
+            primary.finish()
+
+            state.selection = name
+            state.selectionID = old.id
+            bus.link = state
+            let queued = try await phone.perform(.contacts(query: "Sample"))
+            XCTAssertTrue(queued.authorized)
+            var switched = state
+            switched.activeChat = name
+            switched.activeChatID = old.id
+            bus.link = switched
+            bus.link = state
+            XCTAssertFalse(queued.authorized)
+            queued.finish()
+
+            for mutation in 0..<5 {
+                var broken = state
+                switch mutation {
+                case 0: broken.selectionID = UUID()
+                case 1: broken.activeChatID = UUID()
+                case 2:
+                    broken.chatDestinations.append(LinkDestination(name: "Archive", id: old.id))
+                    broken.chatNames.append("Archive")
+                case 3:
+                    broken.chatDestinations.append(LinkDestination(name: old.name, id: UUID()))
+                    broken.chatNames.append(old.name)
+                default: broken.chatDestinations = [.main]
+                }
+                bus.link = broken
+                let attempts = source.fetches
+                do {
+                    let reply = try await phone.perform(.contacts(query: "Sample"))
+                    reply.finish()
+                    XCTFail("Unverified chat admitted")
+                } catch let error as RoomFailure { XCTAssertTrue(error.reason.hasPrefix("busy:")) }
+                XCTAssertEqual(source.fetches, attempts)
+                XCTAssertNil(phone.review)
+            }
+        }
+        XCTAssertTrue(source.handoffs.isEmpty)
     }
 
     @MainActor func testIncompleteOrInconsistentChatCannotReadOrRequestAHandoff() async throws {

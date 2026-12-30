@@ -12,8 +12,11 @@ struct LinkTrainingRoute: Codable, Equatable {
     private let thread: UUID?
     private let manualHandoff: Bool
 
+    var chatDestination: LinkDestination { LinkDestination(name: chatName, id: thread) }
+
     @MainActor fileprivate init(label: WakeLabel, check: TrainerPreflight, target: LinkTrainingTarget,
                      manualHandoffApproved: Bool, now: Date) throws {
+        guard !target.scope.isEmpty, target.chat.valid else { throw LinkFailure.refused }
         guard check.isCurrent(now: now) else { throw TrainerIssue.expired }
         guard WakeLabel(label.phrase, reading: label.reading) == label,
               label.phrase.utf8.count <= 512 else { throw TrainerIssue.phrase }
@@ -43,7 +46,7 @@ struct LinkTrainingRoute: Codable, Equatable {
     /// is sufficient for announcing a capability, never for approving an action.
     func appliesTo(owner: String, chat: LinkDestination) -> Bool {
         guard trainerVersion == TrainerPreflight.version, belongsTo(owner: owner),
-              thread == chat.id, chatName == chat.name,
+              chat.valid, chatDestination == chat,
               manualHandoff == (destination == .ownerComputer) else { return false }
         return WakeLabel(label.phrase, reading: label.reading) == label
     }

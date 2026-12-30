@@ -175,7 +175,7 @@ private struct TrainingStep: View {
             Text(route.label.phrase).font(.largeTitle.bold())
             Text(route.label.reading).font(.title3)
             LabeledContent(cabinText("Chat", "チャット",
-                 "聊天", "聊天"), value: route.chatName)
+                 "聊天", "聊天"), value: route.chatDestination.label)
             LabeledContent(cabinText("Train on", "学習先",
                  "训练设备", "訓練裝置"), value: route.destination.displayName)
             LabeledContent(cabinText("Trainer", "学習ツール",

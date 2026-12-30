@@ -20,6 +20,7 @@ private struct PhoneRecipient: Equatable {
     let selection: String
     let selectionID: UUID?
     let active: String?
+    let activeID: UUID?
     let generation: UInt64
     let storage: LinkChatStorage.State
     let ready: Bool
@@ -30,25 +31,11 @@ private struct PhoneRecipient: Equatable {
         selection = link.selection
         selectionID = link.selectionID
         active = link.activeChat
+        activeID = link.activeChatID
         generation = link.chatGeneration
         storage = link.chatStorage
         ready = link.vaultAccess == .ready && !link.sending && !link.chatCreating &&
-            link.chatStorage == .ready && Self.coherent(link)
-    }
-
-    // Main intentionally has no thread UUID. A future selection can differ
-    // from the active call, but both names must still be in this workspace.
-    private static func coherent(_ link: RoomLinkState) -> Bool {
-        let main = LinkDestination.main.name
-        let names = Set(link.chatNames)
-        guard link.chatNames.first == main, names.count == link.chatNames.count,
-              names.contains(link.selection), (link.selection == main) == (link.selectionID == nil),
-              link.activeChat.map({ names.contains($0) }) ?? true else { return false }
-        return link.chatNames.dropFirst().allSatisfy { name in
-            (1...32).contains(name.count) && !LinkDestination.isMain(name) &&
-                name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
-                name.rangeOfCharacter(from: .controlCharacters) == nil
-        }
+            link.verifiedChatSelection != nil
     }
 }
 

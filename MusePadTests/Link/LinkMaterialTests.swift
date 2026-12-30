@@ -21,10 +21,93 @@ final class LinkMaterialTests: XCTestCase {
         XCTAssertEqual(single.count, 0)
     }
 
-    private func part(_ n: Int) throws -> LinkRecordingPart {
-        var header = Data("OggS".utf8) + Data([0, 2]) + Data(count: 20)
-        header += Data([1, 19]) + Data("OpusHead".utf8) + Data(count: 11)
-        return try LinkRecordingPart(LinkTransferFile(name: "part-\(n).ogg", mime: "audio/ogg", bytes: header))
+    /// Synthetic container metadata with 20 ms silence packets. Generate page
+    /// checksums bit by bit independently of the production validation table.
+    private func ogg(packets: Int = 50, skip: Int = 0, endTrim: Int = 0, offset: Int = 0,
+                     codec: String = "OpusHead", serial: Int = 17, toc: UInt8 = 0xf8) -> Data {
+        func little(_ number: Int, _ size: Int = 4) -> [UInt8] {
+            (0..<size).map { UInt8(truncatingIfNeeded: number >> (8 * $0)) }
+        }
+        func page(_ sequence: Int, _ flags: UInt8, _ position: Int, _ chunks: [[UInt8]]) -> Data {
+            var bytes = Array("OggS".utf8) + [0, flags]
+            bytes += little(position, 8)
+            bytes += little(sequence == 0 ? 17 : serial)
+            bytes += little(sequence)
+            bytes += [0, 0, 0, 0, UInt8(chunks.count)]
+            bytes += chunks.map { UInt8($0.count) }
+            bytes += chunks.flatMap { $0 }
+            var crc: UInt32 = 0
+            for byte in bytes {
+                crc ^= UInt32(byte) << 24
+                for _ in 0..<8 {
+                    let high = crc & 0x8000_0000
+                    crc <<= 1
+                    if high != 0 { crc ^= 0x04c1_1db7 }
+                }
+            }
+            bytes.replaceSubrange(22..<26, with: little(Int(crc)))
+            return Data(bytes)
+        }
+        var head = Array(codec.utf8) + [1, 1]
+        head += little(skip, 2)
+        head += little(48_000) + [0, 0, 0]
+        let tags = Array("OpusTags".utf8) + little(0) + little(0)
+        var data = page(0, 2, 0, [head]) + page(1, 0, 0, [tags])
+        var sequence = 2
+        for start in stride(from: 0, to: packets, by: 100) {
+            let end = min(start + 100, packets)
+            let last = end == packets
+            let granule = offset + end * 960 - (last ? endTrim : 0)
+            let chunks = Array(repeating: [toc, 0xff, 0xfe], count: end - start)
+            data += page(sequence, last ? 4 : 0, granule, chunks)
+            sequence += 1
+        }
+        return data
+    }
+
+    private func part(_ n: Int, bytes: Data? = nil) throws -> LinkRecordingPart {
+        try LinkRecordingPart(LinkTransferFile(name: "part-\(n).ogg", mime: "audio/ogg", bytes: bytes ?? ogg()))
+    }
+
+    func testOnlyCompleteOpusAttachmentsAndConsistentTimingAreAccepted() throws {
+        let source = ogg(packets: 151, skip: 312, endTrim: 648, offset: 48_000)
+        let sample = try part(1, bytes: source)
+        XCTAssertEqual(sample.source.bytes, source)
+        XCTAssertEqual(sample.samples, 3 * 48_000)
+        XCTAssertEqual(sample.length, "0:03.000")
+        var damaged = source
+        damaged[damaged.count - 1] ^= 1
+        let rejected = [
+            ogg(codec: "\u{1}vorbis"), ogg(packets: 0), ogg(serial: 99), ogg(toc: 0xff),
+            ogg(packets: 1, skip: 960), ogg(packets: 101, endTrim: 960), damaged,
+            source + source, Data(source.dropLast()), Data(source.prefix(47))
+        ]
+        for bytes in rejected { XCTAssertThrowsError(try part(1, bytes: bytes)) }
+    }
+
+    @MainActor func testTimeLimitsAreCheckedDuringSelectionAndAgainBeforeSubmission() async throws {
+        let full = ogg(packets: 480 * 50)
+        XCTAssertThrowsError(try part(1, bytes: ogg(packets: 480 * 50 + 1)))
+        let parts = try (1...8).map { try part($0, bytes: full) }
+        var limits = LinkRecordingLimits()
+        for piece in parts { try limits.include(piece) }
+        XCTAssertEqual(limits.minimumSeconds, 64 * 60)
+        let more = try part(9)
+        XCTAssertThrowsError(try limits.include(more))
+        XCTAssertEqual(limits.count, 8)
+        let peer = LinkTestService()
+        defer { peer.mux.close() }
+        let client = LinkChatClient(mux: peer.mux, node: "node")
+        let access = LinkTransferAccess { true }
+        let start = Date(timeIntervalSince1970: 100)
+        let review = try LinkRecordingReview(parts: parts, date: start, seconds: 4_000,
+                                             owner: "owner", destination: .main, client: client, access: access)
+        XCTAssertEqual(review.documents.count, 8)
+        XCTAssertEqual(review.documents.last?.attachment.bytes, full)
+        XCTAssertThrowsError(try LinkRecordingReview(parts: parts + [more], date: start, seconds: 4_000,
+                                                    owner: "owner", destination: .main, client: client, access: access))
+        XCTAssertThrowsError(try LinkRecordingReview(parts: parts, date: start, seconds: 3_839,
+                                                    owner: "owner", destination: .main, client: client, access: access))
     }
 
     func testMaterialUsesExplicitNullAndRefusesAmbiguousDestinationOrNegativeReceipt() throws {
@@ -52,7 +135,9 @@ final class LinkMaterialTests: XCTestCase {
     }
 
     @MainActor func testApprovedOggPartsShareOneDestinationAndNeverAwaitRepliesOrRepeat() async throws {
-        for mode in ["ok", "changed", "lost", "declined", "unapproved"] {
+        for mode in ["ok", "changed", "lost", "timeout", "refused", "declined", "unapproved"] {
+            let ambiguous = mode == "lost" || mode == "timeout"
+            let original = ogg().base64EncodedString()
             let peer = LinkTestService()
             let client = LinkChatClient(mux: peer.mux, node: "node")
             let room = LinkDestination(name: "Workshop", id: UUID())
@@ -76,11 +161,18 @@ final class LinkMaterialTests: XCTestCase {
                 let text = try XCTUnwrap(body["message"] as? String)
                 XCTAssertTrue(text.contains("\(posts)/3"))
                 XCTAssertTrue(text.contains("210"))
+                XCTAssertTrue(text.contains("0:01.000"))
+                XCTAssertTrue(["delete", "削除", "删除", "刪除"].contains { text.contains($0) })
                 XCTAssertTrue(text.contains("1970-01-01T00:00:12Z"))
                 let items = try XCTUnwrap(body["items"] as? [LinkObject])
                 XCTAssertEqual(items.first?["text"] as? String, text)
                 XCTAssertEqual(items.last?["mime_type"] as? String, "audio/ogg")
                 XCTAssertEqual(items.last?["filename"] as? String, "part-\(posts).ogg")
+                XCTAssertEqual(items.last?["data_base64"] as? String, original)
+                if posts == 2 && ["timeout", "refused"].contains(mode) {
+                    try peer.send(frame.stream, status: mode == "timeout" ? 504 : 429, end: true)
+                    return
+                }
                 if posts == 2 && mode == "lost" { throw LinkFailure.closed }
                 let ok = posts != 2 || mode != "declined"
                 try peer.send(frame.stream, status: 202, body: LinkWire.encode(["ok": ok]), end: true)
@@ -100,8 +192,8 @@ final class LinkMaterialTests: XCTestCase {
             } catch {}
             XCTAssertEqual(previous, posts)
             XCTAssertEqual(request.accepted, mode == "ok" ? 3 : mode == "unapproved" ? 0 : 1)
-            XCTAssertEqual(request.uncertain, mode == "lost" ? 2 : nil)
-            XCTAssertEqual(request.remaining, 3 - request.accepted - (mode == "lost" ? 1 : 0))
+            XCTAssertEqual(request.uncertain, ambiguous ? 2 : nil)
+            XCTAssertEqual(request.remaining, 3 - request.accepted - (ambiguous ? 1 : 0))
             XCTAssertEqual(posts, mode == "unapproved" ? 0 : mode == "ok" ? 3 : mode == "changed" ? 1 : 2)
             peer.mux.close()
         }

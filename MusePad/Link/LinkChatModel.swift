@@ -25,6 +25,30 @@ struct LinkDestination: Codable, Equatable {
     }
 }
 
+#if os(iOS)
+extension RoomLinkState {
+    /// A legacy side chat can share a display name with Main. Keep both
+    /// identities and verify the complete list before admitting private work.
+    var verifiedChatSelection: LinkDestination? {
+        guard chatStorage == .ready, chatDestinations.first == .main,
+              chatNames == chatDestinations.map(\.name) else { return nil }
+        var names = Set<String>()
+        var ids = Set<UUID>()
+        for destination in chatDestinations.dropFirst() {
+            guard let id = destination.id, destination.valid, ids.insert(id).inserted,
+                  names.insert(destination.name).inserted else { return nil }
+        }
+        let next = LinkDestination(name: selection, id: selectionID)
+        guard chatDestinations.contains(next) else { return nil }
+        if let activeChat {
+            let current = LinkDestination(name: activeChat, id: activeChatID)
+            guard chatDestinations.contains(current) else { return nil }
+        } else if activeChatID != nil { return nil }
+        return next
+    }
+}
+#endif
+
 struct LinkChatBook: Codable {
     private(set) var rooms = [LinkDestination]()
     private(set) var selected: UUID?
