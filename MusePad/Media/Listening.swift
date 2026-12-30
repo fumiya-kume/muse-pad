@@ -72,6 +72,7 @@ extension MuseMedia {
               !testing, !practicing, training == nil else { return }
         let ticket = UUID()
         let presence = bus.chatPermissionRevision
+        let selection = bus.shortcutDestinationRevision
         let inSettings = conditions.modal
         permissionID = ticket
         permissionFromSettings = inSettings
@@ -115,7 +116,7 @@ extension MuseMedia {
                   conditions.foreground, !interrupted, !conditions.phoneBusy, !bus.phoneBusy,
                   !bus.phoneCardVisible, !conditions.manualRest, !conditions.pendingDecision,
                   bus.chatPermissionRevision == presence, conditions.modal == inSettings,
-                  !inSettings || conditions.authorized else { return }
+                  (inSettings ? conditions.authorized : bus.shortcutDestinationRevision == selection) else { return }
             permissionWaiting = false
             warning = nil
             action()
@@ -235,8 +236,8 @@ extension MuseMedia {
                 }
                 let admission = TextWakeAdmission(self)
                 try speech.begin(personal: custom) { [weak self] in self?.heard($0, admission: admission) }
-                bus.stopTextListener = { [weak self] in self?.stopStandby() }
             }
+            watchWakeInput()
             startingCapture = true
             try capture(.standby)
             inputRecovery.reset()
@@ -255,6 +256,16 @@ extension MuseMedia {
             } else {
                 recognitionFailed()
             }
+        }
+    }
+
+    /// The same cancellation applies to the speech recognizer, the two
+    /// private detectors, and the brief input window after a match.
+    func watchWakeInput() {
+        let listening = listenerID
+        bus?.stopTextListener = { [weak self] in
+            guard let self, self.listenerID == listening else { return }
+            self.stopStandby()
         }
     }
 
@@ -370,20 +381,25 @@ extension MuseMedia {
 
     func detected(_ context: WakeBridge) {
         guard let bus else { return }
-        guard canListen else { stopStandby(); return }
+        guard bus.media.wakeListening, canListen else { stopStandby(); return }
+        let listening = listenerID
         bus.activity()
+        guard listenerID == listening else { return }
+        guard canListen else { stopStandby(); return }
         recognitionFailures = 0
         stopStandby(keepDevice: true)
         bridge = context
+        watchWakeInput()
         bus.media.capturing = true
         admitWakeIfDecided()
     }
 
     func admitWakeIfDecided() {
         guard var opening = bridge, opening.decision != .waiting else { return }
+        guard canListen else { stopStandby(); return }
+        bus?.stopTextListener = nil
         bridge = nil
         bus?.media.capturing = false
-        guard canCall && choices.enabled else { device.stop(); return }
         let cue = opening.decision == .cue
         startCall(.wake, cue: cue, initial: opening.take())
     }

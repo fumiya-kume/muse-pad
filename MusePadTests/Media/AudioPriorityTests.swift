@@ -60,6 +60,141 @@ final class AudioPriorityTests: XCTestCase {
         XCTAssertFalse(fresh.matches(bus, generation: id))
     }
 
+    @MainActor func testInvitationRechecksInputBeforeCaptureAndDispatchButAnAnsweredCallKeepsItsThread() throws {
+        for step in ["capture", "dispatch", "expiry", "accepted"] {
+            let bus = RoomBus()
+            defer { withExtendedLifetime(bus) {} }
+            bus.link.vaultAccess = .ready
+            bus.link.status = .ready
+            bus.link.owner = "scope"
+            bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "scope"))
+            let media = MuseMedia(bus: bus)
+            media.owner = "scope"
+            media.choices.enabled = true
+            media.choices.handsFree = true
+            let start = media.now
+            let op = SoundOperation("muserooms.call", started: start, chat: "Main", pairing: media.generation)
+            media.stageSound(op, invitationTopic: "Check in")
+            op.phase = .answering
+            op.window.ready(at: start)
+            let run = LiveAudioCall(origin: .answer, video: false, now: start, chat: "Main",
+                                    previous: [], wait: .standard)
+            let wire = PrivacyTestCall()
+            run.session = wire
+            run.ready = true
+            media.call = run
+            bus.link.activeChat = "Main"
+            let frame = [Int16](repeating: 260, count: 480)
+            media.microphone(frame, in: run)
+            XCTAssertEqual(run.pacer.count, 1)
+            if step == "accepted" {
+                media.event(.transcript(id: "owner", text: "Yes"), for: run)
+                XCTAssertFalse(run.waitingAnswer)
+                bus.link.selectionID = UUID()
+                media.microphone(frame, in: run)
+                XCTAssertTrue(media.call === run)
+                XCTAssertEqual(run.pacer.count, 2)
+                XCTAssertEqual(wire.ended, 0)
+                media.finishCall(cue: false)
+                continue
+            }
+            if step != "expiry" {
+                bus.link.selectionID = UUID()
+                bus.link.selectionID = nil
+                XCTAssertFalse(op.currentDestination())
+            }
+            if step == "capture" { media.microphone(frame, in: run) }
+            else { media.advance(run, now: start + (step == "expiry" ? 22 : 0.1)) }
+            XCTAssertEqual(wire.discarded, 1)
+            XCTAssertEqual(run.pacer.count, 0)
+            XCTAssertEqual(wire.ended, 1)
+            XCTAssertNil(media.call)
+            XCTAssertNil(media.sound)
+            media.event(.transcript(id: "late", text: "Yes"), for: run)
+            let result = try XCTUnwrap(op.result).get()
+            XCTAssertEqual(result["answer"] as? String, "no_answer")
+            XCTAssertFalse(bus.media.capturing)
+        }
+    }
+
+    @MainActor func testConnectionOrThreadRoundTripCannotResumeAnEarlierTapAfterPermission() async throws {
+        let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
+        bus.link.owner = "scope"
+        bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "scope"))
+        let media = MuseMedia(bus: bus)
+        media.owner = "scope"
+        var started = 0
+        for change in ["link", "thread", "none"] {
+            media.requestAccess(microphone: false, transcription: false) { started += 1 }
+            let pending = try XCTUnwrap(media.permissionTask)
+            if change == "link" {
+                bus.link.status = .reconnecting
+                bus.link.status = .ready
+            } else if change == "thread" {
+                bus.link.selectionID = UUID()
+                bus.link.selectionID = nil
+            }
+            await pending.value
+            XCTAssertEqual(started, change == "none" ? 1 : 0)
+            XCTAssertFalse(media.permissionWaiting)
+        }
+    }
+
+    @MainActor func testInterruptedWakeInputDiscardsPrivateDetectorAndPostPhraseSamples() throws {
+        for interruption in ["selection", "connection", "presence", "prompt", "rest"] {
+            let bus = RoomBus()
+            bus.link.vaultAccess = .ready
+            bus.link.status = .ready
+            bus.link.owner = "scope"
+            bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "scope"))
+            let media = MuseMedia(bus: bus)
+            media.owner = "scope"
+            bus.media.wakeListening = true
+            media.watchWakeInput()
+            let old = try XCTUnwrap(bus.stopTextListener)
+            let listener = media.listenerID
+            bus.link.selectionID = UUID()
+            bus.link.selectionID = nil
+            XCTAssertNotEqual(listener, media.listenerID)
+            XCTAssertFalse(bus.media.wakeListening)
+            XCTAssertNil(bus.stopTextListener)
+
+            var input = WakeBridge()
+            input.add([Int16](repeating: 500, count: 480))
+            media.bridge = input
+            media.watchWakeInput()
+            bus.media.capturing = true
+            old()
+            XCTAssertNotNil(media.bridge, "A stale cancellation cannot stop the next listener")
+            switch interruption {
+            case "selection":
+                bus.link.selectionID = UUID()
+                bus.link.selectionID = nil
+            case "connection":
+                bus.link.status = .reconnecting
+                bus.link.status = .ready
+            case "presence":
+                bus.presenceAllowed = false
+                bus.presenceAllowed = true
+            case "prompt":
+                bus.spokenPromptID = UUID()
+                bus.spokenPromptID = nil
+            default:
+                bus.conditions.manualRest = true
+                bus.conditions.manualRest = false
+            }
+            XCTAssertNil(media.bridge)
+            XCTAssertNil(bus.stopTextListener)
+            XCTAssertFalse(bus.media.capturing)
+            media.admitWakeIfDecided()
+            XCTAssertNil(media.call)
+            XCTAssertFalse(media.device.capturing)
+        }
+    }
+
     @MainActor func testPrivatePromptFlushesBothInputQueuesWithoutInterruptingReply() async {
         for video in [true, false] {
             let bus = RoomBus()

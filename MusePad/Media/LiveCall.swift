@@ -451,8 +451,23 @@ extension MuseMedia {
         }
     }
 
+    /// A frame can arrive or leave the pacer before the next invitation
+    /// timer check. Retire stale input at both boundaries. Once accepted, a
+    /// normal call keeps its original thread when the next chat changes.
+    private func ownsInput(_ run: LiveAudioCall, at time: Double) -> Bool {
+        guard call === run else { return false }
+        guard run.waitingAnswer else { return true }
+        guard let op = sound, op.invitation, op.pairing == generation, op.result == nil,
+              op.phase == .answering, op.currentDestination(), !op.expired(at: time) else {
+            run.session?.discardInput()
+            finishCall(cue: false)
+            return false
+        }
+        return true
+    }
+
     func microphone(_ frame: [Int16], in run: LiveAudioCall) {
-        guard let bus else { return }
+        guard let bus, ownsInput(run, at: now) else { return }
         if bus.spokenPromptID != nil {
             run.pacer.discard()
             if call === run && run.privacyHeld && !bus.phonePromptVisible { run.widgetVoice.route(frame) }
@@ -560,7 +575,7 @@ extension MuseMedia {
 
     func advance(_ run: LiveAudioCall, now instant: Double) {
         guard let bus else { return }
-        guard call === run else { return }
+        guard ownsInput(run, at: instant) else { return }
         if let deadline = run.drainUntil {
             if instant >= deadline || (run.gate.queuedSamples == 0 && instant >= run.gate.releaseTime) {
                 finishCall(cue: true)

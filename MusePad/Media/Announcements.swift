@@ -85,9 +85,12 @@ extension MuseMedia {
         if (op.announcement || op.invitation), let prepare = bus?.prepareAnnouncement {
             let revision = bus?.link.chatGeneration
             let gate = bus?.chatPermissionRevision
+            let route = bus?.shortcutDestinationRevision
+            let invitations = revisions.invitation
             op.localPermission = await prepare()
             guard !Task.isCancelled, op.localPermission(), op.pairing == generation,
                   bus?.link.selection == op.chat, revision == bus?.link.chatGeneration,
+                  route == bus?.shortcutDestinationRevision, !op.invitation || invitations == revisions.invitation,
                   gate == bus?.chatPermissionRevision, canCall, volume > 0, !conditions.muted,
                   sound == nil, call == nil, speechID == nil, practice == nil, bus?.link.sending == false,
                   !recordingNote, !testing, bridge == nil, !permissionWaiting, pendingAction == nil,
@@ -103,17 +106,6 @@ extension MuseMedia {
             let topic = raw.components(separatedBy: .controlCharacters).joined(separator: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !topic.isEmpty else { throw RoomFailure("Missing invitation subject.") }
-            let chat = op.chat
-            let thread = bus?.link.selectionID
-            let revision = bus?.link.chatGeneration
-            let permission = bus?.chatPermissionRevision
-            op.currentDestination = { [weak self] in
-                guard let self, let bus = self.bus, self.canCall, self.choices.enabled, !bus.link.suspended,
-                      !bus.phoneBusy, !bus.phoneCardVisible else { return false }
-                return bus.link.selection == chat && bus.link.selectionID == thread &&
-                    bus.link.chatGeneration == revision && bus.chatPermissionRevision == permission &&
-                    (self.call?.waitingAnswer != true || self.choices.handsFree)
-            }
             invitationTopic = String(topic.prefix(40))
         }
         stageSound(op, invitationTopic: invitationTopic)
@@ -149,6 +141,20 @@ extension MuseMedia {
         device.stop()
         sound = op
         if op.invitation, let invitationTopic {
+            let chat = op.chat
+            let thread = bus.link.selectionID
+            let revision = bus.link.chatGeneration
+            let route = bus.shortcutDestinationRevision
+            let permission = bus.chatPermissionRevision
+            let invitations = revisions.invitation
+            op.currentDestination = { [weak self] in
+                guard let self, let bus = self.bus, self.canCall, self.choices.enabled, !bus.link.suspended,
+                      !bus.phoneBusy, !bus.phoneCardVisible else { return false }
+                return bus.link.selection == chat && bus.link.selectionID == thread &&
+                    bus.link.chatGeneration == revision && bus.chatPermissionRevision == permission &&
+                    bus.shortcutDestinationRevision == route && self.revisions.invitation == invitations &&
+                    (self.call?.waitingAnswer != true || self.choices.handsFree)
+            }
             // Install the operation before publishing the card. Its answer
             // is bound to this object even when two subjects are identical.
             bus.media.invitationPresentation = .normal
