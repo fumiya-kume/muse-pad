@@ -114,6 +114,22 @@ final class ShortcutTests: XCTestCase {
         XCTAssertEqual(book.match("少しニュースを出して", widget: { $0 == "にゅーす" ? "News" : nil })?.first?.name, "News")
     }
 
+    func testJoinedJapaneseWakeCannotBypassADisabledSavedCommandOrStealALongerName() throws {
+        var book = QuickBook()
+        for phrase in ["次", "ニュースを出して"] {
+            _ = try book.register(phrase, rules: [["command": "media.previous"]], widgets: [])
+            let request = "ミューズ" + phrase
+            XCTAssertEqual(book.match(request, widget: { _ in nil })?.first?.action, .previous)
+            book.setEnabled(false, phrase: phrase)
+            XCTAssertNil(book.match(request, widget: { $0 == "にゅーす" ? "News" : nil }))
+        }
+        let labels = ["みゅーずにゅーす": "Original", "にゅーす": "News"]
+        XCTAssertEqual(book.match("ミューズニュースを出して", widget: { labels[$0] })?.first?.name, "Original")
+        XCTAssertNil(book.match("ミューズ、ニュースを出して", widget: { labels[$0] }))
+        book.disabledWidgets.insert("Original")
+        XCTAssertNil(book.match("ミューズニュースを出して", widget: { labels[$0] }))
+    }
+
     func testActionBoundaries() {
         var book = QuickBook()
         func match(_ text: String) -> QuickStep? {

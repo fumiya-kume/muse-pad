@@ -192,6 +192,25 @@ struct QuickBook: Codable, Equatable {
         if let saved = saved.first(where: { Self.key($0.phrase) == key }) {
             return saved.disabled == true ? nil : saved.steps
         }
+        func japaneseSubject(_ request: String, for action: SpokenAction) -> String? {
+            let endings = action == .show ? ["見せて", "出して", "開いて", "表示して"] : ["しまって", "閉じて", "消して", "隠して"]
+            guard let end = endings.first(where: { request.hasSuffix($0) }) else { return nil }
+            var subject = String(request.dropLast(end.count))
+            if subject.hasSuffix("を") { subject.removeLast() }
+            return subject
+        }
+        if key.hasPrefix("みゅーず") {
+            // A joined wake name may precede a saved command. Honor its
+            // disabled state unless the full words name a different card.
+            let remainder = String(key.dropFirst("みゅーず".count))
+            if let saved = saved.first(where: { Self.key($0.phrase) == remainder }) {
+                let namesCard = [SpokenAction.show, .hide].contains { action in
+                    guard let subject = japaneseSubject(key, for: action) else { return false }
+                    return widget(subject) != nil
+                }
+                if !namesCard { return saved.disabled == true ? nil : saved.steps }
+            }
+        }
         guard key.count <= 24 else { return nil }
         var body = key
         for prefix in ["你好缪斯", "你好繆斯", "嘿缪斯", "嘿繆斯", "你好muse", "嘿muse"]
@@ -236,13 +255,6 @@ struct QuickBook: Codable, Equatable {
             (.brighter, ["明るさを上げて", "画面を明るくして", "明るくして", "brightenthescreen", "brightnessup", "raisethebrightness"]),
             (.dimmer, ["明るさを下げて", "画面を暗くして", "暗くして", "dimthescreen", "brightnessdown", "lowerthebrightness"])
         ]
-        func japaneseSubject(_ request: String, for action: SpokenAction) -> String? {
-            let endings = action == .show ? ["見せて", "出して", "開いて", "表示して"] : ["しまって", "閉じて", "消して", "隠して"]
-            guard let end = endings.first(where: { request.hasSuffix($0) }) else { return nil }
-            var subject = String(request.dropLast(end.count))
-            if subject.hasSuffix("を") { subject.removeLast() }
-            return subject
-        }
         if let pair = patterns.first(where: { $0.1.contains(body) }) {
             // A named card can sound like the queue after dropping a
             // modifier. Resolve the intact name before choosing that action.
