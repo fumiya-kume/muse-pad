@@ -151,6 +151,98 @@ final class MuseContentTests: XCTestCase {
     }
 
     @MainActor
+    func testLegacyHostListPromptsForEachExactDestinationAndStaleAnswersCannotTransfer() async throws {
+        let f = RoomFixture()
+        defer { f.close() }
+        let hosts = ["a.example.org", "b.example.org", "c.example.org"]
+        f.source["card.htm"] = Data("<p>morning</p>".utf8)
+        var request: RoomCommand.Object = ["name": "view", "path": "card.htm",
+            "hosts": " https://c.example.org/data, A.Example.ORG., b.example.org, a.example.org "]
+        let receipt = try await f.command(.save, request)
+        let result = try XCTUnwrap(receipt["hosts"] as? RoomCommand.Object)
+        XCTAssertEqual(result["pending"] as? [String], hosts)
+        let first = try XCTUnwrap(f.model.prompt)
+        XCTAssertEqual(first.host, hosts[0])
+        f.model.promptAppeared(first)
+        let answer = f.bus.beginWidgetAnswer(first.id)
+        f.model.choose(.remember, for: first)
+        let second = try XCTUnwrap(f.model.prompt)
+        XCTAssertEqual(second.host, hosts[1])
+        XCTAssertNotEqual(first.id, second.id)
+        f.model.promptAppeared(second)
+        XCTAssertFalse(answer("yes"))
+        f.model.choose(.remember, for: first)
+        XCTAssertEqual(f.model.library.panel("view")?.access.allowed, [hosts[0]])
+        f.model.later(second)
+        let third = try XCTUnwrap(f.model.prompt)
+        XCTAssertEqual(third.host, hosts[2])
+        f.model.promptAppeared(third)
+        f.model.choose(.decline, for: third)
+        XCTAssertNil(f.model.prompt)
+        let panel = try XCTUnwrap(f.model.library.panel("view"))
+        XCTAssertEqual(panel.access.pending, [hosts[1]])
+        XCTAssertEqual(panel.access.denied, [hosts[2]])
+        XCTAssertThrowsError(try f.model.setAccess(.remember, panel: panel, host: "extra.example.org",
+                                                   displayed: f.model.settingsAuthority))
+        request["hosts"] = hosts
+        _ = try await f.command(.save, request)
+        let fresh = try XCTUnwrap(f.model.prompt)
+        XCTAssertEqual(fresh.host, hosts[1])
+        XCTAssertNotEqual(fresh.revision, second.revision)
+        f.model.promptAppeared(fresh)
+        f.model.choose(.remember, for: second)
+        XCTAssertEqual(f.model.library.panel("view")?.access.pending, [hosts[1]])
+        f.model.choose(.revision, for: fresh)
+        XCTAssertEqual(f.model.library.panel("view")?.access.allowed, [hosts[0], hosts[1]])
+        XCTAssertEqual(f.model.library.panel("view")?.access.denied, [hosts[2]])
+        for value in ["a.example.org,box.local", (1...9).map { "a\($0).example.org" }.joined(separator: ",")] {
+            let saved = f.model.library
+            request["hosts"] = value
+            do { _ = try await f.command(.save, request); XCTFail("Invalid hosts accepted") }
+            catch is RoomFailure { }
+            XCTAssertEqual(f.model.library, saved)
+        }
+    }
+
+    @MainActor
+    func testDecisionsAndAliasesDuringDataRefreshSurviveInterruptedNextSave() async throws {
+        let f = RoomFixture()
+        defer { f.close() }
+        let hosts = ["a.example.org", "b.example.org", "c.example.org"]
+        f.source["panel.zip"] = WidgetFixtureFile.zip([WidgetFixtureFile("index.html", "<p>weather</p>")])
+        _ = try await f.command(.save, ["name": "daily", "path": "panel.zip", "hosts": hosts,
+                                        "from": "6:00", "to": "7:00", "side": "right", "words": ["朝"]])
+        let first = try XCTUnwrap(f.model.library.panel("daily"))
+        let authority = try XCTUnwrap(f.model.settingsAuthority)
+        let model = f.model
+        f.bus.download = { _, _ in
+            // All three menus refer to the same displayed snapshot.
+            try model.setAccess(.remember, panel: first, host: hosts[0], displayed: authority)
+            try model.setAccess(.decline, panel: first, host: hosts[1], displayed: authority)
+            try model.setAccess(.revision, panel: first, host: hosts[2], displayed: authority)
+            try model.commit { try $0.edit("daily") { $0.words = ["天気", "朝"] } }
+            return Data(#"["rain"]"#.utf8)
+        }
+        _ = try await f.command(.refresh, ["name": "daily", "path": "latest.json"])
+        let fresh = try XCTUnwrap(f.model.library.panel("daily"))
+        XCTAssertNotEqual(fresh.asset.id, first.asset.id)
+        XCTAssertEqual(fresh.access.revision, first.access.revision)
+        XCTAssertEqual(fresh.access.allowed, [hosts[0], hosts[2]])
+        XCTAssertEqual(fresh.access.denied, [hosts[1]])
+        XCTAssertEqual(fresh.window, first.window)
+        XCTAssertEqual(fresh.layout, first.layout)
+        XCTAssertEqual(fresh.words, ["天気", "朝"])
+        let store = try XCTUnwrap(f.model.archive)
+        let partial = try store.stage(Data([1, 2, 3]), as: UUID())
+        f.model.retry()
+        XCTAssertEqual(f.model.library.panel("daily"), fresh)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partial.path))
+        XCTAssertEqual(f.bus.resolveWidget?("天気"), "daily")
+        XCTAssertFalse(f.model.network.permits(first))
+        XCTAssertTrue(f.model.network.permits(fresh))
+    }
+
+    @MainActor
     func testStalePromptAndProtectedVoice() async throws {
         let f = RoomFixture()
         defer { f.close() }

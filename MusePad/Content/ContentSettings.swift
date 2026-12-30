@@ -388,11 +388,18 @@ struct WidgetApproval: View {
                     VStack(alignment: .leading, spacing: 15) {
                         Label(cabinText("Allow public data?", "通信を許可しますか？"), systemImage: "lock.shield.fill")
                             .font(.title2.bold()).foregroundStyle(CabinPaint.honey)
-                        Text(cabinText("The widget “\(prompt.name)” wants to contact these hosts over HTTPS.",
-                                       "「\(prompt.name)」が次のホストへのHTTPS通信を求めています。"))
-                        ForEach(prompt.hosts, id: \.self) { host in
-                            Text(verbatim: host).font(.system(.body, design: .monospaced).bold())
-                                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                        Text(cabinText("Allow “\(prompt.name)” to contact this host over HTTPS?",
+                                       "「\(prompt.name)」に次の通信先へのHTTPS接続を許可しますか？"))
+                        Text(verbatim: prompt.host).font(.system(.body, design: .monospaced).bold())
+                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("content.host.requested")
+                        if let access = model.library.panel(prompt.name)?.access, access.pending.count > 1 {
+                            DisclosureGroup(cabinText("Other hosts to review separately", "個別に確認するほかの通信先")) {
+                                ForEach(access.pending.filter { $0 != prompt.host }, id: \.self) { host in
+                                    Text(verbatim: host).font(.system(.body, design: .monospaced))
+                                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
                         }
                         Text(cabinText("A host can see your IP address and the request. This version keeps access across data refreshes. Always allows future versions too.",
                                        "通信先にはIPアドレスとリクエスト内容が伝わります。この版への許可はデータの更新後も続きます。常に許可すると次の版にも適用されます。"))

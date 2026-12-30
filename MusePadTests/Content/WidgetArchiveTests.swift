@@ -176,6 +176,76 @@ import WebKit
 
 extension WidgetArchiveTests {
     @MainActor
+    func testSharedRendererFailureCoalescesAndSpacesRestartsWithBoundedBackoff() throws {
+        let clock = WidgetRecovery()
+        var time = ContinuousClock.Instant.now
+        clock.failed("sky", now: time)
+        clock.failed("sky", now: time)
+        clock.failed("rain", now: time.advanced(by: .milliseconds(50)))
+        let first = time.advanced(by: .seconds(2))
+        XCTAssertEqual(clock.deadline("sky"), first)
+        XCTAssertEqual(clock.deadline("rain"), first)
+        XCTAssertFalse(clock.start("sky", now: time.advanced(by: .seconds(1))))
+        XCTAssertTrue(clock.start("sky", now: first))
+        XCTAssertFalse(clock.start("rain", now: first))
+        time = first.advanced(by: .milliseconds(500))
+        XCTAssertTrue(clock.start("rain", now: time))
+        clock.loaded("rain", now: time)
+
+        for seconds in [4, 8, 16, 32, 64, 128, 256, 512, 600, 600] {
+            clock.failed("rain", now: time)
+            time = time.advanced(by: .seconds(seconds))
+            XCTAssertEqual(clock.deadline("rain"), time)
+            XCTAssertTrue(clock.start("rain", now: time))
+            clock.loaded("rain", now: time)
+        }
+        time = time.advanced(by: .seconds(1800))
+        clock.failed("rain", now: time)
+        XCTAssertEqual(clock.deadline("rain"), time.advanced(by: .seconds(2)))
+        clock.keep(["sky"])
+        XCTAssertNil(clock.deadline("rain"))
+    }
+
+    @MainActor
+    func testRendererTerminationRetiresOnlyCurrentViewAndRetriesAFreshLocalOrigin() async throws {
+        let f = RoomFixture()
+        defer { f.close() }
+        f.source["site.html"] = Data("<p>morning</p>".utf8)
+        _ = try await f.command(.save, ["name": "sky", "path": "site.html"])
+        let saved = try XCTUnwrap(f.model.library.panel("sky"))
+        let archive = try XCTUnwrap(f.model.archive)
+        let site = try WidgetSite.open(at: archive.file(saved.asset))
+        let page = WidgetPage(site, layout: saved.layout)
+        let queue = f.model.widgetRecovery
+        var failures = 0
+        let sandbox = WidgetSandbox(page: page, panel: saved, network: f.model.network,
+                                    recovery: queue, current: { true }, failure: { failures += 1 })
+        let view = sandbox.open()
+        defer { sandbox.stop() }
+        let baseline = ContinuousClock.Instant.now
+        sandbox.webViewWebContentProcessDidTerminate(view)
+        sandbox.webViewWebContentProcessDidTerminate(view)
+        let due = try XCTUnwrap(queue.deadline("sky"))
+        XCTAssertGreaterThanOrEqual(due, baseline.advanced(by: .seconds(2)))
+        XCTAssertEqual(failures, 1)
+        XCTAssertNil(view.navigationDelegate)
+        XCTAssertNotNil(f.bus.contentSettings)
+        try f.model.pin("available")
+        XCTAssertEqual(f.bus.memo, "available")
+        XCTAssertFalse(queue.start("sky", now: baseline))
+        XCTAssertTrue(queue.start("sky", now: due))
+        let replacement = WidgetPage(try WidgetSite.open(at: archive.file(saved.asset)), layout: saved.layout)
+        XCTAssertNotEqual(page.origin, replacement.origin)
+        XCTAssertNil(replacement.resource(page.home, main: true))
+        XCTAssertNotNil(replacement.resource(replacement.home, main: true))
+        queue.failed("sky", now: due)
+        _ = try await f.command(.delete, ["name": "sky"])
+        XCTAssertNil(queue.deadline("sky"))
+        f.change(owner: "new")
+        XCTAssertFalse(f.model.widgetRecovery === queue)
+    }
+
+    @MainActor
     func testOfflineWebKitPage() async throws {
         let html = """
         <html><head><link rel="stylesheet" href="color.css"></head>

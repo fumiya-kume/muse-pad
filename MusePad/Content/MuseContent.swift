@@ -14,7 +14,7 @@ import UIKit
         let epoch: UUID
         let name: String
         let revision: UUID
-        let hosts: [String]
+        let host: String
     }
 
     struct Transfer {
@@ -54,13 +54,14 @@ import UIKit
     private var operationCycle = UUID()
     private var verification: Task<Void, Never>?
     private var waitingForVerification: UUID?
-    private var postponed = Set<UUID>()
+    private var postponed = [UUID: Set<String>]()
 
     weak var bus: RoomBus?
     private(set) var archive: RoomArchive?
     private(set) var owner: String?
     private(set) var epoch = UUID()
     let network = WidgetNetwork()
+    private(set) var widgetRecovery = WidgetRecovery()
     let now: () -> Date
     @Published private(set) var library = RoomLibrary()
     @Published private(set) var problem = false
@@ -201,6 +202,7 @@ import UIKit
     /// removal or a verified different owner can retire a saved library.
     private func seal() {
         epoch = UUID()
+        widgetRecovery = WidgetRecovery()
         archive = nil
         owner = nil
         stopWork()
@@ -262,6 +264,7 @@ import UIKit
         guard verified, scope == bus?.link.owner else { return }
         stopWork()
         epoch = UUID()
+        widgetRecovery = WidgetRecovery()
         bindMemo()
         owner = scope
         postponed.removeAll()
@@ -326,6 +329,9 @@ import UIKit
         try edit(&next)
         guard next != library else { return }
         try archive.publish(next)
+        widgetRecovery.keep(Set(next.panels.map(\.name)))
+        let revisions = Set(next.panels.map(\.access.revision))
+        postponed = postponed.filter { revisions.contains($0.key) }
         for old in library.panels {
             let replacement = next.panel(old.name)
             if replacement?.access != old.access || replacement?.asset != old.asset {
@@ -444,14 +450,16 @@ import UIKit
         guard available, owner != nil, let bus, !bus.conditions.modal, !bus.conditions.phoneBusy,
               !bus.conditions.autoRest, !bus.conditions.manualRest,
               let live = library.panel(panel.name) else { return false }
-        return panel.asset == live.asset && panel.access.allowed == live.access.allowed
+        return panel.asset == live.asset && panel.access.revision == live.access.revision &&
+            panel.access.allowed == live.access.allowed
     }
 
     private func widget(_ name: String) -> AnyView {
         guard let archive, let panel = library.panel(name), mayServe(panel) else { return AnyView(EmptyView()) }
         let captured = epoch
         let renderID = [captured.uuidString, panel.asset.id.uuidString, panel.access.allowed.joined(separator: ",")]
-        let view = WidgetCanvas(panel: panel, url: archive.file(panel.asset), network: network) { [weak self] in
+        let view = WidgetCanvas(panel: panel, url: archive.file(panel.asset), network: network,
+                                recovery: widgetRecovery) { [weak self] in
             guard let self, self.epoch == captured else { return false }
             return self.mayServe(panel)
         }
@@ -521,7 +529,8 @@ extension MuseContent {
     private func valid(_ question: Prompt) -> Bool {
         guard available, question == prompt, question.epoch == epoch, owner != nil,
               let access = library.panel(question.name)?.access else { return false }
-        return access.revision == question.revision && access.pending == question.hosts
+        return access.revision == question.revision && access.pending.contains(question.host) &&
+            postponed[question.revision]?.contains(question.host) != true
     }
 
     func updatePrompt() {
@@ -534,10 +543,14 @@ extension MuseContent {
             if valid(prompt), canPrompt { return }
             clearPrompt()
         }
-        guard canPrompt, let next = library.panels.first(where: {
-            !$0.access.pending.isEmpty && !postponed.contains($0.access.revision)
-        }) else { return }
-        prompt = Prompt(epoch: epoch, name: next.name, revision: next.access.revision, hosts: next.access.pending)
+        guard canPrompt else { return }
+        for panel in library.panels {
+            let revision = panel.access.revision
+            guard let host = panel.access.pending.first(where: { postponed[revision]?.contains($0) != true })
+            else { continue }
+            prompt = Prompt(epoch: epoch, name: panel.name, revision: revision, host: host)
+            return
+        }
     }
 
     func promptAppeared(_ question: Prompt) {
@@ -553,7 +566,7 @@ extension MuseContent {
 
     func later(_ question: Prompt) {
         guard valid(question) else { return }
-        postponed.insert(question.revision)
+        postponed[question.revision, default: []].insert(question.host)
         clearPrompt()
         updatePrompt()
     }
@@ -574,7 +587,7 @@ extension MuseContent {
         let presence = bus.chatPermissionRevision
         let request = OwnerQuestion(id: question.id, kind: .widget,
             title: cabinText("Widget network access", "ウィジェットの通信許可"),
-            message: question.name + "\n\n" + question.hosts.joined(separator: "\n"),
+            message: question.name + "\n\n" + question.host,
             action: decision == .remember ? cabinText("Always allow", "常に許可")
                                          : cabinText("Allow this version", "この版だけ許可")) { [weak self, weak bus] in
                 guard let self, let bus, self.waitingForVerification == question.id, self.valid(question),
@@ -611,7 +624,7 @@ extension MuseContent {
         do {
             try commit { library in
                 try library.edit(question.name, revision: question.revision) { panel in
-                    try panel.access.decide(choice, hosts: question.hosts, revision: question.revision)
+                    try panel.access.decide(choice, hosts: [question.host], revision: question.revision)
                 }
             }
         } catch {
