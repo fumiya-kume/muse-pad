@@ -242,3 +242,184 @@ final class ShortcutCompletionTests: XCTestCase {
     }
     #endif
 }
+
+extension ShortcutCompletionTests {
+    func testRemoteIntentCountsOnlyTheRequestAfterARecognizedWake() {
+        let phrase = "Set the volume to sixty percent"
+        let normalized = SpokenText.key(phrase)
+        XCTAssertEqual(normalized.count, 26)
+        for wake in ["", "Hey Muse, ", "Muse, ", "ねえミューズ、", "ミューズ", "ねえ Muse, ",
+                     "ヘイ Muse、", "你好 Muse, ", "嘿 Muse，", "你好缪斯，", "你好繆斯，", "缪斯，请", "繆斯，請"] {
+            XCTAssertEqual(QuickBook.key(wake + phrase), normalized, wake)
+            XCTAssertEqual(QuickBook.key(wake + phrase + " here").count, 30, wake)
+            XCTAssertEqual(QuickBook.key(wake + phrase + " there").count, 31, wake)
+        }
+        for empty in ["", "。。。", "Hey Muse", "Muse, please", "ねえ Muse、", "ミューズお願いします",
+                      "你好缪斯，请", "你好繆斯，請", "缪斯", "繆斯"] {
+            XCTAssertTrue(QuickBook.key(empty).isEmpty, empty)
+        }
+        XCTAssertEqual(QuickBook.key("MusePad"), "musepad")
+        XCTAssertEqual(QuickBook.key("heymusenext"), "heymusenext")
+        XCTAssertEqual(QuickBook.key("ねえ Muse, Show Please"), "showplease")
+    }
+
+    #if os(iOS)
+    @MainActor func testRegisteredVolumeReceiptCanFinishTheSameRequestWithOrWithoutAWake() async throws {
+        let previous = UserDefaults.standard.object(forKey: "voice.gain")
+        defer { UserDefaults.standard.set(previous, forKey: "voice.gain") }
+        let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
+        let media = MuseMedia(bus: bus)
+        media.registerCommands()
+        let volume = try XCTUnwrap(bus.commands["audio.set_volume"])
+        let input: RoomCommand.Object = ["percent": 60]
+        media.choices.allowVolume = true
+        for wake in ["", "ねえ Muse, ", "你好缪斯，", "繆斯，請"] {
+            let run = try self.wake(media)
+            media.volume = 35
+            bus.media.deferringCard = true
+            let phrase = wake + "Set the volume to sixty percent"
+            let before = media.now
+            media.event(.transcript(id: "first", text: phrase), for: run)
+            let deadline = try XCTUnwrap(run.intentUntil, phrase)
+            let deferred = try XCTUnwrap(run.deferredUntil, phrase)
+            XCTAssertGreaterThanOrEqual(deadline, before + 10)
+            XCTAssertLessThanOrEqual(deadline, media.now + 10)
+            XCTAssertEqual(deadline - deferred, 6.5, accuracy: 0.00001)
+            XCTAssertTrue(bus.media.deferringCard)
+            let deliver = try XCTUnwrap(media.observeRemoteAction(volume.name, input: input))
+            let actual = try await volume.run(input)
+            XCTAssertEqual(actual["percent"] as? Int, 60)
+            XCTAssertEqual(actual["level"] as? Int, 60)
+            XCTAssertEqual(actual["max_level"] as? Int, 100)
+            XCTAssertEqual(media.volume, 60)
+            let receipt = try XCTUnwrap(ShortcutCompletion.localReceipt(volume.name, arguments: input, result: actual))
+            deliver(receipt)
+            XCTAssertNil(media.call, phrase)
+            XCTAssertFalse(bus.media.deferringCard)
+            XCTAssertTrue(bus.lines.isEmpty)
+        }
+    }
+
+    @MainActor func testEmptyLongQuotedOrQuestionTurnsCannotAcceptEarlyOrLateSuccess() throws {
+        let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
+        let media = MuseMedia(bus: bus)
+        media.choices.allowVolume = true
+        let input: RoomCommand.Object = ["percent": 60]
+        for phrase in ["Hey Muse", "ねえ Muse、", "ミューズお願いします", "你好缪斯，请", "你好繆斯，請", "。。。",
+                       "ねえ Muse, Set the volume to sixty percent there",
+                       "ねえ Muse, Set the volume to sixty percent?",
+                       "你好 Muse, “Set the volume to sixty percent”", "缪斯，为什么调高音量", "繆斯，「調低音量」"] {
+            for early in [true, false] {
+                let run = try wake(media)
+                let receipt = try XCTUnwrap(media.observeRemoteAction("audio.set_volume", input: input))
+                if early { receipt(input) }
+                media.event(.transcript(id: "first", text: phrase), for: run)
+                if !early { receipt(input) }
+                XCTAssertTrue(media.call === run, phrase)
+                XCTAssertNil(run.intentUntil, phrase)
+                XCTAssertNil(media.observeRemoteAction("audio.set_volume", input: input), phrase)
+                XCTAssertEqual(bus.lines.last?.text, phrase)
+                media.finishCall(cue: false)
+            }
+        }
+    }
+
+    @MainActor func testMixedWakeDoesNotOutliveAnotherUtteranceReplyOrGrant() throws {
+        enum Change: CaseIterable { case speech, reply, permission, destination }
+        let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
+        let media = MuseMedia(bus: bus)
+        media.choices.allowVolume = true
+        let input: RoomCommand.Object = ["percent": 60]
+        for change in Change.allCases {
+            let run = try wake(media)
+            media.event(.transcript(id: "first", text: "ねえ Muse, Set the volume to sixty percent"), for: run)
+            XCTAssertNotNil(run.intentUntil)
+            let receipt = try XCTUnwrap(media.observeRemoteAction("audio.set_volume", input: input))
+            switch change {
+            case .speech:
+                media.event(.speechStarted, for: run)
+                XCTAssertNil(run.intentUntil)
+            case .reply:
+                media.volume = 80
+                media.device.gain = 0.8
+                let audio = VoicePCM.bytes([Int16](repeating: 500, count: VoicePCM.block))
+                media.play(audio, in: run) { _, done in done() }
+                XCTAssertTrue(run.voiced)
+                XCTAssertNil(run.intentUntil)
+            case .permission:
+                media.choices.allowVolume = false
+                media.choices.allowVolume = true
+            case .destination:
+                bus.link.selection = "Other"
+                bus.link.selection = "Main"
+            }
+            receipt(input)
+            XCTAssertTrue(media.call === run, String(describing: change))
+            XCTAssertNil(media.observeRemoteAction("audio.set_volume", input: input))
+            media.finishCall(cue: false)
+        }
+    }
+    #endif
+}
+
+#if os(iOS)
+extension ShortcutCompletionTests {
+    @MainActor func testThirtyCharacterWakeUsesTheReceiptInstantThroughTenSeconds() throws {
+        let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
+        let media = MuseMedia(bus: bus)
+        media.choices.allowVolume = true
+        let input: RoomCommand.Object = ["percent": 60]
+        for elapsed in [2.0, 3.5, 8.0, 10.0, 10.001] {
+            let run = try wake(media)
+            bus.media.deferringCard = true
+            let request = "ねえ Muse, Set the volume to sixty percent here"
+            media.event(.transcript(id: "first", text: request), for: run)
+            let deadline = try XCTUnwrap(run.intentUntil)
+            let deferred = try XCTUnwrap(run.deferredUntil)
+            let received = deadline - (10 - elapsed)
+            if received >= deferred { media.expand(run) }
+            let deliver = try XCTUnwrap(media.observeRemoteAction("audio.set_volume", input: input,
+                                                                  receiptTime: { received }))
+            deliver(["percent": 59])
+            XCTAssertTrue(media.call === run)
+            deliver(input)
+            if elapsed <= 10 {
+                XCTAssertNil(media.call, "Elapsed \(elapsed)")
+                XCTAssertTrue(bus.lines.isEmpty)
+            } else {
+                XCTAssertTrue(media.call === run)
+                XCTAssertEqual(bus.lines.last?.text, request)
+                media.finishCall(cue: false)
+            }
+        }
+    }
+
+    @MainActor func testMixedWakeChecksAgeOfASuccessThatPrecededTheCaption() throws {
+        let bus = RoomBus()
+        defer { withExtendedLifetime(bus) {} }
+        let media = MuseMedia(bus: bus)
+        media.choices.allowVolume = true
+        let input: RoomCommand.Object = ["percent": 60]
+        for recent in [true, false] {
+            let run = try wake(media)
+            let at = media.now - (recent ? 2 : 11)
+            let deliver = try XCTUnwrap(media.observeRemoteAction("audio.set_volume", input: input,
+                                                                  receiptTime: { at }))
+            deliver(input)
+            XCTAssertTrue(media.call === run)
+            media.event(.transcript(id: "first", text: "ねえ Muse, Set the volume to sixty percent"), for: run)
+            if recent {
+                XCTAssertNil(media.call)
+            } else {
+                XCTAssertTrue(media.call === run)
+                XCTAssertNotNil(run.intentUntil)
+                media.finishCall(cue: false)
+            }
+        }
+    }
+}
+#endif

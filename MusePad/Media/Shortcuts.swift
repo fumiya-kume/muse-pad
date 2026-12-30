@@ -199,9 +199,9 @@ struct QuickBook: Codable, Equatable {
         return text
     }
 
-    // This key also identifies persisted removals and disabled phrases.
-    // Keep it stable when adding spoken variants to the lookup below.
-    static func key(_ phrase: String) -> String { request(phrase).key }
+    // Intent length uses the same request body as built-in commands.
+    // Persisted restrictions still include the original compact spelling.
+    static func key(_ phrase: String) -> String { spokenKey(request(phrase)) }
 
     private static let mixedWake = ["你好muse", "嘿muse", "ねえmuse", "へいmuse"]
     private static let englishWake = ["heymuse", "muse"]
@@ -299,7 +299,7 @@ struct QuickBook: Codable, Equatable {
             // An alias replacement must not look like a deletion followed by
             // an addition to the durable revocation log if saving fails.
             let previous = saved[i]
-            let name = Self.key(previous.phrase) == request.key ? display : previous.phrase
+            let name = Self.request(previous.phrase).key == request.key ? display : previous.phrase
             saved[i] = SavedQuick(phrase: name, steps: steps, disabled: previous.disabled)
             return saved[i]
         }
@@ -363,7 +363,7 @@ struct QuickBook: Codable, Equatable {
             } else { plain.append(word) }
         }
         let englishSoftener = plain.count < words.count
-        if englishSoftener { body = Self.key(plain.joined(separator: " ")) }
+        if englishSoftener { body = Self.request(plain.joined(separator: " ")).key }
         if body.hasPrefix("みゅーず") { body.removeFirst("みゅーず".count) }
         let soft = ["少し", "ちょっと", "すこし"]
         let small = englishSoftener || soft.contains { key.contains($0) }

@@ -299,7 +299,8 @@ extension MuseMedia {
         (run.actionScope == nil || run.actionScope == ShortcutRequestScope(self)) && canCall
     }
 
-    func observeRemoteAction(_ name: String, input: RoomCommand.Object) -> ((RoomCommand.Object) -> Void)? {
+    func observeRemoteAction(_ name: String, input: RoomCommand.Object,
+                             receiptTime: (@MainActor () -> Double)? = nil) -> ((RoomCommand.Object) -> Void)? {
         guard SpokenAction(rawValue: name) != nil || name == "media.play_item",
               let run = call, let owner, acceptsRemoteAction(run) else { return nil }
         let request = ShortcutRequestScope(self)
@@ -307,9 +308,9 @@ extension MuseMedia {
             guard let self, let run, ShortcutRequestScope(self) == request, self.bus?.link.owner == owner,
                   self.acceptsRemoteAction(run),
                   let success = ShortcutCompletion(name, arguments: input, result: result) else { return }
-            let time = self.now
+            let time = receiptTime?() ?? self.now
             if let deadline = run.intentUntil {
-                if time <= deadline { self.finishCall(cue: false, preserve: true) }
+                if (0...10).contains(deadline - time) { self.finishCall(cue: false, preserve: true) }
             } else {
                 run.actionScope = request
                 run.remoteSuccess.add(success, now: time)

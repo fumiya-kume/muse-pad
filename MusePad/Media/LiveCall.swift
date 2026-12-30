@@ -698,11 +698,13 @@ extension MuseMedia {
             if tryShortcut(phrase, live: run) { return }
             // A remote success may arrive on either side of the caption.
             // Apply the same intent check before letting it close the call.
-            if run.allowShortcuts && SpokenText.permitsShortcut(phrase) && QuickBook.key(phrase).count <= 30 {
+            if run.allowShortcuts && SpokenText.permitsShortcut(phrase) &&
+                (1...30).contains(QuickBook.key(phrase).count) {
+                let received = now
                 run.actionScope = ShortcutRequestScope(self)
-                run.intentUntil = now + 10
-                if run.remoteSuccess.hasSuccess(now: now) { finishCall(cue: false, preserve: true); return }
-                if bus.media.deferringCard { run.deferredUntil = now + 3.5 }
+                run.intentUntil = received + 10
+                if run.remoteSuccess.hasSuccess(now: received) { finishCall(cue: false, preserve: true); return }
+                if bus.media.deferringCard { run.deferredUntil = received + 3.5 }
             }
         } else {
             run.intentUntil = nil
