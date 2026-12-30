@@ -104,6 +104,8 @@ final class LinkChatCommandTests: XCTestCase {
     @MainActor func testFourRegisteredOperationsRoundTripThroughControlAndOnlyApprovedGreetingsPost() async throws {
         let host = try ChatCommandHost()
         let control = LinkControl(commands: host.room.commands)
+        let accountNode = try XCTUnwrap(host.authority?.entry.account?.node)
+        var registeredNode: String?
         var reviews = [String]()
         host.room.confirmChat = { [weak host] label, message in
             guard let host else { return false }
@@ -141,6 +143,7 @@ final class LinkChatCommandTests: XCTestCase {
         host.peer.handle = { [weak host] frame in
             guard let host else { return }
             if frame.kind == 2, frame.path != "/api/gadget/control" {
+                XCTAssertNotNil(registeredNode)
                 XCTAssertTrue(["Notes", "Garden"].contains(reviews.last ?? ""))
                 try host.handleChat(frame)
                 return
@@ -150,6 +153,9 @@ final class LinkChatCommandTests: XCTestCase {
             let record = try XCTUnwrap(decoder.read(frame.body).first)
             if record["method"] as? String == "link.register" {
                 let params = try XCTUnwrap(record["params"] as? LinkObject)
+                XCTAssertNil(registeredNode)
+                registeredNode = try XCTUnwrap(params["node_id"] as? String)
+                XCTAssertEqual(registeredNode, accountNode)
                 let menu = try XCTUnwrap(params["commands_v2"] as? [String: LinkObject])
                 XCTAssertEqual(Set(menu.keys), ["chat.current", "chat.list", "chat.switch", "chat.create"])
                 for (name, item) in menu {
@@ -196,12 +202,14 @@ final class LinkChatCommandTests: XCTestCase {
             control.stop()
         }
         defer { timeout.cancel(); host.peer.mux.close() }
-        do { try await control.run(host.peer.mux, node: "fixture"); XCTFail("Expected simulated removal") }
+        do { try await control.run(host.peer.mux, node: accountNode); XCTFail("Expected simulated removal") }
         catch LinkFailure.revoked {}
         XCTAssertEqual(received, steps.count)
         XCTAssertEqual(reviews, ["Decline", "Notes", "Garden"])
+        let announced = try XCTUnwrap(registeredNode)
         let sent = try host.posts.map { frame in
             let payload = try LinkWire.object(frame.body)
+            XCTAssertEqual(payload["device_id"] as? String, announced)
             return try XCTUnwrap(payload["session_id"] as? String)
         }
         XCTAssertEqual(sent.count, 2)
