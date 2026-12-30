@@ -8,6 +8,7 @@ import XCTest
 @MainActor private final class ConsentSandbox {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     var record: URL { directory.appending(path: "consent.json") }
+    var receipts: URL { record.appendingPathExtension("versions") }
     let suite: String
     let preferences: UserDefaults
     let owner = "local-test-owner"
@@ -169,6 +170,224 @@ final class ReleaseConsentTests: XCTestCase {
         for _ in 0..<5 { await Task.yield() }
         XCTAssertTrue(store.posts.isEmpty)
         again.bus.update(RoomConditions())
+    }
+
+    @MainActor func testOffAndBackOnAcrossColdStartsOnlyRepeatsACertainlyDeclinedVersion() async throws {
+        enum Outcome: CaseIterable, Equatable { case accepted, unknown, declined }
+        for outcome in Outcome.allCases {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            try store.grantOriginalVersion()
+            let oldID = try store.thread()
+            let first = store.launch("1.1", connected: false)
+            let attempted = expectation(description: "Writer submitted 1.1")
+            first.bus.postUpdate = { _, id, allowed, submitted in
+                XCTAssertTrue(allowed())
+                XCTAssertEqual(id.uuidString, oldID)
+                try submitted()
+                attempted.fulfill()
+                switch outcome {
+                case .accepted: return
+                case .unknown: throw URLError(.networkConnectionLost)
+                case .declined: throw LinkFailure.http(403, nil)
+                }
+            }
+            store.connect(first.bus)
+            await fulfillment(of: [attempted], timeout: 2)
+            for _ in 0..<6 { await Task.yield() }
+            XCTAssertEqual(try store.lastVersion(), outcome == .declined ? "1.0" : "1.1")
+            first.releases.optIn(false)
+            XCTAssertFalse(first.releases.refreshOptIn)
+            XCTAssertFalse(first.releases.cleanupPending)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.record.path))
+            if outcome == .declined {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: store.receipts.path))
+            } else {
+                let data = try Data(contentsOf: store.receipts)
+                let past = try LinkWire.object(data)
+                XCTAssertEqual(Set(past.keys), ["registration", "receipts"])
+                XCTAssertNil(data.range(of: Data(store.owner.utf8)))
+                XCTAssertNil(data.range(of: Data(oldID.utf8)))
+                let receipts = try XCTUnwrap(past["receipts"] as? LinkObject)
+                XCTAssertEqual(Set(receipts.keys), ["versions"])
+                XCTAssertEqual(receipts["versions"] as? [String], ["1.1.0"])
+                let flags = try store.receipts.resourceValues(forKeys: [.isExcludedFromBackupKey])
+                XCTAssertEqual(flags.isExcludedFromBackup, true)
+            }
+            first.bus.link.status = .reconnecting
+            first.bus.link.status = .ready
+            for _ in 0..<6 { await Task.yield() }
+            first.bus.update(RoomConditions())
+
+            // Launching another build with sharing off cannot observe an
+            // upgrade, create a conversation, or authorize any old work.
+            let disabled = store.launch("1.9")
+            for _ in 0..<6 { await Task.yield() }
+            XCTAssertFalse(disabled.releases.refreshOptIn)
+            XCTAssertTrue(store.posts.isEmpty)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.record.path))
+            disabled.bus.update(RoomConditions())
+            let enabled = store.launch("1.1")
+            enabled.releases.optIn(true)
+            XCTAssertTrue(enabled.releases.refreshOptIn)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.receipts.path))
+            let freshID = try store.thread()
+            XCTAssertNotEqual(freshID, oldID)
+            XCTAssertEqual(try store.lastVersion(), "1.1")
+            XCTAssertTrue(store.posts.isEmpty)
+            enabled.bus.update(RoomConditions())
+
+            let upgrade = store.launch("1.2", connected: false)
+            let sent = expectation(description: "New version, fresh destination")
+            upgrade.bus.postUpdate = { text, thread, allowed, submit in
+                XCTAssertTrue(allowed())
+                XCTAssertEqual(thread.uuidString, freshID)
+                XCTAssertTrue(text.contains("1.2 (previously 1.1)"))
+                try submit()
+                store.posts.append(thread)
+                sent.fulfill()
+            }
+            store.connect(upgrade.bus)
+            await fulfillment(of: [sent], timeout: 2)
+            upgrade.bus.update(RoomConditions())
+            let rollback = store.launch("1.1", connected: false)
+            let retry = outcome == .declined ? expectation(description: "A previously refused version may post") : nil
+            rollback.bus.postUpdate = { text, thread, allowed, submit in
+                XCTAssertEqual(outcome, .declined)
+                XCTAssertTrue(allowed())
+                XCTAssertEqual(thread.uuidString, freshID)
+                XCTAssertTrue(text.contains("1.1 (previously 1.2)"))
+                try submit()
+                store.posts.append(thread)
+                retry?.fulfill()
+            }
+            store.connect(rollback.bus)
+            if let retry { await fulfillment(of: [retry], timeout: 2) }
+            for _ in 0..<6 { await Task.yield() }
+            XCTAssertEqual(try store.lastVersion(), "1.1")
+            rollback.bus.update(RoomConditions())
+            let restarted = store.launch("v1.1.0")
+            for _ in 0..<6 { await Task.yield() }
+            XCTAssertEqual(store.posts.count, outcome == .declined ? 2 : 1)
+            XCTAssertTrue(store.posts.allSatisfy { $0.uuidString == freshID })
+            restarted.bus.update(RoomConditions())
+        }
+    }
+
+    @MainActor private func previousSubmission(in store: ConsentSandbox) throws -> String {
+        let original = ReleaseConsent(owner: store.owner, last: "1.0", thread: UUID())
+        let sent = try XCTUnwrap(original.submitted("1.1"))
+        let pending = sent.observing("1.2")
+        try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
+        try JSONEncoder().encode(pending).write(to: store.record, options: .atomic)
+        return original.thread.uuidString
+    }
+
+    @MainActor func testDisabledReceiptCannotSuppressAnotherRegistrationOrSurviveOwnerErasure() async throws {
+        for erase in [false, true] {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            let previous = try previousSubmission(in: store)
+            let first = store.launch("1.2")
+            first.releases.optIn(false)
+            XCTAssertFalse(first.releases.refreshOptIn)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: store.receipts.path))
+            if erase {
+                first.bus.discardOwner()
+                try first.bus.eraseOwnerData()
+                XCTAssertFalse(FileManager.default.fileExists(atPath: store.receipts.path))
+            }
+            first.bus.update(RoomConditions())
+            // A fresh registration must not inherit an opt-in or receipt.
+            // After erasure even an identical owner value starts empty.
+            let registration = erase ? store.owner : "another-registration"
+            @MainActor func connect(_ bus: RoomBus) {
+                bus.link.owner = registration
+                bus.link.vaultAccess = .ready
+                bus.link.status = .ready
+                bus.update(RoomConditions(foreground: true, authorized: true, linked: true,
+                                          ready: true, owner: registration))
+            }
+            let replacement = store.launch("1.0", connected: false)
+            connect(replacement.bus)
+            XCTAssertFalse(replacement.releases.refreshOptIn)
+            replacement.releases.optIn(true)
+            XCTAssertTrue(replacement.releases.refreshOptIn)
+            let current = try store.thread()
+            XCTAssertNotEqual(previous, current)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: store.receipts.path))
+            replacement.bus.update(RoomConditions())
+            let next = store.launch("1.1", connected: false)
+            let posted = expectation(description: "A different registration may share this version")
+            next.bus.postUpdate = { message, thread, allowed, mark in
+                XCTAssertTrue(allowed())
+                XCTAssertEqual(thread.uuidString, current)
+                XCTAssertTrue(message.contains("1.1 (previously 1.0)"))
+                try mark()
+                posted.fulfill()
+            }
+            connect(next.bus)
+            await fulfillment(of: [posted], timeout: 2)
+            XCTAssertTrue(store.posts.isEmpty)
+            next.bus.update(RoomConditions())
+        }
+    }
+
+    @MainActor func testInterruptedOffLeavesOnlyReceiptsAndRevocationUntilCleanupOrErasure() async throws {
+        let store = try ConsentSandbox()
+        defer { store.dispose() }
+        let previous = try previousSubmission(in: store)
+        try FileManager.default.createDirectory(at: store.receipts, withIntermediateDirectories: false)
+        let blocked = store.launch("1.2")
+        blocked.releases.optIn(false)
+        XCTAssertTrue(blocked.releases.cleanupPending)
+        XCTAssertFalse(blocked.releases.refreshOptIn)
+        let residual = try Data(contentsOf: store.record)
+        XCTAssertEqual(Set(try LinkWire.object(residual).keys), ["registration", "receipts"])
+        XCTAssertNil(residual.range(of: Data(store.owner.utf8)))
+        XCTAssertNil(residual.range(of: Data(previous.utf8)))
+        XCTAssertNil(residual.range(of: Data("1.2".utf8)))
+        XCTAssertThrowsError(try JSONDecoder().decode(ReleaseConsent.self, from: residual))
+        blocked.bus.update(RoomConditions())
+
+        let cold = store.launch("1.3")
+        cold.releases.optIn(true)
+        XCTAssertTrue(cold.releases.cleanupPending)
+        XCTAssertFalse(cold.releases.refreshOptIn)
+        try FileManager.default.removeItem(at: store.receipts)
+        cold.releases.optIn(false)
+        XCTAssertFalse(cold.releases.cleanupPending)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.record.path))
+        let saved = try Data(contentsOf: store.receipts)
+        try Data([0]).write(to: store.receipts, options: .atomic)
+        cold.releases.optIn(true)
+        XCTAssertFalse(cold.releases.refreshOptIn)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.record.path))
+        try saved.write(to: store.receipts, options: .atomic)
+        cold.releases.optIn(true)
+        XCTAssertTrue(cold.releases.refreshOptIn)
+        XCTAssertEqual(try store.lastVersion(), "1.3")
+        XCTAssertNotEqual(try store.thread(), previous)
+        let fresh = try JSONDecoder().decode(ReleaseConsent.self, from: Data(contentsOf: store.record))
+        XCTAssertNil(fresh.submitted("1.1"))
+        XCTAssertNotNil(fresh.submitted("1.2"))
+        cold.releases.optIn(false)
+        cold.bus.update(RoomConditions())
+        let erasing = store.launch("1.4", remove: { _ in throw CocoaError(.fileWriteNoPermission) })
+        erasing.bus.discardOwner()
+        XCTAssertThrowsError(try erasing.bus.eraseOwnerData())
+        XCTAssertTrue(erasing.releases.cleanupPending)
+        XCTAssertFalse(erasing.releases.refreshOptIn)
+        erasing.bus.update(RoomConditions())
+        let retry = store.launch("1.5", connected: false)
+        try retry.bus.eraseOwnerData()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.receipts.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.record.path))
+        store.connect(retry.bus)
+        for _ in 0..<6 { await Task.yield() }
+        XCTAssertFalse(retry.releases.refreshOptIn)
+        XCTAssertTrue(store.posts.isEmpty)
+        retry.bus.update(RoomConditions())
     }
 
     @MainActor func testPreflightFailureDoesNotConsumeGrantAndColdStartCanRetry() async throws {

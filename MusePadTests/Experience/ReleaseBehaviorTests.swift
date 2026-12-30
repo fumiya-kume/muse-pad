@@ -158,6 +158,40 @@ extension ReleaseBehaviorTests {
         XCTAssertNil(sent.observing("1.1").observing("1.4").submitted("1.4"))
     }
 
+    func testReceiptBoundIncludesTheCutoffAndCannotReplayDisplacedOrUnconfirmedVersions() throws {
+        typealias Receipts = ReleaseConsent.Receipts
+        let limit = Receipts.capacity
+        let past = Set((2...(limit + 1)).map { String($0) + ".0.0" })
+        let full = Receipts(versions: past, through: nil)
+        XCTAssertTrue(full.valid)
+        let fresh = ReleaseConsent(owner: "scope", last: "1", thread: UUID(), receipts: full)
+        let submitted = try XCTUnwrap(fresh.submitted(String(limit + 2)))
+        let history = try XCTUnwrap(submitted.receipts)
+        XCTAssertTrue(history.valid)
+        XCTAssertEqual(history.versions.count + 1, limit)
+        XCTAssertEqual(history.through, "3.0.0")
+        XCTAssertFalse(history.versions.contains("2.0.0"))
+        XCTAssertFalse(history.versions.contains("3.0.0"))
+        let data = try JSONEncoder().encode(history)
+        XCTAssertEqual(Set(try LinkWire.object(data).keys), ["versions", "through"])
+        let restored = try JSONDecoder().decode(Receipts.self, from: data)
+        let next = ReleaseConsent(owner: fresh.owner, last: "0", thread: UUID(), receipts: restored)
+        XCTAssertNotEqual(next.thread, fresh.thread)
+        XCTAssertNil(next.submitted("1.0"))
+        XCTAssertNil(next.submitted("v2"))
+        XCTAssertNil(next.submitted("3.0"))
+        XCTAssertNil(next.submitted("4"))
+        XCTAssertNil(next.submitted(String(limit + 2)))
+        let later = try XCTUnwrap(next.submitted(String(limit + 3)))
+        XCTAssertEqual(later.receipts?.through, "4.0.0")
+        XCTAssertEqual(later.receipts?.versions.count, limit - 1)
+        XCTAssertNil(later.submitted("2.0.0"))
+        XCTAssertFalse(Receipts(versions: past, through: "1.0.0").valid)
+        XCTAssertFalse(Receipts(versions: ["1.0"], through: nil).valid)
+        XCTAssertFalse(Receipts(versions: ["1.0.0"], through: "2.0.0").valid)
+        XCTAssertFalse(Receipts(versions: ["1.0.0"], through: "invalid").valid)
+    }
+
     func testVersionReceiptSurvivesRollbackAndOlderConsentWithoutAHistory() throws {
         let grant = ReleaseConsent(owner: "unit", last: "1.0", thread: UUID())
         let original = try JSONEncoder().encode(grant)

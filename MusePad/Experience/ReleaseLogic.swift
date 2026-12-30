@@ -216,6 +216,7 @@ struct ReleaseConsent: Codable, Equatable {
     var last: String
     var thread: UUID
     private(set) var announced: Set<String>?
+    private var announcedThrough: String?
     private(set) var retryAfter: Date?
     private(set) var serviceDelay: LinkCooldown?
 
@@ -227,8 +228,32 @@ struct ReleaseConsent: Codable, Equatable {
     }
     private var pendingChange: Change?
 
+    /// Only this part of the grant may survive switching sharing off.
+    /// No authority, conversation, launch, delivery queue or deadline.
+    struct Receipts: Codable, Equatable {
+        static let capacity = 4_096
+        let versions: Set<String>
+        let through: String?
+
+        var valid: Bool {
+            guard !versions.isEmpty, versions.count + (through == nil ? 0 : 1) <= Self.capacity else { return false }
+            let floor = through.flatMap(CabinVersion.init)
+            guard floor?.text == through else { return false }
+            return versions.allSatisfy { text in
+                guard let version = CabinVersion(text), version.text == text else { return false }
+                return floor.map { version > $0 } ?? true
+            }
+        }
+    }
+
+    var receipts: Receipts? {
+        guard let announced, !announced.isEmpty else { return nil }
+        return Receipts(versions: announced, through: announcedThrough)
+    }
+
     func restored(at now: LinkInstant) -> Self? {
-        guard serviceDelay?.isValidRetry != false,
+        guard receipts?.valid != false, announcedThrough == nil || receipts != nil,
+              serviceDelay?.isValidRetry != false,
               retryAfter?.timeIntervalSinceReferenceDate.isFinite != false else { return nil }
         if let change = pendingChange {
             guard let from = CabinVersion(change.previous), let to = CabinVersion(change.installed),
@@ -244,10 +269,17 @@ struct ReleaseConsent: Codable, Equatable {
         LinkCooldown.restoredRetry(serviceDelay, deadline: retryAfter, at: now)?.remaining(at: now.elapsed) ?? 0
     }
 
-    init(owner: String, last: String, thread: UUID) {
+    init(owner: String, last: String, thread: UUID, receipts: Receipts? = nil) {
         self.owner = owner
         self.last = last
         self.thread = thread
+        self.announced = receipts?.versions
+        self.announcedThrough = receipts?.through
+    }
+
+    private func alreadySubmitted(_ target: CabinVersion) -> Bool {
+        if let floor = announcedThrough.flatMap(CabinVersion.init), target <= floor { return true }
+        return announced?.contains(target.text) == true
     }
 
     /// Record the most recent version seen by this registration, including
@@ -257,7 +289,7 @@ struct ReleaseConsent: Codable, Equatable {
         guard let installed = CabinVersion(current), let previous = CabinVersion(source),
               previous != installed else { return self }
         var copy = self
-        if installed == CabinVersion(last) || announced?.contains(installed.text) == true {
+        if installed == CabinVersion(last) || alreadySubmitted(installed) {
             // A rollback to the stored baseline or an announced version
             // cannot earn another post, even for grants predating the ledger.
             copy.last = current
@@ -276,7 +308,7 @@ struct ReleaseConsent: Codable, Equatable {
     func needsNotice(for current: String) -> Bool {
         guard let installed = CabinVersion(current), let baseline = CabinVersion(last), installed != baseline,
               let previous = CabinVersion(sourceVersion(for: current)), installed != previous else { return false }
-        return announced?.contains(installed.text) != true
+        return !alreadySubmitted(installed)
     }
 
     func submitted(_ current: String) -> Self? {
@@ -286,7 +318,18 @@ struct ReleaseConsent: Codable, Equatable {
         copy.pendingChange = nil
         copy.retryAfter = nil
         copy.serviceDelay = nil
-        copy.announced = (announced ?? []).union([version.text])
+        var versions = announced ?? []
+        versions.insert(version.text)
+        if versions.count + (announcedThrough == nil ? 0 : 1) > Receipts.capacity {
+            // Even after thousands of distinct upgrades, never forget that
+            // an old version may have received a post. Keep exact recent
+            // versions and silence the range up through the displaced one.
+            let sorted = versions.compactMap(CabinVersion.init).sorted()
+            guard sorted.count == versions.count else { return nil }
+            copy.announcedThrough = sorted[sorted.count - Receipts.capacity].text
+            versions = Set(sorted.suffix(Receipts.capacity - 1).map { $0.text })
+        }
+        copy.announced = versions
         return copy
     }
 
