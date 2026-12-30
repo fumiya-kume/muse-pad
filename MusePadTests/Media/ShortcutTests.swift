@@ -23,6 +23,9 @@ final class ShortcutTests: XCTestCase {
         var book = QuickBook()
         book.disabledWidgets.insert("outlook")
         XCTAssertNil(book.match("Show my forecast", widget: { names[$0] }))
+        XCTAssertEqual(book.match("Show habit a bit", widget: { names[$0] })?.first?.name, "habit")
+        book.disabledWidgets.insert("habit")
+        XCTAssertNil(book.match("Show habit a bit", widget: { names[$0] }))
     }
 
     func testOnlySeparateEnglishModifiersCanBeOmittedForWidgetLookup() {
@@ -84,6 +87,31 @@ final class ShortcutTests: XCTestCase {
         XCTAssertEqual(try book.remove("Next please"), "Hey Muse, next please")
         XCTAssertNil(book.match("nextplease", widget: { _ in nil }))
         XCTAssertEqual(book.match("Hey Muse, please next!", widget: { _ in nil })?.first?.action, .next)
+    }
+
+    func testJapaneseNamesKeepJoinedWakeAndSofteningWordsBeforeFallingBack() {
+        for (long, short) in [("ミューズパッド", "パッド"), ("ミューズニュース", "ニュース"),
+                              ("少し天気", "天気"), ("ちょっと予定", "予定"), ("少し再生リスト", "再生リスト")] {
+            let names = [SpokenText.key(long): "Original", SpokenText.key(short): "Other"]
+            var book = QuickBook()
+            let explicit = [long + "を見せて", long + "を出して", "ねえミューズ、" + long + "を開いてください"]
+            for request in explicit {
+                XCTAssertEqual(book.match(request, widget: { names[$0] }),
+                               [QuickStep(action: .show, name: "Original", seconds: 60)], request)
+            }
+            book.disabledWidgets.insert("Original")
+            for request in explicit + [long + "を閉じて"] {
+                XCTAssertNil(book.match(request, widget: { names[$0] }), request)
+            }
+            for wake in ["ミューズ、", "ねえミューズ、", "ねえ ミューズ ", "ヘイミューズ、", "ねえミューズ"] {
+                let request = wake + short + "を出して"
+                XCTAssertEqual(book.match(request, widget: { names[$0] })?.first?.name, "Other", request)
+            }
+        }
+        let book = QuickBook()
+        XCTAssertEqual(book.match("ミューズ次にして", widget: { _ in nil })?.first?.action, .next)
+        XCTAssertEqual(book.match("ちょっと再生リストを見せて", widget: { _ in nil })?.first?.action, .queue)
+        XCTAssertEqual(book.match("少しニュースを出して", widget: { $0 == "にゅーす" ? "News" : nil })?.first?.name, "News")
     }
 
     func testActionBoundaries() {

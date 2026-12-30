@@ -207,6 +207,36 @@ final class TextWakeTests: XCTestCase {
         XCTAssertFalse(f.bus.media.capturing)
     }
 
+    @MainActor func testDisabledNameOrAliasNeverRevealsAnotherCardAfterWake() async throws {
+        for (phrase, word, short) in [("Show newsplease", "newsplease", "news"),
+                                     ("musepadを見せて", "musepad", "pad"),
+                                     ("ミューズパッドを見せて", "ミューズパッド", "パッド"),
+                                     ("ミューズニュースを出して", "ミューズニュース", "ニュース"),
+                                     ("少し天気を見せて", "少し天気", "天気")] {
+            for target in [word, "Owner label"] {
+                for disabled in [true, false] {
+                    let f = TextWakeRoom()
+                    defer { f.close() }
+                    f.bus.widgets = [RoomWidget(id: "intended", name: target),
+                                     RoomWidget(id: "other", name: short)]
+                    if target != word { f.bus.resolveWidget = { $0 == SpokenText.key(word) ? target : nil } }
+                    if disabled { f.media.choices.shortcuts.disabledWidgets.insert(target) }
+                    f.recognize(phrase)
+                    if disabled {
+                        let delivery = try XCTUnwrap(f.media.pendingAction, phrase)
+                        await delivery.value
+                        XCTAssertEqual(f.sent, [phrase])
+                        XCTAssertNil(f.bus.selectedWidget)
+                    } else {
+                        XCTAssertEqual(f.bus.selectedWidget, "intended", phrase)
+                        XCTAssertNil(f.media.pendingAction)
+                        XCTAssertTrue(f.sent.isEmpty)
+                    }
+                }
+            }
+        }
+    }
+
     @MainActor func testStaleOrBlockedRecognitionCannotWakeOrRunAShortcut() {
         enum Block: CaseIterable {
             case manual, muted, background, protectedData, presence, phone, unlockedAgain, changedOwner

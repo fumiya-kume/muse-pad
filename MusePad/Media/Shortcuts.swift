@@ -130,9 +130,10 @@ struct QuickBook: Codable, Equatable {
         var words = SpokenText.normalized(phrase).split {
             !$0.isLetter && !$0.isNumber && $0 != "-" && $0 != "_"
         }[...]
-        if words.first == "hey", words.dropFirst().first == "muse" {
+        if (words.first == "hey" && words.dropFirst().first == "muse") ||
+            ((words.first == "ねえ" || words.first == "へい") && words.dropFirst().first == "みゅーず") {
             words = words.dropFirst(2)
-        } else if words.first == "heymuse" || words.first == "muse" {
+        } else if let first = words.first, ["heymuse", "muse", "ねえみゅーず", "へいみゅーず", "みゅーず"].contains(String(first)) {
             words = words.dropFirst()
         }
         if words.first == "please" { words = words.dropFirst() }
@@ -142,7 +143,7 @@ struct QuickBook: Codable, Equatable {
             if !onlyName { words = words.dropLast() }
         }
         var text = words.joined(separator: "").filter { $0.isLetter || $0.isNumber }
-        for prefix in ["へいみゅーず", "ねえみゅーず", "みゅーず"] where text.hasPrefix(prefix) {
+        for prefix in ["へいみゅーず", "ねえみゅーず"] where text.hasPrefix(prefix) {
             text.removeFirst(prefix.count)
             break
         }
@@ -203,16 +204,21 @@ struct QuickBook: Codable, Equatable {
             guard !disabled.contains(result.action) else { return nil }
             return [result]
         }
-        // Keep word boundaries for English modifiers. Folding the spaces
-        // first would turn "theater" into "ater" and "habit" into "h".
-        func separateWords(_ first: String, _ second: String) -> Bool {
-            zip(words, words.dropFirst()).contains { $0.0 == first && $0.1 == second }
-        }
+        // Keep a joined Japanese name for the first lookup. Only fall
+        // back to the shorter request if the full name was not found.
         let namedRequest = body
-        var soft = ["少し", "ちょっと", "すこし"]
-        if separateWords("a", "little") { soft.append("alittle") }
-        if separateWords("a", "bit") { soft.append("abit") }
-        let small = soft.contains { key.contains($0) }
+        // In "show habit a bit", only the separate words are a softener.
+        var plain = [Substring]()
+        for word in words {
+            if (word == "little" || word == "bit") && plain.last == "a" {
+                plain.removeLast()
+            } else { plain.append(word) }
+        }
+        let englishSoftener = plain.count < words.count
+        if englishSoftener { body = Self.key(plain.joined(separator: " ")) }
+        if body.hasPrefix("みゅーず") { body.removeFirst("みゅーず".count) }
+        let soft = ["少し", "ちょっと", "すこし"]
+        let small = englishSoftener || soft.contains { key.contains($0) }
         for filler in soft + ["一旦", "いったん"] {
             body = body.replacingOccurrences(of: filler, with: "")
         }
@@ -230,7 +236,21 @@ struct QuickBook: Codable, Equatable {
             (.brighter, ["明るさを上げて", "画面を明るくして", "明るくして", "brightenthescreen", "brightnessup", "raisethebrightness"]),
             (.dimmer, ["明るさを下げて", "画面を暗くして", "暗くして", "dimthescreen", "brightnessdown", "lowerthebrightness"])
         ]
+        func japaneseSubject(_ request: String, for action: SpokenAction) -> String? {
+            let endings = action == .show ? ["見せて", "出して", "開いて", "表示して"] : ["しまって", "閉じて", "消して", "隠して"]
+            guard let end = endings.first(where: { request.hasSuffix($0) }) else { return nil }
+            var subject = String(request.dropLast(end.count))
+            if subject.hasSuffix("を") { subject.removeLast() }
+            return subject
+        }
         if let pair = patterns.first(where: { $0.1.contains(body) }) {
+            // A named card can sound like the queue after dropping a
+            // modifier. Resolve the intact name before choosing that action.
+            if pair.0 == .queue, namedRequest != body,
+               let subject = japaneseSubject(namedRequest, for: .show), let target = widget(subject) {
+                guard !disabled.contains(.show), !disabledWidgets.contains(target) else { return nil }
+                return [QuickStep(action: .show, name: target, seconds: 60)]
+            }
             guard !disabled.contains(pair.0) else { return nil }
             // A softener changes the size of a relative adjustment only.
             // Transport and queue commands never carry a "small" parameter.
@@ -244,16 +264,13 @@ struct QuickBook: Codable, Equatable {
             return nil
         }
         for action in [SpokenAction.show, .hide] where !disabled.contains(action) {
-            let endings = action == .show ? ["見せて", "出して", "開いて", "表示して"] : ["しまって", "閉じて", "消して", "隠して"]
             let starts = action == .show ? ["show", "open", "显示", "顯示", "打开", "打開", "展示", "查看"] :
                 ["hide", "close", "收起", "隐藏", "隱藏", "关闭", "關閉"]
             // A saved name or alias may itself contain a modifier. Try it
             // intact first. A disabled match must never fall through.
             var subjects = [String]()
             for request in namedRequest == body ? [body] : [namedRequest, body] {
-                if let end = endings.first(where: { request.hasSuffix($0) }) {
-                    var subject = String(request.dropLast(end.count))
-                    if subject.hasSuffix("を") { subject.removeLast() }
+                if let subject = japaneseSubject(request, for: action) {
                     subjects.append(subject)
                     if subject.hasSuffix("のうぃじぇっと") {
                         subjects.append(String(subject.dropLast("のうぃじぇっと".count)))
