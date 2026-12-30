@@ -1,10 +1,11 @@
 #if os(iOS)
 import Foundation
+import SwiftUI
 import XCTest
 @testable import MusePad
 
 @MainActor private final class RegistrationSession: LinkVoiceSession {
-    unowned let bus: RoomBus
+    weak var bus: RoomBus?
     var closed = 0
     var discarded = 0
     init(_ bus: RoomBus) { self.bus = bus }
@@ -14,11 +15,230 @@ import XCTest
     func close() {
         closed += 1
         // The transport releases its chat synchronously on close.
-        bus.link.activeChat = nil
+        bus?.link.activeChat = nil
     }
 }
 
 final class MediaRegistrationTests: XCTestCase {
+    /// Use real Media registrations. Keep the test free of permission
+    /// prompts, live services, hardware capture, and audible output.
+    @MainActor private func lifetimeRoom(_ bus: RoomBus, at path: URL) -> MuseMedia {
+        let owner = UUID().uuidString
+        bus.link.owner = owner
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
+        bus.update(RoomConditions(foreground: true, authorized: true, linked: true, ready: true, owner: owner))
+        let media = MuseMedia(bus: bus, storage: MediaStorage(container: path))
+        media.owner = owner
+        media.volume = 70
+        media.bind()
+        media.registerCommands()
+        return media
+    }
+
+    @MainActor func testRetainedViewsAndCommandsCannotKeepOrReopenADestroyedRoom() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        var bus: RoomBus? = RoomBus()
+        weak var room = bus
+        var media: MuseMedia? = lifetimeRoom(try XCTUnwrap(bus), at: path)
+        weak var service = media
+        media = nil
+        XCTAssertNotNil(service, "The live room owns its media services")
+        let makeSettings = try XCTUnwrap(bus?.mediaSettings)
+        let makeNote = try XCTUnwrap(bus?.voiceNote)
+        let command = try XCTUnwrap(bus?.commands["quick.list"])
+        let prepared = try await command.prepare([:])
+        defer { prepared.finish() }
+        XCTAssertTrue(prepared.authorized)
+        var shown: AnyView? = makeSettings()
+        bus = nil
+        XCTAssertNil(room)
+        XCTAssertNil(service?.bus)
+        XCTAssertFalse(prepared.authorized)
+        XCTAssertNotNil(shown)
+        for _ in 0..<100 where service?.owner != nil { try await Task.sleep(for: .milliseconds(5)) }
+        withExtendedLifetime(shown) {
+            XCTAssertNotNil(service, "The settings view retains Media without retaining its room")
+            XCTAssertNil(service?.owner)
+            XCTAssertFalse(service?.canCall == true)
+            service?.applyGain(99, feedback: false)
+            XCTAssertEqual(service?.volume, 70)
+        }
+        do {
+            _ = try await command.run([:])
+            XCTFail("A copied command must lose its authority")
+        } catch is RoomFailure {}
+        shown = nil
+        for _ in 0..<100 where service != nil { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertNil(service)
+        _ = makeSettings()
+        _ = makeNote()
+    }
+
+    @MainActor func testRoomDestructionClosesSessionAndRetiresPermissionAndPrecomputedAnswers() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        var bus: RoomBus? = RoomBus()
+        weak var room = bus
+        let media = lifetimeRoom(try XCTUnwrap(bus), at: path)
+        let generation = media.generation
+        let session = RegistrationSession(try XCTUnwrap(bus))
+        var started = 0
+        media.requestAccess(microphone: false, transcription: false) { started += 1 }
+        let permission = try XCTUnwrap(media.permissionTask)
+        let invitation = SoundOperation("muserooms.call", started: media.now, chat: "Main", pairing: generation)
+        media.stageSound(invitation, invitationTopic: "Sample")
+        let answer = try XCTUnwrap(bus?.answer)
+        let run = LiveAudioCall(origin: .answer, video: false, now: media.now, chat: "Main",
+                                previous: [], wait: .standard)
+        run.session = session
+        media.call = run
+        media.startClock()
+        let clock = try XCTUnwrap(media.activeTask)
+        bus = nil
+        XCTAssertNil(room)
+        answer(true)
+        for _ in 0..<100 where media.owner != nil { try await Task.sleep(for: .milliseconds(5)) }
+        await permission.value
+        XCTAssertEqual(started, 0)
+        XCTAssertFalse(media.permissionWaiting)
+        XCTAssertNil(media.permissionTask)
+        await clock.value
+        XCTAssertNil(media.activeTask)
+        XCTAssertNil(media.owner)
+        XCTAssertNotEqual(media.generation, generation)
+        XCTAssertNil(media.call)
+        XCTAssertNil(media.sound)
+        XCTAssertNil(run.session)
+        XCTAssertGreaterThanOrEqual(session.discarded, 1)
+        XCTAssertEqual(session.closed, 1)
+        XCTAssertFalse(media.device.capturing)
+        XCTAssertFalse(media.device.effectPlaying)
+        answer(true)
+        XCTAssertNil(media.call)
+        XCTAssertEqual(session.closed, 1)
+    }
+
+    @MainActor func testRoomReleaseDuringAnnouncementDownloadAndOwnerDecisionCancelsBoth() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        for sound in [true, false] {
+            var bus: RoomBus? = RoomBus()
+            weak var room = bus
+            let media = lifetimeRoom(try XCTUnwrap(bus), at: path)
+            var began = false
+            var decision: Task<Void, Never>?
+            var request: Task<Void, Never>?
+            if sound {
+                bus?.download = { _, _ in
+                    began = true
+                    try await Task.sleep(for: .seconds(5))
+                    return Data()
+                }
+                request = Task { @MainActor in
+                    do {
+                        _ = try await media.receiveSound("sound.speak", ["path": "reply.mp3"])
+                        XCTFail("The destroyed room cannot finish playback")
+                    } catch {}
+                }
+            } else {
+                bus?.conditions.modal = true
+                bus?.authorizeOwner = {
+                    began = true
+                    try? await Task.sleep(for: .seconds(5))
+                    return true // Simulate late approval even after cancellation.
+                }
+                media.allowGain(true)
+                decision = try XCTUnwrap(media.gainRequest)
+            }
+            for _ in 0..<100 where !began { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertTrue(began)
+            let pending = try XCTUnwrap(decision ?? media.sound?.task)
+            bus = nil
+            XCTAssertNil(room)
+            for _ in 0..<100 where media.owner != nil { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertTrue(pending.isCancelled)
+            if !pending.isCancelled { pending.cancel() }
+            if media.sound != nil { request?.cancel() }
+            await pending.value
+            await request?.value
+            XCTAssertNil(media.sound)
+            XCTAssertNil(media.gainRequest)
+            XCTAssertFalse(media.choices.allowVolume)
+            XCTAssertFalse(media.device.effectPlaying)
+        }
+    }
+
+    @MainActor func testCanceledOwnerApprovalCannotRestoreVolumeAccessAndANewRequestWorks() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let bus = RoomBus()
+        let media = lifetimeRoom(bus, at: path)
+        bus.conditions.modal = true
+        for leave in [false, true] {
+            var requested = false
+            bus.authorizeOwner = {
+                requested = true
+                try? await Task.sleep(for: .seconds(5))
+                return true
+            }
+            media.allowGain(true)
+            let pending = try XCTUnwrap(media.gainRequest)
+            for _ in 0..<100 where !requested { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertTrue(requested)
+            if leave {
+                var state = bus.conditions
+                state.modal = false
+                bus.update(state)
+                state.modal = true
+                bus.update(state)
+            } else {
+                media.allowGain(false)
+            }
+            XCTAssertTrue(pending.isCancelled)
+            await pending.value
+            XCTAssertFalse(media.choices.allowVolume)
+            XCTAssertNil(media.gainRequest)
+        }
+        bus.authorizeOwner = { true }
+        media.allowGain(true)
+        let fresh = try XCTUnwrap(media.gainRequest)
+        await fresh.value
+        XCTAssertTrue(media.choices.allowVolume)
+        media.allowGain(false)
+        XCTAssertFalse(media.choices.allowVolume)
+        bus.update(RoomConditions())
+    }
+
+    @MainActor func testTemporaryInactivityPreservesRoomAndAllowsFreshAccess() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let bus = RoomBus()
+        let media = lifetimeRoom(bus, at: path)
+        let active = bus.conditions
+        let generation = media.generation
+        var inactive = active
+        inactive.foreground = false
+        var started = 0
+        media.requestAccess(microphone: false, transcription: false) { started += 1 }
+        let pending = try XCTUnwrap(media.permissionTask)
+        bus.update(inactive)
+        XCTAssertFalse(media.canCall)
+        XCTAssertTrue(media.permissionWaiting)
+        bus.update(active)
+        await pending.value
+        XCTAssertTrue(media.bus === bus)
+        XCTAssertTrue(media.canCall)
+        XCTAssertEqual(generation, media.generation)
+        XCTAssertEqual(started, 1)
+        media.requestAccess(microphone: false, transcription: false) { started += 1 }
+        let next = try XCTUnwrap(media.permissionTask)
+        await next.value
+        XCTAssertEqual(started, 2)
+        bus.update(inactive)
+    }
+
     @MainActor private func room(_ path: URL) throws -> (RoomBus, MuseMedia, MediaChoices) {
         let bus = RoomBus()
         let owner = UUID().uuidString

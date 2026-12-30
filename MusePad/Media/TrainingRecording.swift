@@ -12,7 +12,7 @@ extension MuseMedia {
         guard let approvedTrainer, trainerReady, DeviceAudio.microphoneGranted else {
             throw TrainingProblem.unavailable.failure
         }
-        guard let route = try? bus.linkAudio.trainingRoute(
+        guard let bus, let route = try? bus.linkAudio.trainingRoute(
             label, approvedTrainer.receipt, manualHandoffApproved: approvedTrainer.manual
         ) else { throw TrainingProblem.changed.failure }
         let flow = try newTraining(route: route, stage: .recordReview, timeout: 120)
@@ -25,7 +25,7 @@ extension MuseMedia {
     }
 
     func approveRecording(_ run: TrainingFlow, decision: UUID) {
-        guard validPress(run, decision: decision, stage: .recordReview) else { return }
+        guard let bus, validPress(run, decision: decision, stage: .recordReview) else { return }
         guard (try? currentPreflight(for: run.route)) != nil, DeviceAudio.microphoneGranted else {
             cancelTraining(run, error: .expired)
             return
@@ -40,7 +40,7 @@ extension MuseMedia {
     }
 
     func beginEnrollmentRecording(_ run: TrainingFlow) {
-        guard trainingAllowed(run), run.stage == .waiting, now < run.deadline, bus.trainingVisible,
+        guard let bus, trainingAllowed(run), run.stage == .waiting, now < run.deadline, bus.trainingVisible,
               call == nil, bus.link.activeChat == nil, !bus.media.inCall, !waitingForClose, !cleanupPending else { return }
         guard (try? currentPreflight(for: run.route)) != nil else { cancelTraining(run, error: .expired); return }
         guard DeviceAudio.microphoneGranted else { cancelTraining(run, error: .unavailable); return }
@@ -80,7 +80,7 @@ extension MuseMedia {
     }
 
     func movedForRecording(_ run: TrainingFlow, decision: UUID) {
-        guard trainingAllowed(run), run.stage == .recording, run.moving, run.decision == decision,
+        guard let bus, trainingAllowed(run), run.stage == .recording, run.moving, run.decision == decision,
               now < run.deadline, run.capture?.waitingToMove == true else { return }
         let length = enrollmentCue()
         run.capture?.moved(now: now + 5, cueLength: length)
@@ -91,7 +91,7 @@ extension MuseMedia {
     }
 
     func trainingInput(_ block: [Int16], flow run: TrainingFlow) {
-        guard trainingAllowed(run), run.stage == .recording, bus.trainingVisible, DeviceAudio.microphoneGranted else {
+        guard let bus, trainingAllowed(run), run.stage == .recording, bus.trainingVisible, DeviceAudio.microphoneGranted else {
             cancelTraining(run, error: .interrupted)
             return
         }
@@ -136,8 +136,8 @@ extension MuseMedia {
 
     private func finishEnrollment(_ run: TrainingFlow) {
         device.stopInput()
-        bus.media.capturing = false
-        bus.media.level = 0
+        bus?.media.capturing = false
+        bus?.media.level = 0
         guard let recordings = run.capture?.recordings, trainingAllowed(run) else {
             cancelTraining(run, error: .changed)
             return
@@ -154,7 +154,7 @@ extension MuseMedia {
         run.progress = completed.recordings.count
         let duration = device.cue(ending: true)
         run.enter(.completion, until: now + max(0.85, duration + device.outputLatency))
-        bus.activity()
+        bus?.activity()
     }
 }
 #endif

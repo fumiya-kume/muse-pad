@@ -88,6 +88,7 @@ struct VoiceNoteDestination: Equatable {
 
 extension MuseMedia {
     func beginNote(from composer: VoiceNoteComposer) {
+        guard let bus else { return }
         guard let owner, canCall, !recordingNote, call == nil, sound == nil, speechID == nil,
               !permissionWaiting, noteTask == nil, bus.linkAudio.sendNote != nil else {
             bus.notify(cabinText("Voice notes unavailable. Check your connection and microphone.",
@@ -106,6 +107,7 @@ extension MuseMedia {
     /// The system permission sheet may leave time to focus the editor, switch
     /// panes, or open a right-side widget while the panel is still called chat.
     func startNote(_ target: VoiceNoteDestination, start: () throws -> Void) {
+        guard let bus else { return }
         guard target.composer != nil, target.matches(bus, generation: generation), owner == target.owner,
               !recordingNote, call == nil, sound == nil, speechID == nil,
               noteTask == nil, bus.linkAudio.sendNote != nil else { return }
@@ -138,7 +140,7 @@ extension MuseMedia {
 
     func record(_ frame: [Int16]) {
         guard recordingNote else { return }
-        guard noteTarget?.matches(bus, generation: generation) == true else { stopNote(send: false); return }
+        guard let bus, noteTarget?.matches(bus, generation: generation) == true else { stopNote(send: false); return }
         let stop = note.append(frame)
         if noteSeconds != note.seconds { noteSeconds = note.seconds }
         if stop { stopNote(send: true) }
@@ -146,15 +148,15 @@ extension MuseMedia {
     func stopNote(send: Bool) {
         guard recordingNote else { return }
         recordingNote = false
-        bus.media.noteRecording = false
-        bus.media.capturing = false
+        bus?.media.noteRecording = false
+        bus?.media.capturing = false
         device.stop()
         blockedUntil = now + 1
         let capture = note
         note = VoiceNoteBuffer()
         let original = noteTarget
         noteTarget = nil
-        guard send, canCall, let deliver = bus.linkAudio.sendNote else { return }
+        guard let bus, send, canCall, let deliver = bus.linkAudio.sendNote else { return }
         guard let original, original.matches(bus, generation: generation) else {
             bus.notify(cabinText("Chat changed. Recording discarded.", "チャットが変わったため録音を破棄しました。",
                  "聊天已切换。录音已丢弃。", "聊天已切換。錄音已捨棄。"))
@@ -171,16 +173,16 @@ extension MuseMedia {
             let wave = await Task.detached(priority: .userInitiated) { VoicePCM.note(capture.samples) }.value
             guard let self, self.generation == current else { return }
             defer { self.noteTask = nil }
-            guard !Task.isCancelled, self.canCall, original.matches(self.bus, generation: self.generation),
+            guard !Task.isCancelled, self.canCall, self.bus.map({ original.matches($0, generation: self.generation) }) == true,
                   let wave, wave.count <= 2_097_152 else { return }
             do {
                 try await deliver(wave, aloud && self.choices.spokenNotes) { [weak self] in
-                    guard let self, self.canCall else { return false }
-                    return original.mayContinueUpload(self.bus, generation: self.generation)
+                    guard let self, let bus = self.bus, self.canCall else { return false }
+                    return original.mayContinueUpload(bus, generation: self.generation)
                 }
             } catch {
                 if !Task.isCancelled && self.generation == current {
-                    self.bus.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
+                    self.bus?.notify(cabinText("Delivery uncertain. Check the chat before trying again.",
                                               "送信を確認できません。再試行前にチャットを確認してください。",
                  "无法确认是否已送达。再次发送前请检查聊天。", "無法確認是否已送達。再次傳送前請檢查聊天。"))
                 }
@@ -193,7 +195,7 @@ extension MuseMedia {
               speechID == nil, practice == nil else { return }
         let clip = data.flatMap { $0.count <= 8_388_608 ? Self.mp3($0) : nil }
         guard clip != nil || (choices.syntheticBackup && !text.isEmpty) else {
-            bus.notify(cabinText("Spoken reply unavailable. Read the caption.", "音声を再生できません。字幕をご覧ください。",
+            bus?.notify(cabinText("Spoken reply unavailable. Read the caption.", "音声を再生できません。字幕をご覧ください。",
                  "无法播放语音回复。请查看字幕。", "無法播放語音回覆。請查看字幕。"))
             return
         }
@@ -219,7 +221,7 @@ extension MuseMedia {
             } else {
                 let feed = LocalSpeechFeed()
                 localSpeech = feed
-                bus.notify(cabinText("Reading aloud with the iPad voice.", "iPadの合成音声で読み上げます。",
+                bus?.notify(cabinText("Reading aloud with the iPad voice.", "iPadの合成音声で読み上げます。",
                  "正在使用 iPad 的合成语音朗读。", "正在使用 iPad 的合成語音朗讀。"))
                 try device.prepareSpeech()
                 // Render once. Only the player applies the current owner
@@ -229,7 +231,7 @@ extension MuseMedia {
             }
         } catch {
             if !Task.isCancelled && speechID == id {
-                bus.notify(cabinText("Could not play audio. The message is still visible.",
+                bus?.notify(cabinText("Could not play audio. The message is still visible.",
                                      "音声を再生できません。メッセージは表示されています。",
                  "无法播放音频。仍可查看文字消息。", "無法播放音訊。仍可查看文字訊息。"))
             }
@@ -341,7 +343,7 @@ struct VoiceNoteActions: View {
     private var active = true
 
     init?(reply: UUID, composer: VoiceNoteComposer, room: RoomController, media: MuseMedia) {
-        guard let owner = media.owner else { return nil }
+        guard media.bus === room.bus, let owner = media.owner else { return nil }
         self.reply = reply
         session = room.accessSession
         destination = room.bus.shortcutDestinationRevision

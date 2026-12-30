@@ -3,7 +3,7 @@ import Foundation
 
 extension MuseMedia {
     func currentTraining(microphone: Bool, now: Date = Date()) -> Set<String> {
-        guard let owner, hasCurrentOwner, !damaged else {
+        guard let bus, let owner, hasCurrentOwner, !damaged else {
             return []
         }
         let selected = bus.trainingDestination()
@@ -14,6 +14,7 @@ extension MuseMedia {
     }
 
     func registerTrainingCommands() {
+        guard let bus else { return }
         bus.availableTraining = { [weak self] in
             self?.currentTraining(microphone: DeviceAudio.microphoneGranted) ?? []
         }
@@ -133,7 +134,7 @@ extension MuseMedia {
 
     func newTraining(route: LinkTrainingRoute, stage: TrainingFlow.Stage, timeout: Double) throws -> TrainingFlow {
         try authorizedCommand()
-        guard let owner, training == nil, !permissionWaiting, !conditions.pendingDecision,
+        guard let bus, let owner, training == nil, !permissionWaiting, !conditions.pendingDecision,
               !conditions.holdInput, !conditions.modal, !bus.trainingVisible,
               !bus.media.noteRecording, noteTask == nil, !bus.media.announcement, bus.media.invitation == nil,
               bus.link.activeChat == nil || bus.link.activeChat == route.chatName,
@@ -146,7 +147,7 @@ extension MuseMedia {
     }
 
     func currentPreflight(for route: LinkTrainingRoute) throws -> TrainerPreflight {
-        guard let approvedTrainer, trainerReady else { throw TrainingProblem.expired.failure }
+        guard let bus, let approvedTrainer, trainerReady else { throw TrainingProblem.expired.failure }
         let check = approvedTrainer.receipt
         guard check.destination == route.destination,
               let current = try? bus.linkAudio.trainingRoute(

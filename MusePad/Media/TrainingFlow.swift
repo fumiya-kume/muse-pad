@@ -155,7 +155,7 @@ enum TrainingProblem {
 
 extension MuseMedia {
     var trainingSettingsAccess: TrainingReviewAccess? {
-        guard hasCurrentOwner, conditions.authorized, conditions.modal,
+        guard let bus, hasCurrentOwner, conditions.authorized, conditions.modal,
               let access = bus.trainingSettingsAccess(), access.permits(bus) else { return nil }
         return access
     }
@@ -165,7 +165,7 @@ extension MuseMedia {
     }
 
     func verifyTrainer(_ input: String, destination: TrainerDestination, manual: Bool) {
-        guard training == nil, let owner, trainingSettingsAccess != nil,
+        guard let bus, training == nil, let owner, trainingSettingsAccess != nil,
               !conditions.pendingDecision, !bus.browserVisible, !bus.phoneBusy, !bus.phonePromptVisible else { return }
         approvedTrainer = nil
         do {
@@ -222,7 +222,7 @@ extension MuseMedia {
     /// Keep the current owner, protected chat and VM binding through every
     /// suspended operation, including the final local button press.
     func trainingAllowed(_ run: TrainingFlow, starting: Bool = false) -> Bool {
-        guard (starting ? training == nil : training === run), run.result == nil, run.generation == generation,
+        guard let bus, (starting ? training == nil : training === run), run.result == nil, run.generation == generation,
               run.owner == owner, owner == bus.link.owner, physicalAccess, conditions.ready,
               conditions.linked, !conditions.autoRest, bus.link.status == .ready,
               bus.link.selection == run.route.chatName, !bus.browserVisible, !bus.phoneCardVisible,
@@ -241,6 +241,7 @@ extension MuseMedia {
     }
 
     func showTraining(_ flow: TrainingFlow) {
+        guard let bus else { return }
         stopStandby()
         training = flow
         trainingNotice = nil
@@ -256,15 +257,15 @@ extension MuseMedia {
         if call == nil {
             device.stop()
             closingCueUntil = 0
-            bus.media.capturing = false
-            bus.media.level = 0
+            bus?.media.capturing = false
+            bus?.media.level = 0
         }
         blockedUntil = now + 1
         training = nil
-        bus.trainingVisible = false
+        bus?.trainingVisible = false
         trainingNotice = message
         if let message, run.generation == generation, run.owner == owner, conditions.foreground {
-            bus.notify(message)
+            bus?.notify(message)
         }
     }
 
@@ -274,7 +275,7 @@ extension MuseMedia {
     }
 
     func recheckTrainingAuthority() {
-        guard let run = training, let access = run.access, !access.hasAuthority(bus) else { return }
+        guard let bus, let run = training, let access = run.access, !access.hasAuthority(bus) else { return }
         if run.stage.review {
             // The request can still be reviewed afresh, within its original
             // deadline. It is not a refusal and must not erase recordings.
@@ -285,7 +286,7 @@ extension MuseMedia {
     }
 
     func unlockTraining(_ run: TrainingFlow, decision: UUID) {
-        guard trainingAllowed(run), run.stage.review, !run.verifying, run.decision == decision,
+        guard let bus, trainingAllowed(run), run.stage.review, !run.verifying, run.decision == decision,
               !run.verified, bus.trainingVisible, now < run.deadline, now < run.transferDeadline,
               let authorize = bus.reviewTraining else { return }
         let phone = bus.trainingPhoneRevision
@@ -302,12 +303,12 @@ extension MuseMedia {
             guard let self, !Task.isCancelled, self.training === run, run.decision == decision else { return }
             run.verifying = false
             run.verification = nil
-            guard let access, self.trainingAllowed(run), self.bus.trainingVisible,
+            guard let bus = self.bus, let access, self.trainingAllowed(run), bus.trainingVisible,
                   self.now < run.deadline, self.now < run.transferDeadline else {
                 self.cancelTraining(run, error: .interrupted)
                 return
             }
-            guard policy == self.bus.trainingPolicyRevision, access.permits(self.bus) else {
+            guard policy == bus.trainingPolicyRevision, access.permits(bus) else {
                 run.expireReview()
                 return
             }
@@ -320,13 +321,14 @@ extension MuseMedia {
     }
 
     func validPress(_ run: TrainingFlow, decision: UUID, stage: TrainingFlow.Stage) -> Bool {
-        trainingAllowed(run) && run.stage == stage && run.access?.permits(bus) == true && !run.verifying &&
+        guard let bus else { return false }
+        return trainingAllowed(run) && run.stage == stage && run.access?.permits(bus) == true && !run.verifying &&
         decision == run.decision && now < run.deadline && now < run.transferDeadline && bus.trainingVisible
     }
 
     func updateTraining(_ run: TrainingFlow, now time: Double) {
         recheckTrainingAuthority()
-        guard trainingAllowed(run) else { cancelTraining(run, error: .changed); return }
+        guard let bus, trainingAllowed(run) else { cancelTraining(run, error: .changed); return }
         guard time < run.transferDeadline else { cancelTraining(run, error: .timeout); return }
         if run.stage == .completion && time >= run.deadline {
             device.stop()

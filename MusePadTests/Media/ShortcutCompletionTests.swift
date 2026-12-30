@@ -67,11 +67,12 @@ final class ShortcutCompletionTests: XCTestCase {
     }
 
     #if os(iOS)
-    @MainActor private func wake(_ media: MuseMedia) -> LiveAudioCall {
-        media.bus.link.vaultAccess = .ready
-        media.bus.link.owner = "owner"
-        media.bus.link.status = .ready
-        media.bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "owner"))
+    @MainActor private func wake(_ media: MuseMedia) throws -> LiveAudioCall {
+        let bus = try XCTUnwrap(media.bus)
+        bus.link.vaultAccess = .ready
+        bus.link.owner = "owner"
+        bus.link.status = .ready
+        bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "owner"))
         media.owner = "owner"
         let call = LiveAudioCall(origin: .wake, video: false, now: media.now, chat: "Main", previous: [], wait: .standard)
         call.allowShortcuts = true
@@ -83,10 +84,10 @@ final class ShortcutCompletionTests: XCTestCase {
     @MainActor func testACompletionIsBoundToOneCallPairingAndUtterance() async throws {
         let bus = RoomBus()
         let media = MuseMedia(bus: bus)
-        let first = wake(media)
+        let first = try wake(media)
         let obsolete = try XCTUnwrap(media.observeRemoteAction("media.next", input: [:]))
         media.finishCall(cue: false)
-        let second = wake(media)
+        let second = try wake(media)
         second.intentUntil = media.now + 8
         obsolete(["result": "sent"])
         XCTAssertTrue(media.call === second)
@@ -101,7 +102,7 @@ final class ShortcutCompletionTests: XCTestCase {
         earlier(["result": "sent"])
         XCTAssertTrue(media.call === second)
         media.finishCall(cue: false)
-        let last = wake(media)
+        let last = try wake(media)
         last.intentUntil = media.now + 8
         XCTAssertNil(media.observeRemoteAction("media.queue", input: [:]))
         media.observeRemoteAction("widget.hide", input: [:])?(["hidden": false])
@@ -114,7 +115,7 @@ final class ShortcutCompletionTests: XCTestCase {
     @MainActor func testOneRemoteStepDoesNotDiscardTheRestOfTheSequence() async throws {
         let bus = RoomBus()
         let media = MuseMedia(bus: bus)
-        let call = wake(media)
+        let call = try wake(media)
         var changes = [Int]()
         bus.setBrightness = { changes.append($0); return $0 }
         let steps: [RoomCommand.Object] = [10, 30, 20, 30, 50].map {
@@ -140,7 +141,7 @@ final class ShortcutCompletionTests: XCTestCase {
         for change in Change.allCases {
             let bus = RoomBus()
             let media = MuseMedia(bus: bus)
-            let call = wake(media)
+            let call = try wake(media)
             bus.link.activeChat = "Main"
             var changes = [Int]()
             bus.setBrightness = { changes.append($0); return $0 }
@@ -172,7 +173,7 @@ final class ShortcutCompletionTests: XCTestCase {
         for change in Change.allCases {
             let bus = RoomBus()
             let media = MuseMedia(bus: bus)
-            let call = wake(media)
+            let call = try wake(media)
             var changes = [Int]()
             bus.setBrightness = { changes.append($0); return $0 }
             media.choices.allowVolume = true
@@ -183,7 +184,7 @@ final class ShortcutCompletionTests: XCTestCase {
             let action = try XCTUnwrap(media.pendingAction)
             switch change {
             case .canceled: action.cancel()
-            case .replacedCall: _ = wake(media)
+            case .replacedCall: _ = try wake(media)
             case .presence: bus.presenceAllowed = false; bus.presenceAllowed = true
             case .destination: bus.link.selectionID = UUID(); bus.link.selectionID = nil
             case .ownerGeneration: media.generation = UUID()
@@ -207,7 +208,7 @@ final class ShortcutCompletionTests: XCTestCase {
     @MainActor func testLateRemoteReceiptsAndQuestionCannotSilentlyFinishAShortRequest() throws {
         let bus = RoomBus()
         let media = MuseMedia(bus: bus)
-        let call = wake(media)
+        let call = try wake(media)
         try repeatedSteps(media)
         var changes = [Int]()
         bus.setBrightness = { changes.append($0); return $0 }
@@ -221,7 +222,7 @@ final class ShortcutCompletionTests: XCTestCase {
         XCTAssertTrue(media.call === call)
         media.finishCall(cue: false)
 
-        let changed = wake(media)
+        let changed = try wake(media)
         let stale = try XCTUnwrap(media.observeRemoteAction("media.next", input: [:]))
         bus.link.selectionID = UUID()
         bus.link.selectionID = nil

@@ -4,15 +4,27 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// The room owns Media. A sheet, completion or permission request may
+/// retain Media after the room is gone. Retire its actual resources on
+/// the main actor even when the final room reference was released elsewhere.
+private final class MediaRoomLifetime {
+    let media: MuseMedia
+    init(_ media: MuseMedia) { self.media = media }
+
+    deinit {
+        Task { @MainActor [media = self.media] in media.roomClosed() }
+    }
+}
+
 @MainActor final class MuseMedia: ObservableObject {
-    unowned let bus: RoomBus
+    private(set) weak var bus: RoomBus?
     let device = DeviceAudio()
     let speech = AppleListener()
     let synthesizer = AVSpeechSynthesizer()
     let storage: MediaStorage
     let music = MusicDeck()
     var now: Double { ProcessInfo.processInfo.systemUptime }
-    var conditions: RoomConditions { bus.conditions }
+    var conditions: RoomConditions { bus?.conditions ?? RoomConditions() }
 
     private var protectedDataLocked = false
     private(set) var revisions = MediaRevisions()
@@ -21,7 +33,7 @@ import UIKit
             revisions.change(from: oldValue, to: choices)
             if (oldValue.spokenNotes && !choices.spokenNotes) ||
                 (oldValue.syntheticBackup && !choices.syntheticBackup && localRead) {
-                bus.linkAudio.stopSpeech()
+                bus?.linkAudio.stopSpeech()
                 stopReply()
             }
             if oldValue.musicConnected != choices.musicConnected ||
@@ -31,10 +43,10 @@ import UIKit
         }
     }
     @Published var sensitivity = WakeSensitivity(saved: UserDefaults.standard.string(forKey: "voice.sensitivity")) {
-        didSet { UserDefaults.standard.set(sensitivity.rawValue, forKey: "voice.sensitivity") }
+        didSet { if bus != nil { UserDefaults.standard.set(sensitivity.rawValue, forKey: "voice.sensitivity") } }
     }
     @Published var wait = AnswerWait(rawValue: UserDefaults.standard.string(forKey: "voice.wait") ?? "") ?? .standard {
-        didSet { UserDefaults.standard.set(wait.rawValue, forKey: "voice.wait") }
+        didSet { if bus != nil { UserDefaults.standard.set(wait.rawValue, forKey: "voice.wait") } }
     }
     @Published var volume = min(100, max(0, UserDefaults.standard.object(forKey: "voice.gain") as? Int ?? 85))
     @Published var warning: String?
@@ -51,7 +63,7 @@ import UIKit
         didSet {
             guard oldValue != damaged else { return }
             if damaged { wakeReload.failed(at: now) } else { wakeReload.clear() }
-            bus.media.wakeUnavailable = damaged
+            bus?.media.wakeUnavailable = damaged
         }
     }
     @Published var cleanupPending = false
@@ -77,6 +89,9 @@ import UIKit
 
     var generation = UUID()
     var permissionID = UUID()
+    var permissionTask: Task<Void, Never>?
+    var gainRequest: Task<Void, Never>?
+    var wakeDeliveries: [UUID: Task<Void, Error>] = [:]
     var interrupted = false
     var inputRecovery = AudioInputRecovery()
     private var systemMuted = false
@@ -102,7 +117,7 @@ import UIKit
                 pendingAction?.cancel()
                 pendingAction = nil
                 music.newConversation()
-                call?.shortcutDestination = bus.shortcutDestinationRevision
+                call?.shortcutDestination = bus?.shortcutDestinationRevision
             }
         }
     }
@@ -121,9 +136,9 @@ import UIKit
     // Both PCM directions on this boundary are mono 24 kHz signed Int16 LE.
     // Send .ready only when admission and consent checks pass. Publish no
     // synthesized captions. A frame stall alone is independent of audio liveness.
-    var installedVideo: (any MediaVideoAdapter)? { bus.linkAudio.video }
+    var installedVideo: (any MediaVideoAdapter)? { bus?.linkAudio.video }
     @Published var prefersVideo = UserDefaults.standard.bool(forKey: "voice.video") {
-        didSet { UserDefaults.standard.set(prefersVideo, forKey: "voice.video") }
+        didSet { if bus != nil { UserDefaults.standard.set(prefersVideo, forKey: "voice.video") } }
     }
 
     init(bus: RoomBus, storage: MediaStorage = MediaStorage()) {
@@ -131,21 +146,36 @@ import UIKit
         self.storage = storage
         device.gain = Float(volume) / 100
         synthesizer.usesApplicationAudioSession = true
+        bus.retain(MediaRoomLifetime(self))
     }
 
     static func install(in bus: RoomBus) {
         let unit = MuseMedia(bus: bus)
-        bus.retain(unit)
         unit.bind()
         unit.registerCommands()
         unit.observeAudioSession()
     }
 
+    fileprivate func roomClosed() {
+        guard bus == nil else { return }
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+        discardOwner()
+    }
+
+    private func view<Content: View>(_ build: @escaping @MainActor (MuseMedia) -> Content) -> () -> AnyView {
+        { [weak self] in
+            guard let self, self.bus != nil else { return AnyView(EmptyView()) }
+            return AnyView(build(self))
+        }
+    }
+
     func bind() {
+        guard let bus else { return }
         bus.onChange { [weak self] state in self?.reconcile(state) }
         bus.onReset { [weak self] in self?.discardOwner() }
         bus.onOwnerErase(.media) { [weak self] in
-            guard let self else { throw LinkFailure.storage }
+            guard let self, self.bus != nil else { throw LinkFailure.storage }
             try self.storage.erase()
         }
         bus.mediaRegistrationChanged = { [weak self] in self?.registrationChanged() }
@@ -154,36 +184,35 @@ import UIKit
         bus.prepareInvitationAnswer = { [weak self] in self?.invitationAnswer() }
         bus.endCall = { [weak self] in self?.endTapped() }
         bus.enforcePhonePriority = { [weak self] in
-            guard let self else { return }
-            if self.bus.phoneBusy { self.interruptForPhone() }
-            self.permissionID = UUID()
-            self.permissionWaiting = false
+            guard let self, let bus = self.bus else { return }
+            if bus.phoneBusy { self.interruptForPhone() }
+            self.cancelPendingAccess()
             self.halt()
-            self.music.phonePriority(self.bus.phoneBusy)
+            self.music.phonePriority(bus.phoneBusy)
         }
         bus.interrupt = { [weak self] in self?.interruptReply() }
         bus.setWake = { [weak self] on in self?.setWake(on) }
-        bus.trainingOverlay = { [unowned self] in AnyView(TrainingOverlay(media: self)) }
-        bus.mediaSettings = { [unowned self] in AnyView(VoiceSettings(media: self)) }
-        bus.wakeChoiceSettings = { [unowned self] in AnyView(VoiceSettings(media: self, showPhraseFirst: true)) }
-        bus.shortcutSettings = { [unowned self] in AnyView(QuickSettings(media: self)) }
-        bus.musicSettings = { [unowned self] in AnyView(MusicSettings(media: self, deck: music)) }
-        bus.voiceNote = { [unowned self] in AnyView(NoteButtons(media: self)) }
+        bus.trainingOverlay = view { TrainingOverlay(media: $0) }
+        bus.mediaSettings = view { VoiceSettings(media: $0) }
+        bus.wakeChoiceSettings = view { VoiceSettings(media: $0, showPhraseFirst: true) }
+        bus.shortcutSettings = view { QuickSettings(media: $0) }
+        bus.musicSettings = view { MusicSettings(media: $0, deck: $0.music) }
+        bus.voiceNote = view { NoteButtons(media: $0) }
         bus.remoteAction = { [weak self] name, input in self?.observeRemoteAction(name, input: input) }
         bus.linkAudio.cancelSpeech = { [weak self] in self?.stopReply() }
         bus.linkAudio.spokenReply = { [weak self] data, text in await self?.playReply(data, text: text) }
         bus.linkAudio.wakeClosing = { [weak self] closing in
-            guard let self else { return }
+            guard let self, self.bus != nil else { return }
             self.waitingForClose = closing
             if closing { self.stopStandby() }
             else { self.refreshStandby() }
         }
         bus.linkAudio.wakePaused = { [weak self] pending in
-            guard let self else { return }
+            guard let self, self.bus != nil else { return }
             self.cleanupPending = pending
             if pending {
                 self.stopStandby()
-                self.bus.notify(cabinText("Call end unconfirmed. Review listening in Settings.",
+                self.bus?.notify(cabinText("Call end unconfirmed. Review listening in Settings.",
                                           "通話終了を確認できません。設定で待ち受けを確認してください。",
                  "尚未确认通话结束。请在设置中检查待机聆听。", "尚未確認通話結束。請在設定中檢查待機聆聽。"))
             }
@@ -206,7 +235,7 @@ import UIKit
                 if self.interrupted {
                     // The system audio notification may lead CallKit.
                     self.cancelPendingAccess()
-                    self.interruptForPhone(observed: self.bus.phoneBusy)
+                    self.interruptForPhone(observed: self.bus?.phoneBusy == true)
                     self.halt()
                 } else {
                     self.inputRecovery.available(self.now)
@@ -276,13 +305,12 @@ import UIKit
         music.outputChanged()
         let active = call != nil || practice != nil || testing || recordingNote ||
             sound != nil || speechID != nil || training != nil
-        permissionID = UUID()
-        permissionWaiting = false
+        cancelPendingAccess()
         call?.session?.discardInput()
         halt()
         blockedUntil = now + 1
         if active && conditions.foreground {
-            bus.notify(cabinText("Audio stopped. Check the microphone and output, then start again.",
+            bus?.notify(cabinText("Audio stopped. Check the microphone and output, then start again.",
                                  "音声を停止しました。マイクと出力先を確認してから再開してください。",
                  "音频已停止。请检查麦克风和输出设备，然后重新开始。", "音訊已停止。請檢查麥克風和輸出裝置，然後重新開始。"))
         }
@@ -290,8 +318,10 @@ import UIKit
 
     func invalidate() {
         inputRecovery.reset()
-        permissionID = UUID()
-        permissionWaiting = false
+        cancelPendingAccess()
+        cancelGainRequest()
+        for delivery in wakeDeliveries.values { delivery.cancel() }
+        wakeDeliveries.removeAll()
         music.cancelConnection()
         generation = UUID()
         approvedTrainer = nil
@@ -303,7 +333,7 @@ import UIKit
 
     private var verifiedOwner: String? {
         guard !protectedDataLocked, UIApplication.shared.isProtectedDataAvailable else { return nil }
-        return bus.link.verifiedMediaOwner
+        return bus?.link.verifiedMediaOwner
     }
     var hasCurrentOwner: Bool {
         guard let owner else { return false }
@@ -311,21 +341,22 @@ import UIKit
     }
     var physicalAccess: Bool {
         hasCurrentOwner && conditions.foreground && !conditions.muted && !conditions.manualRest &&
-        !interrupted && !systemMuted && !conditions.phoneBusy && !bus.phoneBusy &&
-        conditions.presenceAllowed && bus.presenceAllowed
+        !interrupted && !systemMuted && !conditions.phoneBusy && bus?.phoneBusy == false &&
+        conditions.presenceAllowed && bus?.presenceAllowed == true
     }
     var canCall: Bool {
-        physicalAccess && bus.link.status == .ready && (training == nil || call != nil) &&
+        physicalAccess && bus?.link.status == .ready && (training == nil || call != nil) &&
             conditions.permitsConversation(existing: call != nil)
     }
     var canPractice: Bool {
         physicalAccess && training == nil && conditions.authorized && conditions.modal && !conditions.pendingDecision &&
-            !conditions.preserveCall && !bus.browserVisible && call == nil
+            !conditions.preserveCall && bus?.browserVisible == false && call == nil
     }
     var canListen: Bool { eligibleForStandby(microphoneGranted: DeviceAudio.microphoneGranted) }
 
     func eligibleForStandby(microphoneGranted: Bool) -> Bool {
-        canCall && choices.enabled && choices.method != .paused && !waitingForClose && !cleanupPending && !damaged &&
+        guard let bus else { return false }
+        return canCall && choices.enabled && choices.method != .paused && !waitingForClose && !cleanupPending && !damaged &&
         !bus.link.suspended && !bus.link.awaitingCallEnd && bus.link.chatStorage == .ready &&
         !bus.phoneCardVisible && !bus.phonePromptVisible && !bus.browserVisible && !bus.trainingVisible &&
         bus.spokenPromptID == nil && bus.link.activeChat == nil && !bus.link.chatCreating &&
@@ -359,7 +390,7 @@ import UIKit
         owner = nil
         call?.session?.discardInput()
         invalidate()
-        if let interruptedChat, bus.lineDestination == interruptedChat {
+        if let bus, let interruptedChat, bus.lineDestination == interruptedChat {
             bus.lineDestination = nil
             bus.lines = []
         }
@@ -370,13 +401,15 @@ import UIKit
         damaged = false
         practiceHint = ""
         trainingNotice = nil
-        bus.media.wakeEnabled = false
+        bus?.media.wakeEnabled = false
     }
 
     func reconcile(_ state: RoomConditions) {
+        if !state.modal || state.phoneBusy || state.manualRest || state.autoRest ||
+            (state.foreground && !state.authorized) { cancelGainRequest() }
         if !state.modal || state.phoneBusy || state.pendingDecision || state.manualRest || state.autoRest ||
             (state.foreground && !state.authorized) { music.cancelConnection() }
-        guard let active = verifiedOwner, active == state.owner else {
+        guard let bus, let active = verifiedOwner, active == state.owner else {
             suspendRegistration()
             return
         }
@@ -450,11 +483,11 @@ import UIKit
         saveIssue = nil
         practiceHint = ""
         trainingNotice = nil
-        bus.media = RoomMediaState()
+        bus?.media = RoomMediaState()
     }
 
     func halt() {
-        bus.linkAudio.stopSpeech()
+        bus?.linkAudio.stopSpeech()
         if let current = training { cancelTraining(current, error: .interrupted) }
         blockedUntil = now + 0.5
         bridge = nil
@@ -470,8 +503,8 @@ import UIKit
         stopReply()
         device.stop()
         closingCueUntil = 0
-        bus.media.capturing = false
-        bus.media.level = 0
+        bus?.media.capturing = false
+        bus?.media.level = 0
     }
 
     private func applyChoices(_ updated: MediaChoices) {
@@ -479,7 +512,7 @@ import UIKit
         let stopAnswer = choices.handsFree && !updated.handsFree
         let retireShortcut = choices.shortcuts != updated.shortcuts
         choices = updated
-        bus.media.wakeEnabled = updated.enabled
+        bus?.media.wakeEnabled = updated.enabled
         if stop {
             stopStandby()
             if sound?.invitation == true { cancelSound() }
@@ -592,10 +625,10 @@ import UIKit
     }
 
     func startClock() {
-        guard activeTask == nil else { return }
+        guard bus != nil, activeTask == nil else { return }
         activeTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                guard let delay = self?.tick() else { break }
+                guard self?.bus != nil, let delay = self?.tick() else { break }
                 do { try await Task.sleep(nanoseconds: delay) } catch { break }
             }
         }

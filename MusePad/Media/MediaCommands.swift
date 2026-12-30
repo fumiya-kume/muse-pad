@@ -13,7 +13,7 @@ struct ShortcutRequestScope: Equatable {
         music = media.music.scope(media)
         owner = media.owner
         volume = media.revisions.volume
-        brightness = media.bus.brightnessPermissionRevision
+        brightness = media.bus?.brightnessPermissionRevision ?? 0
         wake = media.revisions.wake
         listening = media.revisions.invitation
     }
@@ -21,6 +21,7 @@ struct ShortcutRequestScope: Equatable {
 
 extension MuseMedia {
     func registerCommands() {
+        guard let bus else { return }
         registerSounds()
         music.registerCommands()
         registerTrainingCommands()
@@ -45,11 +46,11 @@ extension MuseMedia {
                                  required: ["phrase": .init(.string, "Up to 24 characters"),
                                             "steps": .init(.array, "Ordered command and params objects")]) {
             [weak self] data in
-            guard let self, let phrase = data["phrase"] as? String,
+            guard let self, let bus = self.bus, let phrase = data["phrase"] as? String,
                   let steps = data["steps"] as? [[String: Any]] else { throw RoomFailure("Invalid shortcut.") }
             try self.authorizedCommand()
             var copy = self.choices
-            let entry = try copy.shortcuts.register(phrase, rules: steps, widgets: Set(self.bus.widgets.map(\.name)))
+            let entry = try copy.shortcuts.register(phrase, rules: steps, widgets: Set(bus.widgets.map(\.name)))
             guard self.save(copy) else { throw RoomFailure("Cannot save the shortcut.") }
             return ["saved": entry.phrase, "steps": entry.steps.count, "enabled": copy.shortcuts.enabled]
         })
@@ -65,13 +66,14 @@ extension MuseMedia {
     }
 
     func authorizedCommand() throws {
-        guard hasCurrentOwner, bus.link.status == .ready, conditions.linked, conditions.ready,
+        guard hasCurrentOwner, bus?.link.status == .ready, conditions.linked, conditions.ready,
               conditions.foreground, !damaged, !Task.isCancelled else {
             throw RoomFailure("Paired session unavailable.")
         }
     }
 
     func applyGain(_ percent: Int, feedback: Bool) {
+        guard let bus else { return }
         volume = max(0, min(100, percent))
         device.gain = Float(volume) / 100
         UserDefaults.standard.set(volume, forKey: "voice.gain")
@@ -88,17 +90,27 @@ extension MuseMedia {
         }
     }
 
+    func cancelGainRequest() {
+        gainRequest?.cancel()
+        gainRequest = nil
+    }
+
     func allowGain(_ granted: Bool) {
+        cancelGainRequest()
         if !granted { edit { $0.allowVolume = false }; return }
+        guard hasCurrentOwner, conditions.foreground, conditions.modal, conditions.authorized else { return }
         let id = generation
-        Task { @MainActor [weak self] in
-            guard let self, await self.bus.authorizeOwner?() == true,
-                  self.generation == id, self.conditions.foreground else { return }
+        gainRequest = Task { @MainActor [weak self] in
+            defer { if !Task.isCancelled { self?.gainRequest = nil } }
+            guard !Task.isCancelled, let authorize = self?.bus?.authorizeOwner, await authorize(),
+                  !Task.isCancelled, let self, self.generation == id, self.hasCurrentOwner,
+                  self.conditions.foreground, self.conditions.modal, self.conditions.authorized else { return }
             self.edit { $0.allowVolume = true }
         }
     }
 
     func widgetForPhrase(_ name: String) -> String? {
+        guard let bus else { return nil }
         let widgets = bus.widgets
         if name.isEmpty { return bus.resolveWidget?("") ?? widgets.last?.name }
         if let actual = bus.resolveWidget?(name), widgets.contains(where: { $0.name == actual }) { return actual }
@@ -119,6 +131,7 @@ extension MuseMedia {
     }
 
     private func sameShortcutDestination(_ live: LiveAudioCall) -> Bool {
+        guard let bus else { return false }
         let link = bus.link
         return live === call && live.shortcutDestination == bus.shortcutDestinationRevision &&
             link.selection == live.chat && link.selectionID == live.thread &&
@@ -128,6 +141,7 @@ extension MuseMedia {
 
     func tryShortcut(_ phrase: String, live: LiveAudioCall?,
                      wakeAllowed: (@MainActor () -> Bool)? = nil) -> Bool {
+        guard let bus else { return false }
         let request = ShortcutRequestScope(self)
         if let live {
             guard sameShortcutDestination(live), live.actionScope == nil || live.actionScope == request else {
@@ -203,7 +217,7 @@ extension MuseMedia {
                 do { try await self.run(step, active: active) }
                 catch {
                     if active() {
-                        self.bus.notify(cabinText("Shortcut stopped. Review the action and permissions.",
+                        self.bus?.notify(cabinText("Shortcut stopped. Review the action and permissions.",
                                                   "ショートカットを停止しました。操作と権限を確認してください。",
                  "快捷操作已停止。请检查操作和权限。", "快捷操作已停止。請檢查操作和權限。"))
                     }
@@ -226,6 +240,7 @@ extension MuseMedia {
 
     private func runImmediate(_ step: QuickStep) throws {
         let unavailable = RoomFailure("Shortcut unavailable.")
+        guard let bus else { throw unavailable }
         switch step.action {
         case .volume, .louder, .quieter:
             guard choices.allowVolume else { throw unavailable }
@@ -254,8 +269,8 @@ extension MuseMedia {
 
     private func acceptsRemoteAction(_ run: LiveAudioCall) -> Bool {
         sameShortcutDestination(run) && run.origin == .wake && !run.video && !run.voiced &&
-        run.drainUntil == nil && !run.privacyHeld && !bus.trainingVisible &&
-        bus.spokenPromptID == nil && run.spokenPromptAtStart == nil &&
+        run.drainUntil == nil && !run.privacyHeld && bus?.trainingVisible == false &&
+        bus?.spokenPromptID == nil && run.spokenPromptAtStart == nil &&
         choices.shortcuts.enabled && (run.allowShortcuts || run.intentUntil != nil) &&
         run.speechStarts <= 1 && run.transcriptIDs.count <= 1 &&
         (run.speechStarts == 1 || !run.transcriptIDs.isEmpty) &&
@@ -267,7 +282,7 @@ extension MuseMedia {
               let run = call, let owner, acceptsRemoteAction(run) else { return nil }
         let request = ShortcutRequestScope(self)
         return { [weak self, weak run] result in
-            guard let self, let run, ShortcutRequestScope(self) == request, self.bus.link.owner == owner,
+            guard let self, let run, ShortcutRequestScope(self) == request, self.bus?.link.owner == owner,
                   self.acceptsRemoteAction(run),
                   let success = ShortcutCompletion(name, arguments: input, result: result) else { return }
             let time = self.now

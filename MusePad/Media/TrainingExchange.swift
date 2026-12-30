@@ -4,7 +4,7 @@ import Foundation
 extension MuseMedia {
     func requestTrainingSend() throws -> TrainingFlow {
         try authorizedCommand()
-        guard call == nil, !bus.media.inCall, bus.link.activeChat == nil else { throw TrainingProblem.busy.failure }
+        guard let bus, call == nil, !bus.media.inCall, bus.link.activeChat == nil else { throw TrainingProblem.busy.failure }
         if let pending = training {
             // The automatic offer after recording can have one waiting command.
             // A second request cannot extend the same ticket or create another.
@@ -23,17 +23,17 @@ extension MuseMedia {
     }
 
     func beginPreparation(_ run: TrainingFlow) {
-        guard trainingAllowed(run), let set = choices.enrollment, run.setID == set.id, set.valid,
+        guard let bus, trainingAllowed(run), let set = choices.enrollment, run.setID == set.id, set.valid,
               run.stage == .completion || run.stage == .preparing, set.transfer != .sent,
               !bus.media.inCall, bus.link.activeChat == nil else { cancelTraining(run, error: .changed); return }
         guard let check = try? currentPreflight(for: set.route) else { cancelTraining(run, error: .expired); return }
         run.transferDeadline = now + 179
         run.enter(.preparing, until: now + 59)
         run.work = Task { @MainActor [weak self, weak run] in
-            guard let self, let run, !Task.isCancelled, self.trainingAllowed(run) else { return }
+            guard let self, let run, let port = self.bus?.linkAudio, !Task.isCancelled, self.trainingAllowed(run) else { return }
             do {
-                let ticket = try await self.bus.linkAudio.prepareTraining(set.route, check, set.recordings)
-                guard !Task.isCancelled, self.trainingAllowed(run), self.now < run.deadline,
+                let ticket = try await port.prepareTraining(set.route, check, set.recordings)
+                guard let bus = self.bus, !Task.isCancelled, self.trainingAllowed(run), self.now < run.deadline,
                       ticket.route == run.route, ticket.isCurrent else {
                     ticket.cancel()
                     self.cancelTraining(run, error: .changed)
@@ -42,9 +42,9 @@ extension MuseMedia {
                 run.ticket = ticket
                 let window = min(120, ticket.expiresAt.timeIntervalSinceNow)
                 guard window > 0 else { self.cancelTraining(run, error: .expired); return }
-                run.enter(.sendReview, until: self.now + window, access: TrainingReviewAccess.unprotected(self.bus))
+                run.enter(.sendReview, until: self.now + window, access: TrainingReviewAccess.unprotected(bus))
                 run.work = nil
-                self.bus.activity()
+                bus.activity()
             } catch TrainerIssue.budget {
                 self.cancelTraining(run, error: .budget)
             } catch TrainerIssue.expired {
@@ -69,7 +69,7 @@ extension MuseMedia {
     }
 
     func approveTransfer(_ run: TrainingFlow, decision: UUID, manual: Bool, checkedChat: Bool) {
-        guard validPress(run, decision: decision, stage: .sendReview), let ticket = run.ticket,
+        guard let bus, validPress(run, decision: decision, stage: .sendReview), let ticket = run.ticket,
               ticket.route == run.route, ticket.isCurrent, !bus.media.inCall, call == nil,
               bus.link.activeChat == nil, !bus.link.sending,
               run.route.destination != .ownerComputer || manual,
@@ -84,8 +84,8 @@ extension MuseMedia {
         run.enter(.sending, until: min(now + 55, run.transferDeadline))
         run.work = Task { @MainActor [weak self, weak run] in
             guard let self, let run else { ticket.cancel(); return }
-            guard !Task.isCancelled, self.trainingAllowed(run), !self.bus.link.sending,
-                  !self.bus.media.inCall, self.now < run.deadline, ticket.isCurrent else {
+            guard !Task.isCancelled, self.trainingAllowed(run), self.bus?.link.sending == false,
+                  self.bus?.media.inCall == false, self.now < run.deadline, ticket.isCurrent else {
                 self.cancelTraining(run, error: .changed)
                 return
             }
@@ -113,7 +113,7 @@ extension MuseMedia {
 
     func requestTrainingResult(file: String) throws -> TrainingFlow {
         try authorizedCommand()
-        guard training == nil, call == nil, !bus.media.inCall, bus.link.activeChat == nil else {
+        guard let bus, training == nil, call == nil, !bus.media.inCall, bus.link.activeChat == nil else {
             throw TrainingProblem.busy.failure
         }
         let path = try AudioInput.path(file)
@@ -146,15 +146,15 @@ extension MuseMedia {
             }
             do {
                 let candidate = try await Self.checkedWake(data, set: set)
-                guard self.trainingAllowed(run), !Task.isCancelled, self.now < run.deadline,
+                guard let bus = self.bus, self.trainingAllowed(run), !Task.isCancelled, self.now < run.deadline,
                       run.stage == .validating, candidate.label == run.route.label else {
                     self.cancelTraining(run, error: .changed)
                     return
                 }
                 run.candidate = candidate
-                run.enter(.changeReview, until: self.now + 60, access: TrainingReviewAccess.unprotected(self.bus))
+                run.enter(.changeReview, until: self.now + 60, access: TrainingReviewAccess.unprotected(bus))
                 run.work = nil
-                self.bus.activity()
+                bus.activity()
             } catch TrainerIssue.unsupported {
                 self.cancelTraining(run, error: .unsupported)
             } catch TrainerIssue.phrase, TrainerIssue.enrollment {
@@ -175,7 +175,7 @@ extension MuseMedia {
     }
 
     func approveChange(_ run: TrainingFlow, decision: UUID) {
-        guard validPress(run, decision: decision, stage: .changeReview), let candidate = run.candidate,
+        guard let bus, validPress(run, decision: decision, stage: .changeReview), let candidate = run.candidate,
               candidate.label == run.route.label, let set = choices.enrollment, set.id == run.setID,
               set.transfer != .recorded, !bus.media.inCall else { return }
         guard (try? candidate.restore()) != nil else { cancelTraining(run, error: .invalid); return }

@@ -62,7 +62,7 @@ struct QuickSettings: View {
             Section {
                 toggle(.show)
                 toggle(.hide)
-                WidgetQuickSettings(media: media, bus: media.bus)
+                if let bus = media.bus { WidgetQuickSettings(media: media, bus: bus) }
             } header: {
                 Text(cabinText("Widgets", "ウィジェット",
                  "小组件", "小工具"))

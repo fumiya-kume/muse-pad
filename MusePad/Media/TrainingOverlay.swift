@@ -33,7 +33,7 @@ private struct TrainingPanel: View {
     @ObservedObject var flow: TrainingFlow
 
     var body: some View {
-        if flow.stage == .waiting && !media.bus.trainingVisible {
+        if flow.stage == .waiting && media.bus?.trainingVisible == false {
             VStack {
                 HStack {
                     Label(cabinText("Record after this call", "通話後に録音",
@@ -55,7 +55,7 @@ private struct TrainingPanel: View {
                         .padding(26)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26))
                         .padding(.horizontal, 18)
-                        .padding(.vertical, media.bus.media.inCall ? 78 : 28)
+                        .padding(.vertical, media.bus?.media.inCall == true ? 78 : 28)
                 }.scrollBounceBehavior(.basedOnSize)
             }
             .privacySensitive()

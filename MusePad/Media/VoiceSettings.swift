@@ -48,6 +48,7 @@ struct VoiceSettings: View {
                          cabinText("Conversation", "会話",
                  "对话", "對話"))
         .onAppear { phrase = media.choices.personalText; refreshLanguages() }
+        .onDisappear { if !showPhraseFirst { media.cancelGainRequest() } }
         .onChange(of: phase) { _, now in if now == .active { refreshLanguages() } }
         .onChange(of: media.permissionWaiting) { _, waiting in if !waiting { refreshLanguages() } }
         .alert(cabinText("Delete private practice?", "端末内の練習データを消去しますか？",
@@ -127,7 +128,7 @@ struct VoiceSettings: View {
             }
             LabeledContent(cabinText("Selected phrase", "選択中の言葉",
                  "所选短语", "所選詞語"), value: method)
-            ListeningStatus(bus: media.bus)
+            if let bus = media.bus { ListeningStatus(bus: bus) }
             if media.cleanupPending {
                 Label(cabinText("The last call end is unconfirmed. Automatic listening is paused.",
                                 "前回の通話の終了を確認できません。待ち受けを一時停止しました。",

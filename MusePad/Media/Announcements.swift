@@ -51,6 +51,7 @@ import Foundation
 
 extension MuseMedia {
     func registerSounds() {
+        guard let bus else { return }
         for command in ["sound.play", "sound.speak", "muserooms.call"] {
             let invitation = command == "muserooms.call"
             var fields: [String: RoomCommand.Field] = ["path": .init(.string, "Workspace MP3, 512 KiB maximum.")]
@@ -68,29 +69,29 @@ extension MuseMedia {
     func receiveSound(_ command: String, _ params: RoomCommand.Object) async throws -> RoomCommand.Object {
         // A private recording session may also make canCall false.
         // Report busy first and never queue a download for later.
-        guard practice == nil, !practicing, !testing, training == nil, !bus.trainingVisible else {
+        guard practice == nil, !practicing, !testing, training == nil, bus?.trainingVisible == false else {
             throw RoomFailure("Audio busy. Private practice or recording is in progress.")
         }
         guard let raw = params["path"] as? String else { throw RoomFailure("Missing audio path.") }
         let path = try AudioInput.path(raw)
         guard volume > 0 && !conditions.muted else { throw RoomFailure("Audio muted.") }
-        guard canCall, let download = bus.download else { throw RoomFailure("Device unavailable.") }
+        guard canCall, let download = bus?.download, let selection = bus?.link.selection else { throw RoomFailure("Device unavailable.") }
         if command == "sound.speak" && call != nil { throw RoomFailure("Busy. Write in the active chat.") }
-        guard sound == nil, call == nil, speechID == nil, practice == nil, !bus.link.sending,
+        guard sound == nil, call == nil, speechID == nil, practice == nil, bus?.link.sending == false,
               !recordingNote, !testing, bridge == nil, !permissionWaiting, pendingAction == nil else {
             throw RoomFailure("Audio busy.")
         }
-        let op = SoundOperation(command, started: now, chat: bus.link.selection, pairing: generation)
-        if (op.announcement || op.invitation), let prepare = bus.prepareAnnouncement {
-            let revision = bus.link.chatGeneration
-            let gate = bus.chatPermissionRevision
+        let op = SoundOperation(command, started: now, chat: selection, pairing: generation)
+        if (op.announcement || op.invitation), let prepare = bus?.prepareAnnouncement {
+            let revision = bus?.link.chatGeneration
+            let gate = bus?.chatPermissionRevision
             op.localPermission = await prepare()
             guard !Task.isCancelled, op.localPermission(), op.pairing == generation,
-                  bus.link.selection == op.chat, revision == bus.link.chatGeneration,
-                  gate == bus.chatPermissionRevision, canCall, volume > 0, !conditions.muted,
-                  sound == nil, call == nil, speechID == nil, practice == nil, !bus.link.sending,
+                  bus?.link.selection == op.chat, revision == bus?.link.chatGeneration,
+                  gate == bus?.chatPermissionRevision, canCall, volume > 0, !conditions.muted,
+                  sound == nil, call == nil, speechID == nil, practice == nil, bus?.link.sending == false,
                   !recordingNote, !testing, bridge == nil, !permissionWaiting, pendingAction == nil,
-                  !practicing, training == nil, !bus.trainingVisible else {
+                  !practicing, training == nil, bus?.trainingVisible == false else {
                 throw RoomFailure("Announcement unavailable. Do not repeat.")
             }
         }
@@ -103,14 +104,14 @@ extension MuseMedia {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !topic.isEmpty else { throw RoomFailure("Missing invitation subject.") }
             let chat = op.chat
-            let thread = bus.link.selectionID
-            let revision = bus.link.chatGeneration
-            let permission = bus.chatPermissionRevision
+            let thread = bus?.link.selectionID
+            let revision = bus?.link.chatGeneration
+            let permission = bus?.chatPermissionRevision
             op.currentDestination = { [weak self] in
-                guard let self, self.canCall, self.choices.enabled, !self.bus.link.suspended,
-                      !self.bus.phoneBusy, !self.bus.phoneCardVisible else { return false }
-                return self.bus.link.selection == chat && self.bus.link.selectionID == thread &&
-                    self.bus.link.chatGeneration == revision && self.bus.chatPermissionRevision == permission &&
+                guard let self, let bus = self.bus, self.canCall, self.choices.enabled, !bus.link.suspended,
+                      !bus.phoneBusy, !bus.phoneCardVisible else { return false }
+                return bus.link.selection == chat && bus.link.selectionID == thread &&
+                    bus.link.chatGeneration == revision && bus.chatPermissionRevision == permission &&
                     (self.call?.waitingAnswer != true || self.choices.handsFree)
             }
             invitationTopic = String(topic.prefix(40))
@@ -142,6 +143,7 @@ extension MuseMedia {
     /// Called only after admission. The user can answer immediately while
     /// the request for the invitation clip is still in progress.
     func stageSound(_ op: SoundOperation, invitationTopic: String?) {
+        guard let bus else { return }
         stopStandby()
         bus.linkAudio.stopSpeech()
         device.stop()
@@ -160,7 +162,7 @@ extension MuseMedia {
 
     func beginSound(_ data: Data, for op: SoundOperation) async throws {
         guard op.pairing == generation, sound === op, canCall, op.localPermission(),
-              !op.invitation || (choices.enabled && op.currentDestination() && bus.link.selection == op.chat) else {
+              !op.invitation || (choices.enabled && op.currentDestination() && bus?.link.selection == op.chat) else {
             throw RoomFailure("Audio session changed.")
         }
         guard volume > 0 else { throw RoomFailure("Audio muted.") }
@@ -182,7 +184,7 @@ extension MuseMedia {
         op.phase = .playing
         op.playsUntil = now + length
         if op.invitation {
-            bus.media.invitationDetail = cabinText("Playing invitation · microphone off", "お誘いを再生中・マイクはオフ",
+            bus?.media.invitationDetail = cabinText("Playing invitation · microphone off", "お誘いを再生中・マイクはオフ",
                  "正在播放邀请 · 麦克风已关闭", "正在播放邀請 · 麥克風已關閉")
         } else {
             if op.announcement { announce(true) }
@@ -213,6 +215,7 @@ extension MuseMedia {
     }
 
     func advance(_ op: SoundOperation, now instant: Double) {
+        guard let bus else { return }
         guard sound === op else { return }
         guard op.pairing == generation, canCall, volume > 0,
               !op.invitation || (choices.enabled && op.currentDestination() && bus.link.selection == op.chat) else { cancelSound(); return }
@@ -246,7 +249,7 @@ extension MuseMedia {
 
     private var displayedInvitation: SoundOperation? {
         guard let op = sound, op.invitation, op.phase != .connecting, op.result == nil,
-              op.pairing == generation, bus.media.invitation != nil else { return nil }
+              op.pairing == generation, bus?.media.invitation != nil else { return nil }
         return op
     }
 
@@ -259,6 +262,7 @@ extension MuseMedia {
     }
 
     func answerByTouch(_ accept: Bool) {
+        guard let bus else { return }
         guard let op = sound, op.invitation, op.phase != .connecting, op.result == nil else { return }
         if op.phase == .answering && op.expired(at: now) { settleInvitation(.missed); return }
         if !accept { settleInvitation(.declined); return }
@@ -285,6 +289,7 @@ extension MuseMedia {
     }
 
     func completeHandoff(_ op: SoundOperation, at time: Double) {
+        guard let bus else { return }
         guard sound === op, op.phase == .connecting, op.result == nil else { return }
         let closing = waitingForClose || bus.link.activeChat != nil
         switch op.handoff?.next(at: time, closing: closing) {
@@ -330,9 +335,9 @@ extension MuseMedia {
         op.task?.cancel()
         op.task = nil
         if op.invitation {
-            bus.media.invitation = nil
-            bus.media.invitationDetail = nil
-            bus.media.invitationPresentation = .normal
+            bus?.media.invitation = nil
+            bus?.media.invitationDetail = nil
+            bus?.media.invitationPresentation = .normal
             if !keepSession && call?.waitingAnswer == true { finishCall(cue: false) }
         }
         if op.announcement { announce(false) }
@@ -341,6 +346,7 @@ extension MuseMedia {
     }
 
     func announce(_ active: Bool) {
+        guard let bus else { return }
         var state = bus.media
         state.announcement = active
         state.phase = active ? .speak : .idle

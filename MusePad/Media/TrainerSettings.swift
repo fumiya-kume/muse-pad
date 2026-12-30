@@ -24,9 +24,9 @@ struct TrainerSettings: View {
     }
 
     private var ready: Bool {
-        media.owner != nil && media.conditions.ready && media.bus.link.verifiedChatSelection != nil && !media.damaged &&
+        media.owner != nil && media.conditions.ready && media.bus?.link.verifiedChatSelection != nil && !media.damaged &&
         media.physicalAccess && media.training == nil && !media.permissionWaiting &&
-        !media.bus.link.sending && media.bus.link.activeChat == nil
+        media.bus?.link.sending == false && media.bus?.link.activeChat == nil
     }
 
     var body: some View {
@@ -47,7 +47,7 @@ struct TrainerSettings: View {
             if let installed = media.choices.trained { detector(installed) }
             if let set = media.choices.enrollment { recordings(set) }
             destinationCheck
-            TrainerRegistration(media: media, bus: media.bus)
+            if let bus = media.bus { TrainerRegistration(media: media, bus: bus) }
             recording
         }
         .navigationTitle(cabinText("Wake training", "呼びかけの学習",
@@ -170,7 +170,7 @@ struct TrainerSettings: View {
                  "日语假名读音", "日文假名讀音"), text: $reading)
                 .privacySensitive().autocorrectionDisabled()
             LabeledContent(cabinText("Selected chat", "選択したチャット",
-                 "所选聊天", "所選聊天"), value: media.bus.link.verifiedChatSelection?.label ??
+                 "所选聊天", "所選聊天"), value: media.bus?.link.verifiedChatSelection?.label ??
                      cabinText("Check chat settings", "保存先を確認", "检查对话设置", "檢查對話設定"))
             Button(cabinText("Review recording", "録音内容の確認へ",
                  "查看录音请求", "查看錄音請求")) {
@@ -241,7 +241,7 @@ struct TrainerSettings: View {
                 Button(cabinText("Review sending", "送信内容の確認へ",
                  "查看发送请求", "查看傳送請求")) {
                     present { _ in _ = try media.requestTrainingSend() }
-                }.disabled(!ready || !approved || set.route.destination != destination || set.route.chatDestination != media.bus.link.verifiedChatSelection)
+                }.disabled(!ready || !approved || set.route.destination != destination || set.route.chatDestination != media.bus?.link.verifiedChatSelection)
                 Text(cabinText("Check the same destination and select the original chat before sending.",
                                "送信前に同じ学習先の互換性を確認し、元のチャットを選択してください。",
                  "发送前，请检查同一目标设备并选择原来的聊天。", "傳送前，請檢查同一目標裝置並選擇原來的聊天。")).font(.footnote)
@@ -262,7 +262,7 @@ struct TrainerSettings: View {
                 Button(cabinText("Check result", "学習結果を照合",
                  "检查结果", "檢查結果")) {
                     present { _ in _ = try media.requestTrainingResult(file: file) }
-                }.disabled(!ready || !file.hasSuffix(".mrwake") || set.route.chatDestination != media.bus.link.verifiedChatSelection)
+                }.disabled(!ready || !file.hasSuffix(".mrwake") || set.route.chatDestination != media.bus?.link.verifiedChatSelection)
             }
             Button(cabinText("Erase training recordings", "学習用の録音を消去",
                  "清除训练录音", "清除訓練錄音"), role: .destructive) {
@@ -281,15 +281,15 @@ struct TrainerSettings: View {
     }
 
     private func present(_ start: (TrainingReviewAccess) throws -> Void) {
-        guard ready, let access = media.trainingSettingsAccess,
-              media.bus.leaveTrainingSettings(), access.permits(media.bus) else { return }
+        guard ready, let bus = media.bus, let access = media.trainingSettingsAccess,
+              bus.leaveTrainingSettings(), access.permits(bus) else { return }
         do { try start(access) }
         catch {
             let message = cabinText("Check your connection, training destination and selected chat.",
                                     "接続状況、学習先、選択したチャットを確認してください。",
                  "请检查连接、训练目标设备和所选聊天。", "請檢查連線、訓練目標裝置和所選聊天。")
             media.trainingNotice = message
-            media.bus.notify(message)
+            bus.notify(message)
         }
     }
 }
