@@ -30,6 +30,7 @@ final class RoomJourney: XCTestCase {
     private let app = XCUIApplication()
     private let sampleMemo = "714062853"
     private let emptyMemo = "ここに短いメモを残せます。"
+    private var requestedOrientation: UIDeviceOrientation = .portrait
 
     private func eventually(_ seconds: TimeInterval, _ condition: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
@@ -40,11 +41,25 @@ final class RoomJourney: XCTestCase {
         return false
     }
 
+    private func orient(_ target: UIDeviceOrientation) {
+        requestedOrientation = target
+        // Avoid requesting the same rotation again as the app opens.
+        if XCUIDevice.shared.orientation != target { XCUIDevice.shared.orientation = target }
+    }
+
+    private var foregroundAndOriented: Bool {
+        app.state == .runningForeground && XCUIDevice.shared.orientation == requestedOrientation
+    }
+
     private func launch(language: String, restoringMemo: Bool = false) {
-        XCUIDevice.shared.orientation = language == "ja" ? .portrait : .landscapeLeft
+        orient(language == "ja" ? .portrait : .landscapeLeft)
         app.launchArguments = ["-AppleLanguages", "(\(language))", "-AppleLocale",
                                language == "ja" ? "ja_JP" : "en_US"]
         app.launch()
+        guard app.wait(for: .runningForeground, timeout: 15) else {
+            XCTFail("MusePad did not enter the foreground")
+            return
+        }
         if restoringMemo {
             // The pinned memo can open on its own during the first foreground update.
             XCTAssertTrue(eventually(15) {
@@ -75,6 +90,26 @@ final class RoomJourney: XCTestCase {
               "hittable", button.isHittable, "selected", button.isSelected)
     }
 
+    /// Compare the app with its window and test fixed points at the top,
+    /// center and bottom. Never print a query, snapshot, label or value.
+    private func describeOpening(_ stage: String) {
+        let state = app.state
+        print("MusePad opening", stage, "state", state.rawValue,
+              "device", XCUIDevice.shared.orientation.rawValue, "requested", requestedOrientation.rawValue)
+        guard state == .runningForeground else { return }
+        let window = app.windows.firstMatch
+        if window.exists { print("MusePad opening", stage, "app", app.frame, "window", window.frame) }
+        for name in ["room.settings", "room.avatar", "room.widgets", "room.pair", "room.tour", "position.0"] {
+            let item = app.buttons.matching(identifier: name).firstMatch
+            guard item.exists, let info = try? item.snapshot() else {
+                print("MusePad opening", stage, name, "unavailable")
+                continue
+            }
+            print("MusePad opening", stage, name, "frame", info.frame,
+                  "enabled", info.isEnabled, "hittable", item.isHittable)
+        }
+    }
+
     private func describeTour() {
         let window = app.windows.firstMatch
         if window.exists { print("MusePad tour window", window.frame) }
@@ -101,7 +136,77 @@ final class RoomJourney: XCTestCase {
         return !frame.isEmpty && bounds.contains(frame) ? frame : nil
     }
 
-    private func enterSample(portrait: Bool) -> Bool {
+    private func stableWelcome(portrait: Bool) -> Bool {
+        let window = app.windows.firstMatch
+        let tour = app.buttons.matching(identifier: "room.tour")
+        let pair = app.buttons.matching(identifier: "room.pair")
+        let sheet = app.buttons["sheet.close"]
+        let close = app.buttons["widgets.close"]
+        let chat = app.buttons["chat.close"]
+        // The window can settle before the adaptive welcome buttons do.
+        // Require consecutive valid observations of the same tap target.
+        return stableTapTarget("room.tour") {
+            guard self.foregroundAndOriented, let bounds = (try? window.snapshot())?.frame,
+                  !sheet.exists, !close.exists, !chat.exists,
+                  self.matches(bounds.size, portrait: portrait),
+                  let neighbor = self.actionableFrame(pair, in: bounds),
+                  let target = self.actionableFrame(tour, in: bounds),
+                  !target.intersects(neighbor) else { return nil }
+            return target
+        }
+    }
+
+    /// After rotating at launch, the entire bottom row was unreachable
+    /// despite stable landscape dimensions. Only reorient an untouched,
+    /// unpaired room with that exact symptom.
+    private func restoreOpeningOrientation() -> Bool {
+        guard foregroundAndOriented, requestedOrientation.isLandscape,
+              let bounds = (try? app.windows.firstMatch.snapshot())?.frame,
+              matches(bounds.size, portrait: false),
+              !app.buttons["sheet.close"].exists, !app.buttons["widgets.close"].exists,
+              !app.buttons["chat.close"].exists, !app.alerts.firstMatch.exists,
+              !app.keyboards.firstMatch.exists else { return false }
+        func unreachable(_ name: String, selected: Bool = false) -> CGRect? {
+            let query = app.buttons.matching(identifier: name)
+            guard query.count == 1, let state = try? query.firstMatch.snapshot(),
+                  state.isEnabled, !selected || state.isSelected,
+                  !state.frame.isEmpty, bounds.contains(state.frame),
+                  !query.firstMatch.isHittable else { return nil }
+            return state.frame
+        }
+        guard let pair = unreachable("room.pair"), let tour = unreachable("room.tour"),
+              !pair.intersects(tour), unreachable("position.0", selected: true) != nil else { return false }
+        let original = requestedOrientation
+        print("MusePad rechecking initial hit testing through a foreground rotation")
+        orient(.portrait)
+        guard waitForWindow(portrait: true, seconds: 10) else { return false }
+        orient(original)
+        return waitForWindow(portrait: false, seconds: 10)
+    }
+
+    private func enterSample(portrait: Bool, initialLaunch: Bool) -> Bool {
+        // One orientation recovery at most, across both sides of the
+        // screenshot. Neither recovery nor the transition check taps a button.
+        var canRecover = initialLaunch
+        func ready() -> Bool {
+            if stableWelcome(portrait: portrait) { return true }
+            guard canRecover else { return false }
+            canRecover = false
+            return restoreOpeningOrientation() && stableWelcome(portrait: portrait)
+        }
+        if initialLaunch { describeOpening("before capture") }
+        guard ready() else {
+            describeTour()
+            XCTFail("Expected a stable, tappable welcome before capturing the room")
+            return false
+        }
+        capture("room", portrait: portrait)
+        if initialLaunch { describeOpening("after capture") }
+        guard ready() else {
+            describeTour()
+            XCTFail("Expected one stable, tappable room.tour clear of room.pair")
+            return false
+        }
         let window = app.windows.firstMatch
         let tour = app.buttons.matching(identifier: "room.tour")
         let pair = app.buttons.matching(identifier: "room.pair")
@@ -109,21 +214,6 @@ final class RoomJourney: XCTestCase {
         let close = app.buttons["widgets.close"]
         let today = app.buttons["widgets.today"]
         let sample = app.buttons.matching(identifier: "widgets.sample")
-
-        // The window can settle before the adaptive welcome buttons do.
-        // Require consecutive valid observations of the same tap target.
-        guard stableTapTarget("room.tour", observe: {
-            guard let bounds = (try? window.snapshot())?.frame, !sheet.exists, !close.exists,
-                  self.matches(bounds.size, portrait: portrait),
-                  let neighbor = self.actionableFrame(pair, in: bounds),
-                  let target = self.actionableFrame(tour, in: bounds),
-                  !target.intersects(neighbor) else { return nil }
-            return target
-        }) else {
-            describeTour()
-            XCTFail("Expected one stable, tappable room.tour clear of room.pair")
-            return false
-        }
         tour.firstMatch.tap()
 
         guard eventually(4, {
@@ -441,19 +531,29 @@ final class RoomJourney: XCTestCase {
 
     private func waitForWindow(portrait: Bool, seconds: TimeInterval) -> Bool {
         let window = app.windows.firstMatch
-        let end = Date().addingTimeInterval(seconds)
-        var previous = CGRect.zero, stable = 0
-        while Date() < end {
-            if window.exists {
-                let frame = window.frame
-                if matches(frame.size, portrait: portrait), frame == previous { stable += 1 }
-                else { stable = 0 }
-                if stable == 3 { return true }
+        let end = ContinuousClock.now.advanced(by: .seconds(seconds))
+        var previous = CGRect.zero, stable = 0, observations = 0
+        var lastObservation: Int?
+        repeat {
+            observations += 1
+            let frame = foregroundAndOriented && window.exists ? window.frame : CGRect.zero
+            if matches(frame.size, portrait: portrait) {
+                stable = frame == previous ? stable + 1 : 1
+                if stable == 4 { return true }
                 previous = frame
+            } else {
+                previous = .zero
+                stable = 0
+            }
+            // Even a slow simulator must give four consecutive matching
+            // frames. Allow a late candidate only its remaining confirmations.
+            if observations >= 4 && ContinuousClock.now >= end {
+                let limit = lastObservation ?? (observations + 4 - stable)
+                guard stable > 0, observations < limit else { return false }
+                lastObservation = limit
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.25))
-        }
-        return false
+        } while true
     }
 
     /// UIKit applies the image's own orientation, including mirroring. The
@@ -501,7 +601,7 @@ final class RoomJourney: XCTestCase {
         }
         let shot = window.screenshot()
         let frame = window.frame
-        guard matches(frame.size, portrait: portrait),
+        guard foregroundAndOriented, matches(frame.size, portrait: portrait),
               let png = uprightPNG(shot), let upright = UIImage(data: png),
               upright.imageOrientation == .up, let raster = upright.cgImage else {
             XCTFail("Could not capture the full upright iPad window")
@@ -519,17 +619,18 @@ final class RoomJourney: XCTestCase {
         add(attachment)
     }
 
-    private func inspect(portrait: Bool) {
-        XCUIDevice.shared.orientation = portrait ? .portrait : .landscapeLeft
+    private func inspect(portrait: Bool, initialLaunch: Bool = false) {
         XCTAssertTrue(app.buttons["room.settings"].waitForExistence(timeout: 8))
         if !waitForWindow(portrait: portrait, seconds: 7) {
-            print("MusePad retry rotation from", app.windows.firstMatch.frame)
-            XCUIDevice.shared.orientation = portrait ? .landscapeLeft : .portrait
-            _ = waitForWindow(portrait: !portrait, seconds: 3)
-            XCUIDevice.shared.orientation = portrait ? .portrait : .landscapeRight
+            print("MusePad retry rotation", "state", app.state.rawValue, "device", XCUIDevice.shared.orientation.rawValue)
+            orient(portrait ? .landscapeLeft : .portrait)
+            guard waitForWindow(portrait: !portrait, seconds: 10) else {
+                XCTFail("The active iPad window did not settle during rotation")
+                return
+            }
+            orient(portrait ? .portrait : .landscapeRight)
         }
-        capture("room", portrait: portrait)
-        guard enterSample(portrait: portrait) else { return }
+        guard enterSample(portrait: portrait, initialLaunch: initialLaunch) else { return }
         tap("sample.choice.0")
         XCTAssertTrue(app.staticTexts["sample.answer"].waitForExistence(timeout: 4))
         capture("sample", portrait: portrait)
@@ -547,7 +648,7 @@ final class RoomJourney: XCTestCase {
     func testOfflineJourney() {
         continueAfterFailure = false
         launch(language: "en")
-        inspect(portrait: false)
+        inspect(portrait: false, initialLaunch: true)
         app.terminate()
         launch(language: "ja")
         inspect(portrait: true)
