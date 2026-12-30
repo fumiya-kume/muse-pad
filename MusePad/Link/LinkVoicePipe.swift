@@ -169,6 +169,7 @@ struct LinkSupplementRows {
 
     private let destination: LinkDestination
     private let startMS: Double
+    private var routing = LinkChatRouting()
     private var messages = [String: Message]()
     private var bytes = 0
 
@@ -190,7 +191,8 @@ struct LinkSupplementRows {
     }
 
     mutating func receive(_ event: LinkChatEvent) throws -> LinkVoiceEvent? {
-        guard event.assistant, event.matches(destination), let message = event.message else { return nil }
+        guard event.assistant, try routing.permits(event, in: destination),
+              let message = event.message else { return nil }
         let id = LinkCaption.canonical(message)
         guard !id.isEmpty else { return nil }
         guard messages[id] != nil || messages.count < 512 else { throw LinkFailure.tooLarge }

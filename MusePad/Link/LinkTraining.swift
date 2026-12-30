@@ -100,6 +100,7 @@ struct LinkTrainingRoute: Codable, Equatable {
 @MainActor final class LinkTrainingService {
     typealias Target = () throws -> LinkTrainingTarget
     private let target: Target
+    fileprivate let capturePermission: () throws -> () -> Bool
     private let begin: (LinkTrainingTarget) throws -> Void
     private let finish: (LinkTrainingTarget) -> Void
     fileprivate let now: () -> Date
@@ -107,9 +108,11 @@ struct LinkTrainingRoute: Codable, Equatable {
     private var preparing: UUID?
 
     init(target: @escaping Target, now: @escaping () -> Date = Date.init,
+         capturePermission: @escaping () throws -> () -> Bool = { { true } },
          begin: @escaping (LinkTrainingTarget) throws -> Void,
          finish: @escaping (LinkTrainingTarget) -> Void) {
         self.target = target
+        self.capturePermission = capturePermission
         self.now = now
         self.begin = begin
         self.finish = finish
@@ -192,6 +195,7 @@ struct LinkTrainingRoute: Codable, Equatable {
     private var expiry: Task<Void, Never>?
     private var submission: Task<Void, Error>?
     private var sendBy: Date?
+    private var permission: (() -> Bool)?
     fileprivate var isInUse: Bool { submission != nil }
 
     fileprivate init(route: LinkTrainingRoute, check: TrainerPreflight, original: LinkTrainingTarget,
@@ -224,12 +228,13 @@ struct LinkTrainingRoute: Codable, Equatable {
 
     fileprivate var canTransmit: Bool {
         guard let service, !invalidated, let sendBy, service.now() < sendBy,
-              submission?.isCancelled == false else { return false }
+              submission?.isCancelled == false, permission?() == true else { return false }
         return service.valid(self)
     }
 
     func cancel() {
         invalidated = true
+        permission = nil
         zip = nil
         submission?.cancel()
         expiry?.cancel()
@@ -243,6 +248,10 @@ struct LinkTrainingRoute: Codable, Equatable {
             cancel()
             throw LinkFailure.refused
         }
+        // Capture at the actual approval, before the upload task is queued.
+        // Every write must still have the same uninterrupted permission.
+        do { permission = try service.capturePermission() }
+        catch { cancel(); throw error }
         zip = nil
         sendBy = service.now().addingTimeInterval(55)
         arm(55)

@@ -25,11 +25,7 @@ struct LinkMaterial {
         if reply.body.isEmpty { return }
         guard let object = try? LinkWire.object(reply.body) else { throw LinkFailure.uncertain }
         func checkEnvelope(_ value: LinkObject) throws {
-            guard LinkWire.validReply(value),
-                  value["success"] == nil || LinkWire.bool(value["success"]) == true,
-                  value["accepted"] == nil || LinkWire.bool(value["accepted"]) == true,
-                  !["error", "failed", "rejected"].contains((value["status"] as? String ?? "").lowercased())
-            else { throw LinkFailure.refused }
+            guard LinkPost.accepted(value) else { throw LinkFailure.refused }
             if let raw = value["is_thread"], LinkWire.bool(raw) != (chat.id != nil) {
                 throw LinkFailure.uncertain
             }

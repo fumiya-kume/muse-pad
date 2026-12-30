@@ -17,12 +17,16 @@ import XCTest
     var rejected = false
     var afterSubscribe: (() -> Void)?
     var afterPiece: (() -> Void)?
+    var capturePermission: () throws -> () -> Bool = { { true } }
 
     lazy var service = LinkTrainingService(target: { [weak self] in
         guard let self else { throw LinkFailure.closed }
         return LinkTrainingTarget(scope: self.scope, chat: self.destination, revision: self.revision,
                                   client: LinkChatClient(mux: self.peer.mux, node: self.node))
-    }, now: { [weak self] in self?.clock ?? .distantFuture }, begin: { [weak self] _ in
+    }, now: { [weak self] in self?.clock ?? .distantFuture }, capturePermission: { [weak self] in
+        guard let self else { throw LinkFailure.closed }
+        return try self.capturePermission()
+    }, begin: { [weak self] _ in
         self?.started += 1
     }, finish: { [weak self] _ in self?.ended += 1 })
 
@@ -176,6 +180,50 @@ final class LinkTrainingTests: XCTestCase {
     }
 
     #if canImport(zlib)
+    #if os(iOS)
+    @MainActor func testTrainingPermissionRoundTripCannotResumeSubscriptionOrArchiveBody() async throws {
+        for duringBody in [false, true] {
+            let channel = EnrollmentChannel()
+            defer { channel.peer.mux.close() }
+            let bus = RoomBus()
+            channel.capturePermission = { try bus.chatPermission() }
+            var interruptions = 0
+            let leaveAndReturn = {
+                interruptions += 1
+                bus.presenceAllowed = false
+                bus.presenceAllowed = true
+                // The room snapshot has not been updated yet.
+                XCTAssertTrue(bus.conditions.presenceAllowed)
+                XCTAssertTrue(bus.chatAllowed)
+            }
+            if duringBody { channel.afterPiece = leaveAndReturn }
+            else { channel.afterSubscribe = leaveAndReturn }
+
+            let ticket = try await channel.ticket()
+            do { try await ticket.sendAfterLocalApproval(); XCTFail("Transfer outlived its approval") }
+            catch LinkFailure.uncertain { XCTAssertTrue(duringBody) }
+            catch LinkFailure.refused { XCTAssertFalse(duringBody) }
+            XCTAssertEqual(interruptions, 1)
+            XCTAssertEqual(channel.postBytes.count, duringBody ? 16_384 : 0)
+            XCTAssertFalse(channel.peer.seen.contains { $0.kind == 4 && $0.closed })
+            XCTAssertFalse(ticket.isCurrent)
+            do { try await ticket.sendAfterLocalApproval(); XCTFail() } catch LinkFailure.refused {}
+            XCTAssertEqual(channel.peer.seen.filter { $0.path == "/chat/stream" }.count, duringBody ? 1 : 0)
+            XCTAssertEqual(channel.ended, 1)
+
+            channel.afterSubscribe = nil
+            channel.afterPiece = nil
+            channel.postBytes.removeAll()
+            let fresh = try await channel.ticket()
+            try await fresh.sendAfterLocalApproval()
+            let body = try LinkWire.object(channel.postBytes)
+            XCTAssertEqual(body["session_id"] as? String, channel.destination.thread)
+            XCTAssertEqual(channel.ended, 2)
+            XCTAssertEqual(channel.peer.seen.filter { $0.path == "/chat/stream" }.count, duringBody ? 2 : 1)
+        }
+    }
+    #endif
+
     @MainActor func testOneExactArchivePerLocalDecision() async throws {
         for main in [false, true] {
             let channel = EnrollmentChannel()

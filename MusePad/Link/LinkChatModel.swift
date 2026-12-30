@@ -97,6 +97,7 @@ struct LinkChatBook: Codable {
 
     mutating func choose(_ name: String) throws {
         _ = try active()
+        guard LinkDestination.validLocalName(name) else { throw LinkChatIssue.invalidName }
         if let room = rooms.first(where: { $0.name == name }) { selected = room.id }
         else if LinkDestination.isMain(name) { selected = nil }
         else { throw LinkChatIssue.unknown }
@@ -174,6 +175,17 @@ struct LinkPost {
     var voice = false
     var attachment: LinkAttachment?
 
+    // A 2xx envelope can carry a message ID and still decline the post.
+    // Keep that decision identical for ordinary turns and reference files.
+    static func accepted(_ value: LinkObject) -> Bool {
+        let status = (value["status"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return LinkWire.validReply(value) &&
+            (value["success"] == nil || LinkWire.bool(value["success"]) == true) &&
+            (value["accepted"] == nil || LinkWire.bool(value["accepted"]) == true) &&
+            !["error", "failed", "failure", "rejected", "denied", "declined", "cancelled", "canceled"].contains(status)
+    }
+
     func request(node: String) throws -> LinkRequest {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachment != nil,
               text.utf8.count <= 65_536 else { throw LinkFailure.invalid }
@@ -196,13 +208,31 @@ struct LinkReceipt {
 
     init(_ object: LinkObject, destination: LinkDestination) throws {
         let value = object["result"] as? LinkObject ?? object
-        guard LinkWire.validReply(object), LinkWire.validReply(value),
-              let user = LinkWire.identifier(value["message_id"], maximum: 512) else {
+        guard let user = LinkWire.identifier(value["message_id"], maximum: 512) else {
             throw LinkFailure.uncertain
+        }
+        // The result supplies the receipt. Routing or error fields elsewhere
+        // on the response must not contradict that receipt.
+        let received = value["session_id"] as? String
+        func consistent(_ envelope: LinkObject) -> Bool {
+            guard LinkPost.accepted(envelope) else { return false }
+            if let raw = envelope["is_thread"], LinkWire.bool(raw) != (destination.id != nil) {
+                return false
+            }
+            guard let session = envelope["session_id"] else { return true }
+            if let thread = destination.thread { return session as? String == thread }
+            if session is NSNull { return true }
+            guard let named = session as? String else { return false }
+            return named.isEmpty || named == "main" || named == received
+        }
+        guard consistent(object) else { throw LinkFailure.uncertain }
+        for key in ["result", "payload"] {
+            if let nested = object[key] as? LinkObject {
+                guard consistent(nested) else { throw LinkFailure.uncertain }
+            } else if LinkWire.bool(object[key]) == false { throw LinkFailure.uncertain }
         }
         var ids: Set<String> = [user]
         if let alt = LinkWire.identifier(value["reply_to_message_id"], maximum: 512) { ids.insert(alt) }
-        let received = value["session_id"] as? String
         if let thread = destination.thread {
             guard received == thread, LinkWire.bool(value["is_thread"]) == true else { throw LinkFailure.uncertain }
         } else if LinkWire.bool(value["is_thread"]) == true ||
@@ -358,6 +388,26 @@ struct LinkChatEvent {
     }
 }
 
+/// A side message may declare its route on its first packet only. After
+/// observing a foreign ID, an unaddressed suffix or persistent alias cannot
+/// be attributed to Main. Explicit Main rows still stand on their own.
+struct LinkChatRouting {
+    private var foreign = Set<String>()
+
+    mutating func permits(_ event: LinkChatEvent, in destination: LinkDestination,
+                          accepted: String? = nil) throws -> Bool {
+        let matches = event.matches(destination, accepted: accepted)
+        guard destination.id == nil, event.assistant, let message = event.message else { return matches }
+        let key = LinkCaption.canonical(message)
+        if !matches {
+            guard foreign.count < 512 || foreign.contains(key) else { throw LinkFailure.tooLarge }
+            foreign.insert(key)
+            return false
+        }
+        return !foreign.contains(key) || event.threaded == false || event.session?.isEmpty == false
+    }
+}
+
 /// Visibility belongs to a logical message, even if later packets omit
 /// metadata or change from the live ID to the persistent server ID.
 struct LinkChatVisibility {
@@ -389,6 +439,7 @@ struct LinkTurn {
     enum Reference: Hashable { case message(String), task(String) }
     private var retired: Set<Reference>
     private var matchesUser: Bool?
+    private var routing = LinkChatRouting()
     private var visibility = LinkChatVisibility()
     private var foreignMessages = Set<String>()
     private var silentCompletion = false
@@ -417,7 +468,7 @@ struct LinkTurn {
     }
 
     mutating func receive(_ event: LinkChatEvent, now: Date = Date()) throws {
-        guard event.matches(room, accepted: receipt.session) else { return }
+        guard try routing.permits(event, in: room, accepted: receipt.session) else { return }
         let id = event.message.map(LinkCaption.canonical)
         let body = event.payload
         if event.name != "message.user" {

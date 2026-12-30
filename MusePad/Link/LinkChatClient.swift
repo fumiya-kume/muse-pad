@@ -261,6 +261,48 @@ extension RoomBus {
     }
 }
 
+/// Waiting for a receipt, captions or synthesized audio must not keep a
+/// dismissed room alive. Only a synchronous check borrows the current room.
+@MainActor struct LinkChatPresentation {
+    private weak var source: RoomBus?
+    private let owner: String
+    private let revision: UInt64
+    private let permission: () -> Bool
+    let destination: LinkDestination
+
+    init(_ bus: RoomBus, destination: LinkDestination, permission: @escaping () -> Bool) throws {
+        guard let owner = bus.link.verifiedMediaOwner, bus.link.verifiedChatSelection == destination else {
+            throw LinkFailure.closed
+        }
+        source = bus
+        self.owner = owner
+        revision = bus.shortcutDestinationRevision
+        self.permission = permission
+        self.destination = destination
+    }
+
+    var current: RoomBus? {
+        guard let bus = source, permission(), bus.conditions.foreground, bus.link.status == .ready,
+              bus.link.verifiedMediaOwner == owner, bus.shortcutDestinationRevision == revision,
+              bus.link.selection == destination.name, bus.link.selectionID == destination.id,
+              bus.link.activeChat == nil else { return nil }
+        return bus
+    }
+
+    var canSpeak: Bool {
+        guard let bus = current else { return false }
+        return !bus.conditions.muted && !bus.conditions.phoneBusy && !bus.phoneBusy &&
+            !bus.phoneCardVisible && !bus.conditions.inCall
+    }
+
+    func speak(_ rows: [LinkChatRow], client: LinkChatClient, authorized: @escaping () -> Bool) async {
+        await client.speak(rows, authorized: { authorized() && self.canSpeak }) { bytes, text in
+            guard authorized(), self.canSpeak, let play = self.current?.linkAudio.spokenReply else { return }
+            await play(bytes, text)
+        }
+    }
+}
+
 @MainActor final class LinkChats {
     private weak var owner: MuseLink?
     private var bus: RoomBus? { owner?.bus }
@@ -290,6 +332,9 @@ extension RoomBus {
         bus.linkAudio.training = LinkTrainingService(target: { [weak self] in
             guard let self else { throw LinkFailure.closed }
             return try self.trainingTarget()
+        }, capturePermission: { [weak bus] in
+            guard let bus else { throw LinkFailure.closed }
+            return try bus.chatPermission()
         }, begin: { [weak self] target in
             guard let self, let bus = self.bus, !bus.link.sending, bus.link.activeChat == nil,
                   !bus.media.inCall, !bus.phoneBusy, bus.presenceAllowed,
@@ -681,34 +726,37 @@ extension RoomBus {
         }, progress: progress)
     }
 
-    func send(text: String, attachment: LinkAttachment? = nil, voice: Bool = false,
-              authorized: (() -> Bool)? = nil, uploadAllowed: (() -> Bool)? = nil) async throws {
-        guard authorized?() != false, uploadAllowed?() != false else { throw LinkFailure.refused }
+    private func presentation() throws -> LinkChatPresentation {
         guard let bus, !bus.link.sending, bus.link.activeChat == nil, storage?.creating != true else {
             throw LinkFailure.busy
         }
         let permission = try bus.chatPermission()
-        let room = try destination()
+        return try LinkChatPresentation(bus, destination: destination(), permission: permission)
+    }
+
+    func send(text: String, attachment: LinkAttachment? = nil, voice: Bool = false,
+              authorized: (() -> Bool)? = nil, uploadAllowed: (() -> Bool)? = nil) async throws {
+        guard authorized?() != false, uploadAllowed?() != false else { throw LinkFailure.refused }
+        let view = try presentation()
+        let room = view.destination
         let key = room.thread ?? "Main"
         let api = try client()
         let epoch = generation
         guard busy.insert(key).inserted else { throw LinkFailure.busy }
         defer {
-            if generation == epoch { busy.remove(key); bus.link.sending = false }
+            if generation == epoch { busy.remove(key); bus?.link.sending = false }
         }
         stopSpeech()
         let speech = speechEpoch
-        let speechAllowedAtStart = voice && !bus.conditions.muted && !bus.conditions.phoneBusy &&
-            bus.conditions.foreground && !bus.conditions.inCall
+        let speechAllowedAtStart = voice && view.canSpeak
         let revision = selectionRevision
-        let current = { [weak self, weak bus] in
-            guard let self, let bus else { return false }
-            return authorized?() != false && permission() && self.generation == epoch && self.selectionRevision == revision &&
-                self.owner?.registered === api.mux && self.owner?.scope == self.scope &&
-                bus.link.selection == room.name && bus.link.activeChat == nil &&
-                (try? self.destination()) == room
+        let current = { [weak self] in
+            guard let self else { return false }
+            return authorized?() != false && view.current != nil && self.generation == epoch &&
+                self.selectionRevision == revision && self.owner?.registered === api.mux &&
+                self.owner?.scope == self.scope && (try? self.destination()) == room
         }
-        bus.link.sending = true
+        bus?.link.sending = true
         let post = LinkPost(destination: room, text: text, voice: voice, attachment: attachment)
         let (receipt, channel) = try await api.post(post, creating: false, authorized: current,
                                                     uploadAllowed: uploadAllowed)
@@ -717,10 +765,10 @@ extension RoomBus {
         try check(epoch, api)
         let turn = replay.turn(room, receipt: receipt)
         let subject = text.isEmpty ? (attachment?.file == "voice_note.wav" ? cabinText("Voice note", "音声メモ", "语音备忘录", "語音備忘錄") : attachment?.file ?? "") : text
-        let prior = bus.priorLines(in: room.name)
+        let prior = view.current?.priorLines(in: room.name) ?? []
         func display(_ value: LinkTurn) throws {
             try check(epoch, api)
-            guard current() else { return }
+            guard current(), let bus = view.current else { return }
             bus.lineDestination = room.name
             let user = value.ownerText?.isEmpty == false ? (value.ownerText ?? subject) : subject
             var lines = prior + [RoomLine(id: "user-" + receipt.user, speaker: .owner, text: user)]
@@ -735,19 +783,17 @@ extension RoomBus {
         do { final = try await api.replies(turn, stream: channel, replay: replay, changed: display) }
         catch {
             try check(epoch, api)
-            bus.notify(cabinText("The message was sent. The reply couldn’t be confirmed.",
+            guard current() else { return }
+            view.current?.notify(cabinText("The message was sent. The reply couldn’t be confirmed.",
                                  "送信済みです。返信を確認できませんでした。",
                       "消息已发送，无法确认回复。", "訊息已傳送，無法確認回覆。"))
             return
         }
         try check(epoch, api)
-        guard speechAllowedAtStart, speechEpoch == speech, current(), !bus.conditions.muted else { return }
+        guard speechAllowedAtStart, speechEpoch == speech, current(), view.canSpeak else { return }
         let playback = Task { @MainActor [weak self] in
-            await api.speak(final.rows, authorized: { [weak self] in
-                current() && self?.speechEpoch == speech && !bus.conditions.muted &&
-                    bus.conditions.foreground && !bus.conditions.phoneBusy && !bus.conditions.inCall
-            }) { bytes, text in
-                await bus.linkAudio.spokenReply?(bytes, text)
+            await view.speak(final.rows, client: api) { [weak self] in
+                current() && self?.speechEpoch == speech
             }
         }
         spoken = playback

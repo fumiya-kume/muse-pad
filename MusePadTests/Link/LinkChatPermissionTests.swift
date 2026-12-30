@@ -223,6 +223,88 @@ final class LinkChatPermissionTests: XCTestCase {
         }
     }
 
+    @MainActor private func makeRoom() -> RoomBus {
+        let bus = RoomBus()
+        bus.link.owner = "original"
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
+        bus.update(RoomConditions(foreground: true, linked: true, ready: true, owner: "original"))
+        return bus
+    }
+
+    @MainActor private func presentation(_ source: RoomBus?) throws -> LinkChatPresentation {
+        let bus = try XCTUnwrap(source)
+        return try LinkChatPresentation(bus, destination: .main, permission: bus.chatPermission())
+    }
+
+    @MainActor func testAcknowledgedTurnCannotKeepADismissedRoomAliveOrSpeakAfterReentry() async throws {
+        enum Interruption: CaseIterable { case afterReceipt, downloading, fallback, sameName, presence, none }
+        for interruption in Interruption.allCases {
+            let peer = LinkTestService()
+            defer { peer.mux.close() }
+            var source: RoomBus? = makeRoom()
+            weak var original = source
+            var output = [String]()
+            source?.linkAudio.spokenReply = { _, text in output.append(text) }
+            let view = try presentation(source)
+            XCTAssertTrue(view.canSpeak)
+            let client = LinkChatClient(mux: peer.mux, node: "device")
+            var subscription: UInt64 = 0
+            let transcript = try LinkWire.line(["type": "event", "event": "message.assistant",
+                "payload": ["id": "reply", "parent_message_id": "me", "content": "Visible answer"]])
+            peer.handle = { [weak peer] request in
+                guard let peer, request.kind == 2 else { return }
+                switch request.path {
+                case "/chat/subscribe":
+                    subscription = request.stream
+                    try peer.send(request.stream, status: 200)
+                case "/chat/stream":
+                    try peer.send(request.stream, status: 200,
+                                  body: LinkWire.encode(["message_id": "me"]), end: true)
+                case "/api/voice/tts-stream?message_id=reply":
+                    switch interruption {
+                    case .afterReceipt:
+                        XCTFail("A closed room requested speech")
+                    case .downloading, .fallback:
+                        source = nil
+                        XCTAssertNil(original)
+                    case .sameName:
+                        source?.link.selectionID = UUID()
+                        source?.link.selectionID = nil
+                    case .presence:
+                        source?.presenceAllowed = false
+                        source?.presenceAllowed = true
+                    case .none: break
+                    }
+                    try peer.send(request.stream, status: interruption == .fallback ? 503 : 200,
+                                  body: Data([1]), end: true)
+                default: XCTFail("Unexpected request")
+                }
+            }
+            let post = LinkPost(destination: .main, text: "A voice turn", voice: true)
+            let (receipt, channel) = try await client.post(post, creating: false, authorized: { view.current != nil })
+            XCTAssertEqual(receipt.user, "me")
+            if interruption == .afterReceipt {
+                source = nil
+                XCTAssertNil(original)
+            }
+            try peer.send(subscription, body: transcript, end: true)
+            let turn = LinkTurn(room: .main, receipt: receipt)
+            let reply = try await client.replies(turn, stream: XCTUnwrap(channel)) { _ in
+                if interruption == .afterReceipt { XCTAssertNil(view.current) }
+            }
+            XCTAssertEqual(reply.rows.map(\.text), ["Visible answer"])
+            await view.speak(reply.rows, client: client, authorized: { true })
+            XCTAssertEqual(output, interruption == .none ? ["Visible answer"] : [])
+            XCTAssertEqual(view.canSpeak, interruption == .none)
+            XCTAssertEqual(peer.seen.filter { $0.path == "/chat/stream" }.count, 1)
+            XCTAssertEqual(peer.seen.filter { $0.path.contains("tts-stream") }.count,
+                           interruption == .afterReceipt ? 0 : 1)
+            source = nil
+            XCTAssertNil(original)
+        }
+    }
+
     @MainActor func testPresenceLossDuringGreetingApprovalDoesNotSendOrBlockLocalSelection() async throws {
         let bus = RoomBus()
         let peer = LinkTestService()
