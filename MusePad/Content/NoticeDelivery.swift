@@ -67,7 +67,11 @@ import Foundation
         if changed || !bus.chatAllowed {
             stop()
             // An off/on cycle cannot restore an earlier queued send.
-            do { try room.commit { $0.pendingNotices = nil } } catch { return }
+            do {
+                try room.commit { library in
+                    for (name, _) in library.pendingNotices ?? [:] { library.closePending(for: name) }
+                }
+            } catch { return }
         }
         authority = (owner, bus.chatPermissionRevision)
         guard bus.chatAllowed else { return }
@@ -82,14 +86,15 @@ import Foundation
         let time = room.now()
         let local = zone()
         for notice in room.library.notices.sorted(by: { $0.name < $1.name }) {
-            let last = room.library.attempted[notice.name]
-            let retry = room.library.pendingNotices?[notice.name]
-            if let retry, notice.timing(for: retry.day, at: time, zone: local) == .expired {
-                do { try room.commit { $0.setPending(nil, for: notice.name) } } catch { return }
+            if let retry = room.library.pendingNotices?[notice.name],
+               notice.timing(for: retry.day, at: time, zone: local) == .expired {
+                do { try room.commit { $0.closePending(for: notice.name) } } catch { return }
             }
             guard let event = notice.due(at: time, after: nil, zone: local) else { continue }
+            let last = room.library.attempted[notice.name]
             let record: PendingNotice
-            if let retry, retry.day == event.day, retry.matches(notice, after: last) {
+            if let retry = room.library.pendingNotices?[notice.name], retry.day == event.day,
+               retry.matches(notice, after: last) {
                 guard time >= retry.retryAfter else { continue }
                 record = retry
             } else {

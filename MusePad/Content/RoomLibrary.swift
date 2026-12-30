@@ -117,6 +117,14 @@ struct RoomLibrary: Codable, Equatable {
     var attempted: [String: Int] = [:]
     var pendingNotices: [String: PendingNotice]?
 
+    /// A rewind before submission may have restored the previous day's
+    /// marker. Revocation or expiry must also close the reserved display day.
+    mutating func closePending(for name: String) {
+        guard let record = pendingNotices?[name] else { return }
+        attempted[name] = max(attempted[name] ?? 0, record.day)
+        setPending(nil, for: name)
+    }
+
     mutating func setPending(_ pending: PendingNotice?, for name: String) {
         var next = pendingNotices ?? [:]
         next[name] = pending

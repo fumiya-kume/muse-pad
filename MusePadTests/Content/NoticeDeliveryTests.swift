@@ -261,6 +261,55 @@ final class NoticeDeliveryTests: XCTestCase {
     }
 
     @MainActor
+    func testRewoundReservationStaysClosedAfterRevocationOrExpiryButNextMondayStillRuns() async throws {
+        enum Invalidation: CaseIterable { case permission, expired }
+        for reason in Invalidation.allCases {
+            let time = NoticeClock()
+            let room = time.room()
+            defer { room.close() }
+            let store = RoomArchive(root: room.root, scope: "one")
+            var sends = 0
+            room.bus.postDevice = { _, _, allowed, submit in
+                XCTAssertTrue(allowed())
+                try submit()
+                sends += 1
+            }
+            _ = try await room.command(.schedule, time.fields)
+            time.offset = 0
+            room.bus.link.status = .reconnecting
+            room.model.tick()
+            XCTAssertTrue(room.model.delivery.busy)
+            // Move Sunday 23:55 back before Monday's preparation window.
+            time.offset = -3600
+            room.model.tick()
+            XCTAssertNil(room.model.library.attempted["weekly"])
+            XCTAssertEqual(room.model.library.pendingNotices?["weekly"]?.day, 20260105)
+            XCTAssertFalse(room.model.delivery.busy)
+            switch reason {
+            case .permission:
+                room.bus.presenceAllowed = false
+                room.bus.presenceAllowed = true
+            case .expired:
+                time.offset = 3601
+            }
+            room.model.tick()
+            let closed = try store.load()
+            XCTAssertNil(closed.pendingNotices)
+            XCTAssertEqual(closed.attempted["weekly"], 20260105)
+            room.bus.link.status = .ready
+            time.offset = 60
+            room.model.retry()
+            try await settle { !room.model.delivery.busy }
+            XCTAssertEqual(sends, 0)
+            time.offset = time.week
+            room.model.tick()
+            try await settle { !room.model.delivery.busy }
+            XCTAssertEqual(sends, 1)
+            XCTAssertEqual(try store.load().attempted["weekly"], 20260112)
+        }
+    }
+
+    @MainActor
     func testLostSubscriptionThenRejectedDestinationThenOneAcknowledgementAcrossRestarts() async throws {
         let time = NoticeClock()
         let room = time.room()
