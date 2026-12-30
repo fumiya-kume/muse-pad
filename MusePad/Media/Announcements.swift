@@ -94,6 +94,7 @@ extension MuseMedia {
                 throw RoomFailure("Announcement unavailable. Do not repeat.")
             }
         }
+        var invitationTopic: String?
         if op.invitation {
             guard choices.enabled, !cleanupPending, DeviceAudio.microphoneGranted, !damaged,
                   choices.method != .paused, now >= blockedUntil else { throw RoomFailure("Invitations unavailable.") }
@@ -112,22 +113,11 @@ extension MuseMedia {
                     self.bus.link.chatGeneration == revision && self.bus.chatPermissionRevision == permission &&
                     (self.call?.waitingAnswer != true || self.choices.handsFree)
             }
-            bus.answer = { [weak self, weak op] accept in
-                guard let self, let op, self.sound === op else { return }
-                self.answerByTouch(accept)
-            }
-            bus.media.invitationPresentation = .normal
-            bus.media.invitation = String(topic.prefix(40))
-            bus.media.invitationDetail = cabinText("Preparing invitation", "お誘いを準備中",
-                 "正在准备邀请", "正在準備邀請")
-            bus.panel = .chat
-            bus.activity()
+            invitationTopic = String(topic.prefix(40))
         }
-        stopStandby()
-        bus.linkAudio.stopSpeech()
-        device.stop()
-        sound = op
+        stageSound(op, invitationTopic: invitationTopic)
         op.task = Task { @MainActor [weak self, weak op] in
+            guard !Task.isCancelled, op?.phase == .preparing, self?.sound === op else { return }
             do {
                 let data = try await download(path, 524_288)
                 guard let self, let op, self.sound === op, op.phase == .preparing, !Task.isCancelled else { return }
@@ -147,6 +137,25 @@ extension MuseMedia {
         }
         guard let result = op.result else { throw RoomFailure("Playback cancelled.") }
         return try result.get()
+    }
+
+    /// Called only after admission. The user can answer immediately while
+    /// the request for the invitation clip is still in progress.
+    func stageSound(_ op: SoundOperation, invitationTopic: String?) {
+        stopStandby()
+        bus.linkAudio.stopSpeech()
+        device.stop()
+        sound = op
+        if op.invitation, let invitationTopic {
+            // Install the operation before publishing the card. Its answer
+            // is bound to this object even when two subjects are identical.
+            bus.media.invitationPresentation = .normal
+            bus.media.invitation = invitationTopic
+            bus.media.invitationDetail = cabinText("Preparing invitation", "お誘いを準備中",
+                 "正在准备邀请", "正在準備邀請")
+            bus.panel = .chat
+            bus.activity()
+        }
     }
 
     func beginSound(_ data: Data, for op: SoundOperation) async throws {
@@ -235,6 +244,20 @@ extension MuseMedia {
         }
     }
 
+    private var displayedInvitation: SoundOperation? {
+        guard let op = sound, op.invitation, op.phase != .connecting, op.result == nil,
+              op.pairing == generation, bus.media.invitation != nil else { return nil }
+        return op
+    }
+
+    func invitationAnswer() -> RoomBus.InvitationAnswerAction? {
+        guard let offered = displayedInvitation else { return nil }
+        return { [weak self, weak offered] accept in
+            guard let self, let offered, self.displayedInvitation === offered else { return }
+            self.answerByTouch(accept)
+        }
+    }
+
     func answerByTouch(_ accept: Bool) {
         guard let op = sound, op.invitation, op.phase != .connecting, op.result == nil else { return }
         if op.phase == .answering && op.expired(at: now) { settleInvitation(.missed); return }
@@ -248,7 +271,6 @@ extension MuseMedia {
         op.handoff = InvitationHandoff(at: now)
         op.task?.cancel()
         op.task = nil
-        bus.answer = nil
         bus.media.invitationPresentation = .connecting
         bus.media.invitationDetail = cabinText("Connecting · microphone off", "接続中・マイクはオフ",
                  "正在连接 · 麦克风已关闭", "正在連線 · 麥克風已關閉")
@@ -308,7 +330,6 @@ extension MuseMedia {
         op.task?.cancel()
         op.task = nil
         if op.invitation {
-            bus.answer = nil
             bus.media.invitation = nil
             bus.media.invitationDetail = nil
             bus.media.invitationPresentation = .normal

@@ -468,7 +468,11 @@ struct RoomWidget: Identifiable, Equatable {
     var startCall: (() -> Void)?
     var endCall: () -> Void = {}
     var interrupt: () -> Void = {}
-    var answer: ((Bool) -> Void)?
+    /// Installed for this room's lifetime. Only a visible invitation can
+    /// produce an action, and the card retains it for that invitation alone.
+    typealias InvitationAnswerAction = @MainActor (Bool) -> Void
+    var prepareInvitationAnswer: (@MainActor () -> InvitationAnswerAction?)?
+    var answer: InvitationAnswerAction? { prepareInvitationAnswer?() }
     var enforcePhonePriority: () -> Void = {}
     var trainingOverlay: (() -> AnyView)?
     private(set) var trainingPhoneRevision: UInt64 = 0

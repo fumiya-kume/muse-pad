@@ -48,7 +48,8 @@ final class AssemblyTests: XCTestCase {
         XCTAssertNotNil(bus.linkAudio.sendNote)
         XCTAssertTrue(bus.linkAudio.video is MuseVideo)
         XCTAssertNotNil(bus.startCall)
-        XCTAssertNotNil(bus.answer)
+        XCTAssertNotNil(bus.prepareInvitationAnswer)
+        XCTAssertNil(bus.answer, "No actionable invitation exists before the room is active")
         XCTAssertNotNil(bus.mediaSettings)
         XCTAssertNotNil(bus.shortcutSettings)
         XCTAssertNotNil(bus.musicSettings)
@@ -90,6 +91,95 @@ final class AssemblyTests: XCTestCase {
             XCTAssertFalse(wire.contains(marker))
         }
         XCTAssertLessThanOrEqual(LinkCommands.guide(bus.guides).utf8.count, 4096)
+    }
+
+    /// Enter the production path just after invitation admission. Neither
+    /// microphone permission nor a real invitation clip is needed for taps.
+    @MainActor func testInstalledAnswerBelongsToOneVisibleInvitationInOneRoom() throws {
+        let bus = RoomBus()
+        let media = MuseMedia(bus: bus)
+        let otherBus = RoomBus()
+        let other = MuseMedia(bus: otherBus)
+        XCTAssertNil(bus.prepareInvitationAnswer)
+        bus.retain(media)
+        otherBus.retain(other)
+        media.bind()
+        other.bind()
+        XCTAssertNotNil(bus.prepareInvitationAnswer)
+        XCTAssertNil(bus.answer)
+
+        func incoming(_ service: MuseMedia) -> SoundOperation {
+            let invitation = SoundOperation("muserooms.call", started: service.now,
+                                            chat: "Main", pairing: service.generation)
+            service.stageSound(invitation, invitationTopic: "Synthetic topic")
+            return invitation
+        }
+        let first = incoming(media)
+        let decline = try XCTUnwrap(bus.answer)
+        let unrelated = incoming(other)
+        let otherAnswer = try XCTUnwrap(otherBus.answer)
+        decline(false)
+        guard case .success(let firstReply)? = first.result else { return XCTFail("A visible decline was lost") }
+        XCTAssertEqual(firstReply["answer"] as? String, "declined")
+        XCTAssertNil(bus.answer)
+        XCTAssertNil(bus.media.invitation)
+        XCTAssertNil(unrelated.result)
+        XCTAssertNotNil(otherBus.answer)
+
+        let second = incoming(media)
+        let interrupted = try XCTUnwrap(bus.answer)
+        decline(true)
+        decline(false)
+        XCTAssertNil(second.result)
+        XCTAssertTrue(media.sound === second)
+        bus.phoneBusy = true
+        bus.enforcePhonePriority()
+        bus.phoneBusy = false
+        guard case .success(let canceled)? = second.result else { return XCTFail("Phone interruption was lost") }
+        XCTAssertEqual(canceled["answer"] as? String, "no_answer")
+        XCTAssertNil(bus.answer)
+        XCTAssertNotNil(bus.prepareInvitationAnswer)
+
+        let third = incoming(media)
+        let beforeReset = try XCTUnwrap(bus.answer)
+        interrupted(false)
+        XCTAssertNil(third.result)
+        bus.discardOwner()
+        XCTAssertNil(bus.answer)
+        XCTAssertNotNil(bus.prepareInvitationAnswer)
+        XCTAssertNotEqual(media.generation, third.pairing)
+        let nextOwner = incoming(media)
+        beforeReset(true)
+        beforeReset(false)
+        otherAnswer(false)
+        XCTAssertNil(nextOwner.result)
+        XCTAssertNil(otherBus.answer)
+        guard case .success(let otherReply)? = unrelated.result else { return XCTFail("Second room lost its answer") }
+        XCTAssertEqual(otherReply["answer"] as? String, "declined")
+
+        let current = try XCTUnwrap(bus.answer)
+        nextOwner.phase = .connecting
+        XCTAssertNil(bus.answer)
+        current(false)
+        XCTAssertNil(nextOwner.result)
+        media.settleInvitation(.accepted)
+        current(false)
+        guard case .success(let final)? = nextOwner.result else { return XCTFail("Handoff was lost") }
+        XCTAssertEqual(final["answer"] as? String, "accepted")
+        XCTAssertNil(bus.answer)
+        let unauthorized = incoming(media)
+        let invalid = try XCTUnwrap(bus.answer)
+        invalid(true)
+        guard case .success(let unavailable)? = unauthorized.result else { return XCTFail("Missing permission check") }
+        XCTAssertEqual(unavailable["answer"] as? String, "no_answer")
+        XCTAssertNil(media.call)
+        XCTAssertNil(bus.answer)
+
+        let clip = SoundOperation("sound.speak", started: media.now, chat: "Main", pairing: media.generation)
+        media.stageSound(clip, invitationTopic: nil)
+        XCTAssertNil(bus.answer)
+        media.cancelSound()
+        XCTAssertFalse(bus.media.capturing || otherBus.media.capturing)
     }
 
     @MainActor func testGuidesRouteToInstalledModules() async throws {

@@ -144,6 +144,7 @@ import UIKit
         bus.mediaRegistrationChanged = { [weak self] in self?.registrationChanged() }
         bus.trainingAuthorityChanged = { [weak self] in self?.recheckTrainingAuthority() }
         bus.startCall = { [weak self] in self?.tap() }
+        bus.prepareInvitationAnswer = { [weak self] in self?.invitationAnswer() }
         bus.endCall = { [weak self] in self?.endTapped() }
         bus.enforcePhonePriority = { [weak self] in
             guard let self else { return }
