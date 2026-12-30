@@ -153,6 +153,25 @@ final class RoomAccessTests: XCTestCase {
         }
     }
 
+    @MainActor func testDiscardOwnerClearsTheNoticeBeforeAnotherRoomCanAppear() {
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        let bus = room.bus
+        bus.notify("First room notice")
+        XCTAssertEqual(room.toast, "First room notice")
+        bus.discardOwner()
+        XCTAssertNil(room.toast)
+        bus.link.owner = "second-fixture"
+        XCTAssertTrue(room.registrationAvailable)
+        room.sync()
+        XCTAssertNil(room.toast)
+        bus.notify("Second room notice")
+        room.sync()
+        XCTAssertEqual(room.toast, "Second room notice")
+        bus.discardOwner()
+        XCTAssertNil(room.toast)
+    }
+
     @MainActor func testOfflineEditCannotMoveToAPairedOwnerEvenBeforeTheSheetDismisses() async throws {
         let room = makeRoom()
         defer { room.phaseChanged(.background) }

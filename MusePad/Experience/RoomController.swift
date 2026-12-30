@@ -604,6 +604,9 @@ enum NativeCard {
     }
 
     private func clearOwner() {
+        // A replacement may go straight from one verified registration to
+        // the next without a frame in which the room appears locked.
+        dismissToast()
         if displayWindow != nil { defaults.removeObject(forKey: manualRestKey) }
         mountedRestOwner = nil
         temporaryWake = nil
@@ -809,7 +812,7 @@ enum NativeCard {
             chosenByUser = false
             bus.panel = .center
             bus.selectedWidget = nil
-            toast = nil
+            dismissToast()
             if bus.browserVisible { bus.closeBrowser() }
             if bus.media.inCall || bus.media.noteRecording || bus.media.invitation != nil { bus.endCall() }
         }
@@ -1377,10 +1380,15 @@ enum NativeCard {
         guard foreground, bus.link.verifiedMediaOwner == advice.owner,
               bus.link.unavailableSince == advice.since, bus.link.suspended == advice.suspended,
               bus.link.suspended || bus.link.waitingForService else {
-            alertTask?.cancel()
-            toast = nil
+            dismissToast()
             return
         }
+    }
+
+    private func dismissToast() {
+        alertTask?.cancel()
+        alertTask = nil
+        toast = nil
     }
 
     func show(_ text: String, seconds: Double = 8) {
