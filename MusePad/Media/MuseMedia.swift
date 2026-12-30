@@ -59,6 +59,7 @@ import UIKit
     var interrupted = false
     var blockedUntil = 0.0
     var listeningStarted = 0.0
+    var listenerID = UUID()
     var recognitionFailures = 0
     var practiceSample = VoiceSample()
     var practiceDeadline = 0.0
@@ -245,6 +246,8 @@ import UIKit
     }
     var canListen: Bool {
         canCall && choices.enabled && choices.method != .paused && !waitingForClose && !cleanupPending && !damaged &&
+        !bus.phoneCardVisible && !bus.phonePromptVisible && !bus.browserVisible && !bus.trainingVisible &&
+        bus.spokenPromptID == nil && bus.link.activeChat == nil && !bus.link.chatCreating &&
         recognitionFailures < 5 && !permissionWaiting && DeviceAudio.microphoneGranted &&
         now >= blockedUntil && now >= closingCueUntil && call == nil && speechID == nil &&
         practice == nil && !testing && sound == nil && !recordingNote && pendingAction == nil &&
@@ -315,6 +318,12 @@ import UIKit
         if !state.foreground { bus.trustedDevicePresent = false; music.cancelResume() }
         music.phonePriority(state.phoneBusy || bus.phoneBusy)
         if !physicalAccess {
+            // An OS permission sheet briefly deactivates the scene. Lock,
+            // loss of the required phone and explicit rest still win.
+            if permissionWaiting && (state.muted || state.manualRest || state.phoneBusy ||
+                                     bus.phoneBusy || !state.presenceAllowed || !bus.presenceAllowed) {
+                cancelPendingAccess()
+            }
             halt()
         } else {
             if !canPractice { cancelPractice() }

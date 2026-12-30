@@ -7,12 +7,14 @@ import Foundation
     private let owner: String?
     private let generation: UUID
     private let permission: UUID
+    let listener: UUID
     private let method, enabled, request: UInt64
 
     init(_ media: MuseMedia) {
         owner = media.owner
         generation = media.generation
         permission = media.permissionID
+        listener = media.listenerID
         method = media.revisions.wake
         enabled = media.revisions.invitation
         request = media.bus.wakeRequestRevision
@@ -48,10 +50,20 @@ import Foundation
 }
 
 extension MuseMedia {
+    func cancelPendingAccess() {
+        permissionID = UUID()
+        permissionWaiting = false
+    }
+
     func requestAccess(microphone: Bool, transcription: Bool,
                        then action: @escaping @MainActor () -> Void) {
-        guard !permissionWaiting, hasCurrentOwner, let scope = owner else { return }
+        guard !permissionWaiting, hasCurrentOwner, let scope = owner, conditions.foreground,
+              !conditions.pendingDecision, !conditions.phoneBusy, !bus.phoneBusy,
+              !bus.phoneCardVisible, !conditions.manualRest, call == nil, !recordingNote,
+              !testing, !practicing, training == nil else { return }
         let ticket = UUID()
+        let presence = bus.chatPermissionRevision
+        let inSettings = conditions.modal
         permissionID = ticket
         permissionWaiting = true
         stopStandby()
@@ -83,7 +95,10 @@ extension MuseMedia {
                 try? await Task.sleep(nanoseconds: 50_000_000)
             }
             guard permissionID == ticket, self.owner == scope, self.hasCurrentOwner,
-                  conditions.foreground, !interrupted, !conditions.phoneBusy else { return }
+                  conditions.foreground, !interrupted, !conditions.phoneBusy, !bus.phoneBusy,
+                  !bus.phoneCardVisible, !conditions.manualRest, !conditions.pendingDecision,
+                  bus.chatPermissionRevision == presence, conditions.modal == inSettings,
+                  !inSettings || conditions.authorized else { return }
             permissionWaiting = false
             warning = nil
             action()
@@ -214,6 +229,7 @@ extension MuseMedia {
     }
 
     func stopStandby(keepDevice: Bool = false) {
+        listenerID = UUID()
         bus.stopTextListener = nil
         let owned = bus.media.wakeListening || bridge != nil || speech.active
         if bridge != nil { bus.media.capturing = false }
@@ -236,7 +252,9 @@ extension MuseMedia {
     }
 
     func heard(_ event: AppleListener.Result, admission: TextWakeAdmission) {
-        guard canListen, bus.media.wakeListening else { stopStandby(); return }
+        // A completion from an older recognizer cannot stop or activate its replacement.
+        guard admission.listener == listenerID else { return }
+        guard canListen, bus.media.wakeListening, admission.permits(self) else { stopStandby(); return }
         switch event {
         case .matched(let bridge): detected(bridge)
         case .request(let text):
@@ -256,7 +274,7 @@ extension MuseMedia {
     /// Apple supplied a complete post-phrase request. Consume this listener
     /// just once. A plain dismissal never opens the room or starts a chat.
     func receivedWakeText(_ text: String, admission: TextWakeAdmission) {
-        guard bus.media.wakeListening else { return }
+        guard admission.listener == listenerID, bus.media.wakeListening else { return }
         stopStandby()
         blockedUntil = now + 1
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

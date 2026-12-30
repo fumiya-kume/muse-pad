@@ -268,3 +268,24 @@ final class TextWakeTests: XCTestCase {
     }
 }
 #endif
+
+#if os(iOS) && DEBUG
+extension TextWakeTests {
+    @MainActor func testLateDetectionCannotConsumeTheNextListener() {
+        let f = TextWakeRoom()
+        defer { f.close() }
+        let stale = f.arm()
+        f.media.stopStandby()
+        let current = f.arm()
+        XCTAssertNotEqual(stale.listener, current.listener)
+        f.media.heard(.matched(WakeBridge()), admission: stale)
+        f.media.heard(.expired, admission: stale)
+        f.recognize(admission: stale)
+        XCTAssertTrue(f.bus.media.wakeListening)
+        XCTAssertNil(f.media.bridge)
+        XCTAssertNil(f.media.call)
+        XCTAssertNil(f.media.pendingAction)
+        XCTAssertEqual(f.attempts, 0)
+    }
+}
+#endif

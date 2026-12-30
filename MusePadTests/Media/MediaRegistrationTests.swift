@@ -250,3 +250,54 @@ final class MediaRegistrationTests: XCTestCase {
     }
 }
 #endif
+
+#if os(iOS)
+extension MediaRegistrationTests {
+    @MainActor func testEndingPendingAccessRetiresBothTheRequestAndConcurrentStart() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let (bus, media, _) = try room(path)
+        defer { bus.update(RoomConditions()) }
+        bus.link.vaultAccess = .ready
+        var started = [String]()
+        media.requestAccess(microphone: false, transcription: false) { started.append("first") }
+        let ticket = media.permissionID
+        media.requestAccess(microphone: false, transcription: false) { started.append("second") }
+        XCTAssertEqual(media.permissionID, ticket)
+        XCTAssertTrue(media.permissionWaiting)
+        media.endTapped()
+        XCTAssertFalse(media.permissionWaiting)
+        XCTAssertNotEqual(media.permissionID, ticket)
+        await Task.yield()
+        XCTAssertTrue(started.isEmpty)
+        XCTAssertFalse(media.device.capturing)
+        XCTAssertNil(media.call)
+    }
+
+    @MainActor func testPrivatePracticeRejectsExternalSoundsAsBusyBeforeDownloading() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let (bus, media, _) = try room(path)
+        defer { bus.update(RoomConditions()) }
+        bus.conditions.modal = true
+        bus.link.vaultAccess = .ready
+        media.practice = LocalPractice(label: try XCTUnwrap(WakeLabel("練習", reading: "れんしゅう")))
+        media.practiceDeadline = media.now + 90
+        var downloads = 0
+        bus.download = { _, _ in downloads += 1; return Data() }
+        for key in ["sound.play", "sound.speak", "muserooms.call"] {
+            let command = try XCTUnwrap(bus.commands[key])
+            do {
+                let response = try await command.prepare(["path": "test.mp3", "topic": "Practice"])
+                response.finish()
+                XCTFail("An external sound was accepted during private practice.")
+            } catch let failure as RoomFailure {
+                XCTAssertTrue(failure.reason.lowercased().contains("busy"), failure.reason)
+            }
+        }
+        XCTAssertEqual(downloads, 0)
+        XCTAssertNotNil(media.practice)
+        XCTAssertNil(media.sound)
+    }
+}
+#endif

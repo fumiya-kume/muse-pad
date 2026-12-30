@@ -70,9 +70,21 @@ struct VoiceSettings: View {
 
     private var listening: some View {
         Section {
-            Toggle(cabinText("Listen for a wake phrase", "呼びかけを待つ"),
-                   isOn: Binding(get: { media.choices.enabled }, set: media.setWake))
-            .disabled(media.owner == nil || media.permissionWaiting || media.damaged)
+            if media.choices.enabled {
+                Label(cabinText("Wake listening allowed", "待ち受けを許可済み"), systemImage: "checkmark.circle")
+                Text(cabinText("Tap the moon to rest. Hold it to lock or unlock the app microphone. You can also use Lock microphone in Settings.",
+                               "月をタップすると休止します。長押しでアプリのマイクをロック・解除できます。設定の「マイクをロック」でも切り替えられます。"))
+                    .font(.callout)
+                Button(cabinText("Revoke listening permission", "待ち受けの許可を取り消す"), role: .destructive) {
+                    media.setWake(false)
+                }.accessibilityIdentifier("voice.revokeWake")
+            } else {
+                Button(cabinText("Allow wake listening on this iPad", "このiPadで待ち受けを許可")) {
+                    media.setWake(true)
+                }
+                .disabled(media.owner == nil || media.permissionWaiting || media.damaged)
+                .accessibilityIdentifier("voice.allowWake")
+            }
             LabeledContent(cabinText("Selected phrase", "選択中の言葉"), value: method)
             ListeningStatus(bus: media.bus)
             if media.cleanupPending {
@@ -144,7 +156,8 @@ struct VoiceSettings: View {
         Section {
             Toggle(cabinText("Allow hands-free answers", "お誘いに声で返事する"),
                    isOn: Binding(get: { media.choices.handsFree }, set: { on in media.edit { $0.handsFree = on } }))
-            .disabled(media.owner == nil || !media.choices.enabled)
+            .disabled(media.owner == nil || (!media.choices.enabled && !media.choices.handsFree))
+            .accessibilityIdentifier("voice.invitationAnswers")
         } header: {
             Text(cabinText("Incoming invitations", "Museからのお誘い"))
         } footer: {
@@ -289,8 +302,8 @@ private struct PracticeView: View {
                 }
             }
         } footer: {
-            Text(cabinText("Only Use changes the detector. Listening itself has a separate switch.",
-                           "「使う」を選ぶまでは検出方法は変わりません。待ち受けのオン・オフは別に設定します。"))
+            Text(cabinText("Only Use changes the detector. Wake listening needs separate permission.",
+                           "「使う」を選ぶまでは検出方法は変わりません。待ち受けには別に許可が必要です。"))
         }
     }
 }

@@ -657,6 +657,9 @@ struct RoomSurface: View {
                         }
                     })
                     .accessibilityLabel(cabinText("Rest", "休止"))
+                    .accessibilityHint(cabinText("Tap to rest. Hold to toggle the microphone lock.",
+                                                 "タップで休止します。長押しでマイクロックを切り替えます。"))
+                    .accessibilityIdentifier("room.rest")
                     .accessibilityAction { room.sleep(manual: true) }
                     .accessibilityAction(named: Text(cabinText("Toggle microphone lock", "マイクロックの切り替え"))) { room.toggleMute() }
             }

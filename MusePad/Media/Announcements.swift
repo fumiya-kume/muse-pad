@@ -55,6 +55,11 @@ extension MuseMedia {
     }
 
     func receiveSound(_ command: String, _ params: RoomCommand.Object) async throws -> RoomCommand.Object {
+        // A private recording session may also make canCall false.
+        // Report busy first and never queue a download for later.
+        guard practice == nil, !practicing, !testing, training == nil, !bus.trainingVisible else {
+            throw RoomFailure("Audio busy. Private practice or recording is in progress.")
+        }
         guard let raw = params["path"] as? String else { throw RoomFailure("Missing audio path.") }
         let path = try AudioInput.path(raw)
         guard volume > 0 && !conditions.muted else { throw RoomFailure("Audio muted.") }

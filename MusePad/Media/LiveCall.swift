@@ -78,8 +78,12 @@ extension MuseMedia {
                                  "マイクと接続を確認し、もう一度タップしてください。"))
             return
         }
+        let destination = bus.link.selection
+        let thread = bus.link.selectionID
+        let revision = bus.link.chatGeneration
         requestAccess(microphone: true, transcription: false) { [weak self] in
-            guard let self, self.call == nil else { return }
+            guard let self, self.call == nil, self.bus.link.selection == destination,
+                  self.bus.link.selectionID == thread, self.bus.link.chatGeneration == revision else { return }
             guard self.canCall else {
                 self.reconnectForTap()
                 self.bus.notify(cabinText("Voice is not ready yet. Tap again when connected.",
@@ -629,6 +633,7 @@ extension MuseMedia {
         bus.media.capturing = false
     }
     func endTapped() {
+        if permissionWaiting { cancelPendingAccess() }
         if sound?.invitation == true { settleInvitation(.declined); return }
         if call != nil { finishCall(cue: true) }
         else if recordingNote { stopNote(send: false) }

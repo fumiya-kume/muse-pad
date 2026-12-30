@@ -952,7 +952,8 @@ enum NativeCard {
         }
         if local { present(.setup); return }
         guard !muted else {
-            show(cabinText("Unlock the microphone in Settings.", "設定でマイクのロックを解除してください。"))
+            show(cabinText("Hold the moon to unlock the mic, or use Settings.",
+                           "月を長押しするか、設定からマイクのロックを解除してください。"))
             return
         }
         guard bus.presenceAllowed, !bus.phoneBusy else {

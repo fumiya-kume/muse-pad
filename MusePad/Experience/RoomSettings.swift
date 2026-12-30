@@ -793,10 +793,18 @@ struct PairingSteps: View {
             Text(cabinText("When connected, tap Muse to talk. Wake listening stays local until a conversation begins. Speech in a conversation goes to Muse.",
                            "接続中はMuseをタップすると話しかけられます。呼びかけの検出はiPad内で行い、会話が始まると音声がMuseに届きます。"))
             if let choose = bus.setWake {
-                Toggle("Hey Muse", isOn: Binding(get: { bus.media.wakeEnabled }, set: { enabled in
-                    guard selection.accepts(.controls(owner), in: room, session: session) else { return }
-                    choose(enabled)
-                }))
+                if bus.media.wakeEnabled {
+                    Label(cabinText("Wake listening allowed", "待ち受けを許可済み"), systemImage: "checkmark.circle")
+                } else {
+                    Button(cabinText("Allow listening for Hey Muse", "「Hey Muse」の待ち受けを許可")) {
+                        guard selection.accepts(.controls(owner), in: room, session: session) else { return }
+                        choose(true)
+                    }
+                    .accessibilityIdentifier("setup.allowWake")
+                }
+                Text(cabinText("Optional. You can change permission in Conversation settings. Hands-free answers to invitations need a separate choice.",
+                               "待ち受けは任意です。会話の設定で許可を変更できます。お誘いに声で返事するには、別に許可が必要です。"))
+                    .font(.callout).foregroundStyle(.secondary)
             }
             Text(cabinText("Without a passcode, anyone using this iPad can change settings.",
                            "パスコードを設定しない場合、このiPadを操作する人が設定を変更できます。"))
