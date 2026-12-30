@@ -455,6 +455,91 @@ extension ReleaseConsentTests {
 
 #if os(iOS)
 extension ReleaseConsentTests {
+    @MainActor func testApplicationRefusalCanRestoreOnlyTheSameAuthorizedUpgrade() async throws {
+        enum Outcome: CaseIterable { case refused, delayed, withdrawn, conflicting }
+        for outcome in Outcome.allCases {
+            let store = try ConsentSandbox()
+            defer { store.dispose() }
+            try store.grantOriginalVersion()
+            var wall = Date(timeIntervalSinceReferenceDate: 500)
+            var uptime: TimeInterval = 2_000
+            let app = store.launch("1.1", connected: false, now: { wall }, uptime: { uptime })
+            let retryable = outcome == .refused || outcome == .delayed
+            let bus = app.bus
+            let peer = LinkTestService()
+            defer { peer.mux.close(); bus.update(RoomConditions()) }
+            var chatFile: Data?
+            let chats = LinkChatStorage(read: { chatFile }, write: { chatFile = $0 })
+            chats.load(newPairing: true)
+            let client = LinkChatClient(mux: peer.mux, node: "release-test")
+            let first = expectation(description: "Received first application response")
+            let accepted = retryable ? expectation(description: "One retry accepted") : nil
+            var posts: [String] = []
+            peer.handle = { [weak peer] request in
+                guard let peer, request.kind == 2 else { return }
+                if request.path == "/chat/subscribe" {
+                    try peer.send(request.stream, status: 200)
+                    return
+                }
+                XCTAssertEqual(request.path, "/chat/stream")
+                let fields = try LinkWire.object(request.body)
+                let thread = try XCTUnwrap(fields["session_id"] as? String)
+                posts.append(thread)
+                var response: LinkObject = ["accepted": false]
+                if outcome == .conflicting { response["message_id"] = "already-received" }
+                if posts.count > 1 {
+                    response = ["message_id": "received", "session_id": thread, "is_thread": true]
+                }
+                let headers = outcome == .delayed && posts.count == 1
+                    ? [("Date", "Thu, 01 Jan 2026 00:00:00 GMT"), ("Retry-After", "Thu, 01 Jan 2026 00:01:30 GMT")]
+                    : []
+                try peer.send(request.stream, status: 200, body: LinkWire.encode(response), headers: headers, end: true)
+            }
+            bus.postUpdate = { [weak releases = app.releases] message, thread, allowed, submit in
+                defer {
+                    if posts.count == 1 {
+                        if outcome == .withdrawn { releases?.optIn(false) }
+                        first.fulfill()
+                    }
+                }
+                try await chats.postUpdate(message, thread: thread, client: client,
+                                           authorized: allowed, beforePost: submit)
+                accepted?.fulfill()
+            }
+            store.connect(bus)
+            await fulfillment(of: [first], timeout: 2)
+            for _ in 0..<8 { await Task.yield() }
+            if outcome == .withdrawn {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: store.record.path))
+            } else {
+                XCTAssertEqual(try store.lastVersion(), retryable ? "1.0" : "1.1")
+            }
+            if outcome == .delayed {
+                let saved = try JSONDecoder().decode(ReleaseConsent.self, from: Data(contentsOf: store.record))
+                XCTAssertEqual(saved.retryAfter, wall.addingTimeInterval(90))
+                wall.addTimeInterval(7200)
+                uptime += 89
+                bus.link.status = .reconnecting
+                bus.link.status = .ready
+                for _ in 0..<8 { await Task.yield() }
+                XCTAssertEqual(posts.count, 1)
+                uptime += 1
+            }
+            bus.link.status = .reconnecting
+            bus.link.status = .ready
+            if let accepted { await fulfillment(of: [accepted], timeout: 2) }
+            for _ in 0..<8 { await Task.yield() }
+            bus.link.status = .reconnecting
+            bus.link.status = .ready
+            for _ in 0..<8 { await Task.yield() }
+            XCTAssertEqual(posts.count, retryable ? 2 : 1)
+            XCTAssertEqual(Set(posts).count, 1)
+            XCTAssertEqual(try chats.active(), .main)
+            if outcome == .withdrawn { XCTAssertFalse(app.releases.refreshOptIn) }
+            else { XCTAssertEqual(try store.lastVersion(), "1.1") }
+        }
+    }
+
     @MainActor func testDeviceTransportRetriesOnlyRefusedVersionsOnAnAuthorizedNewConnection() async throws {
         for code in [403, 410, 429, 200, 409, 503, 0] {
             let store = try ConsentSandbox()

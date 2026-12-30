@@ -313,6 +313,64 @@ final class LinkChatNoticeTests: XCTestCase {
 }
 
 extension LinkChatNoticeTests {
+    @MainActor func testOnlyAnEntireUncontradictedDeviceRefusalAllowsAnotherApplicationAttempt() async throws {
+        let denied = #"{"accepted":false}"#
+        let cases: [(status: Int, body: String, dropped: Bool, headers: [(String, String)], retry: Bool)] = [
+            (200, denied, false, [], true),
+            (200, " { \"accepted\" : false }\r\n", false, [("Content-Type", "application/json")], true),
+            (200, #"{"result":{"accepted":false}}"#, false, [], true),
+            (200, #"{"status":"declined"}"#, false, [], true),
+            (200, denied, true, [], false),
+            (201, denied, false, [], false),
+            (202, denied, false, [], false),
+            (204, denied, false, [], false),
+            (206, denied, false, [], false),
+            (200, denied, false, [("Retry-After", "90"), ("Retry-After", "12")], false),
+            (200, denied, false, [("Retry-After", "bad")], false),
+            (200, denied, false, [("Content-Length", "75")], false),
+            (200, denied, false, [("Content-Type", "text/plain")], false),
+            (200, #"{"ok":false}"#, false, [], false),
+            (200, denied, false, [("X-Message-ID", "one")], false),
+            (200, #"{"accepted":false,"message_id":"one"}"#, false, [], false),
+            (200, #"{"result":{"accepted":false,"reply_to_message_id":"one"}}"#, false, [], false),
+            (200, #"{"accepted":false,"payload":{"accepted":true}}"#, false, [], false),
+            (200, #"{"accepted":true,"accepted":false}"#, false, [], false),
+            (200, #"{"accepted":false,}"#, false, [], false),
+            (200, #"{"accepted":0}"#, false, [], false),
+            (200, #"{"accepted":false}{}"#, false, [], false),
+            (200, #"{"status":"failed"}"#, false, [], false),
+            (403, #"{"message_id":"one"}"#, false, [], false),
+            (403, #"{"accepted":true}"#, true, [], false),
+            (410, #"{"accepted":false,"message_id":"one"}"#, true, [], false),
+            (429, #"{"result":{"accepted":true}}"#, false, [("Retry-After", "90")], false),
+            (503, denied, false, [], false)
+        ]
+        for item in cases {
+            let f = try NoticeFixture()
+            let peer = LinkTestService()
+            defer { peer.mux.close() }
+            peer.handle = { [weak peer] request in
+                guard let peer, request.kind == 2 else { return }
+                if request.path == "/chat/subscribe" {
+                    try peer.send(request.stream, status: 200)
+                    return
+                }
+                XCTAssertEqual(request.path, "/chat/stream")
+                let bytes = Data(item.body.utf8)
+                try peer.send(request.stream, status: item.status, body: bytes.prefix(4), headers: item.headers)
+                try peer.send(request.stream, body: bytes.dropFirst(4), end: !item.dropped)
+                if item.dropped { peer.mux.close() }
+            }
+            do { try await f.post(peer); XCTFail("Not a valid receipt") }
+            catch {
+                if item.retry { XCTAssertTrue(error is LinkDevicePost.Declined, item.body) }
+                else { XCTAssertEqual(error as? LinkFailure, .uncertain, item.body) }
+            }
+            XCTAssertEqual(f.confirmations, 1)
+            XCTAssertEqual(peer.seen.filter { $0.path == "/chat/stream" }.count, 1)
+        }
+    }
+
     @MainActor func testOnlyActualMessageRefusalsPermitRetryEvenWhenResponseBodyIsLost() async throws {
         for code in [400, 401, 403, 404, 405, 410, 413, 415, 422, 429, 200, 408, 409, 500, 503] {
             for dropped in [false, true] {

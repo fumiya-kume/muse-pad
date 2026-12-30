@@ -247,6 +247,9 @@ import Foundation
                     guard !attempt.submitted, permitted() else { throw LinkFailure.refused }
                     attempt.submitted = true
                 }
+            } catch let refusal as LinkDevicePost.Declined {
+                retry = true
+                retryDelay = refusal.retryAfter
             } catch LinkFailure.http(let status, let delay) {
                 // A missing dedicated session or an explicit rejection proves
                 // the message was not accepted. A server error does not.

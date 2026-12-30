@@ -294,12 +294,19 @@ struct ReleaseConsent: Codable, Equatable {
     /// defer an unsent subscription, never revoke a POST receipt.
     func recovering(_ current: String, saved: Self, failure: Error, now: Date,
                     uptime: TimeInterval = LinkInstant.uptime) -> Self? {
-        guard let sent = submitted(current), saved == self || saved == sent,
-              case LinkFailure.http(let code, let delay) = failure,
-              LinkDevicePost.wasRejected(code) || (saved == self && code == 503) else { return nil }
+        guard let sent = submitted(current), saved == self || saved == sent else { return nil }
         var retry = self
-        if code == 404 || code == 410 { retry.thread = UUID() }
-        if code == 429 || code == 503, let delay, delay.isFinite {
+        let wait: TimeInterval?
+        if let refusal = failure as? LinkDevicePost.Declined {
+            guard saved == sent else { return nil }
+            wait = refusal.retryAfter
+        } else {
+            guard case LinkFailure.http(let code, let delay) = failure,
+                  LinkDevicePost.wasRejected(code) || (saved == self && code == 503) else { return nil }
+            if code == 404 || code == 410 { retry.thread = UUID() }
+            wait = code == 429 || code == 503 ? delay : nil
+        }
+        if let delay = wait, delay.isFinite {
             let seconds = min(3600, max(30, delay))
             retry.retryAfter = now.addingTimeInterval(seconds)
             retry.serviceDelay = LinkCooldown(start: uptime, duration: seconds)

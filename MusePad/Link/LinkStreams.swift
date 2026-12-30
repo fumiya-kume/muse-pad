@@ -7,6 +7,9 @@ import Foundation
     // Keep throttling independent of the 4xx-only stop rule for call cleanup.
     fileprivate(set) var cooldown: LinkFailure?
     var onCooldown: ((TimeInterval) -> Void)?
+    // A device POST must retain contradictory receipt evidence even when
+    // a later disconnect clears this stream's queue before the reader runs.
+    var inspectReply: (@MainActor (LinkFrame) -> Void)?
 }
 
 /// Protocol consumers read headers and body independently. A finished upload does
@@ -111,6 +114,7 @@ import Foundation
             return
         }
         guard !readEnd else { return }
+        rejection?.inspectReply?(frame)
         switch frame {
         case .reply(let reply, let end) where !receivedHeaders:
             if (400..<500).contains(reply.status) { rejection?.status = reply.status }

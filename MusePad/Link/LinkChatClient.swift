@@ -21,6 +21,110 @@ import Foundation
 /// Timeouts, conflicts and server errors can follow successful delivery.
 /// Only these explicit rejections on the POST stream permit another attempt.
 enum LinkDevicePost {
+    /// A negative application receipt, distinct from an HTTP failure.
+    struct Declined: Error {
+        let retryAfter: TimeInterval?
+        fileprivate init(_ delay: TimeInterval?) {
+            retryAfter = delay.map { min(3600, max(30, $0)) }
+        }
+    }
+
+    /// Track only this POST and only enough data for an unambiguous refusal.
+    /// Never let a header alone overrule contradictory evidence in the body.
+    @MainActor fileprivate final class Response {
+        private var reply: LinkReply?
+        private var complete = false
+        private var invalid = false
+
+        func observe(_ frame: LinkFrame) {
+            guard !invalid else { return }
+            switch frame {
+            case .reply(let value, let end) where reply == nil && value.body.count <= 4096:
+                reply = value
+                complete = end
+            case .chunk(let bytes, let end):
+                guard let count = reply?.body.count, count + bytes.count <= 4096 else {
+                    invalid = true
+                    return
+                }
+                reply?.body.append(bytes)
+                complete = end
+            default: invalid = true
+            }
+        }
+
+        func rejection(_ marker: LinkRejection) -> Error? {
+            guard !invalid, let reply, consistentHeaders(reply) else { return nil }
+            let http = marker.status == reply.status && LinkDevicePost.wasRejected(reply.status)
+            // An authenticated HTTP refusal can outlive the connection. A
+            // 2xx application refusal always needs a complete response.
+            let kind = classify(reply.body)
+            if http, kind == .empty || (complete && (kind == .declined || kind == .negative)) {
+                return marker.cooldown ?? LinkFailure.http(reply.status, nil)
+            }
+            // Created, Accepted and partial responses cannot establish
+            // non-delivery even when the application object says otherwise.
+            guard reply.status == 200, complete, kind == .declined else { return nil }
+            do {
+                guard let raw = try reply.header("Retry-After") else { return Declined(nil) }
+                guard let delay = LinkRetryAfter.parse(raw, responseDate: try reply.header("Date")) else {
+                    return nil
+                }
+                return Declined(delay)
+            } catch { return nil }
+        }
+
+        private func consistentHeaders(_ reply: LinkReply) -> Bool {
+            for (name, _) in reply.headers {
+                let field = name.lowercased().replacingOccurrences(of: "_", with: "-")
+                if ["location", "content-location", "content-range", "message-id", "x-message-id",
+                    "reply-to-message-id", "x-reply-to-message-id"].contains(field) { return false }
+            }
+            do {
+                if let length = try reply.header("Content-Length") {
+                    let digits = length.trimmingCharacters(in: .whitespaces)
+                    guard digits.utf8.allSatisfy({ (48...57).contains($0) }),
+                          Int(digits) == reply.body.count else { return false }
+                }
+                if !reply.body.isEmpty, let encoding = try reply.header("Content-Encoding"),
+                   encoding.lowercased() != "identity" { return false }
+                if !reply.body.isEmpty, let raw = try reply.header("Content-Type") {
+                    let type = raw.components(separatedBy: ";")[0].trimmingCharacters(in: .whitespaces).lowercased()
+                    guard type == "application/json" || type.hasSuffix("+json") else { return false }
+                }
+            } catch { return false }
+            return true
+        }
+
+        private enum Body { case empty, declined, negative, unknown }
+
+        private func classify(_ data: Data) -> Body {
+            if data.isEmpty { return .empty }
+            // Permit only a single recognized field, optionally in result.
+            // Round-trip the exact tokens to reject duplicate keys, trailing
+            // commas and any data a permissive JSON decoder might ignore.
+            guard let object = try? LinkWire.object(data), object.count <= 1,
+                  let encoded = try? LinkWire.encode(object),
+                  data.filter({ ![9, 10, 13, 32].contains($0) }) == encoded else { return .unknown }
+            if object.isEmpty { return .empty }
+            let decision = object["result"] as? LinkObject ?? object
+            guard decision.count == 1 else { return .unknown }
+            if LinkWire.bool(decision["accepted"]) == false { return .declined }
+            if let status = decision["status"] as? String,
+               ["rejected", "denied", "declined"].contains(status) { return .declined }
+            // These error fields alone prove nothing about delivery on a
+            // 2xx response. They can accompany an explicit HTTP refusal.
+            if LinkWire.bool(decision["ok"]) == false || LinkWire.bool(decision["success"]) == false {
+                return .negative
+            }
+            if let error = decision["error"] as? String,
+               ["forbidden", "unauthorized", "denied", "not_found", "gone", "rate_limited"].contains(error) {
+                return .negative
+            }
+            return .unknown
+        }
+    }
+
     static func wasRejected(_ status: Int) -> Bool {
         switch status {
         case 400, 401, 403, 404, 405, 410, 413, 415, 422, 429: return true
@@ -87,6 +191,8 @@ struct LinkGreetingRefusal: Error {}
         // After the POST the source may legitimately end before its receipt.
         let source = subscription?.stream
         let refusal = devicePost ? LinkRejection() : nil
+        let response = devicePost ? LinkDevicePost.Response() : nil
+        if let response { refusal?.inspectReply = { response.observe($0) } }
         let maySend = { [weak mux] in mux?.closed == false && posting() && source?.receiving != false }
         do {
             try Task.checkCancellation()
@@ -122,9 +228,7 @@ struct LinkGreetingRefusal: Error {}
             if admission?.started == false || error is LinkGreetingRefusal { throw error }
             // The exact stream can carry a refusal just before disconnect.
             // Other streams and transport errors cannot authorize a retry.
-            if let refusal, let code = refusal.status, LinkDevicePost.wasRejected(code) {
-                throw refusal.cooldown ?? LinkFailure.http(code, nil)
-            }
+            if let refusal, let denial = response?.rejection(refusal) { throw denial }
             if error is CancellationError { throw CancellationError() }
             if devicePost { throw LinkFailure.uncertain }
             if case LinkFailure.http(let status, _) = error, [404, 410].contains(status) { throw error }

@@ -769,6 +769,62 @@ extension NoticeDeliveryTests {
     }
 
     @MainActor
+    func testApplicationRefusalKeepsScheduleLimitExpiryAndRevocationWhileConflictsCannotRetry() async throws {
+        enum Outcome: CaseIterable { case refused, delayed, expired, revoked, conflicting }
+        for outcome in Outcome.allCases {
+            let clock = NoticeClock()
+            let room = clock.room()
+            let peer = LinkTestService()
+            defer { room.close(); peer.mux.close() }
+            var chatFile: Data?
+            let chats = LinkChatStorage(read: { chatFile }, write: { chatFile = $0 })
+            chats.load(newPairing: true)
+            let client = LinkChatClient(mux: peer.mux, node: "schedule-test")
+            var posts: [String] = []
+            peer.handle = { [weak peer] request in
+                guard let peer, request.kind == 2 else { return }
+                if request.path == "/chat/subscribe" {
+                    try peer.send(request.stream, status: 200)
+                    return
+                }
+                XCTAssertEqual(request.path, "/chat/stream")
+                let fields = try LinkWire.object(request.body)
+                posts.append(try XCTUnwrap(fields["session_id"] as? String))
+                var response: LinkObject = ["accepted": false]
+                if outcome == .conflicting { response["message_id"] = "received" }
+                let headers = outcome == .delayed ? [("Retry-After", "90")] : []
+                try peer.send(request.stream, status: 200, body: LinkWire.encode(response), headers: headers, end: true)
+            }
+            room.bus.postDevice = { message, thread, allowed, submit in
+                try await chats.postNotice(message, thread: thread, client: client,
+                                            authorized: allowed, beforeWrite: submit)
+            }
+            _ = try await room.command(.schedule, clock.fields)
+            let start = clock.elapsed
+            let offsets = outcome == .expired ? [0.0, 3601, 30] : [0.0, 29, 30, 60, 89, 90, 120, 179, 180, 600, 0]
+            for offset in offsets {
+                clock.offset = offset
+                clock.elapsed = max(clock.elapsed, start.advanced(by: .seconds(offset)))
+                room.model.retry()
+                try await settle { !room.model.delivery.busy }
+                if offset == 29 { XCTAssertEqual(posts.count, 1) }
+                if outcome == .delayed, offset > 0 {
+                    XCTAssertEqual(posts.count, offset < 90 ? 1 : (offset < 180 ? 2 : 3))
+                }
+                if outcome == .revoked && offset == 0 {
+                    room.bus.presenceAllowed = false
+                    room.model.tick()
+                    room.bus.presenceAllowed = true
+                }
+            }
+            XCTAssertEqual(posts.count, outcome == .refused || outcome == .delayed ? 3 : 1)
+            XCTAssertEqual(Set(posts).count, 1)
+            XCTAssertNil(room.model.library.pendingNotices)
+            XCTAssertEqual(try chats.active(), .main)
+        }
+    }
+
+    @MainActor
     func testRealDevicePostHonorsRetryAfterAndNeverRepeatsUncertainDelivery() async throws {
         for code in [429, 403, 410, 408, 409, 503, 200, 0] {
             let time = NoticeClock()
