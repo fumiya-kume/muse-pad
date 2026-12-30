@@ -132,6 +132,106 @@ final class PhoneCandidateTests: XCTestCase {
         XCTAssertTrue(source.handoffs.isEmpty)
     }
 
+    @MainActor private func expectNoQuestion(_ target: String, using command: RoomCommand, from phone: MusePhone,
+                                            reason: String) async throws {
+        // Cancel a regressed prompt promptly instead of waiting for the real
+        // 40-second timer to produce a misleading no_answer.
+        let watch = Task { @MainActor in
+            while !Task.isCancelled {
+                if phone.review != nil {
+                    XCTFail("Repeated request presented a second question")
+                    phone.finish(.cancelled)
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(5)) } catch { return }
+            }
+        }
+        defer { watch.cancel() }
+        do {
+            let reply = try await command.prepare(["to": target])
+            reply.finish()
+            XCTFail("A refusal cannot return contacts or a successful call")
+        } catch let failure as RoomFailure {
+            XCTAssertEqual(failure.reason, reason)
+        }
+        XCTAssertNil(phone.review)
+        XCTAssertNil(phone.operationID)
+    }
+
+    @MainActor
+    func testNameNumberAndFormattingChangesKeepTheSameDeclineOrTimeoutPrivate() async throws {
+        for outcome in [PhoneAnswer.declined, .timeout] {
+            let source = RegistrationFixture()
+            source.addressBook = matches(1)
+            source.record?.preferences.reads.contacts = .blocked
+            let (bus, phone) = source.make()
+            defer { withExtendedLifetime(bus) {} }
+            let commands = PhoneOperation.commands { try await phone.perform($0) }
+            let command = try XCTUnwrap(commands.first { $0.name == "phone.call" })
+            let original = outcome == .declined ? "Sample" : "+12025550100"
+            let first = Task { @MainActor in try await command.prepare(["to": original]) }
+            defer { first.cancel() }
+            let question = try await review(phone)
+            let chosen = try XCTUnwrap(question.choices.first)
+            XCTAssertEqual(question.choices.count, 1)
+            XCTAssertEqual(chosen.destination.number, "+12025550100")
+            if outcome == .declined { phone.answer(.declined, id: question.id) }
+            else { phone.finish(.timeout) }
+            let reason: String
+            do {
+                let reply = try await first.value
+                reply.finish()
+                return XCTFail("Call refusal cannot disclose data")
+            } catch let failure as RoomFailure {
+                reason = failure.reason
+                XCTAssertTrue(reason.hasPrefix(outcome == .declined ? "declined:" : "no_answer:"))
+                XCTAssertFalse(reason.contains("Sample"))
+                XCTAssertFalse(reason.contains("555"))
+            }
+
+            for alias in [original, "Sample", "ＳＡＭＰＬＥ", "amp", "+12025550100", "＋１ (２０２) ５５５－０１００"] {
+                try await expectNoQuestion(alias, using: command, from: phone, reason: reason)
+                XCTAssertFalse(bus.phonePromptVisible)
+            }
+            XCTAssertTrue(source.handoffs.isEmpty)
+            XCTAssertEqual(source.record?.preferences.reads.contacts, .blocked)
+
+            // Do not drop the refused candidate and turn the other one into
+            // an unrequested one-number call. Sharing remains independently off.
+            source.addressBook = matches(2)
+            try await expectNoQuestion("Sample", using: command, from: phone,
+                                       reason: "Read access disabled. The owner can review Phone settings. Do not repeat.")
+            XCTAssertTrue(source.handoffs.isEmpty)
+            XCTAssertFalse(bus.phonePromptVisible)
+
+            // The same display name may now resolve to a different number.
+            source.addressBook = [PhonePerson(identifier: "selection", name: "Sample", numbers: [
+                .init(number: "+12025550101", kind: .mobile)])]
+            let different = Task { @MainActor in try await command.prepare(["to": "Sample"]) }
+            defer { different.cancel() }
+            let newQuestion = try await review(phone)
+            XCTAssertNotEqual(newQuestion.id, question.id)
+            let replacement = try XCTUnwrap(newQuestion.choices.first)
+            XCTAssertEqual(replacement.destination.number, "+12025550101")
+            phone.answer(.dial(chosen), id: question.id)
+            phone.answer(.dial(chosen), id: newQuestion.id)
+            XCTAssertTrue(source.handoffs.isEmpty)
+            XCTAssertEqual(phone.review?.id, newQuestion.id)
+            phone.answer(.dial(replacement), id: newQuestion.id)
+            do {
+                let reply = try await different.value
+                reply.finish()
+                XCTFail("A system handoff cannot establish calling")
+            } catch let failure as RoomFailure {
+                XCTAssertTrue(failure.reason.hasPrefix("System handoff only."))
+                XCTAssertFalse(failure.reason.contains("Sample"))
+                XCTAssertFalse(failure.reason.contains("555"))
+            }
+            XCTAssertEqual(source.handoffs.map(\.absoluteString), ["tel:+12025550101"])
+            XCTAssertEqual(source.record?.preferences.reads.contacts, .blocked)
+        }
+    }
+
     @MainActor
     func testLateAnswerAfterIncomingCallOrDecisionExpiryCannotDial() async throws {
         for incoming in [true, false] {

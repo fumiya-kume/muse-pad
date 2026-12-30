@@ -139,6 +139,36 @@ enum PhoneAnswer: Equatable {
     case once, ongoing, dial(PhoneChoice), declined, timeout, cancelled
 }
 
+/// Remember only the final destination shown on a remote dial card. Name
+/// lookups, partial number matches, and permissions to disclose candidates
+/// must never determine whether another call can be confirmed.
+struct PhoneDialRefusals {
+    private struct Entry {
+        let numbers: Set<String>
+        let answer: PhoneAnswer
+        let until: ContinuousClock.Instant
+    }
+
+    private var entries = [Entry]()
+
+    mutating func record(_ answer: PhoneAnswer, for review: PhoneReview,
+                         at now: ContinuousClock.Instant = .now) {
+        guard answer == .declined || answer == .timeout, case .call? = review.operation,
+              review.choices.count == 1, let choice = review.choices.first else { return }
+        let numbers = PhoneDestination.keys(choice.destination.number)
+        entries.removeAll { $0.until <= now || !$0.numbers.isDisjoint(with: numbers) }
+        if entries.count >= 32 { entries.removeFirst() }
+        entries.append(Entry(numbers: numbers, answer: answer, until: now.advanced(by: .seconds(120))))
+    }
+
+    mutating func decision(for destination: PhoneDestination,
+                           at now: ContinuousClock.Instant = .now) -> PhoneAnswer? {
+        entries.removeAll { $0.until <= now }
+        let numbers = PhoneDestination.keys(destination.number)
+        return entries.last { !$0.numbers.isDisjoint(with: numbers) }?.answer
+    }
+}
+
 extension PhonePermissions {
     mutating func record(_ answer: PhoneAnswer, for scope: PhoneScope) {
         switch answer {

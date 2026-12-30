@@ -216,10 +216,6 @@ extension MusePhone {
         guard archive.preferences.systemDialing != false else {
             throw RoomFailure("System handoff is disabled in Phone settings.")
         }
-        deniedDestinations = deniedDestinations.filter { $0.value > .now }
-        if deniedDestinations[PhoneText.nameKey(target)] != nil {
-            throw RoomFailure("declined: wait for the owner to initiate a new request.")
-        }
         let choices: [PhoneChoice]
         if PhoneDestination.requiresNumber(target) {
             guard let number = PhoneDestination(target) else {
@@ -235,6 +231,9 @@ extension MusePhone {
         guard choices.count <= 8 else { throw RoomFailure("ambiguous: ask for a more specific name.") }
         guard choices.contains(where: available) else { throw RoomFailure("System dialer unavailable on this iPad.") }
         if choices.count > 1 { return .candidates(query: target, matches: choices) }
+        if let choice = choices.first, let refusal = deniedDestinations.decision(for: choice.destination) {
+            throw failure(refusal)
+        }
         let privacy = bus.trainingPolicyRevision
         let proof = bus.trainingPhoneRevision
         let question = PhoneReview(operation: .call(to: target), choices: choices, locked: ownerCheckNeeded)
@@ -425,10 +424,7 @@ extension MusePhone {
             if let scope = question.operation?.readScope {
                 _ = commit { $0.preferences.reads.record(result, for: scope) }
             }
-            if case .call(let query)? = question.operation {
-                if deniedDestinations.count >= 32 { deniedDestinations.removeAll() }
-                deniedDestinations[PhoneText.nameKey(query)] = ContinuousClock.now.advanced(by: .seconds(120))
-            }
+            deniedDestinations.record(result, for: question)
             if question.local, result == .timeout {
                 feedback = cabinText("Confirmation expired. Nothing was opened.", "確認期限が切れました。発信画面は開いていません。",
                           "确认已过期，未打开任何内容。", "確認已過期，未開啟任何內容。")

@@ -807,6 +807,116 @@ final class CompactRoomTests: XCTestCase {
         XCTAssertEqual(endings, 0)
     }
 
+    func testTranscriptCoastingAndIndirectMovementHoldTheReadingPositionThroughNewCaptions() {
+        let full = CGSize(width: 320, height: 200)
+        let reading = CGSize(width: 320, height: 150)
+        for afterLift in [false, true] {
+            for growsDuringScroll in [false, true] {
+                var position = TranscriptPosition()
+                XCTAssertFalse(position.measure(CGRect(x: 0, y: -400, width: 320, height: 600), in: full))
+                XCTAssertTrue(position.shouldScroll)
+                if afterLift {
+                    // No geometry change before lifting. The first displacement
+                    // arrives during deceleration. Indirect input skips this gesture.
+                    position.drag(true)
+                    XCTAssertFalse(position.drag(false))
+                }
+                let firstHeight: CGFloat = growsDuringScroll ? 640 : 600
+                XCTAssertFalse(position.measure(CGRect(x: 0, y: -360, width: 320, height: firstHeight), in: full))
+                XCTAssertFalse(position.following)
+                // Showing Latest shrinks the viewport, then another caption arrives.
+                XCTAssertFalse(position.measure(CGRect(x: 0, y: -360, width: 320, height: firstHeight), in: reading))
+                XCTAssertFalse(position.measure(CGRect(x: 0, y: -360, width: 320, height: 680), in: reading))
+                XCTAssertFalse(position.shouldScroll)
+                XCTAssertFalse(position.measure(CGRect(x: 0, y: -528, width: 320, height: 680), in: reading))
+                XCTAssertFalse(position.following)
+                XCTAssertFalse(position.measure(CGRect(x: 0, y: -530, width: 320, height: 680), in: reading))
+                XCTAssertTrue(position.following)
+                XCTAssertTrue(position.shouldScroll)
+            }
+        }
+    }
+
+    func testTranscriptGrowthAndRotationFollowOnlyAtTheEnd() {
+        var position = TranscriptPosition()
+        let portrait = CGSize(width: 320, height: 200)
+        let landscape = CGSize(width: 568, height: 130)
+        XCTAssertTrue(position.measure(CGRect(x: 0, y: 0, width: 320, height: 600), in: portrait))
+        XCTAssertFalse(position.measure(CGRect(x: 0, y: -400, width: 320, height: 600), in: portrait))
+        XCTAssertTrue(position.measure(CGRect(x: 0, y: -400, width: 320, height: 660), in: portrait))
+        XCTAssertFalse(position.measure(CGRect(x: 0, y: -460, width: 320, height: 660), in: portrait))
+        // Rewrapping the text can move the top toward the viewport during rotation.
+        // The content can also lay out at its new width before the viewport settles.
+        XCTAssertTrue(position.measure(CGRect(x: 0, y: -200, width: 568, height: 410), in: portrait))
+        XCTAssertTrue(position.measure(CGRect(x: 0, y: -200, width: 568, height: 410), in: landscape))
+        XCTAssertTrue(position.following)
+        XCTAssertFalse(position.measure(CGRect(x: 0, y: -280, width: 568, height: 410), in: landscape))
+        XCTAssertFalse(position.measure(CGRect(x: 0, y: -210, width: 568, height: 410), in: landscape))
+        XCTAssertFalse(position.following)
+        let earlier = CGRect(x: 0, y: -300, width: 320, height: 600)
+        XCTAssertFalse(position.measure(earlier, in: portrait))
+        XCTAssertFalse(position.following)
+        XCTAssertFalse(position.measure(earlier, in: CGSize(width: 320, height: 300)))
+        XCTAssertTrue(position.following)
+    }
+
+    func testTranscriptLatestButtonRestartsFollowingAfterTheViewportExpands() {
+        var position = TranscriptPosition()
+        let full = CGSize(width: 320, height: 200)
+        let earlier = CGRect(x: 0, y: -300, width: 320, height: 600)
+        let bottom = CGRect(x: 0, y: -400, width: 320, height: 600)
+        position.measure(bottom, in: full)
+        position.measure(earlier, in: full)
+        position.measure(earlier, in: CGSize(width: 320, height: 150))
+        XCTAssertFalse(position.following)
+        position.latest()
+        XCTAssertTrue(position.shouldScroll)
+        XCTAssertTrue(position.measure(earlier, in: full))
+        XCTAssertFalse(position.measure(bottom, in: full))
+        XCTAssertTrue(position.shouldScroll)
+        XCTAssertTrue(position.measure(CGRect(x: 0, y: -400, width: 320, height: 650), in: full))
+        XCTAssertFalse(position.measure(CGRect(x: 0, y: -450, width: 320, height: 650), in: full))
+        position.measure(earlier, in: full)
+        XCTAssertFalse(position.following)
+    }
+
+    func testTranscriptHeldAtBottomDefersNewCaptionUntilReleaseUnlessTheOwnerScrollsBack() {
+        let viewport = CGSize(width: 320, height: 200)
+        for movesBack in [false, true] {
+            var position = TranscriptPosition()
+            position.measure(CGRect(x: 0, y: -400, width: 320, height: 600), in: viewport)
+            position.drag(true)
+            XCTAssertFalse(position.measure(CGRect(x: 0, y: -400, width: 320, height: 680), in: viewport))
+            XCTAssertTrue(position.following)
+            XCTAssertFalse(position.shouldScroll)
+            if movesBack {
+                XCTAssertFalse(position.measure(CGRect(x: 0, y: -350, width: 320, height: 680), in: viewport))
+                XCTAssertFalse(position.following)
+            }
+            XCTAssertEqual(position.drag(false), !movesBack)
+            XCTAssertFalse(position.drag(false))
+            XCTAssertEqual(position.shouldScroll, !movesBack)
+        }
+    }
+
+    func testTranscriptBounceAndShorterFinalCaptionDoNotOfferAnUnnecessaryJump() {
+        let viewport = CGSize(width: 320, height: 200)
+        var position = TranscriptPosition()
+        position.measure(CGRect(x: 0, y: 0, width: 320, height: 190), in: viewport)
+        XCTAssertFalse(position.measure(CGRect(x: 0, y: 40, width: 320, height: 190), in: viewport))
+        XCTAssertTrue(position.following)
+        XCTAssertTrue(position.measure(CGRect(x: 0, y: 0, width: 320, height: 320), in: viewport))
+        position.measure(CGRect(x: 0, y: -120, width: 320, height: 320), in: viewport)
+        // A bounce beyond the end springs back as another partial is appended.
+        position.measure(CGRect(x: 0, y: -150, width: 320, height: 320), in: viewport)
+        XCTAssertTrue(position.measure(CGRect(x: 0, y: -120, width: 320, height: 380), in: viewport))
+        position.measure(CGRect(x: 0, y: -180, width: 320, height: 380), in: viewport)
+        // Final recognition takes fewer lines and clamps the offset at the end.
+        XCTAssertFalse(position.measure(CGRect(x: 0, y: -90, width: 320, height: 290), in: viewport))
+        XCTAssertTrue(position.following)
+        XCTAssertTrue(position.shouldScroll)
+    }
+
     func testTranscriptLatestDisappearsAtBottomOrWhenResizingRevealsIt() {
         var position = TranscriptPosition()
         position.resize(200)

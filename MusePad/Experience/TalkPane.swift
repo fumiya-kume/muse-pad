@@ -235,26 +235,83 @@ struct TranscriptPosition {
     private(set) var dragging = false
     private var height: CGFloat = 0
     private var bottom: CGFloat?
+    private var viewport: CGSize?
+    private var document: CGRect?
+    private var deferredFollow = false
 
     var shouldScroll: Bool { following && !dragging }
 
-    mutating func drag(_ value: Bool) { dragging = value }
-    mutating func latest() { following = true }
+    @discardableResult mutating func drag(_ value: Bool) -> Bool {
+        dragging = value
+        guard !value else { return false }
+        defer { deferredFollow = false }
+        return deferredFollow && shouldScroll
+    }
+
+    mutating func latest() {
+        following = true
+        dragging = false
+        deferredFollow = false
+        // The button disappears and the viewport grows. Measure this jump
+        // afresh instead of comparing its first frame with the reading offset.
+        document = nil
+        bottom = nil
+    }
 
     mutating func resize(_ visible: CGFloat) {
         height = visible
-        reconcile()
+        reconcile(earlier: false)
     }
 
-    mutating func move(to edge: CGFloat) {
+    /// A scroll in an unchanged document. An indirect device or deceleration
+    /// may move the viewport without a simultaneous DragGesture.
+    mutating func move(to edge: CGFloat, towardEarlier: Bool? = nil) {
+        let earlier = towardEarlier ?? (bottom.map { edge > $0 } ?? dragging)
         bottom = edge
-        reconcile()
+        reconcile(earlier: earlier)
     }
 
-    private mutating func reconcile() {
+    /// Return true only when a layout change calls for a new bottom anchor.
+    /// Measure both edges together. An arriving caption extends the document,
+    /// whereas scrolling back shifts the existing document toward the bottom.
+    @discardableResult mutating func measure(_ frame: CGRect, in size: CGSize) -> Bool {
+        guard size.height > 0, size.width > 0, frame.height > 0, frame.width > 0,
+              size.height.isFinite, size.width.isFinite, frame.width.isFinite,
+              frame.minY.isFinite, frame.maxY.isFinite else { return false }
+        // Elastic overscroll does not change the line being read. Retain only
+        // the offset within the document, including when all text fits.
+        var content = frame
+        content.origin.y = min(0, max(frame.minY, size.height - frame.height))
+        let resized = viewport != size
+        let reflow = document?.size != content.size
+        if resized {
+            // Compare the new viewport with its own bottom, never a stale one.
+            bottom = content.maxY
+            resize(size.height)
+        } else if reflow {
+            // An append and an indirect scroll can arrive in one layout pass.
+            // Appending alone cannot move the first line down.
+            let earlier = document.map { content.width == $0.width && content.minY > $0.minY } ?? false
+            move(to: content.maxY, towardEarlier: earlier)
+        } else {
+            move(to: content.maxY)
+        }
+        viewport = size
+        document = content
+        guard following, content.maxY > height + 1, resized || reflow else { return false }
+        if dragging { deferredFollow = true }
+        return shouldScroll
+    }
+
+    private mutating func reconcile(earlier: Bool) {
         guard let bottom, height > 0 else { return }
-        if bottom <= height + 1 { following = true }
-        else if dragging { following = false }
+        if bottom <= height + 1 {
+            following = true
+            deferredFollow = false
+        } else if earlier {
+            following = false
+            deferredFollow = false
+        }
     }
 }
 
@@ -262,6 +319,7 @@ private struct Transcript: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
     @State private var position = TranscriptPosition()
+    @GestureState private var readingGesture = false
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -282,27 +340,30 @@ private struct Transcript: View {
                             .accessibilityLabel((owner ? cabinText("You", "あなた", "你", "你") : bus.link.name) + " " + line.text)
                     }
                     Color.clear.frame(height: 1).id("bottom")
-                        .background(GeometryReader { edge in
-                            Color.clear.preference(key: BottomPreference.self,
-                                                   value: edge.frame(in: .named("transcript")).maxY)
-                        })
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background(GeometryReader { document in
+                    Color.clear.preference(key: TranscriptPreference.self, value: TranscriptMeasurement(
+                        document: document.frame(in: .named("transcript"))))
+                })
             }
             .coordinateSpace(name: "transcript")
-            .background(GeometryReader { frame in
-                Color.clear.preference(key: HeightPreference.self, value: frame.size.height)
+            .background(GeometryReader { viewport in
+                Color.clear.preference(key: TranscriptPreference.self,
+                                       value: TranscriptMeasurement(viewport: viewport.size))
             })
-            .onPreferenceChange(HeightPreference.self) { height in
-                position.resize(height)
-                if position.shouldScroll { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onPreferenceChange(TranscriptPreference.self) { measurement in
+                guard let frame = measurement.document, let size = measurement.viewport else { return }
+                if position.measure(frame, in: size) { proxy.scrollTo("bottom", anchor: .bottom) }
             }
-            .onPreferenceChange(BottomPreference.self) { position.move(to: $0) }
-            .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in position.drag(true) }
-                .onEnded { _ in position.drag(false) })
+            .simultaneousGesture(DragGesture(minimumDistance: 8).updating($readingGesture) { _, active, _ in
+                active = true
+            })
+            .onChange(of: readingGesture) { _, active in
+                if position.drag(active) { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
             .simultaneousGesture(TapGesture().onEnded { if !room.rightOccupied { room.tapMuse() } })
-            .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
-            .onChange(of: bus.lines) { _, _ in
+            .onAppear {
                 if position.shouldScroll { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             if !position.following {
@@ -323,13 +384,18 @@ private struct Transcript: View {
     }
 }
 
-private struct HeightPreference: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+private struct TranscriptMeasurement: Equatable {
+    var viewport: CGSize? = nil
+    var document: CGRect? = nil
 }
-private struct BottomPreference: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+
+private struct TranscriptPreference: PreferenceKey {
+    static var defaultValue: TranscriptMeasurement { TranscriptMeasurement() }
+    static func reduce(value: inout TranscriptMeasurement, nextValue: () -> TranscriptMeasurement) {
+        let next = nextValue()
+        if let size = next.viewport { value.viewport = size }
+        if let frame = next.document { value.document = frame }
+    }
 }
 
 enum ConversationInput: Equatable {

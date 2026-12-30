@@ -45,6 +45,54 @@ final class PhoneDomainTests: XCTestCase {
         XCTAssertEqual(try PhoneOperation.parse("phone.call", ["to": "  架空 青葉  "]), .call(to: "架空 青葉"))
     }
 
+    func testDialRefusalsUseExactNumberAliasesAndExpireWithoutRenewal() throws {
+        let instant = ContinuousClock.now
+        let choices = PhoneChoice.options([sample])
+        let home = try XCTUnwrap(choices.first)
+        let work = try XCTUnwrap(choices.last)
+        let domestic = try XCTUnwrap(PhoneDestination("03-0000-0000"))
+        let international = try XCTUnwrap(PhoneDestination("＋８１ ３ ００００ ００００"))
+        let partial = try XCTUnwrap(PhoneDestination("5550100"))
+        let homeRequest = PhoneReview(operation: .call(to: sample.name), choices: [home], locked: true)
+        let workRequest = PhoneReview(operation: .call(to: work.destination.number), choices: [work], locked: false)
+        var memory = PhoneDialRefusals()
+        memory.record(.declined, for: homeRequest, at: instant)
+        memory.record(.timeout, for: workRequest, at: instant.advanced(by: .seconds(1)))
+        XCTAssertEqual(memory.decision(for: international, at: instant.advanced(by: .seconds(2))), .declined)
+        XCTAssertNil(memory.decision(for: partial, at: instant.advanced(by: .seconds(3))))
+        XCTAssertEqual(memory.decision(for: domestic, at: instant.advanced(by: .milliseconds(119_999))), .declined)
+        let deadline = instant.advanced(by: .seconds(120))
+        XCTAssertNil(memory.decision(for: international, at: deadline))
+        XCTAssertEqual(memory.decision(for: work.destination, at: deadline), .timeout)
+        XCTAssertNil(memory.decision(for: work.destination, at: instant.advanced(by: .seconds(121))))
+    }
+
+    func testOnlyRefusedOrExpiredRemoteDialCardsPreventAnotherQuestion() throws {
+        let now = ContinuousClock.now
+        let choices = PhoneChoice.options([sample])
+        let first = try XCTUnwrap(choices.first)
+        let dial = PhoneReview(operation: .call(to: sample.name), choices: [first], locked: false)
+        let lookup = PhoneReview(operation: .candidates(query: sample.name, matches: choices), choices: [], locked: false)
+        let local = PhoneReview(operation: nil, choices: [first], locked: false)
+        var memory = PhoneDialRefusals()
+        memory.record(.declined, for: lookup, at: now)
+        memory.record(.timeout, for: local, at: now)
+        for other in [PhoneAnswer.cancelled, .once, .ongoing, .dial(first)] {
+            memory.record(other, for: dial, at: now)
+        }
+        XCTAssertNil(memory.decision(for: first.destination, at: now))
+
+        // Filling the bounded memory must not discard all recent decisions.
+        for index in 0...32 {
+            let number = try XCTUnwrap(PhoneDestination("+12025550" + String(100 + index)))
+            let review = PhoneReview(operation: .call(to: number.number), choices: [PhoneChoice(destination: number)],
+                                     locked: false)
+            memory.record(.declined, for: review, at: now)
+        }
+        let previous = try XCTUnwrap(PhoneDestination("+1 (202) 555 0131"))
+        XCTAssertEqual(memory.decision(for: previous, at: now), .declined)
+    }
+
     func testScopedDirectory() {
         let notPicked = PhonePerson(identifier: "notPicked", name: "架空青葉", numbers: sample.numbers)
         let both = [notPicked, sample]

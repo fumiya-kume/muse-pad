@@ -86,7 +86,7 @@ private struct PhoneRecipient: Equatable {
     private(set) var recipientReady = false
     private var destinationObserver: AnyCancellable?
     var dialInProgress = false
-    var deniedDestinations: [String: ContinuousClock.Instant] = [:]
+    var deniedDestinations = PhoneDialRefusals()
     @Published private(set) var settingsVisible = false
     @Published private(set) var requestingSpeech = false
     @Published private(set) var speechUnavailable = false
@@ -271,7 +271,7 @@ private struct PhoneRecipient: Equatable {
         settingsVisible = false
         resumePermission = nil
         lastAttempt = nil
-        deniedDestinations.removeAll()
+        deniedDestinations = PhoneDialRefusals()
         ignoredCalls.removeAll()
         excludeCurrentCalls = true
         invalidate()
@@ -578,7 +578,7 @@ private struct PhoneRecipient: Equatable {
         invalidate()
         ignoredCalls.removeAll()
         excludeCurrentCalls = true
-        deniedDestinations.removeAll()
+        deniedDestinations = PhoneDialRefusals()
         resumePermission = nil
         lastAttempt = nil
         endSession(saveProof: false)
