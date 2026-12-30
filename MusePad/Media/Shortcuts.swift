@@ -124,9 +124,11 @@ struct QuickBook: Codable, Equatable {
     var disabledWidgets: Set<String> = []
     private(set) var saved = [SavedQuick]()
 
+    private typealias Request = (key: String, words: ArraySlice<Substring>)
+
     // Identify whole English words before compacting the request. A
     // connected label such as "newsplease" or "muse-pad" is one name.
-    private static func request(_ phrase: String) -> (key: String, words: ArraySlice<Substring>) {
+    private static func request(_ phrase: String) -> Request {
         var words = SpokenText.normalized(phrase).split {
             !$0.isLetter && !$0.isNumber && $0 != "-" && $0 != "_"
         }[...]
@@ -153,21 +155,105 @@ struct QuickBook: Codable, Equatable {
         return (text, words)
     }
 
+    // This key also identifies persisted removals and disabled phrases.
+    // Keep it stable when adding spoken variants to the lookup below.
     static func key(_ phrase: String) -> String { request(phrase).key }
 
-    mutating func register(_ phrase: String, rules: [[String: Any]], widgets: Set<String>) throws -> SavedQuick {
-        let display = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = Self.key(display)
-        guard !key.isEmpty, display.count <= 24, display.rangeOfCharacter(from: .controlCharacters) == nil,
-              (1...5).contains(rules.count) else { throw RoomFailure("Choose a short phrase and 1 to 5 steps.") }
-        var new = SavedQuick(phrase: display, steps: try rules.map { try QuickStep.parse($0, widgets: widgets) })
-        if let i = saved.firstIndex(where: { Self.key($0.phrase) == key }) {
-            new.disabled = saved[i].disabled
-            saved[i] = new
-        } else {
-            guard saved.count < 100 else { throw RoomFailure("Remove a saved phrase first.") }
-            saved.append(new)
+    private static let mixedWake = ["你好muse", "嘿muse", "ねえmuse", "へいmuse"]
+    private static let joinedWake = ["你好缪斯", "你好繆斯", "嘿缪斯", "嘿繆斯", "缪斯", "繆斯"] + mixedWake
+
+    // Older removal keys contain only letters and numbers. Distinguish
+    // boundaries that those keys lost without changing unrelated records.
+    static func revocationKey(_ phrase: String) -> String {
+        let request = Self.request(phrase)
+        guard mixedWake.contains(where: { request.key.hasPrefix($0) }) else { return request.key }
+        return request.key + (requestBody(request) == request.key ? "/word" : "/wake")
+    }
+
+    private static func requestBody(_ request: Request) -> String {
+        var body = request.key
+        for prefix in joinedWake where body.hasPrefix(prefix) {
+            // “你好 Muse, pad” has a wake word. “你好 MusePad” does not.
+            if prefix.hasSuffix("muse"),
+               let word = request.words.prefix(2).first(where: { $0.contains("muse") }),
+               let end = word.range(of: "muse")?.upperBound, end < word.endIndex {
+                let next = word[end]
+                if next.isASCII && (next.isLetter || next.isNumber || next == "-" || next == "_") { break }
+            }
+            body.removeFirst(prefix.count)
+            break
         }
+        if body.hasPrefix("请") || body.hasPrefix("請") { body.removeFirst() }
+        return body
+    }
+
+    private static func japaneseSubject(_ request: String, for action: SpokenAction) -> String? {
+        let endings = action == .show ? ["見せて", "出して", "開いて", "表示して"] : ["しまって", "閉じて", "消して", "隠して"]
+        guard let end = endings.first(where: { request.hasSuffix($0) }) else { return nil }
+        var subject = String(request.dropLast(end.count))
+        if subject.hasSuffix("を") { subject.removeLast() }
+        return subject
+    }
+
+    private static func spokenKey(_ request: Request) -> String {
+        let wake = "みゅーず"
+        return request.key.hasPrefix(wake) ? String(request.key.dropFirst(wake.count)) : requestBody(request)
+    }
+
+    // A joined prefix can belong to a card or to one of its spoken names.
+    private static func namesCard(_ key: String, widget: (String) -> String?) -> Bool {
+        if widget(key) != nil { return true }
+        for action in [SpokenAction.show, .hide] {
+            guard let subject = japaneseSubject(key, for: action) else { continue }
+            if !subject.isEmpty, widget(subject) != nil { return true }
+            let suffix = "のうぃじぇっと"
+            if subject.hasSuffix(suffix), subject.count > suffix.count,
+               widget(String(subject.dropLast(suffix.count))) != nil { return true }
+        }
+        return false
+    }
+
+    private func savedIndex(_ request: Request, widget: (String) -> String?) throws -> Int? {
+        let spoken = Self.spokenKey(request)
+        var candidate: Int?
+        var ambiguous = false
+        for i in saved.indices {
+            let existing = Self.request(saved[i].phrase)
+            guard Self.spokenKey(existing) == spoken else { continue }
+            if existing.key == request.key { return i }
+            guard !spoken.isEmpty,
+                  request.key == spoken || !Self.namesCard(request.key, widget: widget),
+                  existing.key == spoken || !Self.namesCard(existing.key, widget: widget) else { continue }
+            if candidate != nil { ambiguous = true }
+            candidate = i
+        }
+        // Older books may contain several forms. Only an exact key can
+        // choose between them, including when one of them is disabled.
+        guard !ambiguous else { throw RoomFailure("Use the exact saved phrase.") }
+        return candidate
+    }
+
+    mutating func register(_ phrase: String, rules: [[String: Any]], widgets: Set<String>,
+                           widget: (String) -> String? = { _ in nil }) throws -> SavedQuick {
+        let display = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = Self.request(display)
+        guard !Self.spokenKey(request).isEmpty,
+              display.count <= 24, display.rangeOfCharacter(from: .controlCharacters) == nil,
+              (1...5).contains(rules.count) else { throw RoomFailure("Choose a short phrase and 1 to 5 steps.") }
+        let steps = try rules.map { try QuickStep.parse($0, widgets: widgets) }
+        if let i = try savedIndex(request, widget: { key in
+            widget(key) ?? widgets.first { SpokenText.key($0) == key }
+        }) {
+            // An alias replacement must not look like a deletion followed by
+            // an addition to the durable revocation log if saving fails.
+            let previous = saved[i]
+            let name = Self.key(previous.phrase) == request.key ? display : previous.phrase
+            saved[i] = SavedQuick(phrase: name, steps: steps, disabled: previous.disabled)
+            return saved[i]
+        }
+        guard saved.count < 100 else { throw RoomFailure("Remove a saved phrase first.") }
+        let new = SavedQuick(phrase: display, steps: steps)
+        saved.append(new)
         return new
     }
     mutating func setEnabled(_ value: Bool, phrase: String) {
@@ -175,57 +261,47 @@ struct QuickBook: Codable, Equatable {
         saved[index].disabled = value ? nil : true
     }
 
-    mutating func remove(_ phrase: String) throws -> String {
-        let key = Self.key(phrase)
-        guard let i = saved.firstIndex(where: { Self.key($0.phrase) == key }) else {
+    mutating func remove(_ phrase: String, widget: (String) -> String? = { _ in nil }) throws -> String {
+        guard let i = try savedIndex(Self.request(phrase), widget: widget) else {
             throw RoomFailure("No matching saved phrase.")
         }
         return saved.remove(at: i).phrase
     }
 
     func match(_ phrase: String, widget: (String) -> String?) -> [QuickStep]? {
+        resolveShortcut(phrase, widget: widget)?.steps
+    }
+
+    func resolveShortcut(_ phrase: String, widget: (String) -> String?) -> (steps: [QuickStep], saved: Bool)? {
         // Questions and quoted commands must remain ordinary conversation
         // even if their punctuation-free text matches a saved phrase.
         guard enabled, SpokenText.permitsShortcut(phrase) else { return nil }
-        let (key, words) = Self.request(phrase)
-        guard !key.isEmpty else { return nil }
-        if let saved = saved.first(where: { Self.key($0.phrase) == key }) {
-            return saved.disabled == true ? nil : saved.steps
-        }
-        func japaneseSubject(_ request: String, for action: SpokenAction) -> String? {
-            let endings = action == .show ? ["見せて", "出して", "開いて", "表示して"] : ["しまって", "閉じて", "消して", "隠して"]
-            guard let end = endings.first(where: { request.hasSuffix($0) }) else { return nil }
-            var subject = String(request.dropLast(end.count))
-            if subject.hasSuffix("を") { subject.removeLast() }
-            return subject
-        }
-        if key.hasPrefix("みゅーず") {
-            // A joined wake name may precede a saved command. Honor its
-            // disabled state unless the full words name a different card.
-            let remainder = String(key.dropFirst("みゅーず".count))
-            if let saved = saved.first(where: { Self.key($0.phrase) == remainder }) {
-                let namesCard = [SpokenAction.show, .hide].contains { action in
-                    guard let subject = japaneseSubject(key, for: action) else { return false }
-                    return widget(subject) != nil
-                }
-                if !namesCard { return saved.disabled == true ? nil : saved.steps }
+        let request = Self.request(phrase)
+        let spoken = Self.spokenKey(request)
+        guard !spoken.isEmpty else { return nil }
+        do {
+            if let i = try savedIndex(request, widget: widget) {
+                return saved[i].disabled == true ? nil : (saved[i].steps, true)
             }
-        }
+        } catch { return nil }
+        // A bare card name such as “ミューズ次” must not become a transport
+        // command after a different saved request was ruled out above.
+        if request.key != spoken, widget(request.key) != nil { return nil }
+        guard let steps = builtIn(request, widget: widget) else { return nil }
+        return (steps, false)
+    }
+
+    private func builtIn(_ request: Request, widget: (String) -> String?) -> [QuickStep]? {
+        let (key, words) = request
         guard key.count <= 24 else { return nil }
-        var body = key
-        for prefix in ["你好缪斯", "你好繆斯", "嘿缪斯", "嘿繆斯", "你好muse", "嘿muse"]
-            where body.hasPrefix(prefix) {
-            body.removeFirst(prefix.count)
-            break
-        }
-        if body.hasPrefix("请") || body.hasPrefix("請") { body.removeFirst() }
+        var body = Self.requestBody(request)
         if let result = chineseAction(body) {
             guard !disabled.contains(result.action) else { return nil }
             return [result]
         }
         // Keep a joined Japanese name for the first lookup. Only fall
         // back to the shorter request if the full name was not found.
-        let namedRequest = body
+        let namedRequest = key
         // In "show habit a bit", only the separate words are a softener.
         var plain = [Substring]()
         for word in words {
@@ -259,7 +335,7 @@ struct QuickBook: Codable, Equatable {
             // A named card can sound like the queue after dropping a
             // modifier. Resolve the intact name before choosing that action.
             if pair.0 == .queue, namedRequest != body,
-               let subject = japaneseSubject(namedRequest, for: .show), let target = widget(subject) {
+               let subject = Self.japaneseSubject(namedRequest, for: .show), let target = widget(subject) {
                 guard !disabled.contains(.show), !disabledWidgets.contains(target) else { return nil }
                 return [QuickStep(action: .show, name: target, seconds: 60)]
             }
@@ -282,7 +358,7 @@ struct QuickBook: Codable, Equatable {
             // intact first. A disabled match must never fall through.
             var subjects = [String]()
             for request in namedRequest == body ? [body] : [namedRequest, body] {
-                if let subject = japaneseSubject(request, for: action) {
+                if let subject = Self.japaneseSubject(request, for: action) {
                     subjects.append(subject)
                     if subject.hasSuffix("のうぃじぇっと") {
                         subjects.append(String(subject.dropLast("のうぃじぇっと".count)))

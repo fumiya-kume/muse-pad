@@ -292,3 +292,182 @@ extension ShortcutTests {
         XCTAssertNil(WakeLabel(name, reading: "あさ"))
     }
 }
+
+extension ShortcutTests {
+    func testEquivalentWakeRequestsReplaceDisabledRowsAtCapacityInEveryLanguage() throws {
+        let requests: [(String, String, String, SpokenAction)] = [
+            ("next", "Hey Muse, next please", "Muse, please next", .next),
+            ("次", "ミューズ次", "ねえミューズ、次お願いします", .next),
+            ("播放音乐", "你好，缪斯，请播放音乐", "缪斯，请播放音乐", .play),
+            ("播放音樂", "你好繆斯請播放音樂", "繆斯請播放音樂", .play)
+        ]
+        let previous = [["command": "media.previous"]]
+        let sequence: [SpokenAction] = [.restart, .pause, .next, .previous, .play]
+        let steps = sequence.map { ["command": $0.rawValue] }
+        var book = QuickBook()
+        for (plain, _, _, _) in requests {
+            _ = try book.register(plain, rules: previous, widgets: [])
+            book.setEnabled(false, phrase: plain)
+        }
+        for i in requests.count..<100 {
+            _ = try book.register("entry \(i)", rules: previous, widgets: [])
+        }
+        let unaffected = Array(book.saved.dropFirst(requests.count))
+        for (index, (plain, joined, other, _)) in requests.enumerated() {
+            let original = book
+            XCTAssertThrowsError(try book.register(joined, rules: steps + previous, widgets: []))
+            XCTAssertThrowsError(try book.register(joined, rules: previous + [["command": "quick.add"]], widgets: []))
+            XCTAssertEqual(book, original)
+            let saved = try book.register(joined, rules: steps, widgets: [])
+            XCTAssertEqual(book.saved[index], saved)
+            XCTAssertEqual(book.saved.count, 100)
+            XCTAssertEqual(saved.steps.map(\.action), sequence)
+            XCTAssertEqual(saved.disabled, true)
+            for phrase in [plain, joined, other] {
+                XCTAssertNil(book.match(phrase, widget: { _ in nil }), phrase)
+            }
+        }
+        XCTAssertThrowsError(try book.register("entry 100", rules: previous, widgets: []))
+        book.enabled = false
+        var restored = try JSONDecoder().decode(QuickBook.self, from: JSONEncoder().encode(book))
+        XCTAssertEqual(book, restored)
+        for (plain, joined, other, originalAction) in requests {
+            let name = try XCTUnwrap(restored.saved.first?.phrase)
+            restored.setEnabled(true, phrase: name)
+            restored.enabled = false
+            XCTAssertNil(restored.match(joined, widget: { _ in nil }))
+            restored.enabled = true
+            for phrase in [plain, joined, other] {
+                XCTAssertEqual(restored.match(phrase, widget: { _ in nil })?.map(\.action), sequence, phrase)
+            }
+            XCTAssertEqual(try restored.remove(other), name)
+            XCTAssertThrowsError(try restored.remove(joined))
+            XCTAssertEqual(restored.match(joined, widget: { _ in nil })?.map(\.action), [originalAction])
+        }
+        XCTAssertEqual(restored.saved, unaffected)
+    }
+
+    func testPrefixedRegistrationAlsoMatchesBareRequestsAndRejectsEmptyForms() throws {
+        let rules = [["command": "media.restart"]]
+        for (name, plain, other) in [
+            ("Hey Muse, cloud please", "cloud", "Please cloud"),
+            ("ミューズ青空", "青空", "ミューズ、青空ください"),
+            ("ねえ Muse、青空", "青空", "ヘイ Muse、青空ください"),
+            ("嘿 Muse，请蓝天", "蓝天", "你好缪斯蓝天"),
+            ("嘿繆斯請藍天", "藍天", "你好 Muse，請藍天")
+        ] {
+            var book = QuickBook()
+            let saved = try book.register(name, rules: rules, widgets: [])
+            XCTAssertEqual(saved.phrase, name)
+            XCTAssertEqual(book.match(plain, widget: { _ in nil }), saved.steps)
+            XCTAssertEqual(book.match(other, widget: { _ in nil }), saved.steps)
+            let updated = try book.register(plain, rules: [["command": "media.previous"]], widgets: [])
+            XCTAssertEqual(book.saved, [updated])
+            XCTAssertEqual(book.match(name, widget: { _ in nil })?.first?.action, .previous)
+            XCTAssertEqual(try book.remove(other), updated.phrase)
+            XCTAssertNil(book.match(name, widget: { _ in nil }))
+        }
+        var book = QuickBook()
+        _ = try book.register("Rain", rules: rules, widgets: [])
+        let original = book
+        for empty in ["Hey Muse please", "ミューズお願いします", "请", "請", "你好缪斯", "你好繆斯請", "嘿 Muse，请"] {
+            XCTAssertThrowsError(try book.register(empty, rules: rules, widgets: []), empty)
+            XCTAssertThrowsError(try book.remove(empty), empty)
+        }
+        XCTAssertEqual(book, original)
+    }
+
+    func testLongerCardNamesAndEnglishWordPartsKeepSeparateSavedCommands() throws {
+        for (long, short, card) in [
+            ("nextplease", "next", "nextplease"),
+            ("musepad", "pad", "musepad"),
+            ("嘿 MusePad", "pad", "MusePad"),
+            ("ミューズパッドを見せて", "パッドを見せて", "ミューズパッド"),
+            ("ミューズニュースのウィジェットを出して", "ニュースのウィジェットを出して", "ミューズニュース"),
+            ("缪斯新闻", "新闻", "缪斯新闻"),
+            ("繆斯新聞", "新聞", "繆斯新聞")
+        ] {
+            var book = QuickBook()
+            let names = [SpokenText.key(card): card]
+            let first = try book.register(short, rules: [["command": "media.previous"]], widgets: [card])
+            let second = try book.register(long, rules: [["command": "media.restart"]], widgets: [card])
+            XCTAssertEqual(book.saved, [first, second])
+            XCTAssertEqual(book.match(long, widget: { names[$0] }), second.steps)
+            book.setEnabled(false, phrase: long)
+            XCTAssertNil(book.match(long, widget: { names[$0] }))
+            XCTAssertEqual(book.match(short, widget: { names[$0] }), first.steps)
+            XCTAssertEqual(try book.remove(short), short)
+            XCTAssertNil(book.match(long, widget: { names[$0] }))
+            XCTAssertEqual(try book.remove(long), long)
+        }
+    }
+
+    func testBareLongerCardNameCannotExposeABuiltInBehindADisabledSavedAction() throws {
+        for (name, short, wake, show) in [
+            ("ミューズ次", "次", "ミューズ、次", "ミューズ次を見せて"),
+            ("缪斯下一首", "下一首", "你好缪斯，请下一首", "显示缪斯下一首"),
+            ("繆斯下一首", "下一首", "你好繆斯，請下一首", "顯示繆斯下一首")
+        ] {
+            var book = QuickBook()
+            let names = [SpokenText.key(name): name]
+            _ = try book.register(short, rules: [["command": "media.pause"]], widgets: [name])
+            book.setEnabled(false, phrase: short)
+            XCTAssertNil(book.match(name, widget: { names[$0] }))
+            XCTAssertNil(book.match(wake, widget: { names[$0] }))
+            XCTAssertEqual(book.match(show, widget: { names[$0] })?.first?.name, name)
+            book.setEnabled(true, phrase: short)
+            XCTAssertEqual(book.match(wake, widget: { names[$0] })?.first?.action, .pause)
+            XCTAssertNil(book.match(name, widget: { names[$0] }))
+            _ = try book.register(name, rules: [["command": "media.restart"]], widgets: [name])
+            XCTAssertEqual(book.match(name, widget: { names[$0] })?.first?.action, .restart)
+            XCTAssertEqual(book.match(wake, widget: { names[$0] })?.first?.action, .pause)
+        }
+    }
+
+    func testMixedWakeWordBoundariesNeverChooseAnEmbeddedEnglishName() throws {
+        for greeting in ["你好", "嘿", "ねえ", "ヘイ"] {
+            var book = QuickBook()
+            let joined = greeting + " MusePad"
+            let separate = greeting + " Muse, pad"
+            let original = try book.register(joined, rules: [["command": "media.play"]], widgets: [])
+            XCTAssertNil(book.match(separate, widget: { _ in nil }))
+            XCTAssertThrowsError(try book.remove(separate))
+            let pad = try book.register(separate, rules: [["command": "media.pause"]], widgets: [])
+            XCTAssertEqual(book.saved, [original, pad])
+            XCTAssertEqual(book.match(separate, widget: { _ in nil }), pad.steps)
+            XCTAssertEqual(book.match("pad", widget: { _ in nil }), pad.steps)
+            XCTAssertEqual(book.match(joined, widget: { _ in nil }), original.steps)
+            XCTAssertEqual(try book.remove("pad"), pad.phrase)
+            XCTAssertEqual(book.saved, [original])
+        }
+    }
+
+    func testOlderCollidingWakeVariantsNeedAnExactChoiceAndSurviveRoundTrips() throws {
+        let rows: [[String: Any]] = [
+            ["phrase": "请下一首", "steps": [["action": "media.restart"]], "disabled": true],
+            ["phrase": "你好缪斯下一首", "steps": [["action": "media.pause"]]],
+            ["phrase": "次", "steps": [["action": "media.previous"]]],
+            ["phrase": "ミューズ次", "steps": [["action": "media.play"]], "disabled": true]
+        ]
+        let stored: [String: Any] = ["enabled": true, "disabled": [String](),
+                                     "disabledWidgets": [String](), "saved": rows]
+        var book = try JSONDecoder().decode(QuickBook.self, from: JSONSerialization.data(withJSONObject: stored))
+        let original = book
+        XCTAssertNil(book.match("下一首", widget: { _ in nil }))
+        XCTAssertThrowsError(try book.remove("下一首"))
+        XCTAssertThrowsError(try book.register("下一首", rules: [["command": "media.play"]], widgets: []))
+        XCTAssertEqual(book, original)
+        XCTAssertNil(book.match("请下一首", widget: { _ in nil }))
+        XCTAssertEqual(book.match("你好缪斯下一首", widget: { _ in nil })?.first?.action, .pause)
+        XCTAssertEqual(book.match("次", widget: { _ in nil })?.first?.action, .previous)
+        XCTAssertNil(book.match("ミューズ次", widget: { _ in nil }))
+        _ = try book.register("ミューズ次", rules: [["command": "media.pause"]], widgets: [])
+        XCTAssertEqual(Array(book.saved.prefix(3)), Array(original.saved.prefix(3)))
+        XCTAssertEqual(book.saved.last?.disabled, true)
+        XCTAssertEqual(try book.remove("你好缪斯下一首"), "你好缪斯下一首")
+        let restored = try JSONDecoder().decode(QuickBook.self, from: JSONEncoder().encode(book))
+        XCTAssertEqual(restored, book)
+        XCTAssertNil(restored.match("下一首", widget: { _ in nil }))
+        XCTAssertEqual(restored.saved.map(\.phrase), ["请下一首", "次", "ミューズ次"])
+    }
+}

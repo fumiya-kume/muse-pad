@@ -29,10 +29,10 @@ struct MediaRevocations: Codable, Equatable {
         if old.shortcuts.enabled && !next.shortcuts.enabled { revoked.insert(.shortcuts) }
         actions = next.shortcuts.disabled.subtracting(old.shortcuts.disabled)
         widgets = next.shortcuts.disabledWidgets.subtracting(old.shortcuts.disabledWidgets)
-        let retained = Set(next.shortcuts.saved.map { QuickBook.key($0.phrase) })
-        let silenced = Set(next.shortcuts.saved.filter { $0.disabled == true }.map { QuickBook.key($0.phrase) })
+        let retained = Set(next.shortcuts.saved.map { QuickBook.revocationKey($0.phrase) })
+        let silenced = Set(next.shortcuts.saved.filter { $0.disabled == true }.map { QuickBook.revocationKey($0.phrase) })
         for saved in old.shortcuts.saved {
-            let key = QuickBook.key(saved.phrase)
+            let key = QuickBook.revocationKey(saved.phrase)
             if !retained.contains(key) { removed.insert(key) }
             else if saved.disabled != true && silenced.contains(key) { disabled.insert(key) }
         }
@@ -67,9 +67,13 @@ struct MediaRevocations: Codable, Equatable {
         result.shortcuts.disabled.formUnion(actions)
         result.shortcuts.disabledWidgets.formUnion(widgets)
         for item in saved.shortcuts.saved {
-            let key = QuickBook.key(item.phrase)
-            if removed.contains(key) { _ = try? result.shortcuts.remove(item.phrase) }
-            else if disabled.contains(key) { result.shortcuts.setEnabled(false, phrase: item.phrase) }
+            let key = QuickBook.revocationKey(item.phrase)
+            let legacy = QuickBook.key(item.phrase)
+            if removed.contains(key) || removed.contains(legacy) {
+                _ = try? result.shortcuts.remove(item.phrase)
+            } else if disabled.contains(key) || disabled.contains(legacy) {
+                result.shortcuts.setEnabled(false, phrase: item.phrase)
+            }
         }
         return result
     }

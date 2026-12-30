@@ -50,7 +50,8 @@ extension MuseMedia {
                   let steps = data["steps"] as? [[String: Any]] else { throw RoomFailure("Invalid shortcut.") }
             try self.authorizedCommand()
             var copy = self.choices
-            let entry = try copy.shortcuts.register(phrase, rules: steps, widgets: Set(bus.widgets.map(\.name)))
+            let entry = try copy.shortcuts.register(phrase, rules: steps, widgets: Set(bus.widgets.map(\.name)),
+                                                    widget: self.widgetForPhrase)
             guard self.save(copy) else { throw RoomFailure("Cannot save the shortcut.") }
             return ["saved": entry.phrase, "steps": entry.steps.count, "enabled": copy.shortcuts.enabled]
         })
@@ -59,7 +60,7 @@ extension MuseMedia {
             guard let self, let phrase = data["phrase"] as? String else { throw RoomFailure("Invalid shortcut.") }
             try self.authorizedCommand()
             var copy = self.choices
-            let removed = try copy.shortcuts.remove(phrase)
+            let removed = try copy.shortcuts.remove(phrase, widget: self.widgetForPhrase)
             guard self.save(copy) else { throw RoomFailure("Cannot remove the shortcut.") }
             return ["removed": removed]
         })
@@ -151,7 +152,7 @@ extension MuseMedia {
                 return false
             }
         }
-        guard let steps = choices.shortcuts.match(phrase, widget: widgetForPhrase), !steps.isEmpty,
+        guard let (steps, saved) = choices.shortcuts.resolveShortcut(phrase, widget: widgetForPhrase), !steps.isEmpty,
               canCall, pendingAction == nil else { return false }
         var remaining = live?.remoteSuccess.remaining(steps, now: now) ?? steps
         if remaining.isEmpty {
@@ -160,7 +161,6 @@ extension MuseMedia {
         }
         // Disabled or missing built-ins remain conversation. A saved sequence
         // revalidates each individual step at the point where it is performed.
-        let saved = choices.shortcuts.saved.contains { QuickBook.key($0.phrase) == QuickBook.key(phrase) }
         if !saved, let first = remaining.first {
             if first.action.transport && !music.canControl { return false }
             if first.action == .queue && (!music.canList || !music.authorized ||
