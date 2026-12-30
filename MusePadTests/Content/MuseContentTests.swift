@@ -70,6 +70,163 @@ import XCTest
 }
 
 final class MuseContentTests: XCTestCase {
+    /// Keep the index readable but make an atomic publication impossible
+    /// until a missing fixture payload is restored.
+    @MainActor private func interruptSave(_ f: RoomFixture, panel: SavedPanel) throws -> () throws -> Void {
+        let source = try XCTUnwrap(f.model.archive).file(panel.asset)
+        let hold = f.root.appendingPathComponent("withheld.fixture")
+        try FileManager.default.moveItem(at: source, to: hold)
+        return { try FileManager.default.moveItem(at: hold, to: source) }
+    }
+
+    @MainActor func testFailedDenialCannotRepeatItsPromptOrResolveTheNextHost() async throws {
+        let f = RoomFixture()
+        defer { f.close() }
+        let hosts = ["a.example.org", "b.example.org"]
+        f.source["weather.htm"] = Data("<p>clouds</p>".utf8)
+        _ = try await f.command(.save, ["name": "weather", "path": "weather.htm", "hosts": hosts])
+        let first = try XCTUnwrap(f.model.prompt)
+        f.model.promptAppeared(first)
+        let stale = f.bus.beginWidgetAnswer(first.id)
+        let original = try XCTUnwrap(f.model.library.panel(first.name))
+        let restore = try interruptSave(f, panel: original)
+        var warnings = [String]()
+        f.bus.notify = { warnings.append($0) }
+        f.model.choose(.decline, for: first)
+        let pending = try XCTUnwrap(f.model.library.panel(first.name))
+        XCTAssertTrue(f.model.stopPending(pending, host: hosts[0]))
+        XCTAssertFalse(f.model.stopPending(pending, host: hosts[1]))
+        XCTAssertEqual(warnings, [f.model.widgetStopExplanation])
+        XCTAssertEqual(pending.access.denied, [hosts[0]])
+        XCTAssertEqual(pending.access.pending, [hosts[1]])
+        let second = try XCTUnwrap(f.model.prompt)
+        XCTAssertEqual(second.host, hosts[1])
+        f.model.promptAppeared(second)
+        XCTAssertFalse(stale("always allow"))
+        f.model.choose(.remember, for: first)
+        XCTAssertEqual(f.model.prompt, second)
+        XCTAssertThrowsError(try f.model.retryWidgetStops())
+        f.model.choose(.remember, for: second)
+        f.model.updatePrompt()
+        XCTAssertNil(f.model.prompt)
+        XCTAssertNil(f.bus.spokenPromptID)
+        XCTAssertEqual(f.model.library.panel(first.name), pending)
+        try restore()
+        try f.model.retryWidgetStops()
+        XCTAssertFalse(f.model.widgetStopsPending)
+        XCTAssertNil(f.model.prompt)
+        let saved = try RoomArchive(root: f.root, scope: "one").load()
+        XCTAssertEqual(saved.panel(first.name), pending)
+        XCTAssertTrue(try XCTUnwrap(f.model.archive).loadWidgetStops().isEmpty)
+    }
+
+    #if DEBUG
+    @MainActor func testFailedSettingsRevocationStopsInFlightAccessAndSurvivesRemount() async throws {
+        for approval in [WidgetAccess.Choice.revision, .remember] {
+            let f = RoomFixture()
+            defer { f.close() }
+            let hosts = ["a.example.org", "b.example.org"]
+            f.source["panel.htm"] = Data("<p>Weather</p>".utf8)
+            for name in ["one", "two"] {
+                _ = try await f.command(.save, ["name": name, "path": "panel.htm", "hosts": hosts])
+                let panel = try XCTUnwrap(f.model.library.panel(name))
+                for host in hosts {
+                    try await f.model.setAccess(approval, panel: panel, host: host)
+                }
+            }
+            let net = f.model.network
+            net.holdBeforeLookup = true
+            let first = try XCTUnwrap(f.model.library.panel("one"))
+            let second = try XCTUnwrap(f.model.library.panel("two"))
+            let page = UUID()
+            let otherPage = UUID()
+            var stopped = [UUID]()
+            let address = "https://" + hosts[0] + "/sample"
+            net.request(address, panel: first, page: page) { response in
+                XCTAssertNil(response)
+                stopped.append(page)
+            }
+            net.request(address, panel: second, page: otherPage) { response in
+                XCTAssertNil(response)
+                stopped.append(otherPage)
+            }
+            XCTAssertTrue(stopped.isEmpty)
+            let restore = try interruptSave(f, panel: second)
+            let authority = try XCTUnwrap(f.model.settingsAuthority)
+            XCTAssertThrowsError(try f.model.setAccess(.decline, panel: first, host: hosts[0], displayed: authority))
+            XCTAssertEqual(stopped, [page])
+            XCTAssertFalse(net.permits(first))
+            XCTAssertTrue(net.permits(second))
+            let denied = try XCTUnwrap(f.model.library.panel("one"))
+            XCTAssertTrue(f.model.stopPending(denied, host: hosts[0]))
+            XCTAssertEqual(denied.access.allowed, [hosts[1]])
+            XCTAssertTrue(net.permits(denied))
+            var refused = 0
+            for panel in [first, denied] {
+                net.request(address, panel: panel, page: page) { response in
+                    XCTAssertNil(response)
+                    refused += 1
+                }
+            }
+            XCTAssertEqual(refused, 2)
+            XCTAssertThrowsError(try f.model.setAccess(.remember, panel: denied, host: hosts[0], displayed: authority))
+            net.revoke(page: otherPage)
+            XCTAssertEqual(stopped, [page, otherPage])
+            try restore()
+            let archive = try XCTUnwrap(f.model.archive)
+            XCTAssertEqual(try archive.loadWidgetStops().count, 1)
+            f.model.retry()
+            XCTAssertEqual(f.model.library.panel(first.name), denied)
+            XCTAssertEqual(f.model.library.panel(second.name), second)
+            XCTAssertFalse(net.permits(first))
+            XCTAssertNil(f.model.prompt)
+            XCTAssertTrue(f.model.widgetStopsPending)
+            try f.model.retryWidgetStops()
+            XCTAssertFalse(f.model.widgetStopsPending)
+            XCTAssertTrue(try archive.loadWidgetStops().isEmpty)
+            XCTAssertEqual(try archive.load().panel(first.name), denied)
+            XCTAssertThrowsError(try f.model.setAccess(.remember, panel: first, host: hosts[0],
+                                                        displayed: f.model.settingsAuthority))
+            try await f.model.setAccess(.remember, panel: denied, host: hosts[0])
+            f.model.retry()
+            XCTAssertEqual(f.model.library.panel(first.name)?.access.allowed, hosts)
+        }
+    }
+    #endif
+
+    @MainActor func testDeniedHostRemainsStoppedIfBothPrivateWritesFailAndEraseClearsFallback() async throws {
+        let f = RoomFixture()
+        defer { f.close() }
+        let host = "clouds.example.org"
+        f.source["card.htm"] = Data("<p>Rain</p>".utf8)
+        _ = try await f.command(.save, ["name": "clouds", "path": "card.htm", "hosts": [host]])
+        let initial = try XCTUnwrap(f.model.library.panel("clouds"))
+        try await f.model.setAccess(.remember, panel: initial, host: host)
+        let approved = try XCTUnwrap(f.model.library.panel("clouds"))
+        let restore = try interruptSave(f, panel: approved)
+        let record = f.root.appendingPathComponent("WidgetStops.plist")
+        try FileManager.default.createDirectory(at: record, withIntermediateDirectories: false)
+        try Data([0]).write(to: record.appendingPathComponent("block.fixture"))
+        XCTAssertThrowsError(try f.model.setAccess(.decline, panel: approved, host: host,
+                                                    displayed: f.model.settingsAuthority))
+        let marker = "content.pendingWidgetStops"
+        let keys = try XCTUnwrap(f.preferences.stringArray(forKey: marker))
+        XCTAssertEqual(keys.count, 1)
+        XCTAssertEqual(keys.first.flatMap { Data(base64Encoded: $0) }?.count, 32)
+        XCTAssertFalse(keys.contains { $0.contains(host) || $0.contains(approved.access.revision.uuidString) })
+        try FileManager.default.removeItem(at: record)
+        try restore()
+        f.model.retry()
+        XCTAssertEqual(f.model.library.panel("clouds")?.access.denied, [host])
+        XCTAssertFalse(f.model.network.permits(approved))
+        XCTAssertNil(f.model.prompt)
+        f.bus.discardOwner()
+        try f.bus.eraseOwnerData()
+        XCTAssertNil(f.preferences.object(forKey: marker))
+        XCTAssertFalse(f.model.widgetStopsPending)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.root.path))
+    }
+
     @MainActor
     func testLocalMemoThenAccountReplacement() async throws {
         let f = RoomFixture(local: true)

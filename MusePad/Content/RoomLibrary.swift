@@ -443,6 +443,34 @@ final class RoomArchive {
         } catch { throw Self.storage }
     }
 
+    /// A refusal can be much smaller than the full library. Keep only
+    /// opaque stops in this independent, protected recovery record.
+    private var stopRecord: URL { root.appendingPathComponent("WidgetStops.plist") }
+
+    func saveWidgetStops(_ keys: Set<String>) throws {
+        guard !keys.isEmpty, keys.count <= 12 * 8 else { throw Self.storage }
+        try write(try PropertyListEncoder().encode(keys.sorted()), to: stopRecord)
+    }
+
+    func loadWidgetStops() throws -> Set<String> {
+        guard try manager.contentsOfDirectory(atPath: root.path).contains(stopRecord.lastPathComponent)
+        else { return [] }
+        let data = try Data(contentsOf: stopRecord)
+        guard data.count <= 16 * 1024,
+              let list = try? PropertyListDecoder().decode([String].self, from: data), !list.isEmpty,
+              list.count <= 12 * 8,
+              list.allSatisfy({ Data(base64Encoded: $0)?.count == 32 }) else { throw Self.storage }
+        return Set(list)
+    }
+
+    func clearWidgetStops() throws {
+        guard try manager.contentsOfDirectory(atPath: root.path).contains(stopRecord.lastPathComponent)
+        else { return }
+        guard try manager.attributesOfItem(atPath: stopRecord.path)[.type] as? FileAttributeType == .typeRegular
+        else { throw Self.storage }
+        try manager.removeItem(at: stopRecord)
+    }
+
     func stage(_ data: Data, as id: UUID, movie: Bool = false) throws -> URL {
         try checkRoom(for: data.count)
         let url = file(id, movie: movie)

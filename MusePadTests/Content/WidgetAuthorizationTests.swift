@@ -279,6 +279,42 @@ final class WidgetAuthorizationTests: XCTestCase {
         XCTAssertEqual(f.choice, .decline)
     }
 
+    @MainActor func testDismissSettingsAfterFailedRevocationDoesNotReopenOldAccess() async throws {
+        let f = try WidgetReviewRoom()
+        defer { f.close() }
+        let prompt = try await f.show()
+        f.model.choose(.remember, for: prompt)
+        f.room.sync()
+        let panel = try XCTUnwrap(f.model.library.panel("calendar"))
+        XCTAssertEqual(panel.access.allowed, [f.host])
+        XCTAssertTrue(f.model.network.permits(panel))
+        f.room.overlay = .settings
+        f.room.sync()
+        XCTAssertFalse(f.model.network.permits(panel))
+        let menu = try XCTUnwrap(f.model.settingsAuthority)
+        let archive = try XCTUnwrap(f.model.archive)
+        let file = archive.file(panel.asset)
+        let missing = f.root.appendingPathComponent("paused.fixture")
+        try FileManager.default.moveItem(at: file, to: missing)
+        XCTAssertThrowsError(try f.model.setAccess(.decline, panel: panel, host: f.host, displayed: menu))
+        XCTAssertTrue(f.model.widgetStopsPending)
+        try FileManager.default.moveItem(at: missing, to: file)
+        f.room.closeOverlay()
+        f.room.sync()
+        XCTAssertFalse(f.model.network.permits(panel))
+        XCTAssertEqual(f.choice, .decline)
+        XCTAssertNil(f.model.prompt)
+        f.room.overlay = .settings
+        f.room.sync()
+        try f.model.retryWidgetStops()
+        XCTAssertFalse(f.model.widgetStopsPending)
+        XCTAssertEqual(try archive.load().panel(panel.name)?.access.denied, [f.host])
+        f.room.closeOverlay()
+        f.room.sync()
+        XCTAssertFalse(f.model.network.permits(panel))
+        XCTAssertNil(f.model.prompt)
+    }
+
     @MainActor func testSettingsGrantWithCurrentLocalUnlockOrNoPasscode() async throws {
         for local in [true, false] {
             let f = try WidgetReviewRoom(protected: local, present: false)

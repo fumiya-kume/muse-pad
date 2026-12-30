@@ -2,6 +2,7 @@
 import SwiftUI
 import Combine
 import UIKit
+import CryptoKit
 
 @MainActor final class MuseContent: ObservableObject {
     struct Shot: Equatable {
@@ -44,6 +45,8 @@ import UIKit
     private var awaitingErasure = false
     private let defaults: UserDefaults
     private let resetKey = "content.pendingErase"
+    private let stopFallbackKey = "content.pendingWidgetStops"
+    @Published private var unsavedStops = Set<String>()
     private var previous = RoomConditions()
     private var pulse: Task<Void, Never>?
     let delivery = NoticeDelivery()
@@ -207,6 +210,7 @@ import UIKit
         owner = nil
         stopWork()
         postponed.removeAll()
+        unsavedStops.removeAll()
         sceneWarnings.removeAll()
         library = RoomLibrary()
         problem = false
@@ -271,6 +275,7 @@ import UIKit
         bindMemo()
         owner = scope
         postponed.removeAll()
+        unsavedStops.removeAll()
         sceneWarnings.removeAll()
         archive = nil
         library = RoomLibrary()
@@ -279,7 +284,9 @@ import UIKit
             // Honor unfinished removals from earlier releases. Record a verified
             // owner change before deletion can remove just the old index.
             if defaults.bool(forKey: resetKey) { try store.erase() }
-            library = try store.load { defaults.set(true, forKey: resetKey) }
+            var snapshot = try store.load { defaults.set(true, forKey: resetKey) }
+            try restoreStops(in: store, to: &snapshot)
+            library = snapshot
             defaults.removeObject(forKey: resetKey)
             archive = store
             problem = false
@@ -304,6 +311,7 @@ import UIKit
             }
             try RoomArchive(root: root, scope: nil, erasure: erasure).erase()
             defaults.removeObject(forKey: resetKey)
+            defaults.removeObject(forKey: stopFallbackKey)
             awaitingErasure = false
             problem = false
         } catch {
@@ -332,6 +340,9 @@ import UIKit
         try edit(&next)
         guard next != library else { return }
         try archive.publish(next)
+        // All pending refusals are already included in this snapshot.
+        // A cleanup error leaves them marked for retry, never as grants.
+        try? finishStops(in: archive)
         widgetRecovery.keep(Set(next.panels.map(\.name)))
         let revisions = Set(next.panels.map(\.access.revision))
         postponed = postponed.filter { revisions.contains($0.key) }
@@ -628,17 +639,106 @@ extension MuseContent {
         }
     }
 
+    /// Suppression is bound to the random revision of exactly one named
+    /// widget. Even the emergency preference contains no owner, widget name
+    /// or hostname. It cannot grant access or match a later full save.
+    private static func stopKey(_ revision: UUID, _ host: String) -> String {
+        Data(SHA256.hash(data: Data((revision.uuidString + "/" + host).utf8))).base64EncodedString()
+    }
+
+    var widgetStopsPending: Bool { !unsavedStops.isEmpty }
+
+    func stopPending(_ panel: SavedPanel, host: String) -> Bool {
+        unsavedStops.contains(Self.stopKey(panel.access.revision, host))
+    }
+
+    private func restoreStops(in store: RoomArchive, to snapshot: inout RoomLibrary) throws {
+        let keys = try store.loadWidgetStops().union(defaults.stringArray(forKey: stopFallbackKey) ?? [])
+        guard !keys.isEmpty else { return }
+        for index in snapshot.panels.indices {
+            let access = snapshot.panels[index].access
+            for host in access.hosts {
+                let key = Self.stopKey(access.revision, host)
+                guard keys.contains(key) else { continue }
+                try snapshot.panels[index].access.decide(.decline, hosts: [host], revision: access.revision)
+                unsavedStops.insert(key)
+            }
+        }
+        if unsavedStops.isEmpty {
+            try store.clearWidgetStops()
+            defaults.removeObject(forKey: stopFallbackKey)
+        }
+    }
+
+    private func finishStops(in store: RoomArchive) throws {
+        guard widgetStopsPending else { return }
+        try store.clearWidgetStops()
+        defaults.removeObject(forKey: stopFallbackKey)
+        unsavedStops.removeAll()
+    }
+
+    func retryWidgetStops() throws {
+        _ = try requireActive(remote: false)
+        guard let archive, widgetStopsPending else { return }
+        try archive.publish(library)
+        try finishStops(in: archive)
+    }
+
+    /// A refusal takes effect before the first write. A late page callback
+    /// must see the revoked permission even if the disk is full.
+    private func refuse(host: String, name: String, revision: UUID) throws {
+        _ = try requireActive(remote: false)
+        guard let archive else { throw RoomFailure("Private storage unavailable") }
+        var next = library
+        try next.edit(name, revision: revision) { live in
+            try live.access.decide(.decline, hosts: [host], revision: revision)
+        }
+        if next != library {
+            unsavedStops.insert(Self.stopKey(revision, host))
+            library = next
+            network.revoke(name: name)
+            do { try archive.saveWidgetStops(unsavedStops) }
+            catch {
+                // This independent marker also survives a locked/unlocked
+                // cycle when the protected directory could not be written.
+                defaults.set(unsavedStops.sorted(), forKey: stopFallbackKey)
+            }
+            emit()
+            updatePrompt()
+        }
+        try retryWidgetStops()
+    }
+
+    var widgetStopExplanation: String {
+        cabinText("Access stopped. The denial couldn't be saved to the library. Check free space, then retry in room settings.",
+                  "通信を停止しました。拒否の設定を保存できませんでした。空き容量を確認し、部屋の設定で保存を再試行してください。",
+                  "已停止访问。拒绝决定未能写入资料库。请检查可用空间，然后在房间设置中重试保存。",
+                  "已停止存取。拒絕決定未能寫入資料庫。請檢查可用空間，然後在房間設定中重試儲存。")
+    }
+
     private func apply(_ choice: WidgetAccess.Choice, to question: Prompt) {
         guard valid(question) else { return }
         do {
+            if choice == .decline {
+                try refuse(host: question.host, name: question.name, revision: question.revision)
+                return
+            }
             try commit { library in
                 try library.edit(question.name, revision: question.revision) { panel in
                     try panel.access.decide(choice, hosts: [question.host], revision: question.revision)
                 }
             }
         } catch {
-            bus?.notify(cabinText("Couldn’t save that decision.", "許可の設定を保存できませんでした。", "无法保存此决定。", "無法儲存此決定。"))
-            clearPrompt()
+            if choice == .decline, unsavedStops.contains(Self.stopKey(question.revision, question.host)) {
+                bus?.notify(widgetStopExplanation)
+            } else {
+                bus?.notify(cabinText("Couldn’t save that decision. Review access in room settings.",
+                                      "許可を保存できませんでした。部屋の設定でご確認ください。",
+                                      "未能保存此决定。请在房间设置中查看访问权限。",
+                                      "未能儲存此決定。請在房間設定中檢視存取權限。"))
+            }
+            // An effective refusal may already have advanced to another host.
+            if prompt == question { later(question) }
             updatePrompt()
         }
     }
@@ -661,9 +761,14 @@ extension MuseContent {
               choice == .decline || (displayed.canGrant && current == displayed) else {
             throw RoomFailure("Owner verification required")
         }
+        if choice == .decline {
+            try refuse(host: host, name: panel.name, revision: panel.access.revision)
+            return
+        }
+        guard !stopPending(panel, host: host) else { throw RoomFailure("Permission save pending") }
         try commit { library in
             try library.edit(panel.name, revision: panel.access.revision) { current in
-                guard choice == .decline || current.access.choices[host] == panel.access.choices[host] else {
+                guard current.access.choices[host] == panel.access.choices[host] else {
                     throw RoomFailure("Permission already changed")
                 }
                 try current.access.decide(choice, hosts: [host], revision: panel.access.revision)

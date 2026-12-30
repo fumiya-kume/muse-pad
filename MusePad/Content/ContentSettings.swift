@@ -14,6 +14,7 @@ struct ContentSettings: View {
     @State private var selectingEpoch: UUID?
     @State private var status: String?
     @State private var pending: Removal?
+    @State private var saveDenied = false
     @State private var failure = false
 
     private enum Removal {
@@ -59,6 +60,20 @@ struct ContentSettings: View {
                     Button(cabinText("Retry", "再試行", "重试", "重試")) { if session == model.epoch { model.retry() } }
                 }
             } else {
+                if model.widgetStopsPending {
+                    Section {
+                        Label(model.widgetStopExplanation, systemImage: "lock.shield")
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("content.stop.pending")
+                        Button(cabinText("Retry saving denials", "拒否の設定を再保存",
+                                         "重新保存拒绝决定", "重新儲存拒絕決定")) {
+                            guard model.epoch == session, model.settingsAuthority != nil else { return }
+                            do { try model.retryWidgetStops() }
+                            catch { saveDenied = true }
+                        }
+                        .accessibilityIdentifier("content.stop.retry")
+                    }
+                }
                 design
                 importer
                 collection
@@ -93,6 +108,9 @@ struct ContentSettings: View {
                             titleVisibility: .visible, presenting: pending) { removal in
             Button(cabinText("Remove", "削除", "移除", "移除"), role: .destructive) { remove(removal) }
             Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {}
+        }
+        .alert(model.widgetStopExplanation, isPresented: $saveDenied) {
+            Button(cabinText("OK", "確認", "确定", "確定")) {}
         }
         .alert(cabinText("Couldn’t save this change. Check the latest revision and storage.",
                          "変更を保存できませんでした。最新の内容と空き容量を確認してください。", "无法保存更改。请检查最新版本和储存空间。", "無法儲存更改。請檢查最新版本和儲存空間。"),
@@ -265,7 +283,8 @@ struct ContentSettings: View {
             }
             ForEach(panel.access.hosts, id: \.self) { host in
                 Divider()
-                HostPermission(model: model, session: session, panel: panel, host: host, failure: $failure)
+                HostPermission(model: model, session: session, panel: panel, host: host,
+                               failure: $failure, saveDenied: $saveDenied)
             }
         }
     }
@@ -340,6 +359,7 @@ private struct HostPermission: View {
     let panel: SavedPanel
     let host: String
     @Binding var failure: Bool
+    @Binding var saveDenied: Bool
     @State private var appearance: UUID?
 
     var body: some View {
@@ -352,7 +372,9 @@ private struct HostPermission: View {
                 Button(cabinText("Deny and stop access", "拒否して通信を停止",
                         "拒绝并停止访问", "拒絕並停止存取")) { set(.decline, shown: shown, access: access) }
                 Button(cabinText("Allow this version", "この版だけ許可", "允许此版本", "允許此版本")) { set(.revision, shown: shown, access: access) }
+                    .disabled(model.stopPending(panel, host: host))
                 Button(cabinText("Always allow", "常に許可", "始终允许", "始終允許")) { set(.remember, shown: shown, access: access) }
+                    .disabled(model.stopPending(panel, host: host))
             } label: {
                 Label(label, systemImage: panel.access.allowed.contains(host) ? "checkmark.shield" : "lock.shield")
                     .frame(minHeight: 44)
@@ -366,6 +388,9 @@ private struct HostPermission: View {
     }
 
     private var label: String {
+        if model.stopPending(panel, host: host) {
+            return cabinText("Denied · save pending", "拒否済み・保存待ち", "已拒绝 · 待保存", "已拒絕 · 待儲存")
+        }
         switch panel.access.choices[host] {
         case .decline: return cabinText("Denied", "拒否", "已拒绝", "已拒絕")
         case .revision: return cabinText("This version only", "この版のみ許可", "仅此版本", "僅此版本")
@@ -377,7 +402,10 @@ private struct HostPermission: View {
     private func set(_ choice: WidgetAccess.Choice, shown: UUID?, access: WidgetAuthority?) {
         guard let shown, appearance == shown, model.epoch == session else { return }
         do { try model.setAccess(choice, panel: panel, host: host, displayed: access) }
-        catch { failure = true }
+        catch {
+            if choice == .decline && model.stopPending(panel, host: host) { saveDenied = true }
+            else { failure = true }
+        }
     }
 }
 
