@@ -2,6 +2,7 @@
 import Combine
 import Contacts
 import CoreBluetooth
+import CryptoKit
 import Foundation
 import SwiftUI
 import UIKit
@@ -13,6 +14,65 @@ struct PhoneArchive: Codable, Equatable {
     var trust: PhoneTrust?
     var environment: EnvironmentHistory?
     var noticePolicyID: UUID?
+}
+
+/// A brief departure can interrupt both CallKit observation and the radio.
+/// Retain only local observation metadata and the interrupted note scope.
+/// A fresh observer and a fresh peer proof remain mandatory on return.
+struct PhoneInterruption {
+    private struct Scope: Equatable {
+        let owner: String
+        let registration: UUID
+        let peer: Data?
+        let noticePolicy: UUID?
+        let requiresPhone, allowsOwnerAccess, receivesNotes, savesCalls: Bool
+        let calls, notifications: PhoneAccess
+        let muted: Set<String>
+
+        init?(_ archive: PhoneArchive, registration: UUID) {
+            guard let owner = archive.owner, !owner.isEmpty else { return nil }
+            self.owner = owner
+            self.registration = registration
+            peer = archive.trust.map { Data(SHA256.hash(data: $0.identity.key)) }
+            noticePolicy = archive.noticePolicyID
+            let preferences = archive.preferences
+            requiresPhone = preferences.requiresPhone
+            allowsOwnerAccess = preferences.allowOwnerAccess
+            receivesNotes = preferences.receivesNotes
+            savesCalls = preferences.savesCalls
+            calls = preferences.reads.calls
+            notifications = preferences.reads.notifications
+            muted = preferences.mutedSources
+        }
+    }
+
+    private let scope: Scope
+    private let left: ContinuousClock.Instant
+    private let calls: ObservedCalls
+    private let window: ObservationWindow
+    private var notes = NoteRecovery()
+
+    init?(archive: PhoneArchive, registration: UUID, calls: ObservedCalls, window: ObservationWindow,
+          notes: NoteRecovery, date: Date, at now: ContinuousClock.Instant) {
+        guard let scope = Scope(archive, registration: registration) else { return nil }
+        self.scope = scope
+        left = now
+        self.calls = calls
+        self.window = window
+        if scope.peer != nil && scope.receivesNotes {
+            var interrupted = notes
+            interrupted.disconnected(date: date, at: now)
+            self.notes = interrupted
+        }
+    }
+
+    func resume(archive: PhoneArchive, registration: UUID, snapshot: [PhoneObservation],
+                at now: ContinuousClock.Instant) -> (calls: ObservedCalls, window: ObservationWindow, notes: NoteRecovery)? {
+        guard now >= left, now <= left.advanced(by: .seconds(120)),
+              Scope(archive, registration: registration) == scope else { return nil }
+        let prior = now <= left.advanced(by: .seconds(8)) ? calls.awaitingConfirmation(in: snapshot) : ObservedCalls()
+        return (prior, window.retaining(prior.trackedIDs), notes)
+    }
 }
 
 private struct PhoneRecipient: Equatable {
@@ -116,6 +176,7 @@ private final class PhoneRoomLifetime {
     private var endedExpiry: Task<Void, Never>?
     private var callWatch: Task<Void, Never>?
     private var callWindow = ObservationWindow()
+    private var interruption: PhoneInterruption?
     private var subscriptions = [NSObjectProtocol]()
     private var ignoredCalls = Set<UUID>()
     private var lastAttempt: ContinuousClock.Instant?
@@ -278,7 +339,7 @@ private final class PhoneRoomLifetime {
         registration = next
         let revision = UUID()
         registrationRevision = revision
-        if active || loaded || damaged || settingsVisible { suspendRegistration() }
+        if active || loaded || damaged || settingsVisible || interruption != nil { suspendRegistration() }
         // Media teardown can itself write link.activeChat. Run it as soon as
         // the publisher has completed, before reopening even for the same owner.
         Task { @MainActor [weak self] in
@@ -340,7 +401,7 @@ private final class PhoneRoomLifetime {
         enforcePendingStop()
         if !state.foreground {
             if !device.protectedData() {
-                if active || loaded || settingsVisible { suspendRegistration() }
+                if active || loaded || settingsVisible || interruption != nil { suspendRegistration() }
                 enforcePendingStop()
                 return
             }
@@ -354,7 +415,7 @@ private final class PhoneRoomLifetime {
             return
         }
         guard registrationAvailable else {
-            if active || loaded || damaged { suspendRegistration() }
+            if active || loaded || damaged || interruption != nil { suspendRegistration() }
             enforcePendingStop()
             return
         }
@@ -422,14 +483,21 @@ private final class PhoneRoomLifetime {
             self.observe(event)
         }
         let snapshot = device.calls.current
+        let previous = interruption
+        interruption = nil
         if excludeCurrentCalls {
             // A call already underway when an account was locked or replaced
             // still blocks capture, but is not the new owner's card or history.
             ignoredCalls = Set(snapshot.map(\.id))
             excludeCurrentCalls = false
+        } else if let resumed = previous?.resume(archive: archive, registration: registrationRevision,
+                                                snapshot: snapshot, at: .now) {
+            calls = resumed.calls
+            callWindow = resumed.window
+            notes = resumed.notes
         }
         calls.retain(Set(snapshot.map(\.id)))
-        for event in snapshot { observe(event) }
+        for event in snapshot { observe(event, snapshot: snapshot) }
         publishCall()
     }
 
@@ -543,6 +611,7 @@ private final class PhoneRoomLifetime {
     }
 
     private func storageFailure() {
+        interruption = nil
         notes = NoteRecovery()
         environment.stop()
         damaged = true
@@ -586,6 +655,12 @@ private final class PhoneRoomLifetime {
     }
 
     private func endSession(saveProof: Bool) {
+        if saveProof && loaded && !damaged && !awaitingProtectedData {
+            interruption = PhoneInterruption(archive: archive, registration: registrationRevision, calls: calls,
+                                             window: callWindow, notes: notes, date: .now, at: .now)
+        } else {
+            interruption = nil
+        }
         notes = NoteRecovery()
         environment.stop()
         sessionRevision = UUID()
@@ -826,9 +901,10 @@ extension MusePhone {
         let wasBusy = calls.busy
         let visible = calls.card
         guard calls.receive(event, now: .now, confirmedActive: verify) else { return }
-        callWindow.observe(event, at: .now)
+        let instant = ContinuousClock.now
+        callWindow.observe(event, at: instant)
         if calls.busy { startCallWatch() }
-        if ignoredCalls.contains(event.id) { calls.dismiss(event.id) }
+        if ignoredCalls.contains(event.id) || callWindow.expired(event.id, at: instant) { calls.dismiss(event.id) }
         if calls.busy && !wasBusy {
             publishAccess()
             invalidate()
@@ -909,7 +985,9 @@ extension MusePhone {
         let time = Date.now
         switch notes.check(note, date: time, at: .now) {
         case .ignore: return false
-        case .duplicate: return true
+        case .duplicate:
+            if let original = notes.originalID(for: note) { banners.acknowledge(note.id, for: original) }
+            return true
         case .accept: break
         }
         if let received = archive.history.notices.first(where: { $0.id == note.id }) {

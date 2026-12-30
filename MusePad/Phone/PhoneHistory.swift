@@ -116,26 +116,46 @@ struct PhoneHistory: Codable, Equatable, Sendable {
 struct PhoneBannerStack: Equatable {
     private(set) var cards = [PhoneNotice]()
     private var quietUntil = Date.distantPast
+    // The sender withdraws its last acknowledged ID. During recovery the
+    // receipt may refer to a reissued ID for an already visible card.
+    private var withdrawals = [UUID: UUID]()
 
     mutating func show(_ note: PhoneNotice, now: Date) {
         expire(now)
         guard now >= quietUntil, now >= note.time, now.timeIntervalSince(note.time) < 8 else { return }
         remove(note.id)
         cards.append(note)
-        if cards.count > 2 { cards.removeFirst() }
+        if cards.count > 2 { remove(cards[0].id) }
     }
 
     mutating func suppress(at now: Date) {
-        cards.removeAll()
+        clear()
         quietUntil = now.addingTimeInterval(4)
     }
 
     mutating func expire(_ now: Date) {
         cards.removeAll { now.timeIntervalSince($0.time) >= 8 || $0.time > now }
+        let remaining = Set(cards.map(\.id))
+        withdrawals = withdrawals.filter { remaining.contains($0.value) }
     }
 
-    mutating func remove(_ id: UUID) { cards.removeAll { $0.id == id } }
-    mutating func clear() { cards.removeAll() }
+    mutating func acknowledge(_ receipt: UUID, for original: UUID) {
+        guard original != receipt, withdrawals.count < 40,
+              cards.contains(where: { $0.id == original }),
+              !cards.contains(where: { $0.id == receipt }) else { return }
+        withdrawals[receipt] = original
+    }
+
+    mutating func remove(_ id: UUID) {
+        let original = withdrawals[id] ?? id
+        cards.removeAll { $0.id == original }
+        withdrawals = withdrawals.filter { $0.value != original }
+    }
+
+    mutating func clear() {
+        cards.removeAll()
+        withdrawals.removeAll()
+    }
 }
 
 struct ObservedCalls: Equatable {
@@ -155,6 +175,21 @@ struct ObservedCalls: Equatable {
     private var absent = [Active]()
     var trackedIDs: Set<UUID> { Set(active.map(\.id)).union(absent.map(\.id)) }
     func needsConfirmation(_ id: UUID) -> Bool { absent.contains { $0.id == id } }
+
+    // Never make a saved call active. Only a matching, live observation
+    // can inherit the start time or the owner's decision to hide its card.
+    func awaitingConfirmation(in snapshot: [PhoneObservation]) -> Self {
+        var result = Self()
+        result.absent = (active + absent).filter { prior in
+            snapshot.contains { current in
+                !current.ended && current.id == prior.id && current.outgoing == prior.event.outgoing &&
+                    (!prior.event.connected || current.connected)
+            }
+        }
+        result.hidden = hidden.intersection(result.trackedIDs)
+        return result
+    }
+
     var busy: Bool { !active.isEmpty }
     private var visible: [Active] { active.filter { !hidden.contains($0.id) } }
     var card: Active? {
@@ -223,6 +258,17 @@ struct ObservationWindow {
     }
     private var entries: [UUID: Entry] = [:]
     var monitoring: Bool { !entries.isEmpty }
+
+    func retaining(_ ids: Set<UUID>) -> Self {
+        var result = self
+        result.entries = entries.filter { ids.contains($0.key) }
+        return result
+    }
+
+    func expired(_ id: UUID, at now: ContinuousClock.Instant) -> Bool {
+        guard let entry = entries[id] else { return false }
+        return now >= entry.expiry
+    }
 
     mutating func observe(_ event: PhoneObservation, at now: ContinuousClock.Instant) {
         if event.ended { entries[event.id] = nil; return }

@@ -274,6 +274,16 @@ struct NoteRecovery: Equatable {
         if withdrawn.count < 80 { withdrawn.insert(id) }
     }
 
+    /// Keep the identifier of the stored card when the sender issues a
+    /// different receipt ID for the same message in this recovery window.
+    func originalID(for note: NearbyNote) -> UUID? {
+        guard let event = note.created, let scope, note.recovery == scope else { return nil }
+        return delivered.first {
+            $0.text == note.text && $0.source == note.source &&
+                ($0.id == note.id || abs(event.timeIntervalSince($0.created ?? .distantPast)) <= 5)
+        }?.id
+    }
+
     func check(_ note: NearbyNote, date: Date, at now: ContinuousClock.Instant) -> Decision {
         guard note.valid, note.silent != true, !withdrawn.contains(note.id) else { return .ignore }
         guard let origin = note.recovery else { return .accept }
@@ -286,10 +296,7 @@ struct NoteRecovery: Equatable {
         if let prior = delivered.first(where: { $0.id == note.id }) {
             return prior.text == note.text && prior.source == note.source ? .duplicate : .ignore
         }
-        if delivered.contains(where: {
-            $0.text == note.text && $0.source == note.source &&
-                abs(event.timeIntervalSince($0.created ?? .distantPast)) <= 5
-        }) { return .duplicate }
+        if originalID(for: note) != nil { return .duplicate }
         return delivered.count < 40 ? .accept : .ignore
     }
 

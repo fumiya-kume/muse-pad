@@ -6,6 +6,42 @@ final class NoteRecoveryTests: XCTestCase {
         NearbyNote(id: UUID(), text: text, source: "test.helper")
     }
 
+    func testWithdrawingReissuedReceiptHidesOnlyTheMatchingCardWithoutExtendingIt() throws {
+        let now = ContinuousClock.now
+        let date = Date.now
+        var receiver = NoteRecovery()
+        let scope = receiver.connected(date: date, at: now)
+        receiver.disconnected(date: date, at: now)
+        XCTAssertEqual(receiver.connected(date: date, at: now), scope)
+        var original = note()
+        original.created = date
+        original.recovery = scope
+        receiver.published(original)
+        var reissued = original
+        reissued.id = UUID()
+        XCTAssertEqual(receiver.check(reissued, date: date, at: now), .duplicate)
+        let identifier = try XCTUnwrap(receiver.originalID(for: reissued))
+        XCTAssertEqual(identifier, original.id)
+        let card = PhoneNotice(companion: original, time: date)
+        let other = PhoneNotice(companion: note("Another card"), time: date.addingTimeInterval(1))
+        var banners = PhoneBannerStack()
+        banners.show(card, now: date)
+        banners.show(other, now: other.time)
+        banners.acknowledge(reissued.id, for: identifier)
+        XCTAssertEqual(banners.cards, [card, other])
+        var expired = banners
+        expired.expire(date.addingTimeInterval(8))
+        XCTAssertEqual(expired.cards, [other])
+        banners.remove(reissued.id)
+        XCTAssertEqual(banners.cards, [other])
+        XCTAssertEqual(banners, expired)
+        banners.show(card, now: other.time)
+        banners.remove(reissued.id)
+        XCTAssertEqual(banners.cards, [other, card])
+        banners.clear()
+        XCTAssertEqual(banners, PhoneBannerStack())
+    }
+
     func testNewPermissionOrLongAbsenceCannotResumePriorNotes() throws {
         let date = Date.now
         let start = ContinuousClock.now
@@ -141,6 +177,156 @@ final class NoteRecoveryTests: XCTestCase {
     }
 
     #if os(iOS)
+    @MainActor func testShortForegroundLossRechecksCallsAndKeepsStartDismissalAndExpiry() throws {
+        for cover in ["visible", "hidden", "expired", "different", "missing"] {
+            let source = RegistrationFixture()
+            let (bus, phone) = source.make()
+            let foreground = bus.conditions
+            var away = foreground
+            away.foreground = false
+            var event = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+            let old = try XCTUnwrap(source.changed)
+            source.current = [event]
+            old(event)
+            event.connected = true
+            source.current = [event]
+            old(event)
+            let connected = try XCTUnwrap(phone.calls.card?.connectedSince)
+            let recorded = phone.archive.history.calls
+            if cover == "hidden" { phone.dismissCall(event.id) }
+            if cover == "expired" { phone.reconcileObservedCalls(at: .now.advanced(by: .seconds(14_400))) }
+            bus.update(away)
+            XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible || phone.loaded)
+            XCTAssertTrue(phone.calls.active.isEmpty && phone.archive.history.calls.isEmpty)
+            XCTAssertNil(source.changed)
+            var ended = event
+            ended.ended = true
+            old(ended)
+            if cover == "different" { event.id = UUID() }
+            event.held = true
+            source.current = cover == "missing" ? [] : [event]
+            bus.update(foreground)
+            old(ended)
+            XCTAssertEqual(bus.phoneBusy, cover != "missing")
+            XCTAssertEqual(bus.phoneCardVisible, cover == "visible" || cover == "different")
+            XCTAssertEqual(phone.calls.active.first?.id, source.current.first?.id)
+            if cover == "different" || cover == "missing" {
+                XCTAssertNil(phone.calls.active.first?.connectedSince)
+            } else {
+                XCTAssertEqual(phone.calls.active.first?.connectedSince, connected)
+                XCTAssertEqual(phone.calls.active.first?.event.held, true)
+            }
+            if cover != "different" { XCTAssertEqual(phone.archive.history.calls, recorded) }
+        }
+    }
+
+    @MainActor func testForegroundReturnDoesNotResetARingingDeadlineOrCarryDetailsAcrossALock() throws {
+        for locked in [false, true] {
+            let source = RegistrationFixture()
+            let (bus, phone) = source.make()
+            let foreground = bus.conditions
+            var away = foreground
+            away.foreground = false
+            let event = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+            source.current = [event]
+            source.changed?(event)
+            let history = phone.archive.history.calls
+            XCTAssertTrue(bus.phoneCardVisible)
+            phone.reconcileObservedCalls(at: .now.advanced(by: .seconds(180)))
+            XCTAssertFalse(bus.phoneCardVisible)
+            XCTAssertTrue(bus.phoneBusy)
+            bus.update(away)
+            if locked {
+                source.protectedData = false
+                bus.update(foreground)
+                XCTAssertFalse(phone.loaded || bus.phoneCardVisible || bus.phoneBusy)
+                bus.update(away)
+                source.protectedData = true
+            }
+            bus.update(foreground)
+            XCTAssertTrue(bus.phoneBusy)
+            XCTAssertFalse(bus.phoneCardVisible)
+            var ended = event
+            ended.ended = true
+            source.current = []
+            source.changed?(ended)
+            XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible)
+            if locked { XCTAssertEqual(phone.archive.history.calls, history) }
+            else { XCTAssertTrue(phone.archive.history.calls.first?.ended == true) }
+        }
+    }
+
+    @MainActor func testShortInterruptionBindsNoteAndCallContinuityToTheOriginalOwnerPeerAndPermissions() throws {
+        let source = RegistrationFixture()
+        let archive = try XCTUnwrap(source.record)
+        let revision = UUID()
+        let start = ContinuousClock.now
+        let date = Date.now
+        let ring = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+        var calls = ObservedCalls()
+        calls.receive(ring, now: date)
+        var window = ObservationWindow()
+        window.observe(ring, at: start.advanced(by: .seconds(-175)))
+        var receiver = NoteRecovery()
+        let scope = receiver.connected(date: date, at: start)
+        let pause = try XCTUnwrap(PhoneInterruption(archive: archive, registration: revision, calls: calls,
+                                                   window: window, notes: receiver, date: date, at: start))
+        let returning = start.advanced(by: .seconds(8))
+        let short = try XCTUnwrap(pause.resume(archive: archive, registration: revision, snapshot: [ring], at: returning))
+        XCTAssertFalse(short.calls.busy)
+        XCTAssertTrue(short.calls.needsConfirmation(ring.id))
+        XCTAssertTrue(short.window.expired(ring.id, at: returning))
+        var different = ring
+        different.outgoing = true
+        let unrelated = try XCTUnwrap(pause.resume(archive: archive, registration: revision,
+                                                    snapshot: [different], at: returning))
+        XCTAssertTrue(unrelated.calls.trackedIDs.isEmpty)
+        XCTAssertFalse(unrelated.window.monitoring)
+
+        var sender = NoteOutbox()
+        sender.interrupted(scope: scope, at: start)
+        let deleted = note("Deleted")
+        XCTAssertTrue(sender.queue(deleted, date: date, at: start))
+        XCTAssertTrue(sender.queue(note(), date: date.addingTimeInterval(5), at: start.advanced(by: .seconds(5))))
+        sender.remove(deleted.id)
+        let later = start.advanced(by: .seconds(90))
+        var restored = try XCTUnwrap(pause.resume(archive: archive, registration: revision, snapshot: [ring], at: later))
+        XCTAssertTrue(restored.calls.trackedIDs.isEmpty)
+        XCTAssertFalse(restored.window.monitoring)
+        let wall = date.addingTimeInterval(90)
+        let requested = restored.notes.connected(date: wall, at: later)
+        XCTAssertEqual(requested, scope)
+        let candidate = try XCTUnwrap(sender.next(scope: requested, at: later))
+        XCTAssertNotEqual(candidate.id, deleted.id)
+        XCTAssertEqual(restored.notes.check(candidate, date: wall, at: later), .accept)
+        XCTAssertNil(pause.resume(archive: archive, registration: UUID(), snapshot: [ring], at: returning))
+        XCTAssertNil(pause.resume(archive: archive, registration: revision, snapshot: [ring],
+                                  at: start.advanced(by: .seconds(121))))
+        var replacements: [PhoneArchive] = []
+        var changed = archive
+        changed.owner = "another"
+        replacements.append(changed)
+        changed = archive
+        changed.trust = PhoneTrust(identity: .init(key: Data(repeating: 7, count: 32)),
+                                   routingHint: try XCTUnwrap(archive.trust?.routingHint), lastProof: date)
+        replacements.append(changed)
+        changed = archive
+        changed.forgetPhone()
+        replacements.append(changed)
+        changed = archive
+        changed.preferences.receivesNotes = false
+        replacements.append(changed)
+        changed = archive
+        changed.preferences.mutedSources.insert(candidate.source)
+        replacements.append(changed)
+        changed = archive
+        changed.preferences.reads.notifications = .blocked
+        replacements.append(changed)
+        for state in replacements {
+            XCTAssertNil(pause.resume(archive: state, registration: revision, snapshot: [ring], at: returning))
+        }
+    }
+
     @MainActor
     func testSilentLossRemovesTheCardWithoutWritingAnEndOrInventingAnotherRing() throws {
         let source = RegistrationFixture()
