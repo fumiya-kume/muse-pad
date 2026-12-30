@@ -164,9 +164,9 @@ struct QuickBook: Codable, Equatable {
     }
 
     func match(_ phrase: String, widget: (String) -> String?) -> [QuickStep]? {
-        // Normalization removes punctuation. A question must stay a question
-        // before a saved phrase can shadow the corresponding built-in action.
-        guard enabled, !SpokenText.question(phrase), !SpokenText.questionEnding(phrase) else { return nil }
+        // Questions and quoted commands must remain ordinary conversation
+        // even if their punctuation-free text matches a saved phrase.
+        guard enabled, SpokenText.permitsShortcut(phrase) else { return nil }
         let key = Self.key(phrase)
         guard !key.isEmpty else { return nil }
         if let saved = saved.first(where: { Self.key($0.phrase) == key }) {

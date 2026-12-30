@@ -146,6 +146,18 @@ extension ShortcutTests {
         }
     }
 
+    func testQuotedBuiltInsAndSavedCommandsDoNotMatch() throws {
+        var book = QuickBook()
+        for phrase in ["『次の曲にして』", "“show weather”", "'next'", "‘skip this song’",
+                       "「下一首」", "＂播放音樂＂", "Hey Muse, 'next' please."] {
+            XCTAssertNil(book.match(phrase, widget: { _ in "Weather" }), phrase)
+        }
+        _ = try book.register("next", rules: [["command": "media.previous"]], widgets: [])
+        XCTAssertNil(book.match("‘next’", widget: { _ in nil }))
+        XCTAssertNil(book.match("Please 'next'!", widget: { _ in nil }))
+        XCTAssertEqual(book.match("Please next!", widget: { _ in nil })?.first?.action, .previous)
+    }
+
     func testEveryLocalizedSettingExampleExecutesItsOwnSingleOperationOnlyWhenEnabled() {
         for language in CabinLanguage.allCases {
             for action: SpokenAction in [.next, .previous, .play, .pause, .restart, .queue, .show, .hide,

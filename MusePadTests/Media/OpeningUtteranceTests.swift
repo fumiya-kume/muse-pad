@@ -147,6 +147,66 @@ final class OpeningUtteranceTests: XCTestCase {
         }
     }
 
+    @MainActor func testQuotedServerCaptionNeverExecutesOrSilentlyEndsTheOpeningTurn() throws {
+        for phrase in ["『次の曲にして』", "“show weather”", "'next'", "'bye'", "‘stop’",
+                       "＇bye＇。", "“显示天气”", "「結束通話」", "Hey Muse, 'next' please."] {
+            for early in [false, true] {
+                let room = try TurnRoom(.wake)
+                room.bus.media.deferringCard = true
+                var actions = [String]()
+                room.bus.widgets = [RoomWidget(id: "sky", name: "Weather")]
+                room.bus.showWidget = { id, _ in actions.append(id); return true }
+                room.bus.setBrightness = { actions.append("brightness"); return $0 }
+                for command in ["next", "次の曲にして", "显示天气"] {
+                    _ = try room.media.choices.shortcuts.register(command, rules: [
+                        ["command": "display.set_brightness", "params": ["percent": 37]]
+                    ], widgets: [])
+                }
+                try room.begin("one")
+                let completed = try XCTUnwrap(room.media.observeRemoteAction("widget.hide", input: [:]))
+                if early {
+                    completed(["hidden": true])
+                    XCTAssertTrue(room.run.remoteSuccess.hasSuccess(now: room.media.now))
+                }
+                try room.caption("one", phrase)
+                if !early { completed(["hidden": true]) }
+                XCTAssertTrue(actions.isEmpty, phrase)
+                XCTAssertTrue(room.media.call === room.run, phrase)
+                XCTAssertEqual(room.bus.lines.last?.text, phrase)
+                XCTAssertNil(room.run.intentUntil)
+                XCTAssertNil(room.media.observeRemoteAction("widget.hide", input: [:]))
+                let expandAt = try XCTUnwrap(room.run.deferredUntil)
+                XCTAssertLessThanOrEqual(expandAt, room.media.now + 0.81)
+            }
+        }
+    }
+
+    @MainActor func testServerCaptionKeepsInternalApostrophesAndOrdinaryRequests() throws {
+        for phrase in ["That's all.", "That’s all!", "bye"] {
+            let room = try TurnRoom()
+            try room.begin("one")
+            try room.caption("one", "'bye'.")
+            XCTAssertTrue(room.media.call === room.run)
+            try room.begin("two")
+            try room.caption("two", phrase)
+            XCTAssertNil(room.media.call, phrase)
+        }
+        for phrase in ["Let's begin", "Let’s begin!", "Hey Muse, next please."] {
+            let room = try TurnRoom(.wake)
+            var levels = [Int]()
+            room.bus.setBrightness = { levels.append($0); return $0 }
+            for command in ["Let's begin", "next"] {
+                _ = try room.media.choices.shortcuts.register(command, rules: [
+                    ["command": "display.set_brightness", "params": ["percent": 37]]
+                ], widgets: [])
+            }
+            try room.begin("one")
+            try room.caption("one", phrase)
+            XCTAssertEqual(levels, [37], phrase)
+            XCTAssertNil(room.media.call)
+        }
+    }
+
     @MainActor func testInvitationAnswerTakesPriorityOverFirstTurnCancellation() throws {
         let room = try TurnRoom(.answer)
         let prompt = SoundOperation("muserooms.call", started: room.media.now,

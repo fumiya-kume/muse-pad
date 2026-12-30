@@ -334,10 +334,29 @@ enum SpokenText {
             words.contains { ["why", "tell", "about", "what", "where", "how", "when", "who"].contains(String($0)) }
     }
 
+    // Check the original transcript before key() strips punctuation.
+    // Keep apostrophes within words such as “that's” and “let’s”.
+    private static func containsQuotation(_ source: String) -> Bool {
+        for index in source.indices {
+            let mark = source[index]
+            if "「」『』｢｣“”„‟\"＂«»‹›〝〞〟".contains(mark) { return true }
+            if "'’‘＇".contains(mark) {
+                let next = source.index(after: index)
+                guard index != source.startIndex, next != source.endIndex,
+                      source[source.index(before: index)].isLetter, source[next].isLetter else { return true }
+            }
+        }
+        return false
+    }
+
+    static func permitsShortcut(_ source: String) -> Bool {
+        !containsQuotation(source) && !question(source) && !questionEnding(source)
+    }
+
     static func goodbye(_ source: String, first: Bool) -> Bool {
+        guard !containsQuotation(source), !source.contains("?"), !source.contains("？") else { return false }
         let body = key(source).replacingOccurrences(of: "ー", with: "")
-        guard !body.isEmpty, body.count <= 28, !source.contains("?"), !source.contains("？"),
-              source.rangeOfCharacter(from: CharacterSet(charactersIn: "「」『』“”\"")) == nil else { return false }
+        guard !body.isEmpty, body.count <= 28 else { return false }
         var terms = ["終わり", "おわり", "終了して", "通話終了", "おしまい", "切って", "きって",
                      "ばいばい", "さようなら", "さよなら", "じゃあね", "じゃね", "またね",
                      "bye", "goodbye", "hangup", "endcall", "thatsall", "endthecall",

@@ -696,8 +696,9 @@ extension MuseMedia {
         }
         if first && run.allowShortcuts {
             if tryShortcut(phrase, live: run) { return }
-            if run.allowShortcuts && QuickBook.key(phrase).count <= 30 &&
-                !SpokenText.question(phrase) && !SpokenText.questionEnding(phrase) {
+            // A remote success may arrive on either side of the caption.
+            // Apply the same intent check before letting it close the call.
+            if run.allowShortcuts && SpokenText.permitsShortcut(phrase) && QuickBook.key(phrase).count <= 30 {
                 run.actionScope = ShortcutRequestScope(self)
                 run.intentUntil = now + 10
                 if run.remoteSuccess.hasSuccess(now: now) { finishCall(cue: false, preserve: true); return }
