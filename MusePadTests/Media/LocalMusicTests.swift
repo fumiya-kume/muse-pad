@@ -67,6 +67,46 @@ final class LocalMusicTests: XCTestCase {
         XCTAssertEqual(mix.gain, 0)
     }
 
+    func testPrivateWakeSamplesAndTestsSilenceTheSongButOrdinaryStandbyDoesNot() {
+        var mix = AudioMix()
+        for capture in [WakeCapture.example, .privateTest] {
+            for updated: Float in [0, 0.01, 0.7, 1] {
+                mix.gain = 0.5
+                mix.activate(WakeCapture.standby.purpose)
+                XCTAssertFalse(mix.ducking)
+                XCTAssertEqual(mix.musicGain, 0.5)
+                mix.activate(capture.purpose)
+                XCTAssertTrue(mix.ducking)
+                XCTAssertEqual(mix.musicGain, 0)
+                mix.gain = updated
+                XCTAssertEqual(mix.musicGain, 0)
+                mix.activate(.music)
+                XCTAssertEqual(mix.musicGain, updated)
+                XCTAssertFalse(mix.ducking)
+                mix.activate(WakeCapture.standby.purpose)
+                XCTAssertEqual(mix.musicGain, updated)
+            }
+        }
+    }
+
+    func testCancellingAPrivateWakeCaptureCannotReleaseANewerSession() throws {
+        enum Interruption: Error { case busy }
+        var mix = AudioMix()
+        for capture in [WakeCapture.example, .privateTest] {
+            mix.gain = 1
+            mix.activate(capture.purpose)
+            let retry = try XCTUnwrap(mix.deactivate { throw Interruption.busy })
+            XCTAssertEqual(mix.musicGain, 0)
+            mix.gain = 0
+            mix.activate(WakeCapture.standby.purpose)
+            XCTAssertNil(mix.deactivate(retrying: retry) { XCTFail("Stale capture teardown") })
+            XCTAssertFalse(mix.ducking)
+            XCTAssertEqual(mix.musicGain, 0)
+            mix.gain = 0.4
+            XCTAssertEqual(mix.musicGain, 0.4)
+        }
+    }
+
     func testQueueHonorsFirstAndLastItemsAndOneBasedSelection() {
         func destination(_ action: MusicRequest, from current: Int) -> Int? {
             LocalMusicSelection.destination(action, current: current, count: 75)

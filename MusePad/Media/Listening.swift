@@ -1,6 +1,19 @@
-#if os(iOS)
 import Foundation
 
+/// Ordinary wake listening coexists with music. An example, a validation
+/// utterance or a private test needs the same quiet input as a voice note.
+enum WakeCapture {
+    case standby, example, privateTest
+
+    var purpose: AudioMix.Purpose {
+        switch self {
+        case .standby: return .standby
+        case .example, .privateTest: return .recording
+        }
+    }
+}
+
+#if os(iOS)
 /// The Apple recognizer can finish a request after a conversation change.
 /// Keep only the identity of its permissions, never a copy of its audio.
 @MainActor struct TextWakeAdmission {
@@ -240,7 +253,7 @@ extension MuseMedia {
             }
             watchWakeInput()
             startingCapture = true
-            try capture(.standby)
+            try capture(WakeCapture.standby.purpose)
             inputRecovery.reset()
             if warning == inputUnavailableMessage { warning = nil }
             listeningStarted = now
@@ -432,7 +445,7 @@ extension MuseMedia {
               !practicing, !testing else { return }
         practiceSample = VoiceSample()
         do {
-            try capture(.standby)
+            try capture(WakeCapture.example.purpose)
             practicing = true
             sampleStarts = now + 0.55
             practiceHint = cabinText("A moment of quiet…", "少し静かにしてください…",
@@ -502,7 +515,7 @@ extension MuseMedia {
             guard let self, self.canPractice else { return }
             do {
                 self.scanner = OfflineListener(profile: profile, sensitivity: self.sensitivity)
-                try self.capture(.standby)
+                try self.capture(WakeCapture.privateTest.purpose)
                 self.testing = true
                 self.testDeadline = self.now + 15
                 self.practiceHint = cabinText("Testing locally. Say your phrase.", "端末内でテスト中です。呼びかけてください。",
