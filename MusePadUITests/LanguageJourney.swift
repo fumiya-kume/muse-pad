@@ -30,6 +30,7 @@ import UIKit
         let shortcuts: String
         let browser: String
         let review: String
+        let question: String
         let erase: String
         let versions: String
         let check: String
@@ -227,22 +228,26 @@ import UIKit
             Labels(tag: "en", region: "en_US", settings: "Settings", cancel: "Cancel", done: "Done",
                    pair: "Pair Muse", terms: "Review SDK terms", tokenLink: "Get your personal SDK token",
                    prompt: "Paste or type your personal SDK token", save: "Save token",
-                   shortcuts: "Voice shortcuts", browser: "Shared browser", review: "Clear website data", erase: "Clear and sign out",
+                   shortcuts: "Voice shortcuts", browser: "Shared browser", review: "Clear website data",
+                   question: "Clear saved website data?", erase: "Clear and sign out",
                    versions: "Versions and updates", check: "Check for updates", open: "Open MusePad releases in browser"),
             Labels(tag: "ja", region: "ja_JP", settings: "設定", cancel: "キャンセル", done: "完了",
                    pair: "Museと接続", terms: "SDK利用規約を確認", tokenLink: "自分のSDKトークンを取得",
                    prompt: "個人用SDKトークンを入力またはペースト", save: "トークンを保存",
-                   shortcuts: "音声ショートカット", browser: "共有ブラウザ", review: "サイトデータを消去", erase: "消去してログアウト",
+                   shortcuts: "音声ショートカット", browser: "共有ブラウザ", review: "サイトデータを消去",
+                   question: "保存したサイトデータを消去しますか？", erase: "消去してログアウト",
                    versions: "バージョンと更新", check: "アップデートを確認", open: "ブラウザでMusePadの公開版を見る"),
             Labels(tag: "zh-Hans", region: "zh_CN", settings: "设置", cancel: "取消", done: "完成",
                    pair: "配对 Muse", terms: "查看 SDK 条款", tokenLink: "获取个人 SDK 令牌",
                    prompt: "粘贴或输入个人 SDK 令牌", save: "保存令牌",
-                   shortcuts: "语音快捷操作", browser: "共享浏览器", review: "清除网站数据", erase: "清除并退出登录",
+                   shortcuts: "语音快捷操作", browser: "共享浏览器", review: "清除网站数据",
+                   question: "要清除保存的网站数据吗？", erase: "清除并退出登录",
                    versions: "版本和更新", check: "检查更新", open: "在浏览器中查看 MusePad 公开版本"),
             Labels(tag: "zh-Hant", region: "zh_TW", settings: "設定", cancel: "取消", done: "完成",
                    pair: "配對 Muse", terms: "檢視 SDK 條款", tokenLink: "取得個人 SDK 權杖",
                    prompt: "貼上或輸入個人 SDK 權杖", save: "儲存權杖",
-                   shortcuts: "語音快捷操作", browser: "共享瀏覽器", review: "清除網站資料", erase: "清除並登出",
+                   shortcuts: "語音快捷操作", browser: "共享瀏覽器", review: "清除網站資料",
+                   question: "要清除已儲存的網站資料嗎？", erase: "清除並登出",
                    versions: "版本與更新", check: "檢查更新", open: "在瀏覽器中查看 MusePad 公開版本")
         ]
     }
@@ -263,20 +268,63 @@ import UIKit
     }
 
     func checkLinks(_ labels: Labels, header: String, navigation: XCUIElement? = nil) {
-        let terms = app.links.matching(identifier: "setup.sdkTerms")
-        let tokenLink = app.links.matching(identifier: "setup.getToken")
-        // Observe the two actual links without opening the external pages.
+        // A system link may have no exported identifier. Require the exact
+        // spoken name on the link itself, never a button or adjacent text.
+        let terms = app.links.matching(NSPredicate(format: "label == %@", labels.terms))
+        let tokenLink = app.links.matching(NSPredicate(format: "label == %@", labels.tokenLink))
+        let bar = navigation ?? app.buttons["sheet.close"]
         for (links, name, title, next) in [
             (terms, "setup.sdkTerms", labels.terms, tokenLink.firstMatch),
             (tokenLink, "setup.getToken", labels.tokenLink, app.staticTexts["setup.tokenPrompt"])
         ] {
+            let context = labels.tag + " " + name
             let link = links.firstMatch
-            XCTAssertTrue(reveal(link, name, headerTitle: header, before: next, navigation: navigation), labels.tag)
-            XCTAssertEqual(links.count, 1, labels.tag)
-            XCTAssertEqual(link.label, title, labels.tag)
-            XCTAssertTrue(link.isEnabled, labels.tag)
+            if !link.exists { describeLink(name, title: title) }
+            guard reveal(link, name, headerTitle: header, before: next, navigation: navigation),
+                  let active = sheet(below: bar, expecting: header) else {
+                describeLink(name, title: title)
+                XCTFail("Expected an individually tappable link in " + context)
+                return
+            }
+            let label = NSPredicate(format: "label == %@", title)
+            XCTAssertEqual(links.count, 1, context)
+            XCTAssertEqual(active.form.links.matching(label).count, 1, context)
+            XCTAssertEqual(active.form.buttons.matching(label).count, 0, context)
+            XCTAssertEqual(link.elementType, .link, context)
+            XCTAssertEqual(link.label, title, context)
+            XCTAssertTrue(link.isEnabled && link.isHittable && active.visible.contains(link.frame), context)
+            XCTAssertGreaterThanOrEqual(link.frame.width, 44, context)
+            XCTAssertGreaterThanOrEqual(link.frame.height, 44, context)
+            // Reject swapped IDs as well as duplicate controls using an ID.
+            let identifier = link.identifier
+            XCTAssertTrue(identifier.isEmpty || identifier == name || identifier == title, context)
+            let named = app.links.matching(identifier: name)
+            if named.count > 0 {
+                XCTAssertEqual(named.count, 1, context)
+                XCTAssertTrue(named.firstMatch.label == title && named.firstMatch.frame == link.frame, context)
+            }
         }
+        guard let active = sheet(below: bar, expecting: header) else {
+            XCTFail("Lost pairing while checking links in " + labels.tag)
+            return
+        }
+        // The two links share one form row. No unnamed third link may hide
+        // behind a separate copy of the expected labels.
+        XCTAssertEqual(active.form.links.count, 2, labels.tag)
+        XCTAssertNotEqual(terms.firstMatch.label, tokenLink.firstMatch.label, labels.tag)
         XCTAssertFalse(terms.firstMatch.frame.intersects(tokenLink.firstMatch.frame), labels.tag)
+    }
+
+    private func describeLink(_ name: String, title: String) {
+        guard app.state == .runningForeground else { return }
+        let item = app.descendants(matching: .any).matching(identifier: name).firstMatch
+        let label = NSPredicate(format: "label == %@", title)
+        print("MusePad SDK control", name, "links with expected label", app.links.matching(label).count,
+              "buttons with expected label", app.buttons.matching(label).count, "identified", item.exists)
+        if item.exists, let row = try? item.snapshot() {
+            print("MusePad SDK role", name, row.elementType.rawValue, "expected name", row.label == title,
+                  "enabled", row.isEnabled, "hit", item.isHittable, "frame", row.frame)
+        }
     }
 
     fileprivate func checkRoute(_ labels: Labels) {

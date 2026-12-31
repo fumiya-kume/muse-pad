@@ -112,21 +112,35 @@ fileprivate extension LocalizedSettingsForm {
         let context = labels.tag + " " + name
         print("MusePad settings", context, "review")
         review.tap()
-        let alert = app.alerts.firstMatch
-        XCTAssertTrue(alert.waitForExistence(timeout: 6), context)
-        let cancel = alert.buttons[labels.cancel]
-        let destructive = alert.buttons[labels.erase]
-        // Scope both queries to this alert. Never tap a position, select by
-        // index or fall back to another action if the named cancel is missing.
-        guard reachable(cancel), reachable(destructive),
-              cancel.label == labels.cancel, destructive.label == labels.erase,
-              !cancel.frame.intersects(destructive.frame) else {
-            XCTFail("Expected separate cancel and erase buttons in " + labels.tag)
+        let question = app.staticTexts["browser.siteClearQuestion"]
+        let cancel = app.buttons.matching(identifier: "browser.cancelSiteClear")
+        let erase = app.buttons.matching(identifier: "browser.confirmSiteClear")
+        // Only this review's named Cancel action may be tapped. Check both
+        // choices and the exact translated question while the form is inert.
+        guard question.waitForExistence(timeout: 6), question.label == labels.question else {
+            XCTFail("Expected the website data question in " + context)
+            return
+        }
+        guard stableTapTarget(context, within: 8, observe: {
+            guard question.exists, !question.frame.isEmpty, !review.exists || !review.isHittable,
+                  cancel.count == 1, erase.count == 1,
+                  let keep = try? cancel.firstMatch.snapshot(), let clear = try? erase.firstMatch.snapshot(),
+                  keep.label == labels.cancel, clear.label == labels.erase,
+                  keep.isEnabled, clear.isEnabled, cancel.firstMatch.isHittable, erase.firstMatch.isHittable,
+                  keep.frame.height >= 44, clear.frame.height >= 44,
+                  !keep.frame.intersects(clear.frame) else { return nil }
+            return keep.frame
+        }) else {
+            print("MusePad site review", context, "question", question.exists,
+                  "cancel count", cancel.count, "erase count", erase.count)
+            XCTFail("Expected two distinct, accessible site data decisions in " + context)
             return
         }
         print("MusePad settings", context, "cancel")
-        cancel.tap()
-        verifyReturn(context, from: alert, to: review, title: labels.review,
+        cancel.firstMatch.tap()
+        verifyReturn(context, from: question, to: review, title: labels.review,
                      header: (back, labels.settings))
+        XCTAssertEqual(cancel.count, 0, context)
+        XCTAssertEqual(erase.count, 0, context)
     }
 }

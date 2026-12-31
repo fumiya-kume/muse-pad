@@ -746,30 +746,43 @@ struct PairingOfflineOption: View {
 
 struct PairingTokenLinks: View {
     var language: CabinLanguage = .current
+    @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var typography
+    @Environment(\.horizontalSizeClass) private var widthClass
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 22) { links }.fixedSize(horizontal: true, vertical: false)
-            VStack(alignment: .leading, spacing: 8) { links }
+        // Keep a single pair of controls when the form changes size. Each
+        // link owns its visible text, full touch target and accessibility name.
+        let layout = typography.isAccessibilitySize || widthClass == .compact
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 22))
+        layout {
+            link(language.select("Review SDK terms", "SDK利用規約を確認", "查看 SDK 条款", "檢視 SDK 條款"),
+                 destination: URL(string: "https://gadgets.muse.ai/sdk-terms")!, id: "setup.sdkTerms")
+            link(language.select("Get your personal SDK token", "自分のSDKトークンを取得", "获取个人 SDK 令牌", "取得個人 SDK 權杖"),
+                 destination: URL(string: "https://gadgets.muse.ai/settings/sdk-tokens")!, id: "setup.getToken")
         }
-        .buttonStyle(.borderless)
         .accessibilityElement(children: .contain)
     }
 
-    @ViewBuilder private var links: some View {
-        link(language.select("Review SDK terms", "SDK利用規約を確認", "查看 SDK 条款", "檢視 SDK 條款"),
-             destination: URL(string: "https://gadgets.muse.ai/sdk-terms")!, id: "setup.sdkTerms")
-        link(language.select("Get your personal SDK token", "自分のSDKトークンを取得", "获取个人 SDK 令牌", "取得個人 SDK 權杖"),
-             destination: URL(string: "https://gadgets.muse.ai/settings/sdk-tokens")!, id: "setup.getToken")
-    }
-
     private func link(_ title: String, destination: URL, id: String) -> some View {
-        Link(title, destination: destination)
-            .lineLimit(nil)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(minHeight: 44)
-            .accessibilityLabel(Text(verbatim: title))
-            .accessibilityIdentifier(id)
+        Link(destination: destination) {
+            Text(verbatim: title)
+                .lineLimit(nil)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: title))
+        .accessibilityHint(Text(verbatim: language.select("Opens a web page.", "ウェブページが開きます。",
+                                                        "打开网页。", "開啟網頁。")))
+        .accessibilityRemoveTraits(.isButton)
+        .accessibilityAddTraits(.isLink)
+        .accessibilityAction { openURL(destination) }
+        .accessibilityIdentifier(id)
     }
 }
 

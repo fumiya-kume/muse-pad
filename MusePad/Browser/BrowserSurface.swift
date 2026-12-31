@@ -376,7 +376,10 @@ struct BrowserSettings: View {
     @EnvironmentObject private var room: RoomController
     @EnvironmentObject private var bus: RoomBus
     @ObservedObject var browser: MuseBrowser
-    @State private var clearing = false
+    @Environment(\.scenePhase) private var phase
+    private enum ClearFocus: Hashable { case action, question }
+    @AccessibilityFocusState private var clearFocus: ClearFocus?
+    @State private var clearRequest = UUID()
     @State private var review: BrowserSiteClear?
     @State private var result: String?
 
@@ -414,14 +417,21 @@ struct BrowserSettings: View {
                           "用分享开关允许 Muse 操作，或通过人像菜单仅允许确认后读取。请勿透露个人信息和登录验证码。收回控制权会停止分享。Muse 45 秒没有操作后，你就能再次触控页面。此时 Muse 仍可请求操作和读取。", "用分享開關允許 Muse 操作，或透過人像選單僅允許確認後讀取。請勿透露個人資訊和登入驗證碼。收回控制權會停止分享。Muse 45 秒沒有操作後，你就能再次觸控頁面。此時 Muse 仍可要求操作和讀取。"))
             }
             Section {
+                let request = clearRequest
+                let session = room.accessSession
+                let owner = bus.link.owner
                 Button(cabinText("Clear website data", "サイトデータを消去", "清除网站数据", "清除網站資料"), role: .destructive) {
+                    guard request == clearRequest, review == nil, session == room.accessSession, owner == bus.link.owner,
+                          phase == .active, room.foreground, room.settingsAllowed,
+                          let route = room.overlay, room.destination(for: route) == .settings else { return }
+                    clearRequest = UUID()
                     result = nil
-                    review = browser.reviewSiteClear(session: room.accessSession)
-                    clearing = review != nil
-                    if !clearing { result = unavailable }
+                    review = browser.reviewSiteClear(session: session)
+                    if review == nil { result = unavailable }
                 }
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("browser.reviewSiteClear")
+                .accessibilityFocused($clearFocus, equals: .action)
                 if let result { Text(verbatim: result) }
             } footer: {
                 Text(cabinText("Site sessions stay separate from widgets and are removed when you unpair.",
@@ -430,45 +440,104 @@ struct BrowserSettings: View {
             }
         }
         .navigationTitle(cabinText("Shared browser", "共有ブラウザ", "共享浏览器", "共享瀏覽器"))
-        // A regular-width iPad popover can omit the Cancel action. Keep
-        // both choices visible and reachable with VoiceOver at every width.
-        .alert(cabinText("Clear saved website data?", "保存したサイトデータを消去しますか？", "要清除保存的网站数据吗？", "要清除已儲存的網站資料嗎？"),
-               isPresented: $clearing, presenting: review) { value in
-            Button(cabinText("Clear and sign out", "消去してログアウト", "清除并退出登录", "清除並登出"), role: .destructive) {
-                defer { browser.cancelSiteClear(value); review = nil }
-                guard room.foreground, room.settingsAllowed, let route = room.overlay,
-                      room.destination(for: route) == .settings else {
-                    result = unavailable
-                    return
-                }
-                do {
-                    try browser.forgetSites(value, session: room.accessSession)
-                    result = cabinText("Sites have been disconnected. Stored data is being removed.",
-                                       "サイトの接続を解除しました。保存データを削除中です。",
-                              "已断开网站连接，正在移除已保存的数据。", "已中斷網站連線，正在移除已儲存的資料。")
-                } catch BrowserStoreFailure.unverifiable {
-                    result = cabinText(
-                        "MusePad couldn’t verify which site data to remove. Retry after unlocking. If this continues, contact support.",
-                        "削除するサイトデータを確認できません。ロック解除後に再試行し、解消しない場合はサポートにご相談ください。",
-                              "MusePad 无法确定要移除哪些网站数据。请解锁后重试。如问题持续，请联系支持人员。", "MusePad 無法確定要移除哪些網站資料。請解鎖後再試一次。如問題持續，請聯絡支援人員。")
-                } catch { result = unavailable }
-            }
-            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {
-                browser.cancelSiteClear(value)
-                review = nil
-            }
-        } message: { _ in
-            Text(cabinText("You’ll be signed out of sites in MusePad. Widget permissions are unchanged.",
-                           "MusePadで開いたサイトからログアウトします。ウィジェットの権限は変わりません。",
-                      "你将在 MusePad 中退出所有网站。小组件权限不会更改。", "你將在 MusePad 中登出所有網站。小工具權限不會變更。"))
+        // Keep the scrolled form mounted but unreachable until this exact
+        // review ends. The two actions are independent, named controls.
+        .disabled(review != nil)
+        .allowsHitTesting(review == nil)
+        .accessibilityHidden(review != nil)
+        .overlay {
+            if let value = review { confirmation(value).id(value.id) }
         }
+        .toolbar(review == nil ? .automatic : .hidden, for: .navigationBar)
+        .interactiveDismissDisabled(review != nil)
         .onChange(of: room.accessSession) { _, _ in endReview() }
+        .onChange(of: bus.link.owner) { _, _ in endReview() }
+        .onChange(of: phase) { _, next in
+            if next != .active, review != nil { endReview() }
+        }
         .onDisappear { endReview() }
     }
 
+    private func confirmation(_ value: BrowserSiteClear) -> some View {
+        let cancel = cabinText("Cancel", "キャンセル", "取消", "取消")
+        let erase = cabinText("Clear and sign out", "消去してログアウト", "清除并退出登录", "清除並登出")
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text(cabinText("Clear saved website data?", "保存したサイトデータを消去しますか？",
+                               "要清除保存的网站数据吗？", "要清除已儲存的網站資料嗎？"))
+                    .font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityFocused($clearFocus, equals: .question)
+                    .accessibilityIdentifier("browser.siteClearQuestion")
+                Text(cabinText("You’ll be signed out of sites in MusePad. Widget permissions are unchanged.",
+                               "MusePadで開いたサイトからログアウトします。ウィジェットの権限は変わりません。",
+                               "你将在 MusePad 中退出所有网站。小组件权限不会更改。", "你將在 MusePad 中登出所有網站。小工具權限不會變更。"))
+                Button(role: .cancel) { cancelReview(value) } label: { actionLabel(cancel) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel(Text(verbatim: cancel))
+                    .accessibilityIdentifier("browser.cancelSiteClear")
+                Button(role: .destructive) { approveReview(value) } label: { actionLabel(erase) }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel(Text(verbatim: erase))
+                    .accessibilityIdentifier("browser.confirmSiteClear")
+            }
+            .lineLimit(nil)
+            .frame(maxWidth: 480)
+            .padding(24)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .background(Color(uiColor: .systemGroupedBackground))
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { cancelReview(value) }
+        .onAppear { clearFocus = .question }
+    }
+
+    private func actionLabel(_ title: String) -> some View {
+        Text(verbatim: title)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+    }
+
+    private func cancelReview(_ value: BrowserSiteClear) {
+        guard review == value else { return }
+        browser.cancelSiteClear(value)
+        review = nil
+        clearFocus = .action
+    }
+
+    private func approveReview(_ value: BrowserSiteClear) {
+        // Consume the displayed decision before invoking the owner's store.
+        // A late callback cannot approve or cancel a subsequent review.
+        guard review == value else { return }
+        review = nil
+        defer { browser.cancelSiteClear(value) }
+        guard phase == .active, room.foreground, room.settingsAllowed,
+              room.accessSession == value.session, bus.link.owner == value.owner,
+              let route = room.overlay, room.destination(for: route) == .settings else {
+            result = unavailable
+            return
+        }
+        do {
+            try browser.forgetSites(value, session: room.accessSession)
+            result = cabinText("Sites have been disconnected. Stored data is being removed.",
+                               "サイトの接続を解除しました。保存データを削除中です。",
+                               "已断开网站连接，正在移除已保存的数据。", "已中斷網站連線，正在移除已儲存的資料。")
+        } catch BrowserStoreFailure.unverifiable {
+            result = cabinText(
+                "MusePad couldn’t verify which site data to remove. Retry after unlocking. If this continues, contact support.",
+                "削除するサイトデータを確認できません。ロック解除後に再試行し、解消しない場合はサポートにご相談ください。",
+                "MusePad 无法确定要移除哪些网站数据。请解锁后重试。如问题持续，请联系支持人员。", "MusePad 無法確定要移除哪些網站資料。請解鎖後再試一次。如問題持續，請聯絡支援人員。")
+        } catch { result = unavailable }
+    }
+
     private func endReview() {
+        clearRequest = UUID()
         if let review { browser.cancelSiteClear(review) }
-        clearing = false
         review = nil
         result = nil
     }
