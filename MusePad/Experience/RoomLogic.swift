@@ -79,6 +79,26 @@ struct CabinTime: Equatable {
     }
 }
 
+/// The interval returned for a week ends at the start of the following
+/// week. Use the final displayed day so a week ending on the last day of
+/// the month does not announce the next month.
+struct CabinWeek {
+    let days: [Date]
+    let heading: String
+
+    init(containing date: Date, calendar: Calendar = .autoupdatingCurrent,
+         locale: Locale = .autoupdatingCurrent) {
+        let start = calendar.dateInterval(of: .weekOfYear, for: date)?.start ?? date
+        days = (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
+        let months = DateIntervalFormatter()
+        months.locale = locale
+        months.calendar = calendar
+        months.timeZone = calendar.timeZone
+        months.dateTemplate = "yMMMM"
+        heading = months.string(from: days.first ?? date, to: days.last ?? date)
+    }
+}
+
 enum CabinLight: String, CaseIterable {
     case automatic, day, night
     func night(at date: Date, calendar: Calendar = .autoupdatingCurrent) -> Bool {

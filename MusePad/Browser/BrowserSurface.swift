@@ -421,6 +421,7 @@ struct BrowserSettings: View {
                     if !clearing { result = unavailable }
                 }
                 .frame(minHeight: 44)
+                .accessibilityIdentifier("browser.reviewSiteClear")
                 if let result { Text(verbatim: result) }
             } footer: {
                 Text(cabinText("Site sessions stay separate from widgets and are removed when you unpair.",
@@ -429,8 +430,10 @@ struct BrowserSettings: View {
             }
         }
         .navigationTitle(cabinText("Shared browser", "共有ブラウザ", "共享浏览器", "共享瀏覽器"))
-        .confirmationDialog(cabinText("Clear saved website data?", "保存したサイトデータを消去しますか？", "要清除保存的网站数据吗？", "要清除已儲存的網站資料嗎？"),
-                            isPresented: $clearing, titleVisibility: .visible, presenting: review) { value in
+        // A regular-width iPad popover can omit the Cancel action. Keep
+        // both choices visible and reachable with VoiceOver at every width.
+        .alert(cabinText("Clear saved website data?", "保存したサイトデータを消去しますか？", "要清除保存的网站数据吗？", "要清除已儲存的網站資料嗎？"),
+               isPresented: $clearing, presenting: review) { value in
             Button(cabinText("Clear and sign out", "消去してログアウト", "清除并退出登录", "清除並登出"), role: .destructive) {
                 defer { browser.cancelSiteClear(value); review = nil }
                 guard room.foreground, room.settingsAllowed, let route = room.overlay,

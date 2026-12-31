@@ -35,8 +35,14 @@ struct TalkPane: View {
                     .accessibilityLabel(cabinText("Next chat", "次のチャット", "下次对话", "下次對話"))
                 }
                 if !room.rightOccupied {
-                    RoomPanelActions(showSettings: showSettings, closeID: "chat.close") {
-                        room.move(to: .center)
+                    if room.local && room.tour == .sample {
+                        let source = room.sampleBackWidget
+                        RoomPanelActions(showSettings: showSettings, closeID: "chat.close",
+                                         backToWidgets: source != nil, close: room.sampleExitAction(backTo: source))
+                    } else {
+                        RoomPanelActions(showSettings: showSettings, closeID: "chat.close") {
+                            room.move(to: .center)
+                        }
                     }
                 }
             }
@@ -81,7 +87,7 @@ struct TalkPane: View {
                 Text(cabinText("Pair your Muse to talk, or explore a short example without a microphone.",
                                "Museを接続して話すか、マイクを使わずに短いサンプルを試せます。", "配对 Muse 即可交谈，或先试试无需麦克风的简短示例。", "配對 Muse 即可交談，或先試試不用麥克風的簡短範例。"))
                     .font(.body).foregroundStyle(.white.opacity(0.86))
-                Button(action: room.sample) {
+                Button(action: room.sampleButtonAction) {
                     Text(cabinText("Try a sample", "サンプルを試す", "试用示例", "試用範例"))
                 }.buttonStyle(CabinPill()).accessibilityIdentifier("chat.sample")
                 Button { room.present(.setup) } label: {
@@ -148,14 +154,14 @@ private struct SampleDialogue: View {
                         .accessibilityIdentifier("sample.prompt")
                     Text(samples[index].1).font(.title2.weight(.medium)).lineSpacing(4)
                         .accessibilityIdentifier("sample.answer")
-                    Button(cabinText("Try another", "ほかの例を見る", "换一个", "換一個")) { room.chooseSample(nil) }
+                    Button(cabinText("Try another", "ほかの例を見る", "换一个", "換一個"), action: room.sampleChoiceAction(nil))
                         .buttonStyle(CabinPill(primary: false))
                         .accessibilityIdentifier("sample.again")
                 } else {
                     Text(cabinText("Pick a question to see a sample reply.", "質問を選んで応答例を見てみましょう。", "选择一个问题，看看示例回答。", "選擇一個問題，看看範例回答。"))
                         .font(.title3.weight(.medium))
                     ForEach(samples.indices, id: \.self) { index in
-                        Button { room.chooseSample(index) } label: {
+                        Button(action: room.sampleChoiceAction(index)) {
                             HStack {
                                 Text(samples[index].0).font(.body.weight(.medium))
                                     .multilineTextAlignment(.leading)
@@ -174,7 +180,7 @@ private struct SampleDialogue: View {
         }
         .id(room.sampleAnswer)
         .scrollBounceBehavior(.basedOnSize)
-        Button(cabinText("Finish tour", "体験を終える", "结束导览", "結束導覽")) { room.move(to: .center) }
+        Button(cabinText("Finish tour", "体験を終える", "结束导览", "結束導覽"), action: room.sampleExitAction())
             .buttonStyle(CabinPill()).accessibilityIdentifier("sample.finish")
     }
 }

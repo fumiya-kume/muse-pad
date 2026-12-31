@@ -58,12 +58,14 @@ struct RoomSheet: View {
                         }.accessibilityLabel(cabinText("End conversation", "会話を終了", "结束对话", "結束對話"))
                     }
                 }
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(destination == .settings ? cabinText("Done", "完了", "完成", "完成") : cabinText("Cancel", "キャンセル", "取消", "取消")) {
-                        room.dismissReview(screen)
+                if destination != .memo {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(destination == .settings ? cabinText("Done", "完了", "完成", "完成") : cabinText("Cancel", "キャンセル", "取消", "取消")) {
+                            room.dismissReview(screen)
+                        }
+                        .accessibilityIdentifier("sheet.close")
+                        .keyboardShortcut(.cancelAction)
                     }
-                    .accessibilityIdentifier("sheet.close")
-                    .keyboardShortcut(.cancelAction)
                 }
             }
         }
@@ -86,6 +88,8 @@ struct RoomSheet: View {
 }
 
 struct RoomSettings: View {
+    static var pageTitle: String { cabinText("Settings", "設定", "设置", "設定") }
+
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
     @Environment(\.openURL) private var openURL
@@ -166,10 +170,12 @@ struct RoomSettings: View {
                         }
                     }
                     setting(cabinText("Conversation", "会話", "对话", "對話"), "waveform", bus.mediaSettings)
-                    setting(cabinText("Voice shortcuts", "音声操作", "语音快捷操作", "語音快捷操作"), "mic", bus.shortcutSettings)
+                    setting(cabinText("Voice shortcuts", "音声ショートカット", "语音快捷操作", "語音快捷操作"), "mic", bus.shortcutSettings)
+                        .accessibilityIdentifier("settings.shortcuts")
                     setting(cabinText("Music", "ミュージック", "音乐", "音樂"), "music.note", bus.musicSettings)
                     setting(cabinText("Phone", "スマートフォン", "手机", "手機"), "iphone", bus.phoneSettings)
                     setting(cabinText("Shared browser", "共有ブラウザ", "共享浏览器", "共享瀏覽器"), "safari", bus.browserSettings)
+                        .accessibilityIdentifier("settings.browser")
                     Toggle(cabinText("Lock microphone", "マイクをロック", "锁定麦克风", "鎖定麥克風"), isOn: $room.muted)
                         .accessibilityIdentifier("settings.mute")
                 } header: {
@@ -182,8 +188,8 @@ struct RoomSettings: View {
                     RoomLightPicker()
                     setting(cabinText("Backdrops and widgets", "背景とウィジェット",
                             "背景和小组件", "背景與小工具"), "photo.on.rectangle", bus.contentSettings)
-                    Toggle(cabinText("Allow Muse and shortcuts to adjust brightness", "Museと音声操作による明るさの変更を許可",
-                            "允许 Muse 和快捷操作调整亮度", "允許 Muse 與快捷操作調整亮度"),
+                    Toggle(cabinText("Allow Muse and voice shortcuts to adjust brightness", "Museと音声ショートカットによる明るさの変更を許可",
+                            "允许 Muse 和语音快捷操作调整亮度", "允許 Muse 與語音快捷操作調整亮度"),
                            isOn: Binding(get: { room.brightnessAllowed }, set: { value in
                         if !value {
                             room.brightnessAllowed = false
@@ -297,12 +303,16 @@ struct RoomSettings: View {
         .navigationDestination(isPresented: $showingReminders) {
             ReminderSettings(reminders: room.reminders)
         }
-        .navigationTitle(cabinText("Settings", "設定", "设置", "設定"))
+        .navigationTitle(Self.pageTitle)
     }
 
     @ViewBuilder private func setting(_ label: String, _ symbol: String, _ page: (() -> AnyView)?) -> some View {
         if let page {
-            NavigationLink { page().navigationTitle(label) } label: { Label(label, systemImage: symbol) }
+            NavigationLink { page().navigationTitle(label) } label: {
+                Label(label, systemImage: symbol)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -630,6 +640,35 @@ enum PairingStep: Equatable {
     }
 
     func updateUIViewController(_ observer: Observer, context: Context) {}
+}
+
+struct PairingTokenLinks: View {
+    var language: CabinLanguage = .current
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 22) { links }.fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 8) { links }
+        }
+        .buttonStyle(.borderless)
+        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder private var links: some View {
+        link(language.select("Review SDK terms", "SDK利用規約を確認", "查看 SDK 条款", "檢視 SDK 條款"),
+             destination: URL(string: "https://gadgets.muse.ai/sdk-terms")!, id: "setup.sdkTerms")
+        link(language.select("Get your personal SDK token", "自分のSDKトークンを取得", "获取个人 SDK 令牌", "取得個人 SDK 權杖"),
+             destination: URL(string: "https://gadgets.muse.ai/settings/sdk-tokens")!, id: "setup.getToken")
+    }
+
+    private func link(_ title: String, destination: URL, id: String) -> some View {
+        Link(title, destination: destination)
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: 44)
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilityIdentifier(id)
+    }
 }
 
 struct PairingTokenStatus: View {
@@ -1081,17 +1120,6 @@ struct PairingSteps: View {
         }
     }
 
-    @ViewBuilder private var tokenLinks: some View {
-        Link(cabinText("Review SDK terms", "SDK利用規約を確認", "查看 SDK 条款", "檢視 SDK 條款"),
-             destination: URL(string: "https://gadgets.muse.ai/sdk-terms")!)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(minHeight: 44)
-        Link(cabinText("Get your personal SDK token", "自分のSDKトークンを取得", "获取个人 SDK 令牌", "取得個人 SDK 權杖"),
-             destination: URL(string: "https://gadgets.muse.ai/settings/sdk-tokens")!)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(minHeight: 44)
-    }
-
     private var secureToken: some View {
         let session = draft.id
         let prompt = cabinText("Paste or type your personal SDK token", "個人用SDKトークンを入力またはペースト",
@@ -1144,12 +1172,7 @@ struct PairingSteps: View {
                            "別のスマートフォンでMuseにサインインします。両方の端末をインターネットに接続してください。設定中はBluetoothでこのiPadを見つけます。",
                            "请在另一部手机上登录 Muse。两台设备都需要联网。设置时，手机通过蓝牙查找这台 iPad。", "請在另一部手機上登入 Muse。兩部裝置都需要連上網際網路。設定時，手機透過藍牙尋找這部 iPad。"))
                 .fixedSize(horizontal: false, vertical: true)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 22) { tokenLinks }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 8) { tokenLinks }
-            }
-            .buttonStyle(.borderless)
-            .accessibilityElement(children: .contain)
+            PairingTokenLinks()
         }
         Section {
             if saved {

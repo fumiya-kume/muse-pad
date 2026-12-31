@@ -138,8 +138,18 @@ enum NativeCard {
     }
     @Published private(set) var displayWindow: UUID?
     private var hadRegistration = false
-    @Published var resting = CabinRest.awake
-    @Published var tour = LocalTour.off
+    @Published var resting = CabinRest.awake {
+        didSet { if oldValue != resting { tourVisit = UUID() } }
+    }
+    @Published var tour = LocalTour.off {
+        didSet {
+            if oldValue == .sample, tour != .sample {
+                sampleOrigin = nil
+                sampleAnswer = nil
+            }
+        }
+    }
+    private var sampleOrigin: String?
     @Published var sampleAnswer: Int?
     @Published var chosen = NativeCard.today
     @Published var toast: String? {
@@ -323,12 +333,15 @@ enum NativeCard {
         !rightOccupied && bus.panel == .chat && shownWidget?.right == true && bus.selectedWidget == chosen
     }
     var nextCards: [String] {
+        // Saving or clearing a real memo must not reorder the tour's pages.
+        // The ordinary room still puts a saved memo just after the player.
+        let pinned = !bus.memo.isEmpty && tour == .off
         var items = [String]()
         if bus.player != nil { items.append(NativeCard.player) }
-        if !bus.memo.isEmpty { items.append(NativeCard.memo) }
+        if pinned { items.append(NativeCard.memo) }
         items += bus.widgets.map(\.id)
         items += [NativeCard.today, NativeCard.timer]
-        if bus.memo.isEmpty { items.append(NativeCard.memo) }
+        if !pinned { items.append(NativeCard.memo) }
         return items
     }
 
@@ -1259,7 +1272,10 @@ enum NativeCard {
     func move(to panel: RoomPanel, deliberate: Bool = true, preferScheduled: Bool = true) {
         guard !rightOccupied, !deciding, !bus.browserVisible else { return }
         cardVisit = UUID()
-        let pick = deliberate && preferScheduled && bus.panel != panel && !editingDraft ?
+        let enteringSample = deliberate && local && !bus.phoneBusy && panel == .chat &&
+            bus.panel == .widgets && tour == .widgets
+        let source = enteringSample ? bus.selectedWidget : nil
+        let pick = deliberate && preferScheduled && !enteringSample && bus.panel != panel && !editingDraft ?
             preferredCard(on: panel) : nil
         if panel != .chat && bus.media.noteRecording { bus.endCall() }
         if bus.panel == .center && panel != .center { tourVisit = UUID() }
@@ -1272,7 +1288,10 @@ enum NativeCard {
         }
         if panel == .center || !local || bus.phoneBusy { tour = .off; sampleAnswer = nil }
         if panel == .widgets, tour == .sample { tour = .widgets }
-        if panel == .chat, tour == .widgets { tour = .sample }
+        if panel == .chat, tour == .widgets {
+            sampleOrigin = source
+            tour = .sample
+        }
         bus.panel = panel
         bus.selectedWidget = panel == .widgets ? chosen : pick
     }
@@ -1307,6 +1326,51 @@ enum NativeCard {
         open(NativeCard.today)
         guard bus.panel == .widgets, bus.selectedWidget == NativeCard.today else { return }
         tour = .widgets
+    }
+
+    /// Only a sample opened from a widget gets a Back button. A direct
+    /// example in the local chat pane has no widget navigation history.
+    var sampleBackWidget: String? {
+        guard local, tour == .sample, let sampleOrigin, nextCards.contains(sampleOrigin) else { return nil }
+        return sampleOrigin
+    }
+
+    /// Retire delayed actions on navigation, rest, calls or an access change.
+    /// A fresh visit can have the same panel, widget and question as the last.
+    private func sampleAction(_ perform: @escaping @MainActor (RoomController) -> Void) -> @MainActor () -> Void {
+        let visit = cardVisit
+        let entry = tourVisit
+        let session = accessSession
+        let mode = tour
+        return { [weak self] in
+            guard let self, self.localExampleVisible, !self.rightWidget, self.tour == mode,
+                  self.cardVisit == visit, self.tourVisit == entry, self.accessSession == session else { return }
+            perform(self)
+        }
+    }
+
+    var sampleButtonAction: @MainActor () -> Void {
+        sampleAction { $0.sample() }
+    }
+
+    func sampleChoiceAction(_ index: Int?) -> @MainActor () -> Void {
+        let answer = sampleAnswer
+        return sampleAction { room in
+            guard room.sampleAnswer == answer else { return }
+            room.chooseSample(index)
+        }
+    }
+
+    func sampleExitAction(backTo widget: String? = nil) -> @MainActor () -> Void {
+        sampleAction { room in
+            guard room.tour == .sample, room.bus.panel == .chat, !room.bus.phoneBusy else { return }
+            if let widget {
+                guard widget == room.sampleBackWidget else { return }
+                room.open(widget)
+            } else {
+                room.move(to: .center)
+            }
+        }
     }
 
     func sample() {

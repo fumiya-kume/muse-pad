@@ -30,6 +30,15 @@ struct CardIndicator: Equatable, Identifiable {
         return cards.map { CardIndicator(id: $0, selected: room.chosen == $0, full: room.fullCard($0)) }
     }
 
+    static func position(_ dots: [Self], in language: CabinLanguage = .current) -> String {
+        guard let index = dots.firstIndex(where: \.selected) else { return "" }
+        let size = dots[index].full ? language.select("Tall", "縦長", "高卡片", "高卡片")
+                                    : language.select("Short", "標準", "矮卡片", "矮卡片")
+        let page = index + 1
+        return language.select("\(page) of \(dots.count), \(size)", "\(dots.count)枚中\(page)枚目、\(size)",
+                               "第 \(page) 个，共 \(dots.count) 个，\(size)", "第 \(page) 個，共 \(dots.count) 個，\(size)")
+    }
+
     var height: CGFloat { full ? 11 : 5 }
 }
 
@@ -65,9 +74,13 @@ struct WidgetPane: View {
     }
 
     var body: some View {
+        let dots = item == nil ? CardIndicator.entries(room) : []
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 10) {
                 Text(title).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.65)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("widgets.title")
+                    .accessibilityValue(CardIndicator.position(dots))
                 if room.tour == .widgets {
                     if typography.isAccessibilitySize {
                         Image(systemName: "sparkles").font(.system(size: 20, weight: .medium))
@@ -85,7 +98,7 @@ struct WidgetPane: View {
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                     .id(key)
-                if room.nextCards.count > 1 && item == nil { pageControls }
+                if !dots.isEmpty { pageControls(dots) }
             }
             if item == nil { WidgetQuickActions(key: key) }
         }
@@ -106,14 +119,9 @@ struct WidgetPane: View {
         }
     }
 
-    private var pageControls: some View {
+    private func pageControls(_ dots: [CardIndicator]) -> some View {
         let shown = RoomCardPosition(room)
-        let dots = CardIndicator.entries(room)
-        let position = (dots.firstIndex(where: \.selected) ?? 0) + 1
         let ideal = dots.reduce(CGFloat(0)) { $0 + $1.height + 5 }
-        let size = room.fullCard(key) ? cabinText("Tall", "縦長", "高卡片", "高卡片") : cabinText("Short", "標準", "矮卡片", "矮卡片")
-        let value = cabinText("\(position) of \(dots.count), \(size)", "\(dots.count)枚中\(position)枚目、\(size)",
-                "第 \(position) 个，共 \(dots.count) 个，\(size)", "第 \(position) 個，共 \(dots.count) 個，\(size)")
         return VStack(spacing: 0) {
             Button { shown.turn(.previous, in: room) } label: {
                 Image(systemName: "chevron.up").font(.system(size: 19, weight: .semibold))
@@ -121,7 +129,6 @@ struct WidgetPane: View {
             }
             .accessibilityIdentifier("widgets.previous")
             .accessibilityLabel(cabinText("Previous widget", "前のウィジェット", "上一个小组件", "上一個小工具"))
-            .accessibilityValue(value)
             GeometryReader { box in
                 let scale = min(1, max(0, box.size.height) / max(1, ideal))
                 VStack(spacing: 5 * scale) {
@@ -141,7 +148,6 @@ struct WidgetPane: View {
             }
             .accessibilityIdentifier("widgets.next")
             .accessibilityLabel(cabinText("Next widget", "次のウィジェット", "下一个小组件", "下一個小工具"))
-            .accessibilityValue(value)
         }
         .font(.headline)
         .buttonStyle(.plain)
@@ -159,7 +165,7 @@ struct WidgetQuickActions: View {
             shortcut(NativeCard.timer, "timer", cabinText("Timer", "タイマー", "计时器", "計時器"))
             shortcut(NativeCard.memo, "square.and.pencil", cabinText("Memo", "メモ", "备忘", "備忘"))
             if room.tour == .widgets {
-                Button(action: room.sample) {
+                Button(action: room.sampleButtonAction) {
                     Image(systemName: "bubble.left.and.bubble.right.fill")
                         .font(.system(size: 20, weight: .medium))
                         .frame(width: 44, height: 44)
@@ -212,12 +218,16 @@ private struct TodayCard: View {
     let date: Date
 
     var body: some View {
+        let week = CabinWeek(containing: date)
         CardScrollView {
             VStack(alignment: .leading, spacing: 15) {
-                Text(date.formatted(.dateTime.month(.wide).year()))
+                Text(week.heading)
                     .font(.title3.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("widgets.week")
                 HStack(spacing: 2) {
-                    ForEach(days, id: \.self) { day in
+                    ForEach(week.days, id: \.self) { day in
                         let selected = Calendar.autoupdatingCurrent.isDate(day, inSameDayAs: date)
                         VStack(spacing: 6) {
                             Text(day.formatted(.dateTime.weekday(.narrow)))
@@ -254,12 +264,6 @@ private struct TodayCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollBounceBehavior(.basedOnSize)
-    }
-
-    private var days: [Date] {
-        let calendar = Calendar.autoupdatingCurrent
-        let start = calendar.dateInterval(of: .weekOfYear, for: date)?.start ?? date
-        return (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
     }
 }
 
@@ -382,15 +386,55 @@ private struct MemoFace: View {
     }
 }
 
+/// Keep both actions outside the scrolling form and the navigation toolbar.
+/// One pair serves touch, VoiceOver and hardware keyboards at every width.
+struct MemoEditorActions: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    var language = CabinLanguage.current
+    let cancel: () -> Void
+    let save: () -> Void
+
+    var body: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 12))
+        layout {
+            Button(action: cancel) {
+                label(language.select("Cancel", "キャンセル", "取消", "取消"))
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("sheet.close")
+            .keyboardShortcut(.cancelAction)
+            Button(action: save) {
+                label(language.select("Save", "保存", "保存", "儲存"))
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("memo.save")
+            .keyboardShortcut("s", modifiers: .command)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.regularMaterial)
+    }
+
+    private func label(_ title: String) -> some View {
+        Text(verbatim: title)
+            .font(.headline)
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+    }
+}
+
+@MainActor
 struct MemoEditor: View {
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
     @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var draft = ""
-    @State private var access: MemoAccess?
-    @State private var saving = false
-    @State private var failure = false
-    @FocusState private var focus: Bool
+    @StateObject private var edit = MemoEditingSession()
+
+    private func cancel() { edit.cancel(in: room) }
 
     // Give Clear its own hit area inside the Form. The count is a separate
     // read-only element, never a second way to erase the draft.
@@ -400,9 +444,7 @@ struct MemoEditor: View {
             : AnyLayout(HStackLayout(spacing: 12))
         return layout {
             Button(role: .destructive) {
-                guard !saving, let access, access == room.memoAccess else { return }
-                draft = ""
-                failure = false
+                edit.replace("", in: room)
             } label: {
                 Text(cabinText("Clear", "消去", "清除", "清除"))
                     .fixedSize(horizontal: false, vertical: true)
@@ -410,9 +452,9 @@ struct MemoEditor: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.bordered)
-            .disabled(draft.isEmpty || saving || access == nil || access != room.memoAccess)
+            .disabled(edit.text.isEmpty)
             .accessibilityIdentifier("memo.clear")
-            Text(verbatim: "\(draft.count) / 200")
+            Text(verbatim: "\(edit.text.count) / 200")
                 .monospacedDigit().foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: typeSize.isAccessibilitySize ? .leading : .trailing)
                 .accessibilityIdentifier("memo.count")
@@ -420,12 +462,11 @@ struct MemoEditor: View {
         .accessibilityElement(children: .contain)
     }
 
-    var body: some View {
+    private var form: some View {
         Form {
             Section {
-                TextEditor(text: $draft)
+                TextEditor(text: Binding(get: { edit.text }, set: { edit.replace($0, in: room) }))
                     .frame(minHeight: 140)
-                    .focused($focus)
                     .accessibilityLabel(cabinText("Memo", "メモ", "备忘", "備忘"))
                     .accessibilityIdentifier("memo.input")
                 draftControls
@@ -433,43 +474,40 @@ struct MemoEditor: View {
                 Text(cabinText("Saved on this iPad and visible in the room.", "このiPadに保存して部屋に表示します。",
                         "保存在这台 iPad 上，房间里的人都能看到。", "儲存在這部 iPad 上，房間裡的人都能看到。"))
             }
-            if failure {
+            if edit.failed {
                 Text(cabinText("Couldn’t save this memo. Check storage and retry.",
                                "保存できませんでした。空き容量を確認して、もう一度お試しください。", "无法保存备忘。请检查储存空间后重试。", "無法儲存備忘。請檢查儲存空間後重試。"))
                     .foregroundStyle(.red)
+                    .accessibilityIdentifier("memo.error")
             }
         }
-        .onAppear {
-            guard let current = room.memoAccess else { return }
-            access = current
-            draft = bus.memo
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            MemoEditorActions(cancel: cancel) {
+                Task { await edit.save(in: room) }
+            }
+            form
         }
-        .onDisappear {
-            draft = ""
-            access = nil
-        }
-        .onChange(of: draft) { _, latest in
-            if latest.count > 200 { draft = String(latest.prefix(200)) }
-        }
+        .disabled(!edit.isCurrent(in: room) || edit.saving)
+        .accessibilityElement(children: .contain)
+        .accessibilityAction(.escape, cancel)
+        .interactiveDismissDisabled(edit.blocksDismissal)
+        .onChange(of: room.memoAccess, initial: true) { _, _ in edit.reconcile(in: room) }
+        .onChange(of: bus.link.owner) { _, _ in edit.reconcile(in: room) }
+        .onDisappear { edit.reconcile(in: room) }
         .navigationTitle(cabinText("Memo", "メモ", "备忘", "備忘"))
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button(cabinText("Save", "保存", "保存", "儲存")) {
-                    guard let access, access == room.memoAccess else { return }
-                    saving = true
-                    let text = draft
-                    Task {
-                        do {
-                            try await room.saveMemo(text, for: access)
-                            focus = false
-                        } catch { failure = true }
-                        saving = false
-                    }
-                }
-                .disabled(saving || access == nil || access != room.memoAccess)
-                .accessibilityIdentifier("memo.save")
-                .keyboardShortcut("s", modifiers: .command)
+        .alert(cabinText("Discard changes to this memo?", "メモの変更を破棄しますか？",
+                         "要放弃对备忘的更改吗？", "要捨棄對備忘的更改嗎？"),
+               isPresented: $edit.confirmingDiscard, presenting: edit.access) { displayed in
+            Button(cabinText("Keep editing", "編集を続ける", "继续编辑", "繼續編輯"), role: .cancel) {}
+                .accessibilityIdentifier("memo.keepEditing")
+            Button(cabinText("Discard changes", "変更を破棄", "放弃更改", "捨棄更改"), role: .destructive) {
+                edit.discard(displayed, in: room)
             }
+            .accessibilityIdentifier("memo.discard")
         }
     }
 }
