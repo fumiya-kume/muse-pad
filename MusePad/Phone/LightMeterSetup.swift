@@ -1,5 +1,6 @@
 #if os(iOS)
 import Combine
+import CoreBluetooth
 import Foundation
 
 private extension MeterOption {
@@ -35,6 +36,19 @@ private extension MeterOption {
     private var task: Task<Void, Never>?
     private var reading: MeterReading?
     private var canUse: (@MainActor () -> Bool)?
+
+    /// The system permission sheet can interrupt a scan. Its old results
+    /// must stay discarded, but a refusal still needs an explanation.
+    func visibleFailure(for authorization: CBManagerAuthorization) -> MeterIssue? {
+        guard !scanning, !testing else { return nil }
+        if let blocked = MeterIssue.beforeUse(authorization, searching: true) { return blocked }
+        guard let failure else { return nil }
+        switch failure {
+        case .bluetooth(.denied), .bluetooth(.restricted), .bluetooth(.undecided):
+            return MeterIssue.beforeUse(authorization, searching: false)
+        default: return failure
+        }
+    }
 
     func dismiss() {
         visit = UUID()
@@ -132,7 +146,10 @@ private extension MeterOption {
         guard phone.canConfigure, phone.device.foreground(), !testing,
               options.contains(option) || phone.archive.lightSensor == option.id else { return }
         dismiss()
-        guard phone.environment.source.meterAllowed() else { failure = .permission; return }
+        guard phone.environment.source.meterAllowed() else {
+            failure = .bluetooth(.refusal(CBManager.authorization))
+            return
+        }
         let token = visit
         let allowed = permission(phone)
         let current: @MainActor () -> Bool = { [weak phone] in

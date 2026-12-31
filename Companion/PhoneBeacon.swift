@@ -77,6 +77,47 @@ enum PhoneNoteFeedback {
     }
 }
 
+/// The permission sheet may temporarily retire the peripheral. It cannot
+/// create a new two-minute window or authorize another manual attempt.
+struct PhoneBeaconPrompt {
+    struct Window: Equatable {
+        let limit: ContinuousClock.Instant
+        let deadline: Date
+        init(at now: ContinuousClock.Instant = .now, date: Date = .now) {
+            limit = now.advanced(by: .seconds(120))
+            deadline = date.addingTimeInterval(120)
+        }
+        func expired(at now: ContinuousClock.Instant = .now, date: Date = .now) -> Bool {
+            now >= limit || date >= deadline
+        }
+    }
+
+    enum Answer: Equatable {
+        case resume(Window), blocked(NearbyBluetoothIssue), expired
+    }
+
+    private var pending: Window?
+
+    mutating func begin(_ authorization: CBManagerAuthorization, window: Window) {
+        pending = authorization == .notDetermined ? window : nil
+    }
+
+    func holding(during phase: ScenePhase, unlocked: Bool) -> Self {
+        phase == .inactive && unlocked ? self : Self()
+    }
+
+    mutating func cancel() { pending = nil }
+
+    mutating func consume(_ authorization: @autoclosure () -> CBManagerAuthorization,
+                          at now: ContinuousClock.Instant = .now, date: Date = .now) -> Answer? {
+        guard let window = pending else { return nil }
+        pending = nil
+        guard !window.expired(at: now, date: date) else { return .expired }
+        if let issue = NearbyBluetoothIssue.beforeUse(authorization(), mayRequest: false) { return .blocked(issue) }
+        return .resume(window)
+    }
+}
+
 /// A foreground-only GATT peripheral. A visible, manually started session is
 /// required even after pairing. A central must prove its key on every poll.
 /// The peripheral manager delivers every delegate callback on its explicit
@@ -86,6 +127,7 @@ enum PhoneNoteFeedback {
     @Published private(set) var identity: NearbyIdentity?
     @Published private(set) var comparison: String?
     @Published private(set) var status = ""
+    @Published private(set) var needsSettings = false
     @Published private(set) var running = false
     @Published private(set) var live = false
     @Published private(set) var allowsNotes = false
@@ -109,7 +151,8 @@ enum PhoneNoteFeedback {
     @Published private var noteFeedback = PhoneNoteFeedback.activity
     var noteStatus: String { noteFeedback.text(outbox: outbox, pending: pending, live: live, at: .now) }
     @Published private(set) var lastSeen: Date?
-    @Published private(set) var deadline: Date?
+    @Published private var window: PhoneBeaconPrompt.Window?
+    var deadline: Date? { window?.deadline }
     private let storage = NearbyStorage()
     private let channel = CBUUID(string: NearbyWire.exchange)
     private let serviceID = CBUUID(string: NearbyWire.service)
@@ -123,14 +166,17 @@ enum PhoneNoteFeedback {
     private var lastSent: ContinuousClock.Instant?
     private var watch: Task<Void, Never>?
     private var withdrawal: UUID?
-    private var permittedUntil: ContinuousClock.Instant?
-    private var requestedRadio = false
+    private var prompt = PhoneBeaconPrompt()
 
     func change(_ phase: ScenePhase) {
-        foreground = phase == .active && UIApplication.shared.isProtectedDataAvailable
+        let unlocked = UIApplication.shared.isProtectedDataAvailable
+        foreground = phase == .active && unlocked
         if !foreground {
-            if phase == .background { requestedRadio = false }
+            // Preserve only an outstanding first-use question. An explicit
+            // stop, a lock or a trip to Settings requires a new manual start.
+            let waiting = prompt.holding(during: phase, unlocked: unlocked)
             stop()
+            prompt = waiting
             identity = nil
             return
         }
@@ -146,22 +192,42 @@ enum PhoneNoteFeedback {
                                "ロックを解除して再試行してください。登録情報が壊れている場合は両方の端末で解除してください。",
                       "请解锁后重试。如果保存的配对信息已损坏，请在两台设备上移除配对。", "請解鎖後再試一次。若已儲存的配對資訊損毀，請在兩部裝置上移除配對。")
         }
-        if requestedRadio {
-            requestedRadio = false
-            if CBManager.authorization == .allowedAlways { start() }
+        guard !storageLocked else { prompt.cancel(); return }
+        if !running, let answer = prompt.consume(CBManager.authorization) {
+            switch answer {
+            case .resume(let original): begin(mayRequest: false, resuming: original)
+            case .blocked(let issue): reportBluetoothIssue(issue)
+            case .expired: status = NearbyBluetoothIssue.expired
+            }
         }
     }
 
-    func start() {
+    func start() { begin(mayRequest: true) }
+
+    /// A stale authorization callback cannot displace a new session.
+    func reportBluetoothIssue(_ issue: NearbyBluetoothIssue) {
+        guard !running, !storageLocked else { return }
+        needsSettings = issue.offersSettings
+        status = issue.explanation(on: .iPhone)
+    }
+
+    private func begin(mayRequest: Bool, resuming: PhoneBeaconPrompt.Window? = nil) {
         guard foreground, !running, !storageLocked, UIApplication.shared.isProtectedDataAvailable else { return }
+        guard resuming?.expired() != true else { status = NearbyBluetoothIssue.expired; return }
+        let authorization = CBManager.authorization
+        if let issue = NearbyBluetoothIssue.beforeUse(authorization, mayRequest: mayRequest) {
+            reportBluetoothIssue(issue)
+            return
+        }
+        needsSettings = false
         running = true
         accepted = identity != nil
         sessionName = "MP-" + String(UUID().uuidString.prefix(4))
         status = cabinText("Starting Bluetooth…", "Bluetoothを準備中…", "正在启动蓝牙…", "正在啟動藍牙…")
         noteFeedback = .activity
-        requestedRadio = CBManager.authorization == .notDetermined
-        permittedUntil = ContinuousClock.now.advanced(by: .seconds(120))
-        deadline = Date.now.addingTimeInterval(120)
+        let original = resuming ?? PhoneBeaconPrompt.Window()
+        window = original
+        prompt.begin(authorization, window: original)
         let options = [CBPeripheralManagerOptionShowPowerAlertKey: false]
         manager = CBPeripheralManager(delegate: self, queue: .main, options: options)
         watch = Task { [weak self] in
@@ -173,6 +239,8 @@ enum PhoneNoteFeedback {
     }
 
     func stop(_ reason: String? = nil) {
+        prompt.cancel()
+        needsSettings = false
         discardInput()
         resetDial()
         callConsent = CompanionCallConsent()
@@ -198,8 +266,7 @@ enum PhoneNoteFeedback {
         sessionName = ""
         lastSent = nil
         lease.revoke()
-        permittedUntil = nil
-        deadline = nil
+        window = nil
         if pending != nil {
             noteFeedback = .outcome(cabinText("No receipt. Check the iPad before resending.", "受領を確認できません。再送前にiPadで確認してください。",
                       "未收到回执，请在重新发送前检查 iPad。", "未收到回條，請在重新傳送前查看 iPad。"))
@@ -214,7 +281,6 @@ enum PhoneNoteFeedback {
     }
 
     func forget() {
-        requestedRadio = false
         stop()
         identity = nil
         lastSeen = nil
@@ -370,7 +436,7 @@ enum PhoneNoteFeedback {
         stop()
         // Continue the visible foreground session only. A manual stop, app
         // suspension or permission loss clears the queue immediately.
-        start()
+        begin(mayRequest: false)
         guard running else { return }
         outbox.interrupted(scope: scope, at: .now)
         if let item, item.recovery == nil, let created, let lastSeen, created >= lastSeen {
@@ -393,12 +459,20 @@ enum PhoneNoteFeedback {
     }
 
     private var withinWindow: Bool {
-        if let permittedUntil, ContinuousClock.now >= permittedUntil { return false }
+        if window?.expired() == true { return false }
         if let lastSent, ContinuousClock.now >= lastSent.advanced(by: NearbyWire.responseLimit) { return false }
         return !live || lease.present(at: .now)
     }
 
+    /// The first radio callback may arrive before the next watchdog tick.
+    private func expireSearchIfNeeded() -> Bool {
+        guard window?.expired() == true else { return false }
+        stop(NearbyBluetoothIssue.expired)
+        return true
+    }
+
     private func checkExpiry() {
+        guard !expireSearchIfNeeded() else { return }
         if !withinWindow || !UIApplication.shared.isProtectedDataAvailable {
             interrupted()
         } else if !outbox.notes.isEmpty && !outbox.waiting(at: .now) && !outbox.delivering(at: .now) {
@@ -409,32 +483,32 @@ enum PhoneNoteFeedback {
     }
 
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
-        guard peripheral === manager, running, foreground else { return }
+        guard peripheral === manager, running, foreground, !expireSearchIfNeeded() else { return }
         switch peripheral.state {
         case .poweredOn:
-            requestedRadio = false
+            prompt.cancel()
             let endpoint = CBMutableCharacteristic(type: channel, properties: [.read, .write],
                                                    value: nil, permissions: [.readable, .writeable])
             let service = CBMutableService(type: serviceID, primary: true)
             service.characteristics = [endpoint]
             peripheral.add(service)
         case .unauthorized:
-            requestedRadio = false
-            stop(cabinText("Allow Bluetooth in iPhone Settings.", "iPhoneの設定でBluetoothを許可してください。",
-                      "请在 iPhone 设置中允许使用蓝牙。", "請在 iPhone 設定中允許使用藍牙。"))
+            stop()
+            reportBluetoothIssue(.refusal(CBManager.authorization))
         case .poweredOff:
-            stop(cabinText("Turn on Bluetooth, then retry.", "Bluetoothをオンにして再試行してください。", "请打开蓝牙后重试。", "請開啟藍牙後再試一次。"))
+            stop(NearbyBluetoothIssue.off.explanation(on: .iPhone))
         case .unsupported:
             stop(cabinText("Bluetooth LE is unavailable on this device.", "この端末ではBluetooth LEを使用できません。",
                       "此设备无法使用低功耗蓝牙。", "此裝置無法使用低耗電藍牙。"))
         case .unknown, .resetting:
             if centralID != nil { stop(cabinText("Bluetooth interrupted.", "Bluetoothが中断されました。", "蓝牙已中断。", "藍牙已中斷。")) }
-        @unknown default: stop(cabinText("Bluetooth unavailable.", "Bluetoothを使用できません。", "蓝牙不可用。", "藍牙無法使用。"))
+            else { status = NearbyBluetoothIssue.waitingForState }
+        @unknown default: stop(NearbyBluetoothIssue.unavailable.explanation(on: .iPhone))
         }
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
-        guard peripheral === manager, foreground, running else { return }
+        guard peripheral === manager, foreground, running, !expireSearchIfNeeded() else { return }
         guard error == nil, service.uuid == serviceID else {
             stop(cabinText("Unable to start. Retry on this iPhone.", "開始できません。このiPhoneでやり直してください。",
                       "无法启动。请在这台 iPhone 上重试。", "無法啟動。請在這部 iPhone 上再試一次。"))
@@ -445,7 +519,7 @@ enum PhoneNoteFeedback {
     }
 
     func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
-        guard peripheral === manager, running, foreground else { return }
+        guard peripheral === manager, running, foreground, !expireSearchIfNeeded() else { return }
         if error != nil { stop(cabinText("Discovery unavailable.", "検出機能を利用できません。", "无法被发现。", "無法被找到。")); return }
         status = cabinText("Choose this session on the iPad.", "iPadでこのセッションを選んでください。",
                   "请在 iPad 上选择此次配对会话。", "請在 iPad 上選擇此配對工作階段。")
@@ -529,8 +603,7 @@ enum PhoneNoteFeedback {
             }
             live = true
             lastSeen = .now
-            permittedUntil = nil
-            deadline = nil
+            window = nil
             status = cabinText("Verified iPad nearby", "登録したiPadを確認済み", "已确认 iPad 在附近", "已確認 iPad 在附近")
             let requestedCalls = wasLive && verifiedInForeground ? frame.pauseScope : nil
             if requestedCalls != callConsent.scope {

@@ -1,7 +1,77 @@
 import XCTest
+#if os(iOS)
+import CoreBluetooth
+#endif
 @testable import MusePad
 
 final class NearbyTests: XCTestCase {
+    func testThePhoneSearchExpiresAtEitherOriginalDeadline() {
+        let now = ContinuousClock.now
+        let date = Date(timeIntervalSinceReferenceDate: 1_000)
+        for automatic in [true, false] {
+            let window = PhoneSearchWindow(automatic: automatic, at: now, date: date)
+            let seconds = automatic ? 15 : 120
+            XCTAssertEqual(window.displayDeadline, date.addingTimeInterval(Double(seconds)))
+            XCTAssertEqual(window.deadline, now.advanced(by: .seconds(seconds)))
+            XCTAssertFalse(window.expired(at: now.advanced(by: .seconds(seconds - 1)),
+                                          date: window.displayDeadline.addingTimeInterval(-1)))
+            XCTAssertTrue(window.expired(at: window.deadline, date: date.addingTimeInterval(-600)))
+            XCTAssertTrue(window.expired(at: now, date: window.displayDeadline))
+        }
+    }
+
+    #if os(iOS)
+    @MainActor func testBluetoothRefusalDoesNotStartDiscoveryAndOnlyDenialOffersSettings() {
+        let radio = PhoneRadio()
+        var stops = 0
+        radio.stopped = { stops += 1 }
+        let outcomes: [(CBManagerAuthorization, NearbyBluetoothIssue)] = [
+            (.denied, .denied), (.restricted, .restricted), (.notDetermined, .undecided),
+            (.allowedAlways, .unavailable)
+        ]
+        for (authorization, issue) in outcomes {
+            radio.reportBluetoothRefusal(authorization)
+            XCTAssertEqual(radio.status, issue.explanation(on: .iPad))
+            XCTAssertEqual(radio.needsSettings, authorization == .denied)
+            XCTAssertFalse(radio.running)
+            XCTAssertFalse(radio.live)
+            XCTAssertNil(radio.deadline)
+        }
+        radio.reportBluetoothRefusal(.denied)
+        radio.reportBluetoothExpiry()
+        XCTAssertFalse(radio.needsSettings)
+        XCTAssertEqual(radio.status, NearbyBluetoothIssue.expired)
+        XCTAssertFalse(radio.running)
+        radio.reportBluetoothRefusal(.denied)
+        radio.stop()
+        XCTAssertFalse(radio.needsSettings)
+        XCTAssertNotEqual(radio.status, NearbyBluetoothIssue.denied.explanation(on: .iPad))
+        XCTAssertEqual(stops, 0)
+    }
+
+    func testManualDiscoveryMayAskOnlyWhileUndecidedAndGuidanceSeparatesRadioPower() {
+        for manual in [true, false] {
+            XCTAssertNil(NearbyBluetoothIssue.beforeUse(.allowedAlways, mayRequest: manual))
+            XCTAssertEqual(NearbyBluetoothIssue.beforeUse(.denied, mayRequest: manual), .denied)
+            XCTAssertEqual(NearbyBluetoothIssue.beforeUse(.restricted, mayRequest: manual), .restricted)
+            XCTAssertEqual(NearbyBluetoothIssue.beforeUse(.notDetermined, mayRequest: manual), manual ? nil : .undecided)
+        }
+        let issues: [NearbyBluetoothIssue] = [.denied, .restricted, .undecided, .off, .unavailable]
+        for language in CabinLanguage.allCases {
+            let settings = language.select("Settings", "設定", "设置", "設定")
+            let restriction = language.select("restricted", "制限", "限制", "限制")
+            let descriptions = issues.map { $0.explanation(on: .iPad, in: language) }
+            XCTAssertEqual(Set(descriptions).count, issues.count)
+            for (issue, text) in zip(issues, descriptions) {
+                XCTAssertEqual(text.contains(settings), issue == .denied)
+                XCTAssertEqual(text.contains(restriction), issue == .restricted)
+                XCTAssertTrue(text.contains(language.select("Bluetooth", "Bluetooth", "蓝牙", "藍牙")))
+                XCTAssertFalse(text.contains("iPhone"))
+            }
+        }
+    }
+    #endif
+
     func testSmallMTUAndOrder() throws {
         let data = Data(repeating: 0x8D, count: 512)
         let parts = try NearbyWire.split(data, writeLimit: 20)
@@ -215,3 +285,109 @@ final class NearbyTests: XCTestCase {
     }
     #endif
 }
+
+#if os(iOS)
+extension NearbyTests {
+    func testBluetoothReturnOnlyConsumesTheFirstResultForTheOriginalSettingsVisit() {
+        let now = ContinuousClock.now
+        let visit = UUID()
+        let window = PhoneSearchWindow(automatic: false, at: now)
+        var pending = PhoneBluetoothReturn()
+        var reads = 0
+        func answer(_ result: CBManagerAuthorization) -> CBManagerAuthorization {
+            reads += 1
+            return result
+        }
+
+        let results: [CBManagerAuthorization] = [.denied, .restricted, .notDetermined]
+        for result in results {
+            pending.begin(.notDetermined, visit: visit, window: window)
+            guard case .refusal(let reported)? = pending.consume(visit: visit, at: now, authorization: answer(result)) else {
+                XCTFail("A refusal must not continue the search.")
+                continue
+            }
+            XCTAssertEqual(reported, result)
+            XCTAssertNil(pending.consume(visit: visit, at: now, authorization: answer(.allowedAlways)))
+        }
+        XCTAssertEqual(reads, results.count)
+
+        for current in [nil, UUID()] as [UUID?] {
+            pending.begin(.notDetermined, visit: visit, window: window)
+            XCTAssertNil(pending.consume(visit: current, at: now, authorization: answer(.allowedAlways)))
+            XCTAssertNil(pending.consume(visit: visit, at: now, authorization: answer(.allowedAlways)))
+        }
+        pending.begin(.notDetermined, visit: visit, window: window)
+        pending.cancel()
+        XCTAssertNil(pending.consume(visit: visit, at: now, authorization: answer(.allowedAlways)))
+        for result in [CBManagerAuthorization.denied, .restricted, .allowedAlways] {
+            pending.begin(result, visit: visit, window: window)
+            XCTAssertNil(pending.consume(visit: visit, at: now, authorization: answer(.allowedAlways)))
+        }
+        pending.begin(.notDetermined, visit: visit, window: nil)
+        XCTAssertNil(pending.consume(visit: visit, at: now, authorization: answer(.allowedAlways)))
+        pending.begin(.notDetermined, visit: visit, window: PhoneSearchWindow(automatic: true, at: now))
+        XCTAssertNil(pending.consume(visit: visit, at: now, authorization: answer(.allowedAlways)))
+        XCTAssertEqual(reads, results.count)
+    }
+
+    @MainActor func testExpiredFirstPairingLeavesManualDiscoveryAvailableWithoutStartingIt() throws {
+        let source = RegistrationFixture()
+        source.record = PhoneArchive(owner: "owner")
+        let (room, phone) = source.makePhoneRoom()
+        room.overlay = .settings
+        room.bus.update(room.currentConditions())
+        phone.enterSettings(in: room)
+        defer { phone.leaveSettings(); room.overlay = nil }
+
+        let visit = try XCTUnwrap(phone.dialSettingsSession)
+        let window = PhoneSearchWindow(automatic: false, at: .now)
+        var pending = PhoneBluetoothReturn()
+        pending.begin(.notDetermined, visit: visit, window: window)
+        guard case .expired? = pending.consume(visit: visit, at: window.deadline, date: window.displayDeadline,
+                                               authorization: .allowedAlways) else {
+            XCTFail("The approval arrived after the initial pairing deadline.")
+            return
+        }
+        phone.radio.reportBluetoothExpiry()
+        XCTAssertEqual(phone.radio.status, NearbyBluetoothIssue.expired)
+        XCTAssertFalse(phone.radio.needsSettings)
+        XCTAssertFalse(phone.radio.running)
+        XCTAssertNil(phone.radio.search)
+        XCTAssertNil(phone.radio.deadline)
+        XCTAssertNil(phone.archive.trust)
+        XCTAssertTrue(phone.canConfigure)
+        XCTAssertEqual(phone.dialSettingsSession, visit)
+        XCTAssertFalse(room.bus.trustedDevicePresent)
+    }
+
+    func testBluetoothApprovalCannotExtendTheOriginalSearchOrTheDisplayedDeadline() {
+        let now = ContinuousClock.now
+        let date = Date(timeIntervalSinceReferenceDate: 400_000)
+        let visit = UUID()
+        let window = PhoneSearchWindow(automatic: false, at: now, date: date)
+        var pending = PhoneBluetoothReturn()
+        pending.begin(.notDetermined, visit: visit, window: window)
+        let almost = now.advanced(by: .seconds(119))
+        guard case .resume(let resumed)? = pending.consume(visit: visit, at: almost, date: date.addingTimeInterval(119),
+                                                         authorization: .allowedAlways) else {
+            XCTFail("One second of the original search remains.")
+            return
+        }
+        XCTAssertEqual(resumed.deadline, almost.advanced(by: .seconds(1)))
+        XCTAssertEqual(resumed.displayDeadline, date.addingTimeInterval(120))
+        XCTAssertNil(pending.consume(visit: visit, at: almost, date: date.addingTimeInterval(119),
+                                     authorization: .allowedAlways))
+        for (elapsed, displayed) in [(120, 119), (119, 120), (121, 121)] {
+            pending.begin(.notDetermined, visit: visit, window: window)
+            let result = pending.consume(visit: visit, at: now.advanced(by: .seconds(elapsed)),
+                                         date: date.addingTimeInterval(Double(displayed)), authorization: .allowedAlways)
+            guard case .expired? = result else {
+                XCTFail("Expiry on either clock must end this attempt.")
+                continue
+            }
+            XCTAssertNil(pending.consume(visit: visit, at: almost, date: date.addingTimeInterval(119),
+                                         authorization: .allowedAlways))
+        }
+    }
+}
+#endif
