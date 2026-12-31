@@ -109,6 +109,7 @@ enum RoomReminderAccess: Equatable {
     private let center: RoomReminderCenter?
     private let defaults: UserDefaults
     private let key = "room.reminders"
+    private static let withdrawn = "withdrawn"
     private weak var room: RoomController?
     private var binding: Data?
     private var registration: String?
@@ -148,12 +149,19 @@ enum RoomReminderAccess: Equatable {
 
     /// System requests outlive the process. A failed cold restore has no
     /// in-memory binding yet, but still owns the same notification slots.
-    /// Leave the saved settings untouched until the owner can be checked.
+    /// Keep the saved settings opaque until the owner can be checked.
     private func withdrawForRecovery() {
         guard let room, room.foreground, room.displayWindow != nil else { return }
         retireTap()
         guard !awaitingRecovery else { return }
         awaitingRecovery = true
+        // The next launch may be the first one able to read the registration.
+        // Replace the live record before cancelling notifications. Using one
+        // defaults value keeps the withdrawal and its settings together, even
+        // across repeated failures. A record already wrapped stays withdrawn.
+        if let saved = defaults.data(forKey: key) {
+            defaults.set([Self.withdrawn: saved], forKey: key)
+        }
         suspend()
     }
 
@@ -177,12 +185,14 @@ enum RoomReminderAccess: Equatable {
         let changed = binding == nil || registration != owner
         if changed {
             let digest = Data(SHA256.hash(data: Data((owner.map { "paired/" + $0 } ?? "local").utf8)))
-            let saved = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(Saved.self, from: $0) }
+            let withdrawn = defaults.dictionary(forKey: key)?[Self.withdrawn] as? Data
+            let data = withdrawn ?? defaults.data(forKey: key)
+            let saved = data.flatMap { try? JSONDecoder().decode(Saved.self, from: $0) }
             let restored = saved.flatMap { $0.binding == digest && $0.choices.valid ? $0.choices : nil }
             if restored == nil { reset() }
             binding = digest
             registration = owner
-            if let restored, awaitingRecovery {
+            if let restored, awaitingRecovery || withdrawn != nil {
                 // Retain the choices, but an old tap or delayed add must not
                 // acquire authority from a newly recovered registration.
                 var renewed = RoomReminderChoices()
