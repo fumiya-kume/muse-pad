@@ -48,13 +48,19 @@ import UIKit
     }
 
     func reachable(_ item: XCUIElement, within seconds: TimeInterval = 5) -> Bool {
-        let limit = Date().addingTimeInterval(seconds)
+        let limit = ContinuousClock.now.advanced(by: .seconds(seconds))
+        var observations = 0
         repeat {
-            if item.exists && item.isEnabled && item.isHittable && !item.frame.isEmpty {
+            observations += 1
+            if item.exists, let state = try? item.snapshot(),
+               state.isEnabled, !state.frame.isEmpty, item.isHittable {
                 return true
             }
+            // A slow first query can consume the whole interval. Allow one
+            // more observation after a miss, without restarting the clock.
+            if observations >= 2 && ContinuousClock.now >= limit { break }
             RunLoop.current.run(until: Date().addingTimeInterval(0.12))
-        } while Date() < limit
+        } while observations < 2 || ContinuousClock.now < limit
         return false
     }
 
@@ -62,6 +68,10 @@ import UIKit
         let form: XCUIElement
         let visible: CGRect
         let window: CGRect
+
+        func sameViewport(as other: Sheet) -> Bool {
+            window == other.window && visible == other.visible
+        }
     }
 
     private func sheet(below header: XCUIElement, expecting title: String) -> Sheet? {
@@ -89,8 +99,9 @@ import UIKit
             visible = visible.divided(atDistance: top - visible.minY, from: .minYEdge).remainder
         }
         let keyboard = app.keyboards.firstMatch
-        if keyboard.exists, keyboard.frame.intersects(visible) {
-            visible.size.height = max(0, keyboard.frame.minY - visible.minY)
+        if keyboard.exists {
+            let frame = keyboard.frame
+            if frame.intersects(visible) { visible.size.height = max(0, frame.minY - visible.minY) }
         }
         guard visible.width > 80, visible.height > 100 else { return nil }
         return Sheet(form: form, visible: visible, window: window)
@@ -167,6 +178,7 @@ import UIKit
         }
         guard header.waitForExistence(timeout: 6) else { return false }
         var previous: Landmarks?
+        var blocked: (sheet: Sheet, frame: CGRect)?
         var stalls = 0
         for attempt in 0...12 {
             var page = sheet(below: header, expecting: headerTitle)
@@ -181,20 +193,28 @@ import UIKit
                 return false
             }
             let visible = current.visible
-            let locations: Landmarks? = settings ? Landmarks(current) : nil
-            if let locations {
-                if locations.measured && previous == locations { stalls += 1 } else { stalls = 0 }
-                previous = locations
-                trace.append("Settings rows \(locations.rows) cells \(locations.cells) unchanged \(stalls)")
-            }
             let exists = item.exists
             let frame = exists ? item.frame : .zero
             let inside = !frame.isEmpty && visible.contains(frame)
             let ready = inside && (!enabled || item.isHittable)
             trace.append("Step \(attempt) viewport \(visible) exists \(exists) target \(frame) inside \(inside) ready \(ready)")
+            // Scrolling a fully visible row cannot resolve an obstruction.
+            // Recheck in place once. A moving row or sheet gets evaluated
+            // afresh, still within the original step limit.
+            if inside && !ready {
+                if let blocked, blocked.frame == frame, blocked.sheet.sameViewport(as: current) {
+                    trace.append("Fully visible target remained unreachable")
+                    break
+                }
+                blocked = (current, frame)
+                RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+                continue
+            }
+            blocked = nil
             if ready {
                 RunLoop.current.run(until: Date().addingTimeInterval(0.15))
-                if let settled = sheet(below: header, expecting: headerTitle), settled.visible.contains(frame),
+                if let settled = sheet(below: header, expecting: headerTitle),
+                   settled.sameViewport(as: current), settled.visible.contains(frame),
                    item.exists, item.frame == frame, !enabled || item.isHittable {
                     if settings { print("MusePad reached updates row after", attempt, "steps", frame) }
                     found = true
@@ -203,6 +223,13 @@ import UIKit
                 previous = nil
                 trace.append("Geometry or reachability changed during confirmation")
                 continue
+            }
+            // Only a possible scroll needs the Settings form's row geometry.
+            let locations: Landmarks? = settings ? Landmarks(current) : nil
+            if let locations {
+                if locations.measured && previous == locations { stalls += 1 } else { stalls = 0 }
+                previous = locations
+                trace.append("Settings rows \(locations.rows) cells \(locations.cells) unchanged \(stalls)")
             }
             guard attempt < 12, stalls < 2 else { break }
             var following = locations?.rows["settings.reminders"] ?? .zero
