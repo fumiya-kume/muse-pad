@@ -314,6 +314,7 @@ struct ContentSettings: View {
                 }
                 .accessibilityIdentifier("content.notice.add")
             }
+            if model.owner != nil { RoomReminderLink() }
         } header: {
             Text(cabinText("Fresh content", "情報の更新予約", "定时更新", "定時更新"))
         } footer: {

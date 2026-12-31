@@ -87,6 +87,10 @@ import CryptoKit
         bus.guides["scene"] = RoomDesign.brief
         bus.guides["widgets"] = RoomDesign.widgets
         bus.guides["notices"] = RoomDesign.notices
+        bus.preparationTimes = { [weak self] date in
+            guard let self, self.available, self.owner != nil else { return [] }
+            return self.library.preparationTimes(after: date, zone: self.delivery.zone())
+        }
         bus.revokeScheduledRetries = { [weak self] in self?.revokeScheduledRetries() }
         bus.offlineContents = { [weak self] in
             guard let self, self.available, let bus = self.bus,
@@ -294,6 +298,7 @@ import CryptoKit
             problem = false
         } catch { problem = true }
         emit()
+        bus?.preparationsChanged()
     }
 
     private func suspendForErasure() {
@@ -356,8 +361,10 @@ import CryptoKit
         }
         if let shot, !next.actions.values.contains(shot.asset) { self.shot = nil }
         delivery.cancelIfChanged(in: next)
+        let changed = library.notices != next.notices || library.attempted != next.attempted
         library = next
         emit()
+        if changed { bus?.preparationsChanged() }
         updatePrompt()
     }
 
