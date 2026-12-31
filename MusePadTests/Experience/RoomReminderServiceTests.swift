@@ -638,6 +638,7 @@ final class RoomReminderServiceTests: XCTestCase {
             center.finishReads()
             room.phaseChanged(.background, protectedData: true)
         }
+        room.sleepMinutes = 10
         room.reminders.set(kind, enabled: true)
         await waitFor { room.reminders.choices[kind] != nil && room.reminders.asking == nil }
         room.closeOverlay()
@@ -681,14 +682,27 @@ final class RoomReminderServiceTests: XCTestCase {
         XCTAssertEqual(room.releases.state, .initial)
     }
 
-    @MainActor func testTimerTapFromAnAwakeCardSurvivesRecenterAndSleepDeadlinesInEitherOrder() async throws {
+    private enum TapPhase: CaseIterable {
+        case beforeDirectActivation, afterDirectActivation
+        case beforeInactive, duringInactive, afterInactiveAndActive
+
+        @MainActor func restore(_ room: RoomController, tap: @MainActor () -> Void) {
+            if self == .beforeDirectActivation || self == .beforeInactive { tap() }
+            if self != .beforeDirectActivation && self != .afterDirectActivation {
+                room.phaseChanged(.inactive, protectedData: true)
+            }
+            if self == .duringInactive { tap() }
+            room.phaseChanged(.active, protectedData: true)
+            if self == .afterDirectActivation || self == .afterInactiveAndActive { tap() }
+        }
+    }
+
+    @MainActor func testTimerTapFromAnAwakeCardSurvivesRecenterAndSleepDeadlinesAcrossActivation() async throws {
         for minutes in [5, 11] {
-            for tapFirst in [true, false] {
+            for phase in TapPhase.allCases {
                 try await withBackgroundReminder(.timer, minutes: minutes) { room, _, tap in
                     let before = room.timer
-                    if tapFirst { tap() }
-                    room.phaseChanged(.active, protectedData: true)
-                    if !tapFirst { tap() }
+                    phase.restore(room, tap: tap)
                     await self.waitFor { room.bus.selectedWidget == NativeCard.timer }
                     XCTAssertEqual(room.resting, .awake)
                     XCTAssertEqual(room.bus.panel, .widgets)
@@ -704,13 +718,11 @@ final class RoomReminderServiceTests: XCTestCase {
         }
     }
 
-    @MainActor func testDailyTapSurvivesAutomaticCardReturnAndUsesNormalProtectionInEitherOrder() async throws {
-        for tapFirst in [true, false] {
+    @MainActor func testDailyTapSurvivesAutomaticCardReturnAndUsesNormalProtectionAcrossActivation() async throws {
+        for phase in TapPhase.allCases {
             try await withBackgroundReminder(.release) { room, _, tap in
-                if tapFirst { tap() }
-                room.phaseChanged(.active, protectedData: true)
+                phase.restore(room, tap: tap)
                 room.bus.passcodeSet = true
-                if !tapFirst { tap() }
                 await self.waitFor { room.overlay == .unlock }
                 let pin = try XCTUnwrap(room.unlockTarget)
                 XCTAssertEqual(pin.destination, .updates)
@@ -749,12 +761,10 @@ final class RoomReminderServiceTests: XCTestCase {
 
     @MainActor func testDailyReminderDoesNotWakeAnAlreadyRestingRoom() async throws {
         for rest in [CabinRest.automatic, .manual] {
-            for tapFirst in [true, false] {
+            for phase in TapPhase.allCases {
                 try await withBackgroundReminder(.release, rest: rest) { room, center, tap in
                     center.holdAccess = true
-                    if tapFirst { tap() }
-                    room.phaseChanged(.active, protectedData: true)
-                    if !tapFirst { tap() }
+                    phase.restore(room, tap: tap)
                     await self.waitFor { !center.pendingReads.isEmpty }
                     let reads = Set(center.pendingReads.keys)
                     center.finishReads()
