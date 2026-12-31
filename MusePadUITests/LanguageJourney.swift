@@ -4,23 +4,39 @@ import UIKit
 /// Offline navigation only. No credentials, visits to external pages, new
 /// screenshot attachments or changes to the room's saved preferences.
 @MainActor final class LanguageJourney: XCTestCase {
-    private let app = XCUIApplication()
+    func testFourLanguagesKeepPairingAndUpdateControlsDistinctAtLargeTextSizes() {
+        continueAfterFailure = false
+        let form = LocalizedSettingsForm()
+        form.runLanguages(at: .accessibilityLarge, journey: form.checkRoute)
+    }
+}
 
-    private struct Labels {
+/// Keep both journeys on the same translations, launch settings and scrolling
+/// behavior. Each test owns its own application and runs independently.
+@MainActor struct LocalizedSettingsForm {
+    let app = XCUIApplication()
+
+    struct Labels {
         let tag: String
         let region: String
         let settings: String
         let cancel: String
         let done: String
+        let pair: String
+        let terms: String
+        let tokenLink: String
         let prompt: String
         let save: String
+        let shortcuts: String
+        let browser: String
+        let review: String
+        let erase: String
         let versions: String
-        let back: String
         let check: String
         let open: String
     }
 
-    private func reachable(_ item: XCUIElement, within seconds: TimeInterval = 5) -> Bool {
+    func reachable(_ item: XCUIElement, within seconds: TimeInterval = 5) -> Bool {
         let limit = Date().addingTimeInterval(seconds)
         repeat {
             if item.exists && item.isEnabled && item.isHittable && !item.frame.isEmpty {
@@ -97,9 +113,9 @@ import UIKit
     /// A lazy row can disappear above the toolbar as well as below the fold.
     /// Use its successor only to choose a scroll direction. Success always
     /// requires the target itself, fully inside the settled sheet twice.
-    private func reveal(_ item: XCUIElement, _ name: String, headerTitle: String, enabled: Bool = true,
-                        before successor: XCUIElement? = nil, navigation: String = "sheet.close") -> Bool {
-        let header = app.buttons[navigation]
+    func reveal(_ item: XCUIElement, _ name: String, headerTitle: String, enabled: Bool = true,
+                before successor: XCUIElement? = nil, navigation: XCUIElement? = nil) -> Bool {
+        let header = navigation ?? app.buttons["sheet.close"]
         let settings = name == "settings.releases"
         var trace = [String]()
         var found = false
@@ -107,7 +123,7 @@ import UIKit
             if !found {
                 // Only fixed test IDs, geometry and flags. No field values,
                 // accessibility descriptions, hierarchy dumps or screenshots.
-                print("MusePad reveal failed", name, "requires hit", enabled, "navigation", navigation)
+                print("MusePad reveal failed", name, "requires hit", enabled, "sheet header", navigation == nil)
                 for step in trace { print(step) }
                 if app.state == .runningForeground {
                     print("MusePad window", app.frame, "keyboard", app.keyboards.firstMatch.exists,
@@ -206,37 +222,64 @@ import UIKit
         return false
     }
 
-    func testFourLanguagesKeepPairingAndUpdateControlsDistinctAtLargeTextSizes() {
-        continueAfterFailure = false
-        let languages = [
+    private var languages: [Labels] {
+        [
             Labels(tag: "en", region: "en_US", settings: "Settings", cancel: "Cancel", done: "Done",
+                   pair: "Pair Muse", terms: "Review SDK terms", tokenLink: "Get your personal SDK token",
                    prompt: "Paste or type your personal SDK token", save: "Save token",
-                   versions: "Versions and updates", back: "Back to Settings", check: "Check for updates", open: "Open MusePad releases in browser"),
+                   shortcuts: "Voice shortcuts", browser: "Shared browser", review: "Clear website data", erase: "Clear and sign out",
+                   versions: "Versions and updates", check: "Check for updates", open: "Open MusePad releases in browser"),
             Labels(tag: "ja", region: "ja_JP", settings: "設定", cancel: "キャンセル", done: "完了",
+                   pair: "Museと接続", terms: "SDK利用規約を確認", tokenLink: "自分のSDKトークンを取得",
                    prompt: "個人用SDKトークンを入力またはペースト", save: "トークンを保存",
-                   versions: "バージョンと更新", back: "設定に戻る", check: "アップデートを確認", open: "ブラウザでMusePadの公開版を見る"),
+                   shortcuts: "音声ショートカット", browser: "共有ブラウザ", review: "サイトデータを消去", erase: "消去してログアウト",
+                   versions: "バージョンと更新", check: "アップデートを確認", open: "ブラウザでMusePadの公開版を見る"),
             Labels(tag: "zh-Hans", region: "zh_CN", settings: "设置", cancel: "取消", done: "完成",
+                   pair: "配对 Muse", terms: "查看 SDK 条款", tokenLink: "获取个人 SDK 令牌",
                    prompt: "粘贴或输入个人 SDK 令牌", save: "保存令牌",
-                   versions: "版本和更新", back: "返回设置", check: "检查更新", open: "在浏览器中查看 MusePad 公开版本"),
+                   shortcuts: "语音快捷操作", browser: "共享浏览器", review: "清除网站数据", erase: "清除并退出登录",
+                   versions: "版本和更新", check: "检查更新", open: "在浏览器中查看 MusePad 公开版本"),
             Labels(tag: "zh-Hant", region: "zh_TW", settings: "設定", cancel: "取消", done: "完成",
+                   pair: "配對 Muse", terms: "檢視 SDK 條款", tokenLink: "取得個人 SDK 權杖",
                    prompt: "貼上或輸入個人 SDK 權杖", save: "儲存權杖",
-                   versions: "版本與更新", back: "返回設定", check: "檢查更新", open: "在瀏覽器中查看 MusePad 公開版本")
+                   shortcuts: "語音快捷操作", browser: "共享瀏覽器", review: "清除網站資料", erase: "清除並登出",
+                   versions: "版本與更新", check: "檢查更新", open: "在瀏覽器中查看 MusePad 公開版本")
         ]
+    }
+
+    func runLanguages(at size: UIContentSizeCategory, journey: (Labels) -> Void) {
         for labels in languages {
             if XCUIDevice.shared.orientation != .portrait { XCUIDevice.shared.orientation = .portrait }
             app.launchArguments = [
                 "-AppleLanguages", "(\(labels.tag))", "-AppleLocale", labels.region,
-                "-UIPreferredContentSizeCategoryName", UIContentSizeCategory.accessibilityLarge.rawValue
+                "-UIPreferredContentSizeCategoryName", size.rawValue
             ]
             app.launch()
             defer { app.terminate() }
             XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15), labels.tag)
             XCTAssertEqual(XCUIDevice.shared.orientation, .portrait, labels.tag)
-            checkRoute(labels)
+            journey(labels)
         }
     }
 
-    private func checkRoute(_ labels: Labels) {
+    func checkLinks(_ labels: Labels, header: String, navigation: XCUIElement? = nil) {
+        let terms = app.links.matching(identifier: "setup.sdkTerms")
+        let tokenLink = app.links.matching(identifier: "setup.getToken")
+        // Observe the two actual links without opening the external pages.
+        for (links, name, title, next) in [
+            (terms, "setup.sdkTerms", labels.terms, tokenLink.firstMatch),
+            (tokenLink, "setup.getToken", labels.tokenLink, app.staticTexts["setup.tokenPrompt"])
+        ] {
+            let link = links.firstMatch
+            XCTAssertTrue(reveal(link, name, headerTitle: header, before: next, navigation: navigation), labels.tag)
+            XCTAssertEqual(links.count, 1, labels.tag)
+            XCTAssertEqual(link.label, title, labels.tag)
+            XCTAssertTrue(link.isEnabled, labels.tag)
+        }
+        XCTAssertFalse(terms.firstMatch.frame.intersects(tokenLink.firstMatch.frame), labels.tag)
+    }
+
+    fileprivate func checkRoute(_ labels: Labels) {
         let settings = app.buttons["room.settings"]
         let pair = app.buttons["room.pair"]
         let tour = app.buttons["room.tour"]
@@ -250,6 +293,7 @@ import UIKit
         pair.tap()
         XCTAssertTrue(reachable(close), labels.tag)
         XCTAssertEqual(close.label, labels.cancel, labels.tag)
+        checkLinks(labels, header: labels.cancel)
         let prompt = app.staticTexts["setup.tokenPrompt"]
         let token = app.secureTextFields["setup.token"]
         let save = app.buttons["setup.save"]
@@ -316,18 +360,18 @@ import UIKit
                 let item = app.buttons[name]
                 if item.exists { print("MusePad update control", name, item.frame, item.isHittable) }
             }
-            XCTFail("Opening updates must expose a Back to Settings button in " + labels.tag)
+            XCTFail("Opening updates must expose a Settings return button in " + labels.tag)
             return
         }
-        XCTAssertEqual(back.label, labels.back, labels.tag)
+        XCTAssertEqual(back.label, labels.settings, labels.tag)
         let check = app.buttons["releases.check"]
-        XCTAssertTrue(reveal(check, "releases.check", headerTitle: labels.back,
-                             before: app.buttons["releases.open"], navigation: "releases.return"), labels.tag)
+        XCTAssertTrue(reveal(check, "releases.check", headerTitle: labels.settings,
+                             before: app.buttons["releases.open"], navigation: back), labels.tag)
         XCTAssertTrue(reachable(check), labels.tag)
         XCTAssertEqual(check.label, labels.check, labels.tag)
         XCTAssertFalse(check.frame.intersects(back.frame), labels.tag)
         let open = app.buttons["releases.open"]
-        XCTAssertTrue(reveal(open, "releases.open", headerTitle: labels.back, navigation: "releases.return"), labels.tag)
+        XCTAssertTrue(reveal(open, "releases.open", headerTitle: labels.settings, navigation: back), labels.tag)
         XCTAssertTrue(reachable(open), labels.tag)
         XCTAssertEqual(open.label, labels.open, labels.tag)
         XCTAssertNotEqual(open.label, labels.check, labels.tag)

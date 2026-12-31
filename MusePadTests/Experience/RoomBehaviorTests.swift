@@ -114,6 +114,46 @@ final class RoomBehaviorTests: XCTestCase {
         XCTAssertTrue(japanese.prefix)
     }
 
+    func testWeekHeadingSpansTheDisplayedMonthsAndYearsInEachLanguage() throws {
+        let locales = [("en_US", "December", "January"), ("ja_JP", "12月", "1月"),
+                       ("zh_Hans_CN", "12月", "1月"), ("zh_Hant_TW", "12月", "1月")]
+        for (identifier, december, january) in locales {
+            let locale = Locale(identifier: identifier)
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.locale = locale
+            calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 14 * 3600))
+            calendar.firstWeekday = 1
+            let date = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 12, day: 31)))
+            let week = CabinWeek(containing: date, calendar: calendar, locale: locale)
+            XCTAssertEqual(week.days.map { calendar.component(.day, from: $0) }, [27, 28, 29, 30, 31, 1, 2])
+            for fragment in ["2026", december, "2027", january] {
+                XCTAssertTrue(week.heading.contains(fragment), "\(identifier) \(week.heading)")
+            }
+            let januaryFirst = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: date))
+            let sameWeek = CabinWeek(containing: januaryFirst, calendar: calendar, locale: locale)
+            XCTAssertEqual(sameWeek.heading, week.heading)
+            XCTAssertEqual(sameWeek.days, week.days)
+        }
+    }
+
+    func testWeekHeadingStopsAtTheLastLocalDayAndRespectsTheFirstWeekday() throws {
+        let locale = Locale(identifier: "en_US")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = locale
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 14 * 3600))
+        let date = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 5, day: 31)))
+        calendar.firstWeekday = 2
+        let may = CabinWeek(containing: date, calendar: calendar, locale: locale)
+        XCTAssertEqual(may.days.map { calendar.component(.day, from: $0) }, [25, 26, 27, 28, 29, 30, 31])
+        XCTAssertEqual(may.heading, "May 2026")
+        calendar.firstWeekday = 1
+        let split = CabinWeek(containing: date, calendar: calendar, locale: locale)
+        XCTAssertEqual(split.days.map { calendar.component(.day, from: $0) }, [31, 1, 2, 3, 4, 5, 6])
+        XCTAssertTrue(split.heading.contains("May"))
+        XCTAssertTrue(split.heading.contains("June"))
+        XCTAssertTrue(split.heading.contains("2026"))
+    }
+
     func testLocalLightingChangesAtSixWithoutPersistingPreview() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 9 * 3600)!

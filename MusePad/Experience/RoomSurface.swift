@@ -789,6 +789,7 @@ struct RoomPanelActions: View {
     @EnvironmentObject private var room: RoomController
     let showSettings: Bool
     let closeID: String
+    var backToWidgets = false
     let close: () -> Void
 
     var body: some View {
@@ -797,9 +798,11 @@ struct RoomPanelActions: View {
                 UpdateBadge(releases: room.releases)
                 RoomSettingsButton(size: 44)
             }
-            Button(action: close) { Image(systemName: "xmark") }
+            Button(action: close) { Image(systemName: backToWidgets ? "chevron.backward" : "xmark") }
                 .buttonStyle(CabinOrb(size: 44))
-                .accessibilityLabel(cabinText("Close", "閉じる", "关闭", "關閉"))
+                .accessibilityLabel(backToWidgets
+                    ? cabinText("Back to widgets", "ウィジェットに戻る", "返回小组件", "返回小工具")
+                    : cabinText("Close", "閉じる", "关闭", "關閉"))
                 .accessibilityIdentifier(closeID)
         }
         .fixedSize()
@@ -1056,7 +1059,8 @@ struct RoomSurface: View {
             .frame(width: width).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(left ? cabinText("Widgets", "ウィジェット", "小组件", "小工具") : cabinText("Conversation", "会話", "对话", "對話"))
+        .accessibilityLabel(left ? cabinText("Open widgets", "ウィジェットを開く", "打开小组件", "開啟小工具")
+                                 : cabinText("Open conversation", "会話を開く", "打开对话", "開啟對話"))
         .accessibilityIdentifier(left ? "room.widgets" : "room.chat")
         .keyboardShortcut(left ? .leftArrow : .rightArrow, modifiers: [.command])
     }
@@ -1114,7 +1118,9 @@ struct RoomSurface: View {
         HStack(spacing: 0) {
             ForEach(RoomPanel.allCases) { panel in
                 let selected = bus.panel == panel
-                Button { room.move(to: panel) } label: {
+                let openSample = panel == .chat && room.tour == .widgets
+                let action: @MainActor () -> Void = openSample ? room.sampleButtonAction : { room.move(to: panel) }
+                Button(action: action) {
                     Capsule()
                         .fill(selected ? .white : .white.opacity(0.58))
                         .frame(width: selected ? 22 : 8, height: 8)
@@ -1123,7 +1129,7 @@ struct RoomSurface: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(panel.caption)
+                .accessibilityLabel(panel.positionLabel(sample: room.tour != .off))
                 .accessibilityIdentifier("position.\(panel.rawValue)")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
@@ -1173,6 +1179,16 @@ private struct UpdateBadge: View {
 }
 
 extension RoomPanel {
+    func positionLabel(sample: Bool, in language: CabinLanguage = .current) -> String {
+        switch self {
+        case .widgets: return language.select("Left panel, widgets", "左の画面、ウィジェット", "左侧页面，小组件", "左側頁面，小工具")
+        case .center: return language.select("Center panel, room", "中央の画面、部屋", "中间页面，房间", "中間頁面，房間")
+        case .chat where sample:
+            return language.select("Right panel, sample chat", "右の画面、サンプル会話", "右侧页面，示例对话", "右側頁面，範例對話")
+        case .chat: return language.select("Right panel, conversation", "右の画面、会話", "右侧页面，对话", "右側頁面，對話")
+        }
+    }
+
     var caption: String {
         switch self {
         case .widgets: return cabinText("Widgets", "ウィジェット", "小组件", "小工具")

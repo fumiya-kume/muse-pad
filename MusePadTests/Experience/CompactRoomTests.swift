@@ -102,6 +102,12 @@ final class CompactRoomTests: XCTestCase {
             }
         }
         for language in CabinLanguage.allCases {
+            let links = PairingTokenLinks(language: language)
+            let wide = fitted(links, room: room, width: 650, height: 160, type: .large)
+            let narrow = fitted(links, room: room, width: 220, height: 960, type: .accessibility5)
+            XCTAssertGreaterThan(narrow.height, wide.height)
+            XCTAssertGreaterThanOrEqual(narrow.height, 44 + 8 + 44)
+
             let label = language.select("Allow this version", "この版だけ許可", "允许此版本", "允許此版本")
             let action = Button(label) {}.buttonStyle(CabinPill(wrap: true))
             _ = fitted(action, room: room, width: 220, height: 580, type: .accessibility5)
@@ -344,6 +350,127 @@ final class CompactRoomTests: XCTestCase {
             XCTAssertEqual(room.tour, .off)
             XCTAssertNotNil(room.tourButtonAction)
         }
+    }
+
+    @MainActor func testSampleBackRestoresEachWidgetWhileFinishAndDirectCloseReturnHome() throws {
+        try withLiveRoom { room in
+            let bus = room.bus
+            bus.memo = "波の音"
+            bus.scheduledWidgetsBySide = [.chat: "right"]
+            room.startTour()
+            for card in [NativeCard.today, NativeCard.timer, NativeCard.memo] {
+                room.open(card)
+                let before = CardIndicator.entries(room)
+                room.sampleButtonAction()
+                XCTAssertEqual(room.tour, .sample)
+                XCTAssertEqual(bus.panel, .chat)
+                XCTAssertNil(bus.selectedWidget)
+                let source = try XCTUnwrap(room.sampleBackWidget)
+                XCTAssertEqual(source, card)
+                let back = room.sampleExitAction(backTo: source)
+                let finish = room.sampleExitAction()
+                let choice = room.sampleChoiceAction(0)
+                choice()
+                XCTAssertEqual(room.sampleAnswer, 0)
+                back()
+                XCTAssertEqual(room.tour, .widgets)
+                XCTAssertEqual(bus.panel, .widgets)
+                XCTAssertEqual(bus.selectedWidget, card)
+                XCTAssertEqual(CardIndicator.entries(room), before)
+                XCTAssertNil(room.sampleAnswer)
+                XCTAssertNil(room.sampleBackWidget)
+
+                room.sampleButtonAction()
+                back()
+                finish()
+                choice()
+                XCTAssertEqual(room.tour, .sample)
+                XCTAssertNil(room.sampleAnswer)
+                let current = room.sampleExitAction(backTo: room.sampleBackWidget)
+                current()
+                XCTAssertEqual(bus.selectedWidget, card)
+            }
+            room.sampleButtonAction()
+            let finish = room.sampleExitAction()
+            finish()
+            XCTAssertEqual(bus.panel, .center)
+            XCTAssertEqual(room.tour, .off)
+            bus.scheduledWidgetsBySide = [:]
+            room.move(to: .chat)
+            room.sampleButtonAction()
+            XCTAssertEqual(room.tour, .sample)
+            XCTAssertNil(room.sampleBackWidget)
+            let close = room.sampleExitAction(backTo: room.sampleBackWidget)
+            close()
+            XCTAssertEqual(bus.panel, .center)
+            XCTAssertEqual(bus.memo, "波の音")
+            XCTAssertTrue(bus.lines.isEmpty)
+            XCTAssertFalse(bus.media.capturing)
+        }
+    }
+
+    @MainActor func testSampleNavigationRejectsAStaleTapAfterRestSettingsCallOrLock() throws {
+        try withLiveRoom { room in
+            let bus = room.bus
+            room.sync()
+            room.startTour()
+            let first = room.sampleButtonAction
+            room.open(NativeCard.timer)
+            first()
+            XCTAssertEqual(bus.selectedWidget, NativeCard.timer)
+            room.sampleButtonAction()
+            let beforeRest = room.sampleExitAction(backTo: room.sampleBackWidget)
+            room.sleep(manual: true)
+            beforeRest()
+            XCTAssertEqual(room.resting, .manual)
+            room.wake()
+            beforeRest()
+            XCTAssertEqual(room.tour, .sample)
+            let beforeSheet = room.sampleExitAction(backTo: room.sampleBackWidget)
+            room.present(.settings)
+            beforeSheet()
+            room.closeOverlay()
+            beforeSheet()
+            XCTAssertEqual(room.tour, .sample)
+            let beforeCall = room.sampleExitAction(backTo: room.sampleBackWidget)
+            bus.phoneBusy = true
+            beforeCall()
+            XCTAssertEqual(room.tour, .sample)
+            room.sync()
+            bus.phoneBusy = false
+            room.sync()
+            beforeCall()
+            XCTAssertEqual(room.tour, .off)
+            XCTAssertNil(room.sampleBackWidget)
+            room.move(to: .center)
+            room.startTour()
+            room.sampleButtonAction()
+            let beforeLock = room.sampleExitAction(backTo: room.sampleBackWidget)
+            bus.link.vaultAccess = .locked
+            beforeLock()
+            XCTAssertEqual(bus.panel, .chat)
+            room.sync()
+            beforeLock()
+            XCTAssertEqual(bus.panel, .center)
+            XCTAssertNil(room.sampleBackWidget)
+        }
+    }
+
+    @MainActor func testPanelPositionsHaveDistinctLocalizedNamesAndBackFitsTheCloseSlot() {
+        for language in CabinLanguage.allCases {
+            let ordinary = RoomPanel.allCases.map { $0.positionLabel(sample: false, in: language) }
+            let sample = RoomPanel.chat.positionLabel(sample: true, in: language)
+            XCTAssertEqual(Set(ordinary + [sample]).count, 4)
+            XCTAssertNotEqual(sample, language.select("Sample chat", "サンプル会話", "示例对话", "範例對話"))
+        }
+        let room = makeRoom()
+        defer { room.phaseChanged(.background, protectedData: true) }
+        room.startTour()
+        room.sampleButtonAction()
+        let controls = RoomPanelActions(showSettings: true, closeID: "chat.close", backToWidgets: true,
+                                        close: room.sampleExitAction(backTo: room.sampleBackWidget))
+        let size = fitted(controls, room: room, width: 240, height: 44, type: .accessibility5)
+        XCTAssertEqual(size.width, 98, accuracy: 0.5)
     }
 
     @MainActor func testExampleAnswersStayOutsideMessagesMicrophoneAndSavedContent() throws {

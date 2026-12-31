@@ -104,6 +104,26 @@ struct LinkPeer {
 }
 
 #if os(iOS)
+/// Both the radio delegate and a return from the system prompt can
+/// report a refusal. Only a user-denied permission is editable in Settings.
+enum LinkBluetoothHelp {
+    static func refusal(_ authorization: CBManagerAuthorization, in language: CabinLanguage = .current) -> String? {
+        switch authorization {
+        case .restricted:
+            return language.select("This iPad restricts Bluetooth. Pairing is unavailable while the restriction is in place.",
+                                   "このiPadではBluetoothの使用が制限されています。制限中はペアリングできません。",
+                                   "这台 iPad 限制使用蓝牙。限制解除前无法配对。",
+                                   "這部 iPad 限制使用藍牙。限制解除前無法配對。")
+        case .denied:
+            return language.select("Bluetooth access was denied. To pair later, allow Bluetooth for MusePad in Settings and start again.",
+                                   "Bluetoothの使用が許可されていません。後で接続するには、設定でMusePadのBluetooth使用を許可し、もう一度開始してください。",
+                                   "未获准使用蓝牙。如要稍后配对，请在“设置”中允许 MusePad 使用蓝牙，然后重新开始。",
+                                   "未獲准使用藍牙。若要稍後配對，請在「設定」中允許 MusePad 使用藍牙，然後重新開始。")
+        default: return nil
+        }
+    }
+}
+
 @MainActor final class LinkPairing: NSObject, @preconcurrency CBPeripheralManagerDelegate {
     private let identity: LinkIdentity
     private let sdk: String
@@ -152,7 +172,9 @@ struct LinkPeer {
         guard manager == nil else { return }
         window = LinkPairingWindow(previous: previousDeadline)
         guard window.cutoff > Date() else { ended(LinkPairingAccess.stopped); return }
-        requestingAuthorization = CBManager.authorization == .notDetermined
+        let authorization = CBManager.authorization
+        if let reason = LinkBluetoothHelp.refusal(authorization) { ended(reason); return }
+        requestingAuthorization = authorization == .notDetermined
         limit(LinkPairingWindow.duration, cabinText("Checking Bluetooth…", "Bluetoothを確認中です…", "正在检查蓝牙…", "正在檢查藍牙…"))
         manager = CBPeripheralManager(delegate: self, queue: .main,
                                       options: [CBPeripheralManagerOptionShowPowerAlertKey: false])
@@ -226,13 +248,10 @@ struct LinkPeer {
         switch peripheral.state {
         case .unknown: break
         case .unauthorized:
-            if CBManager.authorization == .restricted {
-                stop(cabinText("Bluetooth use is restricted on this iPad.", "このiPadではBluetoothの使用が制限されています。",
-                          "这台 iPad 的蓝牙使用受到限制。", "這部 iPad 的藍牙使用受到限制。"))
-            } else {
-                stop(cabinText("Allow Bluetooth for MusePad in Settings.", "設定でMusePadのBluetooth使用を許可してください。",
-                          "请在“设置”中允许 MusePad 使用蓝牙。", "請在「設定」中允許 MusePad 使用藍牙。"))
-            }
+            stop(LinkBluetoothHelp.refusal(CBManager.authorization) ??
+                 cabinText("Bluetooth access is unavailable. Try pairing again later.",
+                           "Bluetoothを利用できません。後でペアリングをやり直してください。",
+                           "蓝牙不可用。请稍后重新配对。", "藍牙無法使用。請稍後重新配對。"))
         case .poweredOff:
             stop(cabinText("Turn on Bluetooth before pairing.", "Bluetoothをオンにしてからペアリングしてください。", "请先打开蓝牙再配对。", "請先開啟藍牙再配對。"))
         case .resetting:
