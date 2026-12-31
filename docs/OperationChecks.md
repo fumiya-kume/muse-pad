@@ -34,10 +34,10 @@
 
 | 操作 | 関連する試験と行番号 |
 | --- | --- |
-| 今の会話先を確認する<br>`chat.current` | LinkChatCommand [107](../MusePadTests/Link/LinkChatCommandTests.swift#L107)、[228](../MusePadTests/Link/LinkChatCommandTests.swift#L228)、[337](../MusePadTests/Link/LinkChatCommandTests.swift#L337)<br>ProtectedShortcut [6](../MusePadTests/Media/ProtectedShortcutTests.swift#L6) |
-| 会話先を一覧にする<br>`chat.list` | LinkChatCommand [107](../MusePadTests/Link/LinkChatCommandTests.swift#L107)、[228](../MusePadTests/Link/LinkChatCommandTests.swift#L228)、[337](../MusePadTests/Link/LinkChatCommandTests.swift#L337)、[418](../MusePadTests/Link/LinkChatCommandTests.swift#L418) |
-| 次に話す相手を切り替える<br>`chat.switch` | LinkChatCommand [107](../MusePadTests/Link/LinkChatCommandTests.swift#L107)、[228](../MusePadTests/Link/LinkChatCommandTests.swift#L228)、[337](../MusePadTests/Link/LinkChatCommandTests.swift#L337)、[363](../MusePadTests/Link/LinkChatCommandTests.swift#L363)、[418](../MusePadTests/Link/LinkChatCommandTests.swift#L418)<br>LinkStream [231](../MusePadTests/Link/LinkStreamTests.swift#L231) |
-| 新しい会話先を作る<br>`chat.create` | LinkChatCommand [107](../MusePadTests/Link/LinkChatCommandTests.swift#L107)、[228](../MusePadTests/Link/LinkChatCommandTests.swift#L228)、[270](../MusePadTests/Link/LinkChatCommandTests.swift#L270)、[337](../MusePadTests/Link/LinkChatCommandTests.swift#L337)、[363](../MusePadTests/Link/LinkChatCommandTests.swift#L363)、[418](../MusePadTests/Link/LinkChatCommandTests.swift#L418) |
+| 今の会話先を確認する<br>`chat.current` | LinkChatCommand [107](../MusePadTests/Link/LinkChatCommandTests.swift#L107)、[313](../MusePadTests/Link/LinkChatCommandTests.swift#L313)、[422](../MusePadTests/Link/LinkChatCommandTests.swift#L422)<br>ProtectedShortcut [6](../MusePadTests/Media/ProtectedShortcutTests.swift#L6) |
+| 会話先を一覧にする<br>`chat.list` | LinkChatCommand [107](../MusePadTests/Link/LinkChatCommandTests.swift#L107)、[313](../MusePadTests/Link/LinkChatCommandTests.swift#L313)、[422](../MusePadTests/Link/LinkChatCommandTests.swift#L422)、[503](../MusePadTests/Link/LinkChatCommandTests.swift#L503) |
+| 次に話す相手を切り替える<br>`chat.switch` | LinkChatCommand [107](../MusePadTests/Link/LinkChatCommandTests.swift#L107)、[313](../MusePadTests/Link/LinkChatCommandTests.swift#L313)、[422](../MusePadTests/Link/LinkChatCommandTests.swift#L422)、[448](../MusePadTests/Link/LinkChatCommandTests.swift#L448)、[503](../MusePadTests/Link/LinkChatCommandTests.swift#L503)<br>LinkStream [231](../MusePadTests/Link/LinkStreamTests.swift#L231) |
+| 新しい会話先を作る<br>`chat.create` | LinkChatCommand [107](../MusePadTests/Link/LinkChatCommandTests.swift#L107)、[313](../MusePadTests/Link/LinkChatCommandTests.swift#L313)、[355](../MusePadTests/Link/LinkChatCommandTests.swift#L355)、[422](../MusePadTests/Link/LinkChatCommandTests.swift#L422)、[448](../MusePadTests/Link/LinkChatCommandTests.swift#L448)、[503](../MusePadTests/Link/LinkChatCommandTests.swift#L503) |
 
 ### 招待、案内と呼びかけ
 
