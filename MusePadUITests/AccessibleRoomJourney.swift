@@ -57,19 +57,18 @@ import XCTest
         input.typeText(note)
         try draft(note, typing: true)
 
-        // Only this run's verified write to a previously empty room may be removed.
+        // Only arm cleanup after checking the empty card, empty editor and
+        // complete draft, then attempting the first save. Its outcome may
+        // still be unknown if the next UI observation fails.
+        save.tap()
         var restored = false
         defer {
             if !restored {
-                app.terminate()
-                app.launch()
-                do {
-                    try memoCard(note, touring: false)
-                    try eraseOwnNote(touring: false)
-                } catch { XCTFail("Could not verify and remove the test memo after relaunch") }
+                do { try restoreEmptyMemo() }
+                catch Problem.unexpected(let stage) { XCTFail("Memo cleanup failed at " + stage) }
+                catch { XCTFail("Unexpected memo cleanup failure") }
             }
         }
-        save.tap()
         try memoCard(note)
         try clearOwnDraft()
         try tapOutsideIfExposed()
@@ -176,8 +175,11 @@ import XCTest
         try button("memo.edit", "編集").tap()
         try draft(note)
         let clear = try button("memo.clear", "消去")
+        let inputs = app.textViews.matching(identifier: "memo.input")
+        guard inputs.count == 1, let field = try? inputs.firstMatch.snapshot(), field.isEnabled,
+              field.value as? String == note else { throw Problem.unexpected("Memo identity before Clear") }
         guard !clear.frame.intersects(app.staticTexts["memo.count"].frame),
-              !clear.frame.intersects(app.textViews["memo.input"].frame) else { throw Problem.unexpected("Clear target") }
+              !clear.frame.intersects(field.frame) else { throw Problem.unexpected("Clear target") }
         clear.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         try draft("")
     }
@@ -186,6 +188,81 @@ import XCTest
         try clearOwnDraft()
         save.tap()
         try memoCard(empty, touring: touring)
+    }
+
+    private enum RecoveryState: Equatable { case welcome, empty, ownMemo }
+
+    // Neither a missing card nor the placeholder text alone proves emptiness.
+    // Never print the contents of a card or input that we cannot identify.
+    private func recoveryState(allowWelcome: Bool) throws -> RecoveryState {
+        let cards = app.staticTexts.matching(identifier: "memo.text")
+        let edits = app.buttons.matching(identifier: "memo.edit")
+        let memo = app.buttons["widgets.memo"]
+        let room = app.buttons["room.widgets"]
+        var observed: RecoveryState?
+        guard stableTapTarget("memo cleanup", observe: {
+            guard !self.save.exists, !self.cancel.exists, !self.app.alerts.firstMatch.exists else { return nil }
+            let state: RecoveryState
+            let frame: CGRect
+            if allowWelcome, room.exists, !memo.exists, self.app.buttons["room.pair"].exists,
+               self.app.buttons["room.tour"].exists, room.isHittable {
+                state = .welcome
+                frame = room.frame
+            } else {
+                guard !room.exists, memo.exists, memo.isSelected,
+                      cards.count == 1, edits.count == 1,
+                      let card = try? cards.firstMatch.snapshot(),
+                      let edit = try? edits.firstMatch.snapshot(),
+                      self.app.frame.contains(card.frame), edit.isEnabled else { return nil }
+                if card.label == self.empty && edit.label == "メモを書く" { state = .empty }
+                else if card.label == self.note && edit.label == "編集" { state = .ownMemo }
+                else { return nil }
+                frame = card.frame
+            }
+            // A transition can reuse a frame for two different states.
+            defer { observed = state }
+            if let observed, observed != state { return nil }
+            return frame
+        }), let observed else { throw Problem.unexpected("identifying the room or memo") }
+        return observed
+    }
+
+    private func restoreEmptyMemo() throws {
+        // An assertion about the tour may have failed after a successful
+        // clear. Skip the relaunch only when the visible card proves it.
+        let edits = app.buttons.matching(identifier: "memo.edit")
+        if app.state == .runningForeground, edits.count == 1, edits.firstMatch.label == "メモを書く",
+           (try? recoveryState(allowWelcome: false)) == .empty { return }
+
+        app.terminate()
+        app.launch()
+        guard app.wait(for: .runningForeground, timeout: 15) else { throw Problem.unexpected("cleanup launch") }
+        switch try recoveryState(allowWelcome: true) {
+        case .empty: return
+        case .ownMemo:
+            // A pinned memo can open on launch. Confirm this is still the
+            // unpaired room before returning to it through the ordinary UI.
+            try button("widgets.close", "閉じる").tap()
+        case .welcome: break
+        }
+        let open = try button("room.widgets", "ウィジェットを開く")
+        guard app.buttons["room.pair"].exists, app.buttons["room.tour"].exists else {
+            throw Problem.unexpected("unpaired room after relaunch")
+        }
+        open.tap()
+        let memo = app.buttons["widgets.memo"]
+        guard memo.waitForExistence(timeout: 15) else { throw Problem.unexpected("memo shortcut") }
+        if !memo.isSelected { try button("widgets.memo", "メモ").tap() }
+        switch try recoveryState(allowWelcome: false) {
+        case .welcome: throw Problem.unexpected("opening the memo")
+        case .empty: return
+        case .ownMemo:
+            // Recheck the exact draft in the editor before clearing it.
+            try eraseOwnNote(touring: false)
+            guard try recoveryState(allowWelcome: false) == .empty else {
+                throw Problem.unexpected("confirming the empty card after cleanup")
+            }
+        }
     }
 
     private func tapOutsideIfExposed() throws {
