@@ -36,29 +36,93 @@ import UIKit
             .first(where: { $0.exists && !$0.frame.isEmpty })
         guard let form, let bar = (try? header.snapshot())?.frame, !bar.isEmpty else { return nil }
         var visible = app.frame.intersection(form.frame)
-        if bar.intersects(visible) {
-            visible = visible.divided(atDistance: bar.maxY - visible.minY, from: .minYEdge).remainder
+        let navigation = app.navigationBars.firstMatch
+        var top = bar.maxY
+        if navigation.exists, navigation.frame.intersects(bar) {
+            top = max(top, navigation.frame.maxY)
+        }
+        if top > visible.minY {
+            guard top < visible.maxY else { return nil }
+            visible = visible.divided(atDistance: top - visible.minY, from: .minYEdge).remainder
+        }
+        let keyboard = app.keyboards.firstMatch
+        if keyboard.exists, keyboard.frame.intersects(visible) {
+            visible.size.height = max(0, keyboard.frame.minY - visible.minY)
         }
         return visible.isEmpty ? nil : visible
     }
 
-    /// Form controls can be lazily created when the text size increases.
-    /// Scroll only inside the active sheet and do not touch any control.
-    private func reveal(_ item: XCUIElement, enabled: Bool = true, navigation: String = "sheet.close") -> Bool {
+    /// A lazy row can disappear above the toolbar as well as below the fold.
+    /// Use its successor only to choose a scroll direction. Success always
+    /// requires the target itself, fully inside the settled sheet twice.
+    private func reveal(_ item: XCUIElement, _ name: String, enabled: Bool = true,
+                        before successor: XCUIElement? = nil, navigation: String = "sheet.close") -> Bool {
         let header = app.buttons[navigation]
+        var trace = [String]()
+        var found = false
+        defer {
+            if !found {
+                // Only fixed test IDs, geometry and flags. No field values,
+                // accessibility descriptions, hierarchy dumps or screenshots.
+                print("MusePad reveal failed", name, "requires hit", enabled, "navigation", navigation)
+                for step in trace { print(step) }
+                if app.state == .runningForeground {
+                    print("MusePad window", app.frame, "keyboard", app.keyboards.firstMatch.exists)
+                    for area in [app.collectionViews.firstMatch, app.tables.firstMatch, app.scrollViews.firstMatch,
+                                 app.navigationBars.firstMatch] where area.exists {
+                        print("MusePad area", area.elementType.rawValue, area.frame)
+                    }
+                    if header.exists { print("MusePad header", header.frame) }
+                    if item.exists { print("MusePad target", item.frame, "enabled", item.isEnabled, "hit", item.isHittable) }
+                    if name.hasPrefix("setup.") {
+                        for id in ["setup.save", "setup.continue", "setup.defer"] {
+                            let row = app.buttons[id]
+                            if row.exists { print("MusePad adjacent row", id, row.frame, "enabled", row.isEnabled) }
+                        }
+                    }
+                }
+            }
+        }
         guard header.waitForExistence(timeout: 6) else { return false }
-        for _ in 0..<12 {
+        let paths: [(x: CGFloat, y: CGFloat)] = [(0.08, 0.50), (0.50, 0.62), (0.86, 0.38)]
+        for attempt in 0...12 {
             guard let visible = formViewport(below: header) else { return false }
-            let frame = item.exists ? item.frame : .zero
-            if !frame.isEmpty, visible.contains(frame), !enabled || item.isHittable { return true }
-            let above = !frame.isEmpty && frame.minY < visible.minY
+            let exists = item.exists
+            let frame = exists ? item.frame : .zero
+            let inside = !frame.isEmpty && visible.contains(frame)
+            let ready = inside && (!enabled || item.isHittable)
+            trace.append("Step \(attempt) viewport \(visible) exists \(exists) target \(frame) inside \(inside) ready \(ready)")
+            if ready {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+                if let settled = formViewport(below: header), settled.contains(frame),
+                   item.exists, item.frame == frame, !enabled || item.isHittable {
+                    found = true
+                    return true
+                }
+                trace.append("Geometry or reachability changed during confirmation")
+                continue
+            }
+            guard attempt < 12 else { break }
+            var following = CGRect.zero
+            if let successor, successor.exists { following = successor.frame }
+            let passed = !following.isEmpty && visible.intersects(following) &&
+                (frame.isEmpty || frame.minY >= following.minY)
+            let above = passed || (!frame.isEmpty && frame.minY < visible.minY)
+            let gap = above ? visible.minY - frame.minY : frame.maxY - visible.maxY
+            // Vary both axes so the same field or row cannot intercept
+            // every drag. Limit travel for partial rows and stop before lifting.
+            let step = visible.height * 0.42
+            let distance = passed ? step / 2 : (frame.isEmpty ? step : min(step, max(72, gap + 36)))
+            let path = paths[attempt % paths.count]
+            let window = app.frame
             let origin = app.coordinate(withNormalizedOffset: .zero)
-            let x = visible.midX - app.frame.minX
-            let y = visible.minY - app.frame.minY
-            let upper = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.31))
-            let lower = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.68))
+            let x = visible.minX + visible.width * path.x - window.minX
+            let y = visible.minY + visible.height * path.y - window.minY
+            let upper = origin.withOffset(CGVector(dx: x, dy: y - distance / 2))
+            let lower = origin.withOffset(CGVector(dx: x, dy: y + distance / 2))
             let (start, end) = above ? (upper, lower) : (lower, upper)
-            start.press(forDuration: 0.1, thenDragTo: end)
+            trace.append("Successor \(following) drag center (\(x), \(y)) dy \(above ? distance : -distance)")
+            start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.15)
         }
         return false
     }
@@ -106,17 +170,17 @@ import UIKit
         XCTAssertTrue(reachable(close), labels.tag)
         XCTAssertEqual(close.label, labels.cancel, labels.tag)
         let prompt = app.staticTexts["setup.tokenPrompt"]
-        XCTAssertTrue(reveal(prompt), labels.tag)
-        XCTAssertEqual(prompt.label, labels.prompt, labels.tag)
         let token = app.secureTextFields["setup.token"]
-        XCTAssertTrue(reveal(token), labels.tag)
-        XCTAssertEqual(token.label, labels.prompt, labels.tag)
         let save = app.buttons["setup.save"]
-        XCTAssertTrue(reveal(save, enabled: false), labels.tag)
+        let next = app.buttons["setup.continue"]
+        XCTAssertTrue(reveal(prompt, "setup.tokenPrompt", before: token), labels.tag)
+        XCTAssertEqual(prompt.label, labels.prompt, labels.tag)
+        XCTAssertTrue(reveal(token, "setup.token", before: save), labels.tag)
+        XCTAssertEqual(token.label, labels.prompt, labels.tag)
+        XCTAssertTrue(reveal(save, "setup.save", enabled: false, before: next), labels.tag)
         XCTAssertEqual(save.label, labels.save, labels.tag)
         XCTAssertFalse(save.isEnabled, labels.tag)
-        let next = app.buttons["setup.continue"]
-        XCTAssertTrue(reveal(next, enabled: false), labels.tag)
+        XCTAssertTrue(reveal(next, "setup.continue", enabled: false, before: app.buttons["setup.defer"]), labels.tag)
         XCTAssertFalse(next.isEnabled, labels.tag)
         XCTAssertFalse(close.frame.intersects(next.frame), labels.tag)
         close.tap()
@@ -126,7 +190,7 @@ import UIKit
         XCTAssertTrue(reachable(close), labels.tag)
         XCTAssertEqual(close.label, labels.done, labels.tag)
         let releases = app.buttons["settings.releases"]
-        XCTAssertTrue(reveal(releases), labels.tag)
+        XCTAssertTrue(reveal(releases, "settings.releases"), labels.tag)
         XCTAssertTrue(reachable(releases), labels.tag)
         XCTAssertEqual(releases.label, labels.versions, labels.tag)
         // A visible cell can still be moving after a drag. Check the entire
@@ -153,12 +217,12 @@ import UIKit
         }
         XCTAssertEqual(back.label, labels.back, labels.tag)
         let check = app.buttons["releases.check"]
-        XCTAssertTrue(reveal(check, navigation: "releases.return"), labels.tag)
+        XCTAssertTrue(reveal(check, "releases.check", before: app.buttons["releases.open"], navigation: "releases.return"), labels.tag)
         XCTAssertTrue(reachable(check), labels.tag)
         XCTAssertEqual(check.label, labels.check, labels.tag)
         XCTAssertFalse(check.frame.intersects(back.frame), labels.tag)
         let open = app.buttons["releases.open"]
-        XCTAssertTrue(reveal(open, navigation: "releases.return"), labels.tag)
+        XCTAssertTrue(reveal(open, "releases.open", navigation: "releases.return"), labels.tag)
         XCTAssertTrue(reachable(open), labels.tag)
         XCTAssertEqual(open.label, labels.open, labels.tag)
         XCTAssertNotEqual(open.label, labels.check, labels.tag)
