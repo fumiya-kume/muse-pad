@@ -1,4 +1,5 @@
 #if os(iOS)
+import CallKit
 import CoreBluetooth
 import Foundation
 import SwiftUI
@@ -15,6 +16,9 @@ import UIKit
     @Published private(set) var running = false
     @Published private(set) var live = false
     @Published private(set) var allowsNotes = false
+    @Published private(set) var callConsent = CompanionCallConsent()
+    private var observer: CXCallObserver?
+    private var sealedCallScope: UUID?
     @Published private(set) var sessionName = ""
     @Published private(set) var accepted = false
     @Published private(set) var storageLocked = false
@@ -92,6 +96,9 @@ import UIKit
 
     func stop(_ reason: String? = nil) {
         discardInput()
+        callConsent = CompanionCallConsent()
+        observer = nil
+        sealedCallScope = nil
         watch?.cancel()
         watch = nil
         let radio = manager
@@ -153,6 +160,31 @@ import UIKit
         accepted = true
         status = cabinText("Waiting for the iPad to confirm…", "iPadの確認を待っています…",
                   "正在等待 iPad 确认…", "正在等候 iPad 確認…")
+    }
+
+    private var canReportCalls: Bool {
+        running && foreground && live && accepted && withinWindow &&
+            identity != nil && session?.identity == identity &&
+            UIApplication.shared.applicationState == .active &&
+            UIApplication.shared.isProtectedDataAvailable && CBManager.authorization == .allowedAlways
+    }
+
+    func allowCallActivity(_ scope: UUID) {
+        guard canReportCalls, callConsent.scope == scope, !callConsent.approved, !callConsent.withdrawn else { return }
+        callConsent.allow(scope)
+        observer = CXCallObserver()
+    }
+
+    func stopCallActivity(_ scope: UUID) {
+        guard callConsent.scope == scope, callConsent.approved else { return }
+        callConsent.stop(scope)
+        observer = nil
+        // A dynamic read (including a later offset of a long read) must
+        // never complete an earlier sealed reply after permission is lost.
+        if sealedCallScope != nil {
+            answer = nil
+            sealedCallScope = nil
+        }
     }
 
     var canQueue: Bool { running && !live && outbox.waiting(at: .now) }
@@ -337,7 +369,9 @@ import UIKit
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
         guard peripheral === manager, foreground, running, withinWindow,
               UIApplication.shared.isProtectedDataAvailable, request.central.identifier == centralID,
-              request.characteristic.uuid == channel, let answer else {
+              request.characteristic.uuid == channel,
+              sealedCallScope == nil || (canReportCalls && callConsent.approved && sealedCallScope == callConsent.scope),
+              let answer else {
             peripheral.respond(to: request, withResult: .readNotPermitted)
             return
         }
@@ -410,6 +444,11 @@ import UIKit
             permittedUntil = nil
             deadline = nil
             status = cabinText("Verified iPad nearby", "登録したiPadを確認済み", "已确认 iPad 在附近", "已確認 iPad 在附近")
+            let requestedCalls = wasLive && canReportCalls ? frame.pauseScope : nil
+            if requestedCalls != callConsent.scope {
+                observer = nil
+                callConsent.update(requestedCalls)
+            }
             if wasLive { settleNote(frame, at: now) }
             let changed = allowsNotes && frame.noteScope != noteScope
             if !wasLive || changed || allowsNotes != frame.acceptsNotes {
@@ -431,9 +470,17 @@ import UIKit
                 if pending == nil { noteStatus = inTime ? permissionStopped : recoveryStopped }
             }
         }
+        // Sample only the current aggregate. No identifiers, timestamps,
+        // addresses or history cross the wire, even during note recovery.
+        let activity = callConsent.activity { [self] in
+            guard canReportCalls, callConsent.scope == frame.pauseScope else { return nil }
+            return observer?.calls.contains(where: { !$0.hasEnded })
+        }
         let reply = NearbyFrame(accepted: accepted, note: mayDeliver && withdrawal == nil ? pending : nil,
-                                withdrawn: withdrawal)
+                                withdrawn: withdrawal, pauseScope: callConsent.withdrawn ? nil : callConsent.scope,
+                                callActivity: activity)
         answer = try link.seal(reply)
+        sealedCallScope = activity == nil ? nil : callConsent.scope
         withdrawal = nil
         session = link
         lastSent = .now

@@ -180,6 +180,8 @@ struct PhoneRingCard: View {
             }
             .id(event.id)
             .privacySensitive()
+        } else if let id = phone.companionCard {
+            CompanionPauseCard(phone: phone, id: id).id(id)
         }
     }
 
@@ -323,10 +325,17 @@ struct PhoneDecisionPanel: View {
             }
             .accessibilityIdentifier("phone.candidates")
         case .lightNow:
-            Text(cabinText("Current screen brightness. Ambient light is unavailable on this iPad.",
-                           "現在の画面の明るさを共有します。このiPadでは周囲の照度は取得できません。",
-                           "共享当前屏幕亮度。这台 iPad 无法读取环境光照度。",
-                           "分享目前的螢幕亮度。這部 iPad 無法讀取環境光照度。"))
+            if phone.archive.lightSensor == nil {
+                Text(cabinText("Current screen brightness only. No external light sensor is selected.",
+                               "現在の画面の明るさだけを共有します。外部照度センサーは未選択です。",
+                               "仅共享当前屏幕亮度。未选择外部光照传感器。",
+                               "只分享目前的螢幕亮度。尚未選擇外接照度感測器。"))
+            } else {
+                Text(cabinText("Current screen brightness and, when available, the light measured at the selected Bluetooth sensor’s location.",
+                               "現在の画面の明るさと、取得できる場合は選択したBluetoothセンサーの設置場所で測った照度を共有します。",
+                               "共享当前屏幕亮度，以及所选蓝牙传感器在其所在位置测得的照度（若可用）。",
+                               "分享目前的螢幕亮度，以及所選藍牙感測器在其所在位置測得的照度（若可用）。"))
+            }
         case .nearby:
             Text(cabinText("Share the selected iPhone’s connection, estimated proximity and measured signal strength.",
                            "登録したiPhoneの接続状態、おおよその近さ、測定した電波強度を共有します。",
@@ -338,10 +347,10 @@ struct PhoneDecisionPanel: View {
                                "記録がオフであることだけを共有します。",
                                "只会共享记录功能已关闭的状态。", "只會分享記錄功能已關閉的狀態。"))
             } else if request == .lightLog {
-                Text(cabinText("Share the last 24 hours of times and screen brightness. Ambient light is unavailable.",
-                               "過去24時間の時刻と画面の明るさを共有します。周囲の照度は取得できません。",
-                               "共享过去 24 小时的时间和屏幕亮度。无法读取环境光照度。",
-                               "分享過去 24 小時的時間和螢幕亮度。無法讀取環境光照度。"))
+                Text(cabinText("Share the past 24 hours of times, screen brightness and any light readings recorded at the selected Bluetooth sensor’s location.",
+                               "過去24時間の時刻、画面の明るさ、記録がある場合は選択したBluetoothセンサーの設置場所で測った照度を共有します。",
+                               "共享过去 24 小时的时间、屏幕亮度，以及所选蓝牙传感器在其所在位置记录的照度（若有）。",
+                               "分享過去 24 小時的時間、螢幕亮度，以及所選藍牙感測器在其所在位置記錄的照度（若有）。"))
             } else {
                 Text(cabinText("Share the last 24 hours of times, proximity and signal readings for the selected iPhone.",
                                "登録したiPhoneについて過去24時間の時刻、近さ、電波強度を共有します。",

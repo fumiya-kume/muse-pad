@@ -30,7 +30,7 @@
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>Let Muse find this iPad during setup and, if you choose, verify your nearby iPhone while MusePad is open.</string>
+    <string>Let Muse find this iPad during setup. With your permission, MusePad can check whether your iPhone is nearby, receive notes you send, pause audio when the iPhone reports a call, and read a light sensor you select.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Talk with Muse and use local voice controls. Speech from a live conversation goes to your paired Muse.</string>
     <key>NSSpeechRecognitionUsageDescription</key>

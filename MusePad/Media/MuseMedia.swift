@@ -50,7 +50,12 @@ private final class MediaRoomLifetime {
         didSet { if bus != nil { UserDefaults.standard.set(wait.rawValue, forKey: "voice.wait") } }
     }
     @Published var volume = min(100, max(0, UserDefaults.standard.object(forKey: "voice.gain") as? Int ?? 85)) {
-        didSet { if volume == 0 { noteSpeechEpoch = UUID() } }
+        didSet {
+            if volume == 0 {
+                noteSpeechEpoch = UUID()
+                music.cancelPreparation()
+            }
+        }
     }
     @Published var warning: String?
     private(set) var saveRetry = WakeReloadSchedule()
@@ -192,10 +197,10 @@ private final class MediaRoomLifetime {
         bus.endCall = { [weak self] in self?.endTapped() }
         bus.enforcePhonePriority = { [weak self] in
             guard let self, let bus = self.bus else { return }
+            self.music.phonePriority(bus.phoneBusy)
             if bus.phoneBusy { self.interruptForPhone() }
             self.cancelPendingAccess()
             self.halt()
-            self.music.phonePriority(bus.phoneBusy)
         }
         bus.interrupt = { [weak self] in self?.interruptReply() }
         bus.setWake = { [weak self] on in self?.setWake(on) }
@@ -330,6 +335,7 @@ private final class MediaRoomLifetime {
         for delivery in wakeDeliveries.values { delivery.cancel() }
         wakeDeliveries.removeAll()
         music.cancelConnection()
+        music.suspendLocal()
         generation = UUID()
         approvedTrainer = nil
         trainingNotice = nil
@@ -450,7 +456,10 @@ private final class MediaRoomLifetime {
         }
         if state.foreground { observeInputMute(AVAudioApplication.shared.isInputMuted, at: now) }
         if let current = training, !trainingAllowed(current) { cancelTraining(current, error: .changed) }
-        if !state.foreground { bus.trustedDevicePresent = false; music.cancelResume() }
+        if !state.foreground || state.manualRest || !state.presenceAllowed || !bus.presenceAllowed {
+            music.suspendPlaybackAccess(foreground: state.foreground)
+        }
+        if !state.foreground { bus.trustedDevicePresent = false }
         music.phonePriority(state.phoneBusy || bus.phoneBusy)
         if !physicalAccess {
             // An OS permission sheet briefly deactivates the scene. Lock,

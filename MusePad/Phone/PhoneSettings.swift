@@ -106,7 +106,7 @@ struct PhoneSettings: View {
                 PhoneDecisionPanel(phone: phone, question: review).id(review.id)
             } else {
                 Form {
-                    if phone.callInProgress {
+                    if phone.callInProgress && (phone.calls.busy || !phone.companionPause.blocking) {
                         Label(cabinText("During a call, you can stop saving, revoke access or delete data. Wait until the call ends to dial, grant access, pair an iPhone or change the iPhone requirement.",
                                         "通話中も保存の停止、許可の取り消し、データの削除ができます。発信、許可の追加、iPhoneの登録、会話に必要な端末の設定変更は通話終了後に行ってください。",
                                   "通话中仍可停止保存、撤销权限或删除数据。拨号、授予权限、配对 iPhone 或更改对 iPhone 的要求，请等通话结束后再操作。", "通話中仍可停止儲存、撤銷權限或刪除資料。撥號、授予權限、配對 iPhone 或更改對 iPhone 的要求，請等通話結束後再操作。"),
@@ -119,8 +119,12 @@ struct PhoneSettings: View {
                         recovery.disabled(phone.callInProgress)
                     } else {
                         dialer.disabled(!phone.canConfigure)
+                        if trust != nil || phone.companionPause.blocking {
+                            CompanionCallSettings(phone: phone, radio: radio)
+                        }
                         nearby
                         measurements
+                        LightMeterSettings(phone: phone, meter: phone.environment.meter)
                         directory
                         notes
                         activity
@@ -203,10 +207,10 @@ struct PhoneSettings: View {
                                  set: { phone.setSystemDialing($0) }))
                 .accessibilityIdentifier("phone.systemDialing")
             Text(cabinText(
-                "Contacts and observed calls come only from this iPad. The paired iPhone cannot provide these services. Turn handoff off if you need a particular phone or carrier. iPadOS chooses the route.",
-                "連絡先と通話状況の取得元はこのiPadだけです。登録したiPhoneからは取得できません。発信経路はiPadOSが選びます。特定の電話機や回線が必要なら引き継ぎをオフにしてください。",
-                "联系人和可观察到的通话仅来自这台 iPad，配对的 iPhone 不提供这些功能。iPadOS 会选择拨号线路。如需指定手机或运营商，请关闭转接。",
-                "聯絡人和可觀察到的通話僅來自這部 iPad，配對的 iPhone 不提供這些功能。iPadOS 會選擇撥號線路。如需指定手機或電信業者，請關閉轉接。"))
+                "Contacts and saved call activity come only from this iPad. Turn handoff off if you need a particular phone or carrier. iPadOS chooses the route.",
+                "連絡先と保存される通話履歴の取得元はこのiPadだけです。発信経路はiPadOSが選びます。特定の電話機や回線が必要なら引き継ぎをオフにしてください。",
+                "联系人和保存的通话记录仅来自这台 iPad。iPadOS 会选择拨号线路。如需指定手机或运营商，请关闭转接。",
+                "聯絡人和儲存的通話記錄僅來自這部 iPad。iPadOS 會選擇撥號線路。如需指定手機或電信業者，請關閉轉接。"))
                 .font(.footnote).foregroundStyle(.secondary)
             Button {
                 phone.choose(.once)
@@ -472,10 +476,10 @@ struct PhoneSettings: View {
                 .disabled(preferences.logging ? !phone.canReduceAccess : !phone.canConfigure)
                 .accessibilityIdentifier("phone.environment.logging")
             Text(cabinText(
-                "While MusePad is active, this iPad records the time, screen brightness and the selected iPhone’s connection and signal about every ten minutes. Readings are encrypted. Ambient light is unavailable.",
-                "使用中は約10分ごとに、時刻、画面の明るさ、登録したiPhoneの接続状態と電波強度をこのiPadに暗号化して記録します。周囲の照度は取得できません。",
-                "使用期间，这台 iPad 约每 10 分钟加密记录时间、屏幕亮度以及所选 iPhone 的连接状态和信号强度。无法读取环境光照度。",
-                "使用期間，這部 iPad 約每 10 分鐘加密記錄時間、螢幕亮度以及所選 iPhone 的連線狀態和訊號強度。無法讀取環境光照度。"))
+                "While MusePad is active, this iPad saves encrypted readings about every ten minutes. They include the time, screen brightness and, when selected and available, light at the external sensor and the iPhone’s connection and signal.",
+                "使用中は約10分ごとに時刻と画面の明るさをこのiPadに暗号化して記録します。選択した機器から取得できる場合は、外部センサーの設置場所の照度、iPhoneの接続状態と電波強度も記録します。",
+                "使用期间，这台 iPad 约每 10 分钟加密记录时间和屏幕亮度。在所选设备可用时，还会记录外部传感器所在位置的照度、iPhone 的连接状态和信号强度。",
+                "使用期間，這部 iPad 約每 10 分鐘加密記錄時間與螢幕亮度。所選裝置可用時，還會記錄外接感測器所在位置的照度、iPhone 的連線狀態和訊號強度。"))
                 .font(.footnote).foregroundStyle(.secondary)
             Text(cabinText(
                 "Only readings from the past 24 hours can appear or be shared with permission. If the clock changes unexpectedly, this iPad may retain up to 150 earlier readings in total for recovery when the time is corrected. Turn recording off to erase all readings, including those kept for recovery. You can still allow sharing of current readings.",
@@ -494,10 +498,10 @@ struct PhoneSettings: View {
             Text(cabinText("Brightness and proximity", "明るさと近さ", "亮度和远近", "亮度和遠近"))
         } footer: {
             Text(cabinText(
-                "Pair an iPhone above and allow Bluetooth first. When enabled, MusePad checks its signal locally before speaking. An unknown reading keeps it silent. Signal strength does not identify anyone or reveal an exact location. You control each sharing permission below.",
-                "上でiPhoneを登録し、Bluetoothを許可してください。この条件をオンにすると案内前に端末内で電波を確認し、近さが不明なら案内しません。電波から本人や正確な位置は判別できません。共有は下で種類ごとに管理できます。",
-                "请先在上方配对 iPhone 并允许使用蓝牙。开启后，播报前会在本机检查信号，远近不明时不会播报。信号强度无法确认身份或准确位置。可在下方分别管理共享权限。",
-                "請先在上方配對 iPhone 並允許使用藍牙。開啟後，播報前會在本機檢查訊號，遠近不明時不會播報。訊號強度無法確認身分或準確位置。可在下方分別管理分享權限。"))
+                "To limit announcements by proximity, pair your iPhone and allow Bluetooth. MusePad then checks its signal locally before speaking. An unknown reading keeps it silent. Signal strength does not identify anyone or reveal an exact location. You control each sharing permission below.",
+                "近さによる案内制限には、iPhoneの登録とBluetoothの許可が必要です。案内前に端末内で電波を確認し、近さが不明なら案内しません。電波から本人や正確な位置は判別できません。共有は下で種類ごとに管理できます。",
+                "若要根据远近限制播报，请配对 iPhone 并允许使用蓝牙。开启后，播报前会在本机检查信号，远近不明时不会播报。信号强度无法确认身份或准确位置。可在下方分别管理共享权限。",
+                "若要依遠近限制播報，請配對 iPhone 並允許使用藍牙。開啟後，播報前會在本機檢查訊號，遠近不明時不會播報。訊號強度無法確認身分或準確位置。可在下方分別管理分享權限。"))
         }
     }
 

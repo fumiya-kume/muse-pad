@@ -1,4 +1,5 @@
 #if os(iOS)
+import CoreBluetooth
 import Foundation
 import UIKit
 
@@ -12,6 +13,11 @@ import UIKit
             .first { $0.activationState == .foregroundActive && $0.windows.contains(where: \.isKeyWindow) }
         guard let value = scene?.screen.brightness, (0...1).contains(value) else { return nil }
         return Int((value * 100).rounded())
+    }
+    var meterAllowed: @MainActor () -> Bool = { CBManager.authorization == .allowedAlways }
+    var measure: @MainActor (UUID, Int, @escaping @MainActor () -> Bool) async throws -> MeterReading = {
+        sensor, seconds, current in
+        try await IlluminanceRadio(selected: sensor, allowed: current).read(holdingFor: seconds)
     }
     var connection: @MainActor (PhoneTrust?) -> MeasurementLink
     var sample: @MainActor (PhoneTrust, UUID, @escaping @MainActor () -> Bool) async -> [Int]
@@ -33,6 +39,8 @@ import UIKit
     }
 
     var source: EnvironmentSource
+    let meter = LightMeterSetup()
+    private(set) var meterRevision = UUID()
     private(set) var revision = UUID()
     private var recent: Recent?
     private var worker: Task<Void, Never>?
@@ -41,7 +49,13 @@ import UIKit
     init(_ radio: PhoneRadio) { source = EnvironmentSource(radio) }
     deinit { worker?.cancel() }
 
+    func meterChanged() {
+        meterRevision = UUID()
+        meter.dismiss()
+    }
+
     func stop() {
+        meterChanged()
         revision = UUID()
         worker?.cancel()
         worker = nil
@@ -109,10 +123,13 @@ import UIKit
         let session = phone.sessionRevision
         let owner = phone.archive.owner
         let selected = phone.archive.trust
+        let sensor = phone.archive.lightSensor
+        let selection = meterRevision
         let allowed: @MainActor () -> Bool = { [weak self, weak phone] in
             guard let self, let phone, self.revision == expected, phone.sessionRevision == session,
                   phone.usable, phone.device.foreground(), phone.archive.preferences.logging,
                   phone.archive.owner == owner, phone.archive.trust?.identity == selected?.identity,
+                  self.meterRevision == selection, phone.archive.lightSensor == sensor,
                   phone.bus?.conditions.manualRest == false, phone.bus?.conditions.autoRest == false else { return false }
             return !Task.isCancelled
         }
@@ -129,9 +146,23 @@ import UIKit
             guard observed >= 0, change >= 0, abs(change - observed) < 10 else { return }
         }
         let screen = source.brightness()
+        let link = source.connection(selected)
         let value = await range(selected, allowed: allowed)
-        guard allowed(), let value else { return }
-        let entry = EnvironmentEntry(time: start, screen: screen, range: value)
+        guard allowed() else { return }
+        var reading: MeterReading?
+        if let sensor, source.meterAllowed() {
+            let permitted: @MainActor () -> Bool = { [weak self] in
+                allowed() && self?.source.meterAllowed() == true
+            }
+            reading = try? await source.measure(sensor, 1, permitted)
+        }
+        defer { reading?.close() }
+        guard allowed() else { return }
+        let lux = reading.flatMap { $0.valid() && source.meterAllowed() ? $0.amount.lux : nil }
+        // Reading the external sensor may take several seconds. If the
+        // phone link changed during either read, omit only its stale signal.
+        let retainedRange = source.connection(selected) == link ? value : nil
+        let entry = EnvironmentEntry(time: start, lightLux: lux, screen: screen, range: retainedRange)
         phone.storeEnvironment(entry, at: source.now(), elapsed: observed)
     }
 }

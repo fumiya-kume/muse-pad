@@ -42,17 +42,48 @@ extension MusePhone {
         let selected = archive.trust
         let revision = environment.revision
         let proximity = operation.readScope == .proximity
+        let sensor = archive.lightSensor
+        let selection = environment.meterRevision
+        let readMeter = !proximity && sensor != nil && environment.source.meterAllowed()
+        // Once an authorization or connection check fails, this response
+        // stays retired, even if the same device becomes available again.
+        var retired = false
         let current: @MainActor () -> Bool = { [weak self] in
-            guard let self, authorized(), self.environment.revision == revision else { return false }
-            return !proximity || self.archive.trust?.identity == selected?.identity
+            guard let self, !retired, authorized(), self.environment.revision == revision else {
+                retired = true
+                return false
+            }
+            if proximity { return self.archive.trust?.identity == selected?.identity }
+            guard selection == self.environment.meterRevision, self.archive.lightSensor == sensor,
+                  !readMeter || self.environment.source.meterAllowed() else {
+                retired = true
+                return false
+            }
+            return true
         }
         switch operation {
         case .lightNow:
+            var sample: MeterReading?
+            if readMeter, let sensor {
+                sample = try? await environment.source.measure(sensor, 8, current)
+            }
+            guard current(), !Task.isCancelled else { sample?.close(); throw changed }
+            // A disconnect before assembly is a missing field. A
+            // disconnect after assembly invalidates the queued response.
+            if sample?.valid() == false { sample?.close(); sample = nil }
+            let reading = sample
             let percent = environment.source.brightness()
-            let value = EnvironmentEntry(time: environment.source.now(), screen: percent, range: nil)
+            let deadline = environment.source.instant().advanced(by: .seconds(8))
+            let value = EnvironmentEntry(time: environment.source.now(), lightLux: reading?.amount.lux,
+                                         screen: percent, range: nil)
             return EnvironmentDisclosure(result: value.lightResult) { [weak self] in
-                guard let self, current() else { return false }
-                return self.environment.source.brightness() == percent
+                guard let self, current(), reading?.valid() != false,
+                      self.environment.source.instant() < deadline, self.environment.source.brightness() == percent else {
+                    retired = true
+                    reading?.close()
+                    return false
+                }
+                return true
             }
         case .nearby:
             let state = environment.source.connection(selected)
@@ -72,7 +103,8 @@ extension MusePhone {
             let history = archive.environment ?? EnvironmentHistory()
             let zone = TimeZone.current
             let rows = history.visible(at: date, proximity: proximity)
-            let payload = history.result(at: date, logging: true, proximity: proximity, zone: zone)
+            let payload = history.result(at: date, logging: true, proximity: proximity, zone: zone,
+                                         includeIlluminance: readMeter)
             return EnvironmentDisclosure(result: payload) { [weak self] in
                 guard let self, current(), TimeZone.current == zone else { return false }
                 if proximity, selected != nil, self.environment.source.connection(selected) == .unavailable {

@@ -13,6 +13,9 @@ struct PhoneArchive: Codable, Equatable {
     var history = PhoneHistory()
     var trust: PhoneTrust?
     var environment: EnvironmentHistory?
+    // This is a CoreBluetooth routing hint for an optional external lux
+    // reading, never identity, nearby proof or an iPhone authorization.
+    var lightSensor: UUID?
     var noticePolicyID: UUID?
 }
 
@@ -140,6 +143,9 @@ private final class PhoneRoomLifetime {
     @Published private(set) var loaded = false
     @Published private(set) var damaged = false
     @Published private(set) var calls = ObservedCalls()
+    @Published private(set) var companionPause = CompanionCallPause()
+    private var pauseConnection: UUID?
+    private var pauseOwner: PhoneRegistration?
     @Published private(set) var banners = PhoneBannerStack() {
         didSet {
             let ids = banners.cards.map(\.id)
@@ -283,6 +289,13 @@ private final class PhoneRoomLifetime {
         }
         radio.admit = { [weak self] proof in self?.admit(proof) == true }
         radio.stopped = { [weak self] in self?.lostPhone() }
+        radio.pauseRequest = { [weak self] in
+            guard let self, let id = self.pauseConnection, self.companionConnection == id else { return nil }
+            return self.companionPause.scope
+        }
+        radio.pauseReply = { [weak self] frame, request in
+            self?.receiveCallActivity(frame, requested: request)
+        }
         radio.mayReceive = { [weak self] in
             guard let self, self.usable, self.radio.verified else { return false }
             let preferences = self.archive.preferences
@@ -305,7 +318,10 @@ private final class PhoneRoomLifetime {
         let center = NotificationCenter.default
         subscriptions.append(center.addObserver(forName: UIApplication.willResignActiveNotification,
                                                  object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.speechApproval = nil }
+            MainActor.assumeIsolated {
+                self?.speechApproval = nil
+                self?.retireCompanionPause()
+            }
         })
         subscriptions.append(center.addObserver(forName: .CNContactStoreDidChange, object: nil, queue: .main) {
             [weak self] _ in MainActor.assumeIsolated { self?.contactsChanged() }
@@ -391,7 +407,7 @@ private final class PhoneRoomLifetime {
 
     /// Hiding a ringing card does not end the underlying call. Owners may
     /// still stop collection and revoke access from the visible settings.
-    var callInProgress: Bool { calls.busy || bus?.phoneBusy == true }
+    var callInProgress: Bool { calls.busy || (usable && companionPause.blocking) || bus?.phoneBusy == true }
 
     var canReduceAccess: Bool {
         usable && settingsVisible && bus?.conditions.authorized == true && bus?.phoneCardVisible == false
@@ -405,7 +421,7 @@ private final class PhoneRoomLifetime {
 
     private func updateGuide() {
         var text = "On this iPad, phone.contacts searches only selected iPad contacts. phone.calls can read saved, observed call states, no caller identities. phone.notifications covers only manually shared MusePad iPhone notes. Separate permissions apply. phone.call requests a reviewed dialer handoff, never a confirmed call. Never retry it. No answering, hang-up, recording, transfer or system audio access."
-        text += " light.now and light.log are separate from phone.nearby and phone.nearby_log. Ask only as needed. Never infer location, identity or presence, add observations to chat history, or speak raw signal strength unless requested."
+        text += " light.now and light.log report screen brightness and optional lux at a selected external sensor, separately from phone.nearby and phone.nearby_log. Ask only as needed. Never infer location, identity or presence, add readings to chat history, or speak raw signal strength unless requested."
         if loaded && !damaged {
             text += archive.trust != nil && radio.verified ? " Nearby helper verified." : " No live helper."
         }
@@ -471,6 +487,10 @@ private final class PhoneRoomLifetime {
         do {
             let restored = try archiveStore.load(owner: owner)
             if restored.clearedCalls { excludeCurrentCalls = true }
+            if let pauseOwner, pauseOwner != .verified(owner) {
+                companionPause = CompanionCallPause()
+                self.pauseOwner = nil
+            }
             archive = restored.archive
             guard archive.trust == nil || archive.trust?.identity.key.count == 32 else {
                 throw NearbyWire.Problem.storage
@@ -561,6 +581,15 @@ private final class PhoneRoomLifetime {
     }
 
     private func stopObserving() {
+        // Only the local interlock can survive a lock or foreground change.
+        // The same owner must explicitly release it on return.
+        pauseConnection = nil
+        if resetting || ownerErase != .idle {
+            companionPause = CompanionCallPause()
+            pauseOwner = nil
+        } else {
+            companionPause.withdraw()
+        }
         callWatch?.cancel()
         callWatch = nil
         callWindow = ObservationWindow()
@@ -580,6 +609,8 @@ private final class PhoneRoomLifetime {
         var next = archive
         change(&next)
         let replaced = next.trust?.identity != archive.trust?.identity
+        let meterChanged = next.lightSensor != archive.lightSensor
+        if meterChanged { next.discardMeterReadings() }
         if replaced || next.preferences.receivesNotes != archive.preferences.receivesNotes ||
             next.preferences.mutedSources != archive.preferences.mutedSources {
             notes = NoteRecovery()
@@ -618,7 +649,9 @@ private final class PhoneRoomLifetime {
                 if notes.recovering { notes = NoteRecovery() }
             }
             archive = next
-            if retireRead { invalidate() }
+            if replaced { retireCompanionPause() }
+            if meterChanged { environment.meterChanged() }
+            if retireRead || (meterChanged && operationScope == .light) { invalidate() }
             if restart { environment.start(self) }
             planPurge()
             return true
@@ -805,7 +838,7 @@ private final class PhoneRoomLifetime {
     private func publishAccess() {
         guard let bus else { return }
         if usable { bus.noticePolicyID = archive.noticePolicyID }
-        PhonePriority.apply(usable ? archive : nil, liveProof: radio.verified, busy: calls.busy, to: bus)
+        PhonePriority.apply(usable ? archive : nil, liveProof: radio.verified, busy: calls.busy || companionPause.blocking, to: bus)
         if usable { bus.finishNoticePermissionCheck(requiresPhone: archive.preferences.requiresPhone) }
     }
 
@@ -838,6 +871,7 @@ private final class PhoneRoomLifetime {
     }
 
     func leaveSettings() {
+        environment.meter.dismiss()
         settingsVisible = false
         speechApproval = nil
         directory.removeAll()
@@ -900,6 +934,7 @@ extension MusePhone {
     private func lostPhone() {
         guard active, !resetting else { return }
         notes.disconnected(date: .now, at: .now)
+        retireCompanionPause()
         // Close any required gate before persistence or a UI notification.
         publishAccess()
         if usable, let seen = radio.lastSeen, archive.trust != nil {
@@ -946,6 +981,86 @@ extension MusePhone {
             publishAccess()
             updateGuide()
         }
+    }
+}
+
+// MARK: - Optional, connection-scoped iPhone call interruption
+
+extension MusePhone {
+    var companionConnection: UUID? {
+        guard usable, device.foreground(), case .connected(let id) = radio.link(for: archive.trust) else { return nil }
+        return id
+    }
+
+    var companionCard: UUID? {
+        guard usable, !calls.busy, ending == nil else { return nil }
+        return companionPause.card
+    }
+
+    func requestCompanionPause(connection: UUID) {
+        guard canConfigure, companionConnection == connection, companionPause.scope == nil else { return }
+        pauseOwner = registration
+        pauseConnection = connection
+        companionPause.request()
+    }
+
+    func stopCompanionPause(_ request: UUID) {
+        guard canReduceAccess, companionPause.scope == request else { return }
+        retireCompanionPause(keepSettings: true)
+    }
+
+    private func retireCompanionPause(keepSettings: Bool = false) {
+        guard companionPause.scope != nil || companionPause.status == .unsupported else { return }
+        pauseConnection = nil
+        companionPause.withdraw()
+        if keepSettings, let id = companionPause.manual { companionPause.hide(id) }
+        if !companionPause.blocking { pauseOwner = nil }
+        publishCall()
+    }
+
+    private func receiveCallActivity(_ frame: NearbyFrame, requested: UUID) {
+        guard let connection = pauseConnection, companionConnection == connection,
+              companionPause.scope == requested, pauseOwner == registration else { return }
+        var next = companionPause
+        next.receive(frame, requested: requested, at: .now)
+        guard next != companionPause else { return }
+        let previouslyBlocking = companionPause.blocking
+        companionPause = next
+        if next.scope == nil {
+            pauseConnection = nil
+            if !next.blocking { pauseOwner = nil }
+        }
+        if previouslyBlocking != next.blocking { banners.suppress(at: .now) }
+        if next.blocking && !previouslyBlocking {
+            publishAccess()
+            invalidate()
+            resumePermission = nil
+            reconnect?.cancel()
+        }
+        publishCall()
+    }
+
+    func hideCompanionCard(_ id: UUID) {
+        guard companionCard == id else { return }
+        companionPause.hide(id)
+        publishCall()
+        bus?.activity()
+    }
+
+    func resumeCompanionAudio(_ id: UUID, onCard: Bool) {
+        guard let bus, usable, device.foreground(), companionPause.manual == id,
+              pauseOwner == registration, !calls.busy, ending == nil,
+              !device.calls.current.contains(where: { !$0.ended }) else { return }
+        if onCard {
+            guard !bus.passcodeSet, bus.phoneCardVisible, companionCard == id else { return }
+        } else {
+            guard canReduceAccess else { return }
+        }
+        companionPause.resume(id)
+        pauseOwner = nil
+        publishCall()
+        scheduleReconnect()
+        bus.activity()
     }
 }
 
@@ -1042,7 +1157,7 @@ extension MusePhone {
 
     private func publishCall() {
         guard let bus else { return }
-        let visible = usable && (calls.card != nil || ending != nil)
+        let visible = usable && (calls.card != nil || ending != nil || companionCard != nil)
         publishAccess()
         if bus.phoneCardVisible != visible { bus.phoneCardVisible = visible }
     }
@@ -1076,7 +1191,7 @@ extension MusePhone {
         }) else { return false }
         notes.published(note)
         let state = bus.conditions
-        if !arrivedDuringReview && !calls.busy && !state.modal && state.foreground &&
+        if !arrivedDuringReview && !callInProgress && !state.modal && state.foreground &&
             !bus.phoneCardVisible && !bus.phonePromptVisible && !bus.trainingVisible && bus.spokenPromptID == nil {
             banners.show(notice, now: time)
             scheduleBanners()

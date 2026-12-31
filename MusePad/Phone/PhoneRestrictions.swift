@@ -9,7 +9,7 @@ struct PhoneRestriction: Codable, Equatable {
         case clearContacts, removeContact(String), mute(String)
         case clearCalls, clearNotes, forget, requirePhone
         case stopSaving, stopNotes, stopReconnecting, stopOwnerAccess, stopVoice
-        case stopEnvironment, requireNearPhone, stopDialing
+        case stopEnvironment, retireMeter(UUID), requireNearPhone, stopDialing
     }
 
     let owner: String?
@@ -42,6 +42,7 @@ struct PhoneRestriction: Codable, Equatable {
         if old.allowOwnerAccess && !new.allowOwnerAccess { changes.append(.stopOwnerAccess) }
         if old.spokenDecisions == true && new.spokenDecisions != true { changes.append(.stopVoice) }
         if old.logging && !new.logging { changes.append(.stopEnvironment) }
+        if let removed = prior.lightSensor, removed != next.lightSensor { changes.append(.retireMeter(removed)) }
         if old.systemDialing != false && new.systemDialing == false { changes.append(.stopDialing) }
         if old.announcementsNearOnly != true && new.announcementsNearOnly == true {
             changes.append(.requireNearPhone)
@@ -73,6 +74,13 @@ struct PhoneRestriction: Codable, Equatable {
             case .stopEnvironment:
                 archive.preferences.recordsEnvironment = false
                 archive.environment = nil
+            case .retireMeter(let retired):
+                // A successful replacement can outlive cleanup of this marker.
+                // Never discard the new selection or re-enable the old one.
+                if archive.lightSensor == retired {
+                    archive.lightSensor = nil
+                    archive.discardMeterReadings()
+                }
             case .requireNearPhone: archive.preferences.announcementsNearOnly = true
             case .stopDialing: archive.preferences.systemDialing = false
             }
@@ -81,6 +89,11 @@ struct PhoneRestriction: Codable, Equatable {
 }
 
 extension PhoneArchive {
+    mutating func discardMeterReadings() {
+        environment?.removeIlluminance()
+        if preferences.reads[.light] == .ongoing { preferences.reads[.light] = .ask }
+    }
+
     mutating func forgetPhone() {
         trust = nil
         environment = nil

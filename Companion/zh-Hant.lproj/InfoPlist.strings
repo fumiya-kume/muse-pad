@@ -1,1 +1,1 @@
-"NSBluetoothAlwaysUsageDescription" = "開啟 MusePad 時，允許已配對的 iPad 確認這部 iPhone 在附近，並接收你傳送的備忘錄。";
+"NSBluetoothAlwaysUsageDescription" = "開啟 MusePad 時，允許已配對的 iPad 確認這部 iPhone 在附近、接收你傳送的備忘錄，並在另行授權後於通話時暫停音訊。";

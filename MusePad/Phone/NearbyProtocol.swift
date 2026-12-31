@@ -94,12 +94,19 @@ struct NearbyFrame: Codable, Equatable {
     var receipt: UUID?
     var withdrawn: UUID?
     var noteScope: UUID?
+    // The iPhone echoes an independent request to signal support. Only
+    // its explicitly approved response may carry the current activity bit.
+    var pauseScope: UUID?
+    var callActivity: Bool?
 
     enum CodingKeys: String, CodingKey {
         case accepted = "a", acceptsNotes = "b", note = "n", receipt = "r", withdrawn = "w", noteScope = "s"
+        case pauseScope = "p", callActivity = "c"
     }
 
     func valid(fromTablet: Bool) -> Bool {
+        if pauseScope != nil && !accepted { return false }
+        if callActivity != nil && (fromTablet || pauseScope == nil) { return false }
         if noteScope != nil && (!fromTablet || !acceptsNotes) { return false }
         if !accepted && (acceptsNotes || note != nil || receipt != nil || withdrawn != nil) { return false }
         if fromTablet { return note == nil && withdrawn == nil }

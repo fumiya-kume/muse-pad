@@ -1,0 +1,234 @@
+import XCTest
+@testable import MusePad
+
+final class CompanionCallPauseTests: XCTestCase {
+    private let start = ContinuousClock.now
+
+    private func reply(_ scope: UUID, _ active: Bool?) -> NearbyFrame {
+        NearbyFrame(accepted: true, pauseScope: scope, callActivity: active)
+    }
+
+    func testPhoneNeverSamplesUntilApprovedAndAReplacementCannotInheritApproval() throws {
+        let first = UUID(), second = UUID()
+        var phone = CompanionCallConsent()
+        var reads = 0
+        func sample() -> Bool? { reads += 1; return true }
+        phone.allow(first)
+        XCTAssertNil(phone.activity(sample))
+        phone.update(first)
+        phone.allow(second)
+        XCTAssertNil(phone.activity(sample))
+        XCTAssertEqual(reads, 0)
+        phone.allow(first)
+        XCTAssertEqual(phone.activity(sample), true)
+        phone.update(first)
+        XCTAssertTrue(phone.approved)
+        phone.stop(second)
+        XCTAssertTrue(phone.approved)
+        phone.stop(first)
+        phone.allow(first)
+        XCTAssertNil(phone.activity(sample))
+        phone.update(second)
+        phone.allow(first)
+        XCTAssertNil(phone.activity(sample))
+        phone.allow(second)
+        XCTAssertEqual(phone.activity(sample), true)
+        phone.update(nil)
+        XCTAssertNil(phone.activity(sample))
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testLegacyFramesAndRequestDirectionDoNotImplyCallAuthorization() throws {
+        let scope = UUID()
+        let legacy = try JSONDecoder().decode(NearbyFrame.self, from: Data(#"{"a":true,"b":false}"#.utf8))
+        XCTAssertNil(legacy.pauseScope)
+        XCTAssertNil(legacy.callActivity)
+        XCTAssertTrue(legacy.valid(fromTablet: true))
+        XCTAssertTrue(legacy.valid(fromTablet: false))
+        XCTAssertFalse(NearbyFrame(accepted: false, pauseScope: scope).valid(fromTablet: true))
+        XCTAssertFalse(NearbyFrame(accepted: false, pauseScope: scope).valid(fromTablet: false))
+        XCTAssertFalse(NearbyFrame(accepted: true, callActivity: false).valid(fromTablet: false))
+        let request = NearbyFrame(accepted: true, pauseScope: scope)
+        XCTAssertTrue(request.valid(fromTablet: true))
+        XCTAssertNil(request.noteScope)
+        let active = reply(scope, true)
+        XCTAssertFalse(active.valid(fromTablet: true))
+        XCTAssertTrue(active.valid(fromTablet: false))
+        let sent = try JSONEncoder().encode(active)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: sent) as? [String: Any])
+        XCTAssertEqual(Set(body.keys), ["a", "b", "p", "c"])
+
+        var tablet = CompanionCallPause()
+        tablet.receive(active, requested: scope, at: start)
+        XCTAssertEqual(tablet.status, .off)
+        tablet.request()
+        let ticket = try XCTUnwrap(tablet.scope)
+        tablet.receive(legacy, requested: ticket, at: start)
+        XCTAssertEqual(tablet.status, .unsupported)
+        XCTAssertNil(tablet.scope)
+        XCTAssertFalse(tablet.blocking)
+    }
+
+    func testDismissalAndRepeatedActivityDoNotReopenTheCardOrReleaseAudio() throws {
+        var tablet = CompanionCallPause()
+        tablet.request()
+        let scope = try XCTUnwrap(tablet.scope)
+        tablet.receive(reply(scope, nil), requested: scope, at: start)
+        XCTAssertEqual(tablet.status, .waiting)
+        XCTAssertFalse(tablet.blocking)
+        tablet.receive(reply(scope, false), requested: scope, at: start)
+        XCTAssertEqual(tablet.status, .listening)
+        tablet.receive(reply(scope, true), requested: scope, at: start)
+        let original = try XCTUnwrap(tablet.card)
+        tablet.hide(original)
+        tablet.resume(original)
+        XCTAssertTrue(tablet.blocking)
+        XCTAssertNil(tablet.card)
+        tablet.receive(reply(scope, false), requested: scope, at: start)
+        XCTAssertEqual(tablet.status, .checking)
+        tablet.receive(reply(scope, true), requested: scope, at: start.advanced(by: .seconds(7)))
+        XCTAssertEqual(tablet.status, .observed)
+        XCTAssertNil(tablet.card)
+        let empty = start.advanced(by: .seconds(8))
+        tablet.receive(reply(scope, false), requested: scope, at: empty)
+        tablet.receive(reply(scope, false), requested: scope, at: empty.advanced(by: .milliseconds(7_999)))
+        XCTAssertTrue(tablet.blocking)
+        tablet.receive(reply(scope, false), requested: scope, at: empty.advanced(by: .seconds(8)))
+        XCTAssertEqual(tablet.status, .listening)
+        XCTAssertFalse(tablet.blocking)
+        XCTAssertNil(tablet.manual)
+        tablet.receive(reply(scope, true), requested: scope, at: empty.advanced(by: .seconds(9)))
+        XCTAssertNotNil(tablet.card)
+        XCTAssertNotEqual(tablet.card, original)
+        tablet.hide(original)
+        XCTAssertNotNil(tablet.card)
+    }
+
+    func testLossAndRevocationRequireANewLocalDecisionEvenDuringTheQuietWindow() throws {
+        for reason in 0...3 {
+            var tablet = CompanionCallPause()
+            tablet.request()
+            let scope = try XCTUnwrap(tablet.scope)
+            tablet.receive(reply(scope, true), requested: scope, at: start)
+            let previous = try XCTUnwrap(tablet.card)
+            tablet.hide(previous)
+            if reason != 0 { tablet.receive(reply(scope, false), requested: scope, at: start) }
+            switch reason {
+            case 0: tablet.withdraw()
+            case 1: tablet.receive(reply(scope, nil), requested: scope, at: start)
+            case 2: tablet.receive(reply(UUID(), false), requested: scope, at: start)
+            default: tablet.receive(NearbyFrame(accepted: true), requested: scope, at: start)
+            }
+            let hold = try XCTUnwrap(tablet.manual)
+            XCTAssertNotEqual(hold, previous)
+            XCTAssertEqual(tablet.card, hold)
+            XCTAssertNil(tablet.scope)
+            tablet.hide(previous)
+            tablet.resume(previous)
+            tablet.withdraw()
+            tablet.request()
+            tablet.receive(reply(scope, false), requested: scope, at: start.advanced(by: .seconds(90)))
+            XCTAssertEqual(tablet.manual, hold)
+            XCTAssertNil(tablet.scope)
+            XCTAssertTrue(tablet.blocking)
+            tablet.hide(hold)
+            XCTAssertTrue(tablet.blocking)
+            tablet.resume(hold)
+            XCTAssertEqual(tablet.status, .off)
+            XCTAssertFalse(tablet.blocking)
+            tablet.request()
+            let next = try XCTUnwrap(tablet.scope)
+            XCTAssertNotEqual(next, scope)
+            tablet.receive(reply(scope, true), requested: scope, at: start)
+            XCTAssertEqual(tablet.status, .requesting)
+            tablet.receive(reply(next, false), requested: next, at: start)
+            tablet.withdraw()
+            XCTAssertFalse(tablet.blocking)
+        }
+    }
+
+    func testFullRecoveryNoteAndActivityFitTogetherWithoutLosingTheirSeparatePermissions() throws {
+        let pauseID = UUID(), noteID = UUID()
+        let date = Date(timeIntervalSinceReferenceDate: 800_000)
+        var note = NearbyNote(id: UUID(), text: "x", source: "test.sender", recovery: noteID, created: date)
+        let room = 350 - (try JSONEncoder().encode(note).count) + 1
+        XCTAssertGreaterThan(room, 0)
+        note.text = String(repeating: "x", count: room)
+        XCTAssertTrue(note.valid)
+        let frame = NearbyFrame(accepted: true, note: note, pauseScope: pauseID, callActivity: true)
+        XCTAssertTrue(frame.valid(fromTablet: false))
+        XCTAssertEqual(NoteReceipt.review(note, requested: noteID, current: noteID) { $0 == note }, .confirmed(note.id))
+        XCTAssertEqual(NoteReceipt.review(note, requested: noteID, current: pauseID) { _ in true }, .unauthorized)
+        let normal = NearbyWire.interval
+        XCTAssertEqual(CompanionCallPause.interval(for: frame, requested: pauseID, current: pauseID,
+                                                    noteDelay: normal), .milliseconds(500))
+        XCTAssertEqual(CompanionCallPause.interval(for: frame, requested: pauseID, current: nil,
+                                                    noteDelay: normal), normal)
+        XCTAssertEqual(CompanionCallPause.interval(for: frame, requested: noteID, current: noteID,
+                                                    noteDelay: normal), normal)
+        XCTAssertEqual(CompanionCallPause.interval(for: frame, requested: pauseID, current: pauseID,
+                                                    noteDelay: .milliseconds(100)), .milliseconds(100))
+        XCTAssertEqual(CompanionCallPause.interval(for: reply(pauseID, nil), requested: pauseID, current: pauseID,
+                                                    noteDelay: normal), normal)
+        #if canImport(CryptoKit)
+        let first = NearbyHandshake(role: .tablet, saved: nil)
+        let second = NearbyHandshake(role: .phone, saved: nil)
+        var tablet = try first.accept(second.hello)
+        var phone = try second.accept(first.hello)
+        let poll = NearbyFrame(accepted: true, acceptsNotes: true, receipt: UUID(),
+                               noteScope: noteID, pauseScope: pauseID)
+        let request = try tablet.seal(poll)
+        XCTAssertEqual(try phone.open(request), poll)
+        let bytes = try phone.seal(frame)
+        XCTAssertLessThanOrEqual(bytes.count, NearbyWire.maximum)
+        XCTAssertEqual(try tablet.open(bytes), frame)
+        #endif
+    }
+
+    #if os(iOS)
+    @MainActor func testSavedTrustAndNotePermissionCannotEnableObservationWithoutLiveApproval() {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        phone.enterSettings()
+        XCTAssertTrue(phone.archive.preferences.receivesNotes)
+        XCTAssertNotNil(phone.archive.trust)
+        let old = phone.archive.history
+        let request = UUID()
+        phone.requestCompanionPause(connection: request)
+        XCTAssertNil(phone.radio.pauseRequest())
+        phone.radio.pauseReply(reply(request, true), request)
+        XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible)
+        XCTAssertEqual(phone.archive.history, old)
+        XCTAssertEqual(phone.companionPause.status, .off)
+        phone.leaveSettings()
+    }
+
+    @MainActor func testAggregatePriorityPersistsAfterOneObservationEnds() throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        let archive = phone.archive
+        var stops = 0
+        bus.enforcePhonePriority = { stops += 1 }
+        var pause = CompanionCallPause()
+        pause.request()
+        let scope = try XCTUnwrap(pause.scope)
+        func publish(local: Bool) {
+            PhonePriority.apply(archive, liveProof: true, busy: local || pause.blocking, to: bus)
+        }
+        pause.receive(reply(scope, true), requested: scope, at: start)
+        publish(local: false)
+        publish(local: true)
+        pause.withdraw()
+        publish(local: false)
+        XCTAssertTrue(bus.phoneBusy)
+        XCTAssertEqual(stops, 1)
+        pause.resume(try XCTUnwrap(pause.manual))
+        publish(local: true)
+        XCTAssertTrue(bus.phoneBusy)
+        publish(local: false)
+        XCTAssertFalse(bus.phoneBusy)
+        XCTAssertEqual(stops, 1)
+        XCTAssertEqual(archive.history, phone.archive.history)
+    }
+    #endif
+}

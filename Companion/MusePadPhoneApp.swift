@@ -83,6 +83,9 @@ private struct HelperPanel: View {
                                    "登録した端末同士が近くにあるかを確認します。連絡先、通知、通話、音声、再生情報は共有されません。端末を持つ人の本人確認はできません。",
                               "配对后，两台设备可以确认彼此在附近。配对不会分享联系人、通知、通话、音频或播放内容，也无法确认谁拿着手机。", "配對後，兩部裝置可以確認彼此在附近。配對不會分享聯絡人、通知、通話、音訊或播放內容，也無法確認誰拿著手機。"))
                 }
+                if beacon.live, let request = beacon.callConsent.scope {
+                    CallActivityChoice(beacon: beacon, request: request)
+                }
                 if beacon.live || beacon.canQueue {
                     Section {
                         if beacon.canQueue {
@@ -152,6 +155,47 @@ private struct HelperPanel: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
             beacon.change(.background)
+        }
+    }
+}
+
+private struct CallActivityChoice: View {
+    @ObservedObject var beacon: PhoneBeacon
+    let request: UUID
+
+    var body: some View {
+        Section {
+            Text(cabinText(
+                "This iPad asks to pause MusePad audio during calls. Share only whether this iPhone currently detects a call. Anyone near the iPad may see the pause. No caller details, call history or audio are sent. If a call interrupts an invitation, Muse is told why.",
+                "通話中にMusePadの音声を止めるため、登録したiPadが確認を求めています。このiPhoneで通話を検知したかどうかだけを共有します。iPadの周囲からも停止表示が見えます。相手の情報、履歴、音声は送りません。招待が中断された場合は、通話による中断とMuseに伝えます。",
+                "这台 iPad 请求在通话时暂停 MusePad 音频。仅分享此 iPhone 当前是否检测到通话。iPad 旁的人也能看到暂停提示。不会发送对方信息、通话记录或音频。如果通话打断了邀请，Muse 会收到中断原因。",
+                "這部 iPad 要求在通話時暫停 MusePad 音訊。只分享此 iPhone 目前有無偵測到通話。iPad 旁的人也能看見暫停提示。不會傳送對方資訊、通話記錄或音訊。若通話中斷邀請，Muse 會收到中斷原因。"))
+            if beacon.callConsent.approved {
+                Label(cabinText("Sharing for this connection", "この接続中だけ共有中",
+                                "正在为本次连接共享", "正在為本次連線分享"), systemImage: "phone.fill")
+                Button(cabinText("Stop sharing call activity", "通話状況の共有を停止",
+                                 "停止共享通话状态", "停止分享通話狀態"), role: .destructive) {
+                    beacon.stopCallActivity(request)
+                }
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("phone.activity.stop")
+            } else if !beacon.callConsent.withdrawn {
+                Button(cabinText("Allow for this connection only", "この接続中だけ許可",
+                                 "仅允许本次连接", "只允許本次連線")) {
+                    beacon.allowCallActivity(request)
+                }
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("phone.activity.allow")
+            }
+        } header: {
+            Text(cabinText("Pause iPad audio for calls", "通話中にiPadの音声を停止",
+                           "通话时暂停 iPad 音频", "通話時暫停 iPad 音訊"))
+        } footer: {
+            Text(cabinText(
+                "Both apps must stay open. Some calls may go undetected. If sharing stops during a pause, check the call and resume on the iPad.",
+                "両方のアプリを開いてください。検知できない通話もあります。音声の停止中に共有が途切れたら、通話を確認してiPadで一時停止を解除してください。",
+                "两端应用都须保持打开。部分通话可能无法检测到。若暂停期间共享中断，请检查通话后在 iPad 上解除暂停。",
+                "兩端 App 都須保持開啟。部分通話可能無法偵測。若暫停期間分享中斷，請檢查通話後在 iPad 上解除暫停。"))
         }
     }
 }
