@@ -469,10 +469,54 @@ struct LinkChatEvent {
         seq = LinkWire.integer(body["seq"] ?? value["seq"])
     }
 
+    /// Only meaningful after matches() has checked the destination.
+    var explicitlyRouted: Bool { threaded == false || session?.isEmpty == false }
+
     func matches(_ destination: LinkDestination, accepted: String? = nil) -> Bool {
         if let thread = destination.thread { return session == thread && threaded != false }
         guard threaded != true else { return false }
         return session == nil || session == "" || session == "main" || session == accepted
+    }
+}
+
+/// Opaque references observed during earlier consultations. A server
+/// may omit a side route on the persistent alias of a live reply. An
+/// explicit Main route still distinguishes a different chat's same ID.
+struct LinkConsultationFilter {
+    private let same: Set<LinkTurn.Reference>
+    private let sides: Set<LinkTurn.Reference>
+    private(set) var incompleteSides: Bool
+    private var aliases = Set<LinkTurn.Reference>()
+    private(set) var learned = [LinkTurn.Reference]()
+
+    init(same: Set<LinkTurn.Reference> = [], sides: Set<LinkTurn.Reference> = [], incompleteSides: Bool = false) {
+        self.same = same
+        self.sides = sides
+        self.incompleteSides = incompleteSides
+    }
+
+    func previous(_ event: LinkChatEvent, id: String) -> Bool {
+        same.contains(.message(id)) || event.task.map { same.contains(.task($0)) } == true
+    }
+
+    mutating func fromSide(_ event: LinkChatEvent, id: String?, accepted: String? = nil) throws -> Bool {
+        // A known private reply can acquire its task on a later, explicitly
+        // routed side packet. Only a positive Main route disambiguates it.
+        guard !sides.isEmpty, !event.explicitlyRouted || !event.matches(.main, accepted: accepted)
+        else { return false }
+        let keys = [id.map(LinkTurn.Reference.message), event.task.map(LinkTurn.Reference.task)].compactMap { $0 }
+        guard keys.contains(where: { sides.contains($0) || aliases.contains($0) }) else { return false }
+        // A late alias may be the first packet to identify the task. Its
+        // siblings and their taskless suffixes must stay out of this stream.
+        for key in keys where !sides.contains(key) && !aliases.contains(key) {
+            guard aliases.count < 512 else {
+                incompleteSides = true
+                throw LinkFailure.tooLarge
+            }
+            aliases.insert(key)
+            learned.append(key)
+        }
+        return true
     }
 }
 
@@ -492,7 +536,7 @@ struct LinkChatRouting {
             foreign.insert(key)
             return false
         }
-        return !foreign.contains(key) || event.threaded == false || event.session?.isEmpty == false
+        return !foreign.contains(key) || event.explicitlyRouted
     }
 }
 
@@ -535,6 +579,7 @@ struct LinkTurn {
     }
     private var retired: Set<Reference>
     private let requiresProof: Bool
+    private(set) var consultations: LinkConsultationFilter
     private(set) var trackingIncomplete = false
     private var matchesUser: Bool?
     private var routing = LinkChatRouting()
@@ -569,19 +614,26 @@ struct LinkTurn {
     }
 
     init(room: LinkDestination, receipt: LinkReceipt, retired: Set<Reference> = [],
-         requiresProof: Bool = false) {
+         requiresProof: Bool = false, consultations: LinkConsultationFilter = .init()) {
         self.room = room
         self.receipt = receipt
         self.retired = retired
         self.requiresProof = requiresProof
+        self.consultations = consultations
         known = Set(receipt.ids.map(LinkCaption.canonical))
     }
 
     mutating func receive(_ event: LinkChatEvent, now: Date = Date()) throws {
-        guard try routing.permits(event, in: room, accepted: receipt.session) else { return }
         let id = event.message.map(LinkCaption.canonical)
         let body = event.payload
         let status = event.name == "task.status" || event.name == "agent.status"
+        if event.assistant || status {
+            if try consultations.fromSide(event, id: id, accepted: receipt.session) { return }
+            // Even a matching ID can name a previous reply when the side
+            // history is full. Require a route or explicit ancestry.
+            if consultations.incompleteSides && !event.explicitlyRouted && event.parent == nil { return }
+        }
+        guard try routing.permits(event, in: room, accepted: receipt.session) else { return }
         if event.name != "message.user" {
             if let id, retired.contains(.message(id)) {
                 // A persistent alias can be the first packet to name an
