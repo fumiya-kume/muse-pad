@@ -12,6 +12,7 @@ import UIKit
 
 fileprivate extension LocalizedSettingsForm {
     func checkSettings(_ labels: Labels) {
+        print("MusePad settings", labels.tag, "room.settings", "open")
         let open = app.buttons["room.settings"]
         let done = app.buttons["sheet.close"]
         XCTAssertTrue(reachable(app.buttons["room.pair"], within: 15), labels.tag)
@@ -26,21 +27,24 @@ fileprivate extension LocalizedSettingsForm {
         }
         visit("settings.shortcuts", title: labels.shortcuts, labels: labels) { _ in
             let master = app.switches[labels.shortcuts]
-            XCTAssertTrue(master.waitForExistence(timeout: 5), labels.tag)
-            XCTAssertEqual(master.label, labels.shortcuts, labels.tag)
-            XCTAssertFalse(master.isEnabled, labels.tag)
+            let context = labels.tag + " settings.shortcuts master switch"
+            XCTAssertTrue(master.waitForExistence(timeout: 5), context)
+            XCTAssertEqual(master.label, labels.shortcuts, context)
+            XCTAssertFalse(master.isEnabled, context)
         }
         visit("settings.browser", title: labels.browser, labels: labels) { back in
             checkSiteCancellation(labels, back: back)
         }
 
-        XCTAssertEqual(done.label, labels.done, labels.tag)
+        let context = labels.tag + " sheet.close"
+        XCTAssertEqual(done.label, labels.done, context)
         done.tap()
-        XCTAssertTrue(reachable(open), labels.tag)
-        XCTAssertFalse(done.exists, labels.tag)
+        verifyReturn(context, from: done, to: open, title: labels.settings)
     }
 
     private func visit(_ name: String, title: String, labels: Labels, inspect: (XCUIElement) -> Void) {
+        let context = labels.tag + " " + name
+        print("MusePad settings", context, "open")
         let row = app.buttons[name]
         guard reveal(row, name, headerTitle: labels.done), row.label == title, row.isEnabled else {
             XCTFail("Expected the settings row " + name + " in " + labels.tag)
@@ -48,14 +52,53 @@ fileprivate extension LocalizedSettingsForm {
         }
         row.tap()
         // Require the selected page's title and its own native return control.
-        let back = app.navigationBars[title].buttons[labels.settings]
-        XCTAssertTrue(reachable(back, within: 8), labels.tag)
-        XCTAssertEqual(back.label, labels.settings, labels.tag)
+        let child = app.navigationBars[title]
+        let back = child.buttons[labels.settings]
+        guard reachable(back, within: 8), back.label == labels.settings else {
+            if app.state == .runningForeground {
+                // Log only known test IDs and counts, never page text or field values.
+                let hasBar = child.exists
+                print("MusePad settings", context, "expected bar", hasBar,
+                      "buttons in bar", hasBar ? child.buttons.count : 0, "expected return", hasBar && back.exists)
+            }
+            XCTFail("Expected a usable Settings return button after opening " + context)
+            return
+        }
+        print("MusePad settings", context, "inspect")
         inspect(back)
-        XCTAssertTrue(reachable(back), labels.tag)
+        guard reachable(back), back.label == labels.settings else {
+            XCTFail("Lost the Settings return button while inspecting " + context)
+            return
+        }
+        print("MusePad settings", context, "return")
         back.tap()
-        XCTAssertTrue(reachable(row), labels.tag)
-        XCTAssertTrue(reachable(app.buttons["sheet.close"]), labels.tag)
+        verifyReturn(context, from: child, to: row, title: title,
+                     header: (app.buttons["sheet.close"], labels.done))
+    }
+
+    /// A pop can expose the parent row while the old navigation bar is still
+    /// present. Wait for two matching frames after dismissal without tapping again.
+    private func verifyReturn(_ context: String, from child: XCUIElement, to target: XCUIElement,
+                              title: String, header: (control: XCUIElement, title: String)? = nil) {
+        let restored = stableTapTarget(context, within: 10) {
+            guard self.app.state == .runningForeground, !child.exists, target.exists,
+                  let row = try? target.snapshot(), row.label == title,
+                  row.isEnabled, !row.frame.isEmpty, target.isHittable else { return nil }
+            if let header {
+                guard header.control.exists, let bar = try? header.control.snapshot(),
+                      bar.label == header.title, bar.isEnabled, !bar.frame.isEmpty,
+                      header.control.isHittable, !bar.frame.intersects(row.frame) else { return nil }
+            }
+            return row.frame
+        }
+        if !restored {
+            if app.state == .runningForeground {
+                print("MusePad settings", context, "child remains", child.exists,
+                      "target exists", target.exists, "target hittable", target.exists && target.isHittable)
+                if let header { print("MusePad settings", context, "header exists", header.control.exists) }
+            }
+            XCTFail("Expected dismissal and a stable, usable return target after " + context)
+        }
     }
 
     private func checkSiteCancellation(_ labels: Labels, back: XCUIElement) {
@@ -66,9 +109,11 @@ fileprivate extension LocalizedSettingsForm {
             XCTFail("Expected the site data review action in " + labels.tag)
             return
         }
+        let context = labels.tag + " " + name
+        print("MusePad settings", context, "review")
         review.tap()
         let alert = app.alerts.firstMatch
-        XCTAssertTrue(alert.waitForExistence(timeout: 6), labels.tag)
+        XCTAssertTrue(alert.waitForExistence(timeout: 6), context)
         let cancel = alert.buttons[labels.cancel]
         let destructive = alert.buttons[labels.erase]
         // Scope both queries to this alert. Never tap a position, select by
@@ -79,9 +124,9 @@ fileprivate extension LocalizedSettingsForm {
             XCTFail("Expected separate cancel and erase buttons in " + labels.tag)
             return
         }
+        print("MusePad settings", context, "cancel")
         cancel.tap()
-        XCTAssertTrue(reachable(review), labels.tag)
-        XCTAssertFalse(alert.exists, labels.tag)
-        XCTAssertEqual(review.label, labels.review, labels.tag)
+        verifyReturn(context, from: alert, to: review, title: labels.review,
+                     header: (back, labels.settings))
     }
 }
