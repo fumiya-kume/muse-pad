@@ -13,6 +13,10 @@ struct LinkRecordingNotice: Equatable {
     let remaining: Int
     let finished: Bool
 
+    var needsReview: Bool {
+        !finished || uncertain != nil || (accepted > 0 && remaining > 0)
+    }
+
     @MainActor private init(_ item: LinkRecordingReview, finished: Bool) {
         id = item.id
         owner = item.owner
@@ -103,32 +107,117 @@ struct LinkRecordingNotice: Equatable {
     }
 }
 
+/// This identifies a visit for generic help only. It contains no file,
+/// destination, operation or authorization that can be resumed.
+@MainActor struct LinkRecordingVisit {
+    let owner: String
+    let session: UUID
+    private let previousReceipt: UUID?
+
+    init(owner: String, in room: RoomController) {
+        self.owner = owner
+        session = room.accessSession
+        previousReceipt = room.bus.recordingNotice?.id
+    }
+
+    func sameSettings(in room: RoomController) -> Bool {
+        guard session == room.accessSession, owner == room.bus.link.verifiedMediaOwner,
+              room.settingsAllowed, let route = room.overlay, room.destination(for: route) == .settings
+        else { return false }
+        return true
+    }
+
+    enum End { case cancelled, interrupted, submitted }
+
+    func retained(after end: End, in room: RoomController) -> Self? {
+        guard end == .interrupted, sameSettings(in: room),
+              room.bus.recordingNotice?.id == previousReceipt,
+              room.bus.recordingNotice?.needsReview != true else { return nil }
+        return self
+    }
+}
+
+enum LinkRecordingGuidance: Equatable {
+    case phone, reconnect, destination, interrupted
+
+    @MainActor static func visible(in room: RoomController) -> Bool {
+        let bus = room.bus
+        guard room.foreground, room.settingsAllowed, let route = room.overlay,
+              room.destination(for: route) == .settings, let owner = bus.link.verifiedMediaOwner,
+              bus.conditions.owner == owner, bus.conditions.modal, bus.conditions.authorized, bus.conditions.foreground,
+              !bus.phoneBusy, !bus.conditions.phoneBusy, !bus.phoneCardVisible, !bus.phonePromptVisible,
+              !bus.trainingVisible, !bus.browserVisible, bus.spokenPromptID == nil else { return false }
+        return true
+    }
+
+    @MainActor static func current(in room: RoomController, interrupted: LinkRecordingVisit? = nil) -> Self? {
+        guard visible(in: room) else { return nil }
+        let bus = room.bus
+        // Connection help remains safe if a receipt is hidden by the phone
+        // requirement. Never infer delivery from loss of the connection.
+        if !bus.chatAllowed { return .phone }
+        if bus.link.status != .ready { return .reconnect }
+        if bus.link.chatStorage != .ready { return .destination }
+        guard !bus.link.sending, interrupted?.retained(after: .interrupted, in: room) != nil else { return nil }
+        return .interrupted
+    }
+
+    func message(in language: CabinLanguage = .current) -> String {
+        switch self {
+        case .phone:
+            return language.select(
+                "File selection is paused. Open Settings → Phone. If an iPhone is required, allow presence on the registered iPhone and reconnect it on this iPad.",
+                "会話が停止中のためファイルを選べません。「設定」→「スマートフォン」を開いてください。iPhoneが必要な場合は、登録したiPhoneで在席確認を許可し、このiPadで再接続してください。",
+                "对话已暂停，暂时无法选择文件。请打开“设置”→“手机”。如果需要 iPhone，请在已配对的 iPhone 上允许确认在附近，然后在这台 iPad 上重新连接。",
+                "對話已暫停，暫時無法選擇檔案。請開啟「設定」→「手機」。如果需要 iPhone，請在已配對的 iPhone 上允許確認在附近，然後在這部 iPad 上重新連線。")
+        case .reconnect:
+            return language.select(
+                "File selection needs a connection to Muse. Go back to Settings and choose Reconnect.",
+                "ファイルを選ぶにはMuseとの接続が必要です。「設定」に戻り、「再接続」を選んでください。",
+                "选择文件需要连接 Muse。请返回“设置”，选择“重新连接”。",
+                "選擇檔案需要連線至 Muse。請返回「設定」，選擇「重新連線」。")
+        case .destination:
+            return language.select(
+                "Check Settings → Chat destination before choosing a recording.",
+                "通話記録を選ぶ前に「設定」→「会話の保存先」を確認してください。",
+                "选择录音前，请检查“设置”→“对话目标”。", "選擇錄音前，請檢查「設定」→「對話目標」。")
+        case .interrupted:
+            return language.select(
+                "File selection was interrupted. Nothing from this selection was sent. Check Settings → Chat destination, then verify your identity and choose the files again.",
+                "ファイルの選択が中断されました。今回の選択分は送信していません。「設定」→「会話の保存先」を確認し、本人確認をしてファイルを選び直してください。",
+                "文件选择已中断。本次所选文件均未发送。请检查“设置”→“对话目标”，验证身份后重新选择文件。",
+                "檔案選擇已中斷。本次所選檔案均未傳送。請檢查「設定」→「對話目標」，驗證身分後重新選擇檔案。")
+        }
+    }
+}
+
 /// Start observing the connection at the original tap, before either the
 /// conversion question or device-owner verification. A restored connection
 /// cannot turn an answer to the old question into permission to open Files.
 @MainActor final class LinkRecordingChoice {
-    let owner: String
+    let visit: LinkRecordingVisit
+    var owner: String { visit.owner }
     private let access: LinkTransferAccess
-    private let session: UUID
     private let protection: UUID
     private weak var room: RoomController?
     private var used = false
+    private var cancelled = false
+    private(set) var accessChanged = false
 
     init(in room: RoomController, observing access: LinkTransferAccess) throws {
         guard let owner = room.bus.link.verifiedMediaOwner else {
             access.invalidate()
             throw LinkFailure.refused
         }
-        self.owner = owner
+        visit = LinkRecordingVisit(owner: owner, in: room)
         self.room = room
         self.access = access
-        session = room.accessSession
         protection = room.protection.revision
         guard current else { cancel(); throw LinkFailure.refused }
     }
 
     private var current: Bool {
-        guard let room, !Task.isCancelled, room.accessSession == session,
+        guard let room, !Task.isCancelled, visit.sameSettings(in: room),
               room.protection.revision == protection, room.foreground, room.settingsAllowed,
               room.bus.link.verifiedMediaOwner == owner, room.bus.chatAllowed,
               !room.bus.link.sending, room.bus.recordingNotice?.finished != false else { return false }
@@ -138,14 +227,15 @@ struct LinkRecordingNotice: Equatable {
     func verify() async -> LinkTransferAccess? {
         guard !used else { return nil }
         used = true
-        guard current, await room?.bus.authorizeOwner?() == true, current else {
-            cancel()
-            return nil
-        }
+        guard current else { accessChanged = !Task.isCancelled; cancel(); return nil }
+        let allowed = await room?.bus.authorizeOwner?() == true
+        guard current else { accessChanged = !cancelled && !Task.isCancelled; cancel(); return nil }
+        guard allowed else { cancel(); return nil }
         return access
     }
 
     func cancel() {
+        cancelled = true
         used = true
         access.invalidate()
     }
@@ -156,7 +246,10 @@ struct LinkRecordingPasscodeHelp: View {
     var language: CabinLanguage = .current
 
     @MainActor static func needed(in room: RoomController) -> Bool {
-        !room.bus.passcodeSet && !room.verifiedOwner && room.bus.link.verifiedMediaOwner != nil
+        let bus = room.bus
+        return !bus.passcodeSet && !room.verifiedOwner && LinkRecordingGuidance.visible(in: room) &&
+            bus.chatAllowed && bus.link.status == .ready &&
+            bus.link.chatStorage == .ready && bus.recordingNotice?.needsReview != true
     }
 
     var steps: String {
@@ -190,6 +283,8 @@ struct LinkRecordingPasscodeHelp: View {
     @State private var progress: Int?
     @State private var sourceName: String?
     @State private var selectionAccess: LinkTransferAccess?
+    @State private var preparing: LinkRecordingVisit?
+    @State private var interrupted: LinkRecordingVisit?
     @State private var parts: [LinkRecordingPart] = []
     @State private var start = Date()
     @State private var duration = ""
@@ -237,6 +332,13 @@ struct LinkRecordingPasscodeHelp: View {
                          : cabinText("Submission status", "提出状況", "提交状态", "提交狀態"))
                 }
             }
+            if let guidance = LinkRecordingGuidance.current(in: room, interrupted: interrupted) {
+                Section {
+                    Text(verbatim: guidance.message())
+                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("recording.guidance")
+                }
+            }
             if selectionVisible {
                 if let review { contents(review) }
                 else if progress == nil { editing.disabled(operation != nil || bus.recordingNotice?.finished == false) }
@@ -278,8 +380,8 @@ struct LinkRecordingPasscodeHelp: View {
         .fileImporter(isPresented: $choosing, allowedContentTypes: converting ? [.mpeg4Audio, .wav] : [.data],
                       allowsMultipleSelection: !converting) { [id = attempt, access = selectionAccess] result in
             guard id == attempt, let access, access === selectionAccess, operation == nil else { return }
-            guard let urls = try? result.get(), !urls.isEmpty, selectionVisible, owner != nil,
-                  access.permits() else { clear(); return }
+            guard let urls = try? result.get(), !urls.isEmpty else { clear(); return }
+            guard selectionVisible, owner != nil, access.permits() else { clear(.interrupted); return }
             load(urls, access: access, convert: converting)
         } onCancellation: { [id = attempt, access = selectionAccess] in
             guard id == attempt, let access, access === selectionAccess, operation == nil else { return }
@@ -293,17 +395,18 @@ struct LinkRecordingPasscodeHelp: View {
             .onChange(of: duration) { _, _ in permitted = false }
             .onChange(of: start) { _, _ in permitted = false }
             .onChange(of: bus.link.owner) { _, _ in clear() }
-            .onChange(of: bus.link.verifiedMediaOwner) { _, current in
-                if let owner, owner != current { clear() }
+            .onChange(of: bus.link.verifiedMediaOwner) { _, _ in clear() }
+            .onChange(of: room.accessSession) { _, _ in clear() }
+            .onChange(of: bus.conditions.foreground) { _, active in if !active { clear(.interrupted) } }
+            .onChange(of: bus.conditions.authorized) { _, active in
+                if !active { clear(room.foreground ? .cancelled : .interrupted) }
             }
-            .onChange(of: bus.conditions.foreground) { _, active in if !active { clear() } }
-            .onChange(of: bus.conditions.authorized) { _, active in if !active { clear() } }
-            .onChange(of: bus.chatPermissionRevision) { _, _ in clear() }
-            .onChange(of: bus.link.status) { _, state in if state != .ready { clear() } }
-            .onChange(of: bus.link.selectionID) { _, _ in clear() }
-            .onChange(of: bus.link.selection) { _, _ in clear() }
-            .onChange(of: bus.link.chatGeneration) { _, _ in clear() }
-            .onChange(of: selectionAccess?.revoked) { _, revoked in if revoked == true { clear() } }
+            .onChange(of: bus.chatPermissionRevision) { _, _ in clear(.interrupted) }
+            .onChange(of: bus.link.status) { _, state in if state != .ready { clear(.interrupted) } }
+            .onChange(of: bus.link.selectionID) { _, _ in clear(.interrupted) }
+            .onChange(of: bus.link.selection) { _, _ in clear(.interrupted) }
+            .onChange(of: bus.link.chatGeneration) { _, _ in clear(.interrupted) }
+            .onChange(of: selectionAccess?.revoked) { _, revoked in if revoked == true { clear(.interrupted) } }
             .onDisappear { clear() }
     }
 
@@ -340,6 +443,11 @@ struct LinkRecordingPasscodeHelp: View {
         }
     }
 
+    private var mayChoose: Bool {
+        bus.chatAllowed && room.settingsAllowed && bus.link.status == .ready &&
+            bus.link.chatStorage == .ready && !bus.link.sending
+    }
+
     @ViewBuilder private var editing: some View {
         if owner == nil, LinkRecordingPasscodeHelp.needed(in: room) {
             Section { LinkRecordingPasscodeHelp() }
@@ -347,11 +455,11 @@ struct LinkRecordingPasscodeHelp: View {
         Section {
             Button(cabinText("Verify and convert an M4A or WAV", "本人確認してM4A・WAVを変換",
                              "验证身份并转换 M4A 或 WAV", "驗證身分並轉換 M4A 或 WAV")) { requestSelection(convert: true) }
-                .disabled(!bus.chatAllowed || !room.settingsAllowed || bus.link.status != .ready)
+                .disabled(!mayChoose)
                 .accessibilityIdentifier("recording.convert")
             Button(cabinText("Verify and choose Ogg Opus files", "本人確認してOgg Opusを選ぶ",
                              "验证身份并选择 Ogg Opus 文件", "驗證身分並選擇 Ogg Opus 檔案")) { requestSelection(convert: false) }
-                .disabled(!bus.chatAllowed || !room.settingsAllowed || bus.link.status != .ready)
+                .disabled(!mayChoose)
                 .accessibilityIdentifier("recording.ogg")
             fileSharingNotice
             ForEach(rows) { row in
@@ -432,11 +540,12 @@ struct LinkRecordingPasscodeHelp: View {
     }
 
     private func requestSelection(convert: Bool) {
-        guard operation == nil, !choosing, review == nil, conversionChoice == nil else { return }
+        guard mayChoose, operation == nil, !choosing, review == nil, conversionChoice == nil else { return }
         do {
             let chat = try link.chats.destination()
             let access = try link.transferAccess(.chat(chat, ""), in: room)
             let choice = try LinkRecordingChoice(in: room, observing: access)
+            interrupted = nil
             if convert {
                 conversionChoice = choice
                 confirmConversion = true
@@ -450,15 +559,18 @@ struct LinkRecordingPasscodeHelp: View {
 
     private func choose(_ choice: LinkRecordingChoice, convert: Bool) {
         clear()
+        preparing = choice.visit
         let id = attempt
         operation = Task { @MainActor in
             defer { if attempt == id { operation = nil } }
             guard let access = await choice.verify(), !Task.isCancelled, attempt == id, access.permits() else {
                 choice.cancel()
                 if attempt == id {
-                    status = cabinText("Verification did not finish. Check the connection and start again.",
-                                       "本人確認を完了できませんでした。接続を確認し、もう一度やり直してください。",
-                                       "身份验证未完成。请检查连接并重试。", "身分驗證未完成。請檢查連線並重試。")
+                    if choice.accessChanged { clear(.interrupted); return }
+                    clear()
+                    status = cabinText("Verification did not finish. No files were selected.",
+                                       "本人確認が完了しなかったため、ファイルは選択されていません。",
+                                       "身份验证未完成，未选择文件。", "身分驗證未完成，未選擇檔案。")
                 }
                 return
             }
@@ -508,6 +620,10 @@ struct LinkRecordingPasscodeHelp: View {
                 status = ""
             } catch {
                 guard attempt == id else { return }
+                if !access.permits() || (error as? LinkFailure) == .refused {
+                    clear(.interrupted)
+                    return
+                }
                 clear()
                 if error is CancellationError { return }
                 if (error as? LinkFailure) == .storage {
@@ -515,11 +631,6 @@ struct LinkRecordingPasscodeHelp: View {
                                        "ファイルを開けません。「ファイル」でアクセスを確認し、選び直してください。",
                                        "无法打开文件。请在“文件”中检查访问权限并重新选择。",
                                        "無法開啟檔案。請在「檔案」中檢查取用權限並重新選擇。")
-                } else if (error as? LinkFailure) == .refused {
-                    status = cabinText("Access changed. Review the destination and choose again.",
-                                       "アクセス状況が変わりました。提出先を確認し、選び直してください。",
-                                       "访问权限已更改。请核对接收方并重新选择。",
-                                       "取用權限已變更。請核對接收者並重新選擇。")
                 } else if convert, (error as? LinkFailure) == .unavailable {
                     status = cabinText("This iPad could not convert the audio. You can still choose existing Ogg Opus parts.",
                                        "このiPadで音声を変換できませんでした。既存のOgg Opusを選ぶ方法もあります。",
@@ -541,8 +652,9 @@ struct LinkRecordingPasscodeHelp: View {
     }
 
     private func prepare() {
-        guard permitted, operation == nil, let owner, owner == bus.link.verifiedMediaOwner,
-              let seconds = Int(duration), let access = selectionAccess, access.permits() else { return }
+        guard permitted, operation == nil, let seconds = Int(duration) else { return }
+        guard let owner, owner == bus.link.verifiedMediaOwner, let access = selectionAccess,
+              access.permits() else { clear(.interrupted); return }
         do {
             let chat = try link.chats.destination()
             review = try LinkRecordingReview(parts: parts, date: start, seconds: seconds, owner: owner,
@@ -563,14 +675,23 @@ struct LinkRecordingPasscodeHelp: View {
             operation = nil
             clear()
         })
-        if operation == nil { clear() }
+        guard operation != nil else { clear(.interrupted); return }
+        // From this point only the receipt may describe delivery, even if
+        // the first upload has not yet left the iPad.
+        interrupted = preparing?.retained(after: .submitted, in: room)
+        preparing = nil
     }
 
     private func revokeReview() {
         if review != nil { clear() }
     }
 
-    private func clear() {
+    private func clear(_ reason: LinkRecordingVisit.End = .cancelled) {
+        // Multiple observations can describe the same interruption. Keep
+        // only its generic guidance, never the review, grant, or a URL.
+        let visit = conversionChoice?.visit ?? preparing ?? interrupted
+        interrupted = visit?.retained(after: reason, in: room)
+        preparing = nil
         attempt = UUID()
         operation?.cancel()
         operation = nil

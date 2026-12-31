@@ -60,6 +60,7 @@ final class LinkRecordingChoiceTests: XCTestCase {
         }
         let first = await interrupted.verify()
         XCTAssertNil(first)
+        XCTAssertTrue(interrupted.accessChanged)
         XCTAssertTrue(original.revoked)
         XCTAssertTrue(LinkRecordingPasscodeHelp.needed(in: room))
 
@@ -145,6 +146,7 @@ final class LinkRecordingChoiceTests: XCTestCase {
         let (refused, refusedAccess) = try request(room)
         let denied = await refused.verify()
         XCTAssertNil(denied)
+        XCTAssertFalse(refused.accessChanged)
         XCTAssertTrue(refusedAccess.revoked)
 
         room.bus.authorizeOwner = { true }
@@ -152,6 +154,7 @@ final class LinkRecordingChoiceTests: XCTestCase {
         canceled.cancel()
         let lateAnswer = await canceled.verify()
         XCTAssertNil(lateAnswer)
+        XCTAssertFalse(canceled.accessChanged)
         XCTAssertTrue(canceledAccess.revoked)
 
         let (pending, pendingAccess) = try request(room)
@@ -161,6 +164,7 @@ final class LinkRecordingChoiceTests: XCTestCase {
         }
         let afterCancel = await pending.verify()
         XCTAssertNil(afterCancel)
+        XCTAssertFalse(pending.accessChanged)
         XCTAssertTrue(pendingAccess.revoked)
 
         room.bus.authorizeOwner = { true }
@@ -172,6 +176,182 @@ final class LinkRecordingChoiceTests: XCTestCase {
         XCTAssertNil(room.overlay)
         XCTAssertTrue(access.revoked)
         XCTAssertFalse(access.permits())
+    }
+
+    @MainActor func testPhoneRequirementAndConnectionRecoveryTakePriorityOverPasscodeAdvice() throws {
+        let room = makeRoom()
+        defer { room.overlay = nil }
+        let bus = room.bus
+        XCTAssertNil(LinkRecordingGuidance.current(in: room))
+        XCTAssertTrue(LinkRecordingPasscodeHelp.needed(in: room))
+        bus.presenceAllowed = false
+        bus.update(room.currentConditions())
+        XCTAssertEqual(LinkRecordingGuidance.current(in: room), .phone)
+        XCTAssertFalse(LinkRecordingPasscodeHelp.needed(in: room))
+        XCTAssertThrowsError(try request(room))
+        bus.link.status = .offline
+        bus.update(room.currentConditions())
+        XCTAssertEqual(LinkRecordingGuidance.current(in: room), .phone)
+        bus.presenceAllowed = true
+        bus.update(room.currentConditions())
+        XCTAssertEqual(LinkRecordingGuidance.current(in: room), .reconnect)
+        XCTAssertFalse(LinkRecordingPasscodeHelp.needed(in: room))
+        bus.link.status = .ready
+        bus.link.chatStorage = .unknownSelection
+        bus.update(room.currentConditions())
+        XCTAssertEqual(LinkRecordingGuidance.current(in: room), .destination)
+        XCTAssertFalse(LinkRecordingPasscodeHelp.needed(in: room))
+        bus.link.chatStorage = .ready
+        XCTAssertNil(LinkRecordingGuidance.current(in: room))
+        XCTAssertTrue(LinkRecordingPasscodeHelp.needed(in: room))
+        XCTAssertNil(bus.recordingNotice)
+    }
+
+    @MainActor func testOnlyAnInterruptedUnsentSelectionCanExplainItsLossInTheSameVisit() async throws {
+        let room = makeRoom()
+        defer { room.overlay = nil }
+        let bus = room.bus
+        bus.authorizeOwner = { true }
+        let (choice, access) = try request(room)
+        let result = await choice.verify()
+        XCTAssertTrue(result === access)
+        bus.link.selectionID = UUID()
+        bus.link.selectionID = nil
+        bus.link.chatGeneration += 1
+        XCTAssertTrue(access.revoked)
+        let lost = try XCTUnwrap(choice.visit.retained(after: .interrupted, in: room))
+        XCTAssertEqual(LinkRecordingGuidance.current(in: room, interrupted: lost), .interrupted)
+        XCTAssertNil(lost.retained(after: .cancelled, in: room))
+        XCTAssertNil(lost.retained(after: .submitted, in: room))
+        bus.link.status = .reconnecting
+        bus.update(room.currentConditions())
+        XCTAssertEqual(LinkRecordingGuidance.current(in: room, interrupted: lost), .reconnect)
+        bus.link.status = .ready
+        bus.update(room.currentConditions())
+        XCTAssertEqual(LinkRecordingGuidance.current(in: room, interrupted: lost), .interrupted)
+        XCTAssertFalse(access.permits())
+        bus.link.sending = true
+        XCTAssertNil(LinkRecordingGuidance.current(in: room, interrupted: lost))
+        bus.link.sending = false
+        bus.phoneCardVisible = true
+        XCTAssertNil(LinkRecordingGuidance.current(in: room, interrupted: lost))
+        bus.phoneCardVisible = false
+        room.overlay = nil
+        XCTAssertNil(LinkRecordingGuidance.current(in: room, interrupted: lost))
+        XCTAssertNil(lost.retained(after: .interrupted, in: room))
+        room.overlay = .settings
+        bus.update(room.currentConditions())
+        XCTAssertNil(LinkRecordingGuidance.current(in: room, interrupted: lost))
+        XCTAssertNil(bus.recordingNotice)
+    }
+
+    @MainActor func testNoSelectionHintSurvivesOwnerReplacementLockOrDismissal() throws {
+        let changes: [(RoomController) -> Void] = [
+            { $0.bus.link.owner = "changed" },
+            { $0.bus.link.vaultAccess = .locked },
+            { $0.bus.passcodeSet = true },
+            { $0.overlay = .memo },
+            { $0.overlay = nil }
+        ]
+        for change in changes {
+            let room = makeRoom()
+            defer { room.overlay = nil }
+            let (choice, access) = try request(room)
+            change(room)
+            room.bus.update(room.currentConditions())
+            XCTAssertFalse(access.permits())
+            XCTAssertNil(choice.visit.retained(after: .interrupted, in: room))
+            XCTAssertNil(LinkRecordingGuidance.current(in: room, interrupted: choice.visit))
+        }
+    }
+
+    @MainActor func testPendingPartialAndUnknownReceiptsCannotPromptAnotherSelection() async throws {
+        for secondStarted in [false, true] {
+            let room = makeRoom()
+            let bus = room.bus
+            let peer = LinkTestService()
+            defer { room.overlay = nil; peer.mux.close() }
+            let client = LinkChatClient(mux: peer.mux, node: "test")
+            bus.authorizeOwner = { true }
+            let (choice, access) = try request(room)
+            let grant = await choice.verify()
+            XCTAssertTrue(grant === access)
+            // Two short synthetic silence packets, sent only to the in-memory peer.
+            var writer = LinkOggOpus.Writer()
+            try writer.append(Data([0xf8, 0xff, 0xfe]))
+            let bytes = try writer.finish(samples: 960, priming: 0)
+            let parts = try ["one.ogg", "two.ogg"].map {
+                try LinkRecordingPart(LinkTransferFile(name: $0, mime: "audio/ogg", bytes: bytes))
+            }
+            let item = try LinkRecordingReview(parts: parts, date: Date(timeIntervalSinceReferenceDate: 12),
+                                               seconds: 1, owner: choice.owner, destination: .main,
+                                               client: client, access: access)
+            var posts = 0
+            peer.handle = { [weak peer] frame in
+                guard let peer, frame.kind == 2 else { return }
+                if frame.path == "/chat/subscribe" {
+                    try peer.send(frame.stream, status: 200)
+                } else {
+                    XCTAssertEqual(frame.path, "/chat/stream")
+                    posts += 1
+                    if posts == 1 { try peer.send(frame.stream, status: 202, end: true) }
+                    else { try peer.reset(frame.stream) }
+                }
+            }
+            let task = try XCTUnwrap(LinkRecordingNotice.submit(item, in: bus, send: { progress in
+                try await item.submit(approved: true, scope: item.owner, client: client, current: .main,
+                                      authorized: { secondStarted || item.accepted == 0 }, progress: progress)
+            }))
+            XCTAssertTrue(try XCTUnwrap(bus.recordingNotice).needsReview)
+            XCTAssertNil(LinkRecordingGuidance.current(in: room, interrupted: choice.visit))
+            XCTAssertFalse(LinkRecordingPasscodeHelp.needed(in: room))
+            await task.value
+            let receipt = try XCTUnwrap(LinkRecordingNotice.current(in: room))
+            XCTAssertTrue(receipt.finished)
+            XCTAssertTrue(receipt.needsReview)
+            XCTAssertEqual(receipt.accepted, 1)
+            XCTAssertEqual(posts, secondStarted ? 2 : 1)
+            XCTAssertEqual(receipt.uncertain, secondStarted ? 2 : nil)
+            XCTAssertEqual(receipt.remaining, secondStarted ? 0 : 1)
+            let later = LinkRecordingVisit(owner: choice.owner, in: room)
+            XCTAssertNil(later.retained(after: .interrupted, in: room))
+            XCTAssertNil(LinkRecordingGuidance.current(in: room, interrupted: later))
+            XCTAssertFalse(LinkRecordingPasscodeHelp.needed(in: room))
+            bus.presenceAllowed = false
+            bus.update(room.currentConditions())
+            XCTAssertNil(LinkRecordingNotice.current(in: room))
+            XCTAssertEqual(LinkRecordingGuidance.current(in: room, interrupted: later), .phone)
+            bus.presenceAllowed = true
+            bus.update(room.currentConditions())
+            XCTAssertEqual(LinkRecordingNotice.current(in: room), receipt)
+            XCTAssertNil(LinkRecordingGuidance.current(in: room, interrupted: later))
+            XCTAssertTrue(item.documents.isEmpty)
+            XCTAssertFalse(access.permits())
+        }
+    }
+
+    func testRecordingGuidanceNamesTheRealRoutesWithoutAnOldFileOrChatInFourLanguages() {
+        for language in CabinLanguage.allCases {
+            let phone = LinkRecordingGuidance.phone.message(in: language)
+            let reconnect = LinkRecordingGuidance.reconnect.message(in: language)
+            let destination = LinkRecordingGuidance.destination.message(in: language)
+            let interrupted = LinkRecordingGuidance.interrupted.message(in: language)
+            let chat = language.select("Chat destination", "会話の保存先", "对话目标", "對話目標")
+            XCTAssertTrue(phone.contains(language.select("Settings → Phone", "「設定」→「スマートフォン」",
+                                                       "“设置”→“手机”", "「設定」→「手機」")))
+            XCTAssertTrue(phone.contains("iPhone"))
+            XCTAssertTrue(reconnect.contains(language.select("Reconnect", "再接続", "重新连接", "重新連線")))
+            XCTAssertTrue(destination.contains(chat))
+            XCTAssertTrue(interrupted.contains(chat))
+            let unsent = language.select("Nothing from this selection was sent", "今回の選択分は送信していません",
+                                         "本次所选文件均未发送", "本次所選檔案均未傳送")
+            XCTAssertTrue(interrupted.contains(unsent))
+            for text in [phone, reconnect, destination] { XCTAssertFalse(text.contains(unsent)) }
+            for text in [phone, reconnect, destination, interrupted] {
+                XCTAssertFalse(text.contains("recording-test"))
+                XCTAssertFalse(text.contains("Main"))
+            }
+        }
     }
 
     @MainActor func testPasscodeHelpNamesTheSettingsRouteAndWrapsInAllFourLanguages() {
