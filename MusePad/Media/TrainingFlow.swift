@@ -167,11 +167,7 @@ enum TrainingProblem {
 }
 
 extension MuseMedia {
-    var trainingSettingsAccess: TrainingReviewAccess? {
-        guard let bus, hasCurrentOwner, conditions.authorized, conditions.modal,
-              let access = bus.trainingSettingsAccess(), access.permits(bus) else { return nil }
-        return access
-    }
+    var trainingSettingsAccess: TrainingReviewAccess? { TrainingSettingsStatus(self).access }
 
     var trainerReady: Bool {
         hasCurrentOwner && approvedTrainer?.current(owner: owner, generation: generation) == true
@@ -207,8 +203,14 @@ extension MuseMedia {
     }
 
     func selectTrained() {
-        guard trainingSettingsAccess != nil, training == nil else { return }
-        guard let trained = choices.trained, (try? trained.restore()) != nil else {
+        guard let access = trainingSettingsAccess, let trained = choices.trained else { return }
+        selectTrained(approvedBy: access, digest: trained.digest)
+    }
+
+    func selectTrained(approvedBy access: TrainingReviewAccess, digest: Data) {
+        guard trainingSettingsAccess == access, training == nil,
+              let trained = choices.trained, trained.digest == digest else { return }
+        guard (try? trained.restore()) != nil else {
             trainedUnavailable()
             return
         }

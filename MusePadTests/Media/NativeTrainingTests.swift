@@ -116,6 +116,119 @@ import XCTest
 }
 
 extension TrainerTests {
+    @MainActor func testTrainingSettingsExplainTheLiveRestrictionBeforeOfferingActions() throws {
+        let room = TrainingRoom()
+        defer { room.clear() }
+        let media = room.media
+        let bus = room.bus
+        bus.conditions.modal = true
+        bus.trainingSettingsAccess = { [weak bus] in
+            guard let bus else { return nil }
+            return TrainingReviewAccess(bus, locallyUnlocked: false)
+        }
+        let initial = try XCTUnwrap(media.trainingSettingsAccess)
+        XCTAssertEqual(TrainingSettingsStatus(media), .available(initial))
+        XCTAssertNil(TrainingSettingsStatus(media).message())
+        bus.passcodeSet = true
+        XCTAssertEqual(TrainingSettingsStatus(media), .verification)
+        bus.trustedDevicePresent = true
+        XCTAssertNotNil(media.trainingSettingsAccess)
+        bus.conditions.authorized = false
+        XCTAssertEqual(TrainingSettingsStatus(media), .verification)
+        bus.conditions.authorized = true
+        bus.conditions.presenceAllowed = false
+        XCTAssertEqual(TrainingSettingsStatus(media), .phone)
+        bus.phoneBusy = true
+        XCTAssertEqual(TrainingSettingsStatus(media), .call)
+        bus.phoneBusy = false
+        bus.conditions.presenceAllowed = true
+        bus.conditions.phoneBusy = true
+        XCTAssertEqual(TrainingSettingsStatus(media), .call)
+        bus.conditions.phoneBusy = false
+        bus.conditions.inCall = true
+        XCTAssertEqual(TrainingSettingsStatus(media), .call)
+        bus.conditions.inCall = false
+        bus.conditions.pendingDecision = true
+        XCTAssertEqual(TrainingSettingsStatus(media), .busy)
+        bus.conditions.pendingDecision = false
+        media.testing = true
+        XCTAssertEqual(TrainingSettingsStatus(media), .busy)
+        media.testing = false
+        XCTAssertNotNil(media.trainingSettingsAccess)
+        XCTAssertFalse(media.device.installed || media.permissionWaiting || bus.media.wakeListening)
+
+        for language in CabinLanguage.allCases {
+            let pairing = try XCTUnwrap(TrainingSettingsStatus.phone.message(in: language))
+            let calls = try XCTUnwrap(TrainingSettingsStatus.call.message(in: language))
+            let unlock = try XCTUnwrap(TrainingSettingsStatus.verification.message(in: language))
+            let wait = try XCTUnwrap(TrainingSettingsStatus.busy.message(in: language))
+            let path = language.select("Settings → Phone", "「設定」→「スマートフォン」", "“设置”→“手机”", "「設定」→「手機」")
+            let find = language.select("Find an iPhone", "iPhoneを探す", "查找 iPhone", "尋找 iPhone")
+            let reconnect = language.select("Reconnect", "再接続", "重新连接", "重新連線")
+            XCTAssertTrue(pairing.contains(path) && pairing.contains(find) && pairing.contains(reconnect))
+            XCTAssertTrue(pairing.contains(language.select("allow presence", "在席確認を許可", "允许确认在附近", "允許確認在附近")))
+            XCTAssertTrue(calls.contains(path) && !calls.contains(find) && !calls.contains(reconnect))
+            XCTAssertTrue(calls.contains(language.select("manually releasing", "手動で解除", "手动解除", "手動解除")))
+            XCTAssertTrue(unlock.contains(language.select("Verify your identity", "本人確認", "验证身份", "驗證身分")))
+            XCTAssertTrue(wait.contains(language.select("Wake training", "呼びかけの学習", "唤醒训练", "喚醒訓練")))
+        }
+    }
+
+    @MainActor func testSavedDetectorAndRecordingActionsNeedFreshAccessAfterPhoneLoss() throws {
+        let room = TrainingRoom()
+        defer { room.clear() }
+        let media = room.media
+        let bus = room.bus
+        let sample = try enrollmentFixture()
+        let set = try room.prepare(sample.label, samples: sample.recordings)
+        let checked = try TrainedWakeProfile.validated(sample.file, label: sample.label, recordings: sample.recordings)
+        let detector = ApprovedWake(label: sample.label, bytes: sample.file, digest: checked.digest)
+        var saved = media.choices
+        saved.trained = detector
+        saved.enabled = true
+        XCTAssertTrue(media.save(saved))
+        bus.conditions.modal = true
+        bus.trainingSettingsAccess = { [weak bus] in
+            guard let bus else { return nil }
+            return TrainingReviewAccess(bus, locallyUnlocked: true)
+        }
+        let earlier = try XCTUnwrap(media.trainingSettingsAccess)
+        bus.presenceAllowed = false
+        XCTAssertEqual(TrainingSettingsStatus(media), .phone)
+        XCTAssertNil(media.trainingSettingsAccess)
+        media.selectTrained(approvedBy: earlier, digest: detector.digest)
+        media.removeTrained(approvedBy: earlier, digest: detector.digest)
+        XCTAssertThrowsError(try media.eraseTrainingRecordings(approvedBy: earlier, id: set.id))
+        XCTAssertEqual(media.choices, saved)
+
+        media.setWake(false)
+        XCTAssertFalse(media.choices.enabled)
+        bus.presenceAllowed = true
+        bus.link.status = .offline
+        bus.conditions.ready = false
+        bus.conditions.muted = true
+        let current = try XCTUnwrap(media.trainingSettingsAccess)
+        XCTAssertNotEqual(current, earlier)
+        media.selectTrained(approvedBy: earlier, digest: detector.digest)
+        media.removeTrained(approvedBy: earlier, digest: detector.digest)
+        XCTAssertThrowsError(try media.eraseTrainingRecordings(approvedBy: earlier, id: set.id))
+        media.selectTrained(approvedBy: current, digest: Data())
+        XCTAssertEqual(media.choices.method, saved.method)
+        XCTAssertEqual(media.choices.trained, detector)
+        XCTAssertEqual(media.choices.enrollment, set)
+        media.selectTrained(approvedBy: current, digest: detector.digest)
+        XCTAssertEqual(media.choices.method, .trained)
+        XCTAssertFalse(media.choices.enabled || media.device.installed || bus.media.wakeListening)
+        try media.eraseTrainingRecordings(approvedBy: current, id: set.id)
+        XCTAssertNil(media.choices.enrollment)
+        XCTAssertEqual(media.choices.trained, detector)
+        media.removeTrained(approvedBy: current, digest: detector.digest)
+        XCTAssertNil(media.choices.trained)
+        XCTAssertEqual(media.choices.method, .paused)
+        XCTAssertFalse(media.choices.enabled || media.device.installed || media.permissionWaiting)
+        XCTAssertEqual(room.sends, 0)
+    }
+
     @MainActor func testSelectingApprovedDetectorIgnoresOnlyTheSpeechRetryDeadline() throws {
         let room = TrainingRoom()
         defer { room.clear() }
