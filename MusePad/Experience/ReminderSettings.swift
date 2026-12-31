@@ -92,14 +92,21 @@ private struct ReminderSettings: View {
             }
             Section {
                 toggle(.release)
-                Picker(cabinText("Local time", "通知時刻（現地時間）", "当地时间", "當地時間"),
-                       selection: Binding(get: { reminders.choices.hour }, set: reminders.chooseHour)) {
-                    ForEach(0..<24, id: \.self) { hour in
-                        Text((try? RoomMinute("\(hour):00"))?.localized() ?? String(hour)).tag(hour)
+                let hour = ReminderHours.time(reminders.choices.hour)
+                NavigationLink {
+                    ReminderHours(reminders: reminders)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(ReminderHours.title)
+                        Text(verbatim: hour).monospacedDigit().foregroundStyle(.secondary)
                     }
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .pickerStyle(.menu)
-                .frame(minHeight: 44)
+                .accessibilityLabel(ReminderHours.title)
+                .accessibilityValue(hour)
                 .accessibilityIdentifier("reminders.hour")
             } footer: {
                 Text(cabinText("Tap the reminder to reach Versions and updates. It does not check for a new version or install software. Your chosen hour stays saved when reminders are off.",
@@ -114,33 +121,106 @@ private struct ReminderSettings: View {
     }
 }
 
-struct GuidedAccessHelp: View {
-    @State private var active = UIAccessibility.isGuidedAccessEnabled
+/// Keep the current local time readable at large text sizes. Back leaves
+/// the selection unchanged. Only tapping an hour writes the preference.
+private struct ReminderHours: View {
+    @ObservedObject var reminders: RoomReminders
+    @Environment(\.dismiss) private var dismiss
+
+    static var title: String { cabinText("Local time", "通知時刻（現地時間）", "当地时间", "當地時間") }
+
+    static func time(_ hour: Int) -> String {
+        (try? RoomMinute("\(hour):00"))?.localized() ?? String(hour)
+    }
 
     var body: some View {
-        DisclosureGroup {
-            Text(cabinText("In iPad Settings, open Accessibility → Guided Access. Turn it on and set a passcode for ending sessions. It is separate from the MusePad passcode.",
-                           "iPadの「設定」→「アクセシビリティ」→「アクセスガイド」をオンにして、終了用のパスコードを設定します。MusePadの設定用パスコードとは別です。",
-                           "在 iPad 的“设置”→“辅助功能”→“引导式访问”中开启功能，设置结束会话的密码。该密码与 MusePad 密码分开。",
-                           "在 iPad 的「設定」→「輔助使用」→「引導使用模式」中開啟功能，設定結束階段的密碼。此密碼與 MusePad 密碼分開。"))
-            Text(cabinText("Return to MusePad. Triple-click the top button or Home button, choose Guided Access and tap Start. Keep touch enabled for room controls.",
-                           "MusePadに戻り、トップボタンまたはホームボタンを3回押します。アクセスガイドを選んで「開始」をタップします。部屋を操作できるようタッチは有効にしてください。",
-                           "返回 MusePad，连按三次顶部按钮或主屏幕按钮，选择“引导式访问”并轻点“开始”。请保持触控开启以操作房间。",
-                           "回到 MusePad，連按三下頂端按鈕或主畫面按鈕，選取「引導使用模式」並點一下「開始」。請保持觸控開啟以操作房間。"))
-            Text(cabinText("To leave, triple-click the same button, authenticate and tap End. On a supervised iPad in Single App Mode, ask the administrator to end it.",
-                           "終了するには同じボタンを3回押し、本人確認をして「終了」をタップします。監視対象のiPadでシングルAppモードの場合は、管理者に解除を依頼してください。",
-                           "要退出，连按三次同一按钮，验证身份并轻点“结束”。若受监管的 iPad 处于单 App 模式，请联系管理员退出。",
-                           "若要離開，連按三下相同按鈕，驗證身分並點一下「結束」。若受監管的 iPad 處於單一 App 模式，請聯絡管理員結束。"))
-        } label: {
-            LabeledContent(cabinText("Guided Access", "アクセスガイド", "引导式访问", "引導使用模式"),
-                           value: active ? cabinText("Active", "実行中", "运行中", "執行中") :
-                                cabinText("Inactive", "停止中", "未运行", "未執行"))
-                .frame(minHeight: 44)
+        ScrollViewReader { reader in
+            List(0..<24, id: \.self) { hour in
+                let selected = hour == reminders.choices.hour
+                let time = Self.time(hour)
+                Button {
+                    reminders.chooseHour(hour)
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text(verbatim: time).monospacedDigit()
+                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        if selected {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(.tint).accessibilityHidden(true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(time)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier("reminders.hour.\(hour)")
+            }
+            .onAppear { reader.scrollTo(reminders.choices.hour, anchor: .center) }
         }
+        .navigationTitle(Self.title)
+    }
+}
+
+struct GuidedAccessHelp: View {
+    @State private var active = UIAccessibility.isGuidedAccessEnabled
+    @State private var expanded = false
+
+    private func instruction(_ step: String, _ text: String) -> some View {
+        Text(verbatim: text)
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("settings.guidedAccess." + step)
+    }
+
+    var body: some View {
+        let title = cabinText("Guided Access", "アクセスガイド", "引导式访问", "引導使用模式")
+        let status = active ? cabinText("Active", "実行中", "运行中", "執行中") :
+                              cabinText("Inactive", "停止中", "未运行", "未執行")
+        let state = expanded ? cabinText("Expanded", "展開中", "已展开", "已展開") :
+                               cabinText("Collapsed", "折りたたみ中", "已折叠", "已收合")
+        // The whole row is the control. The three instructions are separate
+        // form rows, each independently reachable by touch and VoiceOver.
+        Button { expanded.toggle() } label: {
+            HStack(spacing: 12) {
+                LabeledContent(title, value: status)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                Image(systemName: expanded ? "chevron.down" : "chevron.forward")
+                    .font(.footnote.bold()).foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(status + ", " + state)
+        .accessibilityHint(expanded
+            ? cabinText("Hide instructions", "説明を閉じます", "隐藏说明", "隱藏說明")
+            : cabinText("Show how to start and end Guided Access", "アクセスガイドの開始と終了の手順を表示します",
+                        "显示如何开始和结束引导式访问", "顯示如何開始及結束引導使用模式"))
         .accessibilityIdentifier("settings.guidedAccess")
         .onAppear { active = UIAccessibility.isGuidedAccessEnabled }
         .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.guidedAccessStatusDidChangeNotification)) { _ in
             active = UIAccessibility.isGuidedAccessEnabled
+        }
+        if expanded {
+            instruction("setup", cabinText("In iPad Settings, open Accessibility → Guided Access. Turn it on and set a passcode for ending sessions. It is separate from the MusePad passcode.",
+                           "iPadの「設定」→「アクセシビリティ」→「アクセスガイド」をオンにして、終了用のパスコードを設定します。MusePadの設定用パスコードとは別です。",
+                           "在 iPad 的“设置”→“辅助功能”→“引导式访问”中开启功能，设置结束会话的密码。该密码与 MusePad 密码分开。",
+                           "在 iPad 的「設定」→「輔助使用」→「引導使用模式」中開啟功能，設定結束階段的密碼。此密碼與 MusePad 密碼分開。"))
+            instruction("start", cabinText("Return to MusePad. Triple-click the top button or Home button, choose Guided Access and tap Start. Keep touch enabled for room controls.",
+                           "MusePadに戻り、トップボタンまたはホームボタンを3回押します。アクセスガイドを選んで「開始」をタップします。部屋を操作できるようタッチは有効にしてください。",
+                           "返回 MusePad，连按三次顶部按钮或主屏幕按钮，选择“引导式访问”并轻点“开始”。请保持触控开启以操作房间。",
+                           "回到 MusePad，連按三下頂端按鈕或主畫面按鈕，選取「引導使用模式」並點一下「開始」。請保持觸控開啟以操作房間。"))
+            instruction("exit", cabinText("To leave, triple-click the same button, authenticate and tap End. On a supervised iPad in Single App Mode, ask the administrator to end it.",
+                           "終了するには同じボタンを3回押し、本人確認をして「終了」をタップします。監視対象のiPadでシングルAppモードの場合は、管理者に解除を依頼してください。",
+                           "要退出，连按三次同一按钮，验证身份并轻点“结束”。若受监管的 iPad 处于单 App 模式，请联系管理员退出。",
+                           "若要離開，連按三下相同按鈕，驗證身分並點一下「結束」。若受監管的 iPad 處於單一 App 模式，請聯絡管理員結束。"))
         }
     }
 }

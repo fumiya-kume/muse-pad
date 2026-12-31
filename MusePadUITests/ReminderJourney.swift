@@ -5,6 +5,9 @@ import XCTest
 @MainActor final class ReminderJourney: XCTestCase {
     private let app = XCUIApplication()
     private enum Problem: Error { case unavailable(String) }
+    private let guideID = "settings.guidedAccess"
+    private let exitID = "settings.guidedAccess.exit"
+    private let exitPhrase = "本人確認をして「終了」"
 
     func testOfflineGuidedExitAndReminderHourWithoutNotificationPermission() throws {
         let original = XCUIDevice.shared.orientation
@@ -21,35 +24,39 @@ import XCTest
             if original.isLandscape { XCUIDevice.shared.orientation = original }
         }
         try openReminders(checkGuide: true)
-        for name in ["timer", "preparation", "release"] {
-            let item = app.switches.matching(identifier: "reminders." + name).firstMatch
-            try reveal(item, name)
-            guard item.value as? String == "0" else { throw Problem.unavailable(name + " must start off") }
-            if name == "preparation" { XCTAssertFalse(item.isEnabled, "Widget preparation requires pairing") }
-        }
-        try reveal(picker, "local hour")
-        guard selected(3) else { throw Problem.unavailable("Expected the original 03:00 hour") }
+        try checkOff("timer")
+        try checkOff("preparation")
+        try checkOff("release")
+        try expectHour(3)
 
-        // Also restore after a failed assertion or a failed second navigation.
+        // A failure can leave the hour list open, or the app between launches.
+        // Diagnose it first, then recover through the same visible controls.
+        var restored = false
         defer {
-            do {
-                if !selected(3) && !selected(4) {
+            if !restored {
+                do {
                     app.terminate()
                     try openReminders(checkGuide: false)
-                }
-                if selected(4) { try choose(3) }
-                XCTAssertTrue(selected(3), "Restore the original hour")
-            } catch { XCTFail("Could not restore the reminder hour: \(error)") }
+                    try reveal(picker, "Recover saved hour")
+                    if selected(4) { try choose(3, from: 4) }
+                    try expectHour(3)
+                    try checkOff("release")
+                    try noPrompt()
+                } catch { XCTFail("Could not restore the reminder hour: \(error)") }
+            }
         }
-        try choose(4)
+        try choose(4, from: 3)
+        try checkOff("release")
+        try noPrompt()
         app.terminate()
         try openReminders(checkGuide: false)
-        XCTAssertTrue(selected(4), "The new hour must survive relaunch with reminders off")
-        let daily = app.switches.matching(identifier: "reminders.release").firstMatch
-        try reveal(daily, "daily reminder")
-        XCTAssertEqual(daily.value as? String, "0")
-        try reveal(picker, "saved hour")
+        try checkOff("release")
+        try expectHour(4)
+        try choose(3, from: 4)
+        try checkOff("release")
+        try expectHour(3)
         try noPrompt()
+        restored = true
     }
 
     private func openReminders(checkGuide: Bool) throws {
@@ -57,38 +64,68 @@ import XCTest
         let pair = app.buttons["room.pair"]
         let close = app.buttons["widgets.close"]
         let memo = app.buttons["widgets.memo"]
+        var pinned = false
         guard stableTapTarget("unpaired room", observe: {
-            if pair.exists && pair.isHittable { return pair.frame }
+            if pair.exists && pair.isHittable {
+                pinned = false
+                return pair.frame
+            }
             guard close.exists, close.isHittable, memo.exists, memo.isSelected,
                   self.app.buttons["memo.edit"].exists else { return nil }
+            pinned = true
             return close.frame
-        }) else { throw Problem.unavailable("Unpaired room") }
-        if !pair.exists { close.tap() }
-        guard pair.waitForExistence(timeout: 5) else { throw Problem.unavailable("Pairing invitation") }
+        }) else { throw failure("Unpaired room") }
+        if pinned { close.tap() }
+        guard pair.waitForExistence(timeout: 5) else { throw failure("Pairing invitation") }
         try tap(app.buttons["room.settings"], "Settings")
-        guard app.buttons["sheet.close"].waitForExistence(timeout: 6) else { throw Problem.unavailable("Settings sheet") }
+        guard app.buttons["sheet.close"].waitForExistence(timeout: 6) else { throw failure("Settings sheet") }
         if checkGuide {
-            let guide = control("settings.guidedAccess")
-            let exit = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "本人確認をして「終了」")).firstMatch
+            let guide = app.buttons[guideID]
             try reveal(guide, "Guided Access")
-            XCTAssertFalse(exit.exists)
+            let instructions = app.descendants(matching: .any).matching(identifier: exitID)
+            let copy = NSPredicate(format: "label CONTAINS %@", exitPhrase)
+            guard !instructions.firstMatch.exists, !app.staticTexts.matching(copy).firstMatch.exists else {
+                throw failure("Exit instructions already expanded")
+            }
             try tap(guide, "Guided Access")
+            if guide.exists, let state = try? guide.snapshot() {
+                print("MusePad guide after tap", state.frame, "expanded",
+                      (state.value as? String)?.contains("展開中") == true)
+            }
+            // A Form may expose a text row as a cell. Require the independent
+            // instruction to be visible and to contain both actual directions.
+            let exit = instructions.firstMatch
             try reveal(exit, "Authenticated exit instructions")
-            XCTAssertTrue(exit.label.contains("3回押し"))
+            guard let row = try? exit.snapshot() else { throw failure("Missing exit instructions") }
+            if !row.label.contains(exitPhrase) || !row.label.contains("3回押し") {
+                let child = exit.staticTexts.matching(copy).firstMatch
+                guard child.exists, let text = try? child.snapshot(), !text.frame.isEmpty,
+                      row.frame.contains(text.frame), text.label.contains("3回押し") else {
+                    throw failure("Missing triple click or authenticated exit")
+                }
+            }
         }
         let link = control("settings.reminders")
         try reveal(link, "Local reminders")
         try tap(link, "Local reminders")
-        guard app.switches.matching(identifier: "reminders.timer").firstMatch.waitForExistence(timeout: 6)
-        else { throw Problem.unavailable("Local reminders page") }
+        guard app.switches.matching(identifier: "reminders.timer").firstMatch.waitForExistence(timeout: 8)
+        else { throw failure("Local reminders page") }
         try noPrompt()
-        if !checkGuide { try reveal(picker, "restored hour") }
     }
 
     private func noPrompt() throws {
         guard app.state == .runningForeground, !app.alerts.firstMatch.exists,
               !XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch.exists
-        else { throw Problem.unavailable("Unexpected alert or permission request") }
+        else { throw failure("Unexpected alert or permission request") }
+    }
+
+    private func checkOff(_ name: String) throws {
+        let item = app.switches.matching(identifier: "reminders." + name).firstMatch
+        try reveal(item, name)
+        guard let state = try? item.snapshot() else { throw failure("Missing switch " + name) }
+        let value = state.value as? String ?? (state.value as? NSNumber)?.stringValue
+        guard value == "0" else { throw failure("Reminder must remain off: " + name) }
+        if name == "preparation" && state.isEnabled { throw failure("Widget preparation requires pairing") }
     }
 
     private func control(_ name: String) -> XCUIElement {
@@ -99,57 +136,108 @@ import XCTest
 
     private var picker: XCUIElement { control("reminders.hour") }
 
+    private func displays(_ hour: Int, in text: String) -> Bool {
+        guard !text.contains("午後"), !text.uppercased().contains("PM") else { return false }
+        return text.range(of: "(?<![0-9])0?\(hour):00(?![0-9])", options: .regularExpression) != nil
+    }
+
     private func selected(_ hour: Int) -> Bool {
         let item = picker
-        guard item.exists else { return false }
-        let display = item.label + " " + (item.value as? String ?? "")
-        guard !display.contains("午後"), !display.contains("PM") else { return false }
-        if display.range(of: "(?<![0-9])0?\(hour):00(?![0-9])", options: .regularExpression) != nil { return true }
-        return item.staticTexts.matching(hourLabel(hour)).firstMatch.exists
+        guard item.exists, let row = try? item.snapshot(), item.isHittable else { return false }
+        if displays(hour, in: row.label + " " + (row.value as? String ?? "")) { return true }
+        // Some OS versions expose the visible time as a child of the link.
+        return item.staticTexts.allElementsBoundByIndex.contains { label in
+            guard let text = try? label.snapshot() else { return false }
+            return !text.frame.isEmpty && row.frame.contains(text.frame) && displays(hour, in: text.label)
+        }
     }
 
-    private func hourLabel(_ hour: Int) -> NSPredicate {
-        NSPredicate(format: "label MATCHES %@", "^(午前\\s*)?0?\(hour):00(\\s*AM)?$")
+    private func expectHour(_ hour: Int) throws {
+        try reveal(picker, "Local hour \(hour)")
+        guard selected(hour) else { throw failure("Expected \(hour):00 in the reminder row") }
     }
 
-    private func choose(_ hour: Int) throws {
+    private func choose(_ hour: Int, from previous: Int) throws {
         try noPrompt()
         try tap(picker, "Local hour")
-        let option = app.descendants(matching: .any).matching(hourLabel(hour)).firstMatch
+        let current = app.buttons["reminders.hour.\(previous)"]
+        let option = app.buttons["reminders.hour.\(hour)"]
+        guard current.waitForExistence(timeout: 8) else { throw failure("Hour choices") }
+        try reveal(current, "Current hour")
+        guard current.isSelected, displays(previous, in: current.label) else {
+            throw failure("Expected checkmark at \(previous):00")
+        }
+        try reveal(option, "Hour \(hour)")
+        guard !option.isSelected, displays(hour, in: option.label) else { throw failure("Wrong hour choice") }
         try tap(option, "Hour \(hour)")
-        guard stableTapTarget("Changed hour", within: 5, observe: {
-            self.selected(hour) && self.picker.isHittable ? self.picker.frame : nil
-        }) else { throw Problem.unavailable("Selected hour \(hour)") }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while option.exists && ContinuousClock.now < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        }
+        guard !option.exists else { throw failure("Return from hour choices") }
+        try expectHour(hour)
         try noPrompt()
     }
 
     private func tap(_ item: XCUIElement, _ name: String) throws {
-        guard stableTapTarget(name, within: 5, observe: {
-            item.exists && item.isEnabled && item.isHittable ? item.frame : nil
-        }) else { throw Problem.unavailable(name) }
-        item.tap()
+        guard stableTapTarget(name, within: 8, observe: {
+            guard item.exists, let state = try? item.snapshot(), state.isEnabled, item.isHittable else { return nil }
+            return state.frame
+        }) else { throw failure(name) }
+        print("MusePad reminder tap", name, item.frame)
+        item.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 
-    /// Use the sheet's visible viewport on both mini and Pro. Disabled
-    /// switches and static guidance need to be visible, never tapped.
+    /// Scroll inside the sheet. Wait for each drag to stop so a short form
+    /// row cannot pass above the toolbar while the next query is in flight.
     private func reveal(_ item: XCUIElement, _ name: String) throws {
         let forms = [app.collectionViews.firstMatch, app.tables.firstMatch, app.scrollViews.firstMatch]
+        guard let form = forms.first(where: { $0.exists && !$0.frame.isEmpty }) else { throw failure(name) }
+        let window = app.frame
+        let bounds = form.frame.intersection(window)
         let bar = app.navigationBars.firstMatch
-        for _ in 0..<7 {
-            guard let form = forms.first(where: { $0.exists && !$0.frame.isEmpty }) else { break }
-            let bounds = form.frame.intersection(app.frame)
-            let top = max(bounds.minY, bar.exists ? bar.frame.maxY : bounds.minY)
-            let height = bounds.maxY - top
-            guard height > 100 else { break }
+        let top = max(bounds.minY, bar.exists ? bar.frame.maxY : bounds.minY)
+        let visible = CGRect(x: bounds.minX, y: top, width: bounds.width, height: bounds.maxY - top)
+        guard visible.height > 100, visible.width > 0 else { throw failure("Sheet viewport") }
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let x = visible.midX - window.minX
+        let y = visible.minY - window.minY
+        let upper = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.29))
+        let lower = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.73))
+        for attempt in 0...10 {
             let frame = item.exists ? item.frame : .zero
-            if !frame.isEmpty, frame.minY >= top, frame.maxY <= bounds.maxY { return }
-            let origin = app.coordinate(withNormalizedOffset: .zero)
-            let x = bounds.midX - app.frame.minX
-            let upper = origin.withOffset(CGVector(dx: x, dy: top - app.frame.minY + height * 0.30))
-            let lower = origin.withOffset(CGVector(dx: x, dy: top - app.frame.minY + height * 0.73))
-            let (start, end) = !frame.isEmpty && frame.minY < top ? (upper, lower) : (lower, upper)
-            start.press(forDuration: 0.1, thenDragTo: end)
+            if !frame.isEmpty && visible.contains(frame) { return }
+            guard attempt < 10 else { break }
+            let above = !frame.isEmpty && frame.minY < visible.minY
+            print("MusePad reminder scroll", name, attempt, above ? "up" : "down", "row", frame, "viewport", visible)
+            let (start, end) = above ? (upper, lower) : (lower, upper)
+            start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.15)
         }
-        throw Problem.unavailable(name)
+        throw failure(name)
+    }
+
+    /// Only fixed controls and checks on known copy. Never log the user's
+    /// text, a screen capture, or the complete accessibility hierarchy.
+    private func failure(_ name: String) -> Problem {
+        print("MusePad reminder failure", name, "app state", app.state.rawValue)
+        if app.state == .runningForeground {
+            let ids = ["room.settings", "sheet.close", guideID, guideID + ".setup", guideID + ".start", exitID,
+                       "settings.rest", "settings.reminders", "reminders.timer", "reminders.preparation",
+                       "reminders.release", "reminders.hour", "reminders.hour.3", "reminders.hour.4"]
+            for id in ids {
+                let item = app.descendants(matching: .any).matching(identifier: id).firstMatch
+                guard item.exists, let info = try? item.snapshot() else { continue }
+                print("MusePad reminder control", id, info.elementType.rawValue, info.frame,
+                      "selected", info.isSelected, "enabled", info.isEnabled, "hittable", item.isHittable)
+                let value = info.value as? String ?? (info.value as? NSNumber)?.stringValue ?? ""
+                if info.elementType == .switch { print("MusePad reminder off", id, value == "0") }
+                if id == guideID { print("MusePad guide expanded", value.contains("展開中")) }
+                if id == exitID { print("MusePad exit", info.label.contains(exitPhrase), info.label.contains("3回押し")) }
+                if id == "reminders.hour" {
+                    print("MusePad hour 3/4", displays(3, in: info.label + value), displays(4, in: info.label + value))
+                }
+            }
+        }
+        return .unavailable(name)
     }
 }
