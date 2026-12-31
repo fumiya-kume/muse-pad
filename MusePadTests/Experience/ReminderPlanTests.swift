@@ -73,9 +73,12 @@ final class ReminderPlanTests: XCTestCase {
         XCTAssertNil(target(timer, end, end.addingTimeInterval(5)))
         choices.chooseHour(8)
         XCTAssertNil(target(release, end, nil))
+        choices.renewTimer()
+        XCTAssertNil(target(timer, end, end))
+        let renewed = choices[.timer]
         choices.set(.timer, enabled: false)
         choices.set(.timer, enabled: true)
-        XCTAssertNil(target(timer, end, end))
+        XCTAssertNotEqual(renewed, choices[.timer])
     }
 
     func testPreparationReusesDisplayDayWithoutClaimingIt() throws {

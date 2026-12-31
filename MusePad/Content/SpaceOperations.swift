@@ -127,6 +127,6 @@ enum RoomDesign {
     """
 
     static let notices = """
-    Use notice.schedule for a recurring local display request with name, time, request and optionally until, days, side or size. Allow ten minutes for preparation. Exact timing needs MusePad open and active on this iPad. Up to eight notices are independent of saved widgets. For an automatic request use widget.save or widget.save_data with the matching name and window. Never ring, speak, reveal it early or send a chat reply. Use notice.list and notice.remove to manage requests. Removing a notice keeps its widget.
+    For up to eight recurring local schedules, use notice.schedule with name, time, request and optional until, days, side or size. Preparation needs MusePad open and connected ten minutes early. Owners can enable silent reminders in Settings. Use widget.save or widget.save_data with the matching name and window. Never ring, speak, reveal it early or send a chat reply. Use notice.list and notice.remove to manage schedules. Removing a schedule keeps the widget.
     """
 }

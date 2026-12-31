@@ -382,7 +382,10 @@ extension RoomReminders: UNUserNotificationCenterDelegate {
                       room.currentConditions().allowsReleaseTransition(on: room.bus),
                       RoomReminder.destination(id: id, receipt: receipt, delivered: date, at: .now,
                                                choices: self.choices, end: nil) == .release else { return }
-                room.show(RoomReminderKind.release.body)
+                guard room.toast == nil, room.attention == nil else { return }
+                room.show(cabinText("Check for updates in Settings → Versions and updates.",
+                                    "「設定」→「バージョンと更新」で更新を確認できます。",
+                                    "前往“设置”→“版本和更新”检查更新。", "前往「設定」→「版本與更新」檢查更新。"))
             }
         }
         return []
