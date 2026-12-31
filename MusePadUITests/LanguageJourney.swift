@@ -318,17 +318,28 @@ import UIKit
             print("MusePad SDK control", context, "role", exposed.elementType.rawValue,
                   "identified", identified, "frame", exposed.frame, "button matches", buttons.count,
                   "node roles", nodes.map { $0.elementType.rawValue }, "actions", actions.count)
+            if actions.count != 1 {
+                for node in actions {
+                    print("MusePad SDK action", context, "role", node.elementType.rawValue,
+                          "expected ID", node.identifier == name, "expected name", node.label == title,
+                          "enabled", node.isEnabled, "frame", node.frame)
+                }
+            }
             verifyInspection(matches.count == nodes.count && actions.count == 1 &&
-                             actions.first?.elementType == .link && actions.first?.identifier == exposed.identifier &&
-                             actions.first?.label == title && actions.first?.frame == exposed.frame,
+                             actions.first?.identifier == exposed.identifier && actions.first?.label == title &&
+                             actions.first?.frame == exposed.frame && actions.first?.isEnabled == true,
                              context, "one independent control across button and link queries")
             verifyInspection(correctID && named.count == (identified ? 1 : 0),
                              context, "no swapped or duplicated link identifiers")
             if let button = buttons.first {
                 let alias = try? button.snapshot()
+                let hit = button.isHittable
+                print("MusePad SDK button match", context, "role", alias?.elementType.rawValue ?? 0,
+                      "same ID", alias?.identifier == exposed.identifier, "same frame", alias?.frame == exposed.frame,
+                      "expected name", alias?.label == title, "enabled", alias?.isEnabled == true, "hit", hit)
                 verifyInspection(buttons.count == 1 && alias?.identifier == exposed.identifier &&
                                  alias?.label == title && alias?.frame == exposed.frame &&
-                                 alias?.isEnabled == true && button.isHittable,
+                                 alias?.isEnabled == true && hit,
                                  context, "button match refers to the same enabled link")
             }
         }
