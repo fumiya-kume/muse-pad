@@ -465,6 +465,8 @@ struct RoomWidget: Identifiable, Equatable {
     }
     var refreshAvatar: () -> Void = {}
     var sendText: ((String) async throws -> Void)?
+    /// Owner-only, post-call text. Never projects a turn into the room.
+    var sendConsultation: (@MainActor (LinkConsultation) async -> Void)?
     /// The extra permission applies only through the last write, not to
     /// receiving an already submitted message's text and captions.
     var sendWakeText: ((String, @escaping @MainActor () -> Bool) async throws -> Void)?

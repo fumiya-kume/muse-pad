@@ -134,7 +134,13 @@ private final class PhoneRoomLifetime {
     private let archiveStore: PhoneArchiveStore
     private var registration: PhoneRegistration
     private var registrationObserver: AnyCancellable?
-    private var registrationRevision = UUID()
+    private(set) var registrationRevision = UUID()
+    @Published var consultation = PhoneConsultation()
+    var consultationRequest: LinkConsultation?
+    var consultationWorker: Task<Void, Never>?
+    var awaitingCallCheck: Bool {
+        !checkOnRestore.isEmpty || audioChecks.values.contains { $0 > .now }
+    }
     private var observation = UUID()
     private var priorityPending = false
     private var awaitingProtectedData = false
@@ -177,8 +183,13 @@ private final class PhoneRoomLifetime {
     private(set) var recipientReady = false
     private var destinationObserver: AnyCancellable?
     var dialInProgress = false
+    var dialSource: CompanionDialSource?
+    @Published var dialJob: CompanionDialJob?
+    var dialCheck: Task<Void, Never>?
     var deniedDestinations = PhoneDialRefusals()
     @Published private(set) var settingsVisible = false
+    private weak var settingsRoom: RoomController?
+    private var settingsSession: UUID?
     @Published private(set) var requestingSpeech = false
     @Published private(set) var speechUnavailable = false
     @Published private(set) var speechApproval: UUID?
@@ -271,6 +282,7 @@ private final class PhoneRoomLifetime {
         }
         passcodeObserver = bus.$passcodeSet.removeDuplicates().dropFirst().sink { [weak self] _ in
             self?.speechApproval = nil
+            self?.closeConsultation()
         }
         registrationObserver = bus.$link.map(PhoneRegistration.init).removeDuplicates().dropFirst().sink {
             [weak self] next in self?.registrationChanged(next)
@@ -281,6 +293,12 @@ private final class PhoneRoomLifetime {
             guard let self else { return }
             self.recipient = UUID()
             self.recipientReady = next.ready
+            if let job = self.dialJob, job.offer.picksNumber {
+                let id = job.offer.id
+                Task { @MainActor [weak self] in
+                    if self?.dialJob?.offer.id == id { self?.finish(.cancelled) }
+                }
+            }
             guard let ticket = self.operationID else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.operationID == ticket else { return }
@@ -296,6 +314,12 @@ private final class PhoneRoomLifetime {
         radio.pauseReply = { [weak self] frame, request in
             self?.receiveCallActivity(frame, requested: request)
         }
+        radio.nextDial = { [weak self] in self?.nextDial() }
+        radio.dialProgress = { [weak self] id, response in self?.dialProgress(id, response: response) }
+        radio.dialSelection = { [weak self] id, number in self?.receivePhoneSelection(number, for: id) }
+        radio.allowPickerRead = { [weak self] id in self?.allowPickerRead(id) == true }
+        radio.allowDialWrite = { [weak self] id in self?.allowDialWrite(id) == true }
+        radio.authorizeDialRead = { [weak self] id in self?.authorizeDialRead(id) == true }
         radio.mayReceive = { [weak self] in
             guard let self, self.usable, self.radio.verified else { return false }
             let preferences = self.archive.preferences
@@ -320,6 +344,8 @@ private final class PhoneRoomLifetime {
                                                  object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.speechApproval = nil
+                self?.closeConsultation()
+                if self?.dialSource != nil { self?.invalidate() }
                 self?.retireCompanionPause()
             }
         })
@@ -365,6 +391,7 @@ private final class PhoneRoomLifetime {
     }
 
     private func registrationChanged(_ next: PhoneRegistration) {
+        closeConsultation(erase: true)
         // @Published emits before assigning link. Close the gate, stop sources
         // and drop the old in-memory state here, without reading or writing
         // link or performing any storage operation during this notification.
@@ -420,7 +447,7 @@ private final class PhoneRoomLifetime {
     }
 
     private func updateGuide() {
-        var text = "On this iPad, phone.contacts searches only selected iPad contacts. phone.calls can read saved, observed call states, no caller identities. phone.notifications covers only manually shared MusePad iPhone notes. Separate permissions apply. phone.call requests a reviewed dialer handoff, never a confirmed call. Never retry it. No answering, hang-up, recording, transfer or system audio access."
+        var text = "On this iPad, phone.contacts searches only selected iPad contacts. phone.calls can read saved, observed call states, no caller identities. phone.notifications covers only manually shared MusePad iPhone notes. Separate permissions apply. phone.call requests a reviewed dialer handoff, never a confirmed call. Only the owner may select the paired iPhone on screen. Never specify a device or read numbers aloud. Never retry it. No answering, hang-up, recording, transfer or system audio access."
         text += " light.now and light.log report screen brightness and optional lux at a selected external sensor, separately from phone.nearby and phone.nearby_log. Ask only as needed. Never infer location, identity or presence, add readings to chat history, or speak raw signal strength unless requested."
         if loaded && !damaged {
             text += archive.trust != nil && radio.verified ? " Nearby helper verified." : " No live helper."
@@ -476,6 +503,11 @@ private final class PhoneRoomLifetime {
             if !banners.cards.isEmpty { banners.clear() }
         }
         if !state.authorized && settingsVisible { leaveSettings() }
+        if review?.local == true, settingsSession != nil, !state.modal || dialSettingsSession == nil {
+            finish(.cancelled)
+        }
+        if state.manualRest || state.autoRest { closeConsultation() }
+        else { checkConsultationCall() }
         if usable && !bus.passcodeSet && archive.preferences.allowOwnerAccess {
             _ = commit { $0.preferences.allowOwnerAccess = false }
         }
@@ -753,6 +785,7 @@ private final class PhoneRoomLifetime {
     }
 
     private func endSession(saveProof: Bool) {
+        closeConsultation(erase: !saveProof)
         if saveProof && loaded && !damaged && !awaitingProtectedData {
             interruption = PhoneInterruption(archive: archive, registration: registrationRevision, calls: calls,
                                              window: callWindow, notes: notes, date: .now, at: .now)
@@ -859,9 +892,25 @@ private final class PhoneRoomLifetime {
         if commit({ $0.history.purge(at: .now) }) { planPurge() }
     }
 
-    func enterSettings() {
+    // A swipe can dismiss the sheet before onDisappear or the next
+    // RoomConditions update. Reopening it starts a different access session.
+    var dialSettingsSession: UUID? {
+        guard canConfigure, let bus, !bus.phonePromptVisible, bus.conditions.foreground,
+              bus.conditions.modal, !bus.conditions.pendingDecision,
+              let room = settingsRoom, room.bus === bus, room.accessSession == settingsSession,
+              room.foreground, room.registrationAvailable, room.settingsAllowed,
+              room.resting == .awake, !room.deciding, let route = room.overlay else { return nil }
+        let destination = room.destination(for: route)
+        guard destination == .settings || (destination == .wakeSettings && room.bus.wakeChoiceSettings == nil)
+        else { return nil }
+        return room.accessSession
+    }
+
+    func enterSettings(in room: RoomController? = nil) {
         guard registrationAvailable else { return }
-        if operationID != nil { invalidate() }
+        if operationID != nil || (settingsVisible && settingsSession != room?.accessSession) { invalidate() }
+        settingsRoom = room
+        settingsSession = room?.accessSession
         settingsVisible = true
         speechApproval = nil
         refreshContactAuthorization()
@@ -871,7 +920,10 @@ private final class PhoneRoomLifetime {
     }
 
     func leaveSettings() {
+        closeConsultation()
         environment.meter.dismiss()
+        settingsRoom = nil
+        settingsSession = nil
         settingsVisible = false
         speechApproval = nil
         directory.removeAll()
@@ -975,6 +1027,7 @@ extension MusePhone {
         reconnect?.cancel()
         resumePermission = nil
         excludePriorCalls()
+        closeConsultation(erase: true)
         if commit({ $0.forgetPhone() }) {
             radio.stop(forget: true)
             banners.clear()
@@ -1095,6 +1148,7 @@ extension MusePhone {
         callWindow.observe(event, at: instant)
         if excluded || callWindow.expired(event.id, at: instant) { updated.dismiss(event.id) }
         calls = updated
+        if event.ended && consultation.owner != nil { consultation.ended(event.id) }
         if calls.busy { startCallWatch() }
         if calls.busy && !wasBusy {
             publishAccess()
@@ -1142,6 +1196,7 @@ extension MusePhone {
     func reconcileObservedCalls(at instant: ContinuousClock.Instant) {
         guard usable, needsCallSnapshot(at: instant) else { return }
         let reported = device.calls.current
+        checkConsultationCall()
         for event in reported where !calls.active.contains(where: { $0.event == event }) {
             observe(event, snapshot: reported, at: instant)
         }
@@ -1160,6 +1215,7 @@ extension MusePhone {
         let visible = usable && (calls.card != nil || ending != nil || companionCard != nil)
         publishAccess()
         if bus.phoneCardVisible != visible { bus.phoneCardVisible = visible }
+        checkConsultationCall()
     }
 
     func dismissCall(_ id: UUID) {
@@ -1245,6 +1301,7 @@ extension MusePhone {
             notes = NoteRecovery()
             _ = commit { $0.history.eraseNotices() }
         case .calls:
+            closeConsultation(erase: true)
             excludePriorCalls()
             cancelCallReturn()
             _ = commit { $0.history.eraseCalls() }

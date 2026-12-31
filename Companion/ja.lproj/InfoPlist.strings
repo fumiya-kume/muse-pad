@@ -1,1 +1,1 @@
-"NSBluetoothAlwaysUsageDescription" = "MusePadを開いている間、登録したiPadがこのiPhoneの在席を確認し、自分で送るメモを受け取ります。個別に許可すると、通話中にiPadの音声を一時停止します。";
+"NSBluetoothAlwaysUsageDescription" = "MusePadを開いている間、登録したiPadがこのiPhoneの在席を確認し、自分で送るメモを受け取ります。個別に許可すると、通話中にiPadの音声を一時停止します。両端末で確認すると、どちらからでも選んだ電話番号を1件だけ共有できます。";

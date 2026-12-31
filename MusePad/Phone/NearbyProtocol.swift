@@ -98,13 +98,25 @@ struct NearbyFrame: Codable, Equatable {
     // its explicitly approved response may carry the current activity bit.
     var pauseScope: UUID?
     var callActivity: Bool?
+    var dialRequest: CompanionDialRequest?
+    var dialReply: CompanionDialReply?
+    var pickerAvailable: Bool?
+    var selectedNumber: String?
 
     enum CodingKeys: String, CodingKey {
         case accepted = "a", acceptsNotes = "b", note = "n", receipt = "r", withdrawn = "w", noteScope = "s"
-        case pauseScope = "p", callActivity = "c"
+        case pauseScope = "p", callActivity = "c", dialRequest = "d", dialReply = "h"
+        case pickerAvailable = "k", selectedNumber = "u"
     }
 
     func valid(fromTablet: Bool) -> Bool {
+        if let dialRequest, !accepted || !fromTablet || !dialRequest.valid { return false }
+        if dialReply != nil && (!accepted || fromTablet) { return false }
+        if pickerAvailable != nil && (pickerAvailable != true || dialReply == nil) { return false }
+        if dialReply == .selected {
+            guard pickerAvailable == true, let selectedNumber,
+                  PhoneDestination.forCompanion(selectedNumber) != nil else { return false }
+        } else if selectedNumber != nil { return false }
         if pauseScope != nil && !accepted { return false }
         if callActivity != nil && (fromTablet || pauseScope == nil) { return false }
         if noteScope != nil && (!fromTablet || !acceptsNotes) { return false }

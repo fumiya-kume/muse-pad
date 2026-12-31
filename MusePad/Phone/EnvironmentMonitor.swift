@@ -15,14 +15,20 @@ import UIKit
         return Int((value * 100).rounded())
     }
     var meterAllowed: @MainActor () -> Bool = { CBManager.authorization == .allowedAlways }
-    var measure: @MainActor (UUID, Int, @escaping @MainActor () -> Bool) async throws -> MeterReading = {
-        sensor, seconds, current in
-        try await IlluminanceRadio(selected: sensor, allowed: current).read(holdingFor: seconds)
-    }
+    var measure: @MainActor (UUID, Int, @escaping @MainActor () -> Bool) async throws -> MeterReading
     var connection: @MainActor (PhoneTrust?) -> MeasurementLink
     var sample: @MainActor (PhoneTrust, UUID, @escaping @MainActor () -> Bool) async -> [Int]
 
     init(_ radio: PhoneRadio) {
+        measure = { [weak radio] sensor, seconds, current in
+            guard radio?.reservedForPhone(sensor) == false else { throw MeterIssue.busy }
+            // Recheck through discovery, reading and final delivery. The
+            // phone can begin verifying this device after a meter test starts.
+            let meter = IlluminanceRadio(selected: sensor) { [weak radio] in
+                current() && radio?.reservedForPhone(sensor) == false
+            }
+            return try await meter.read(holdingFor: seconds)
+        }
         connection = { [weak radio] in radio?.link(for: $0) ?? .unavailable }
         sample = { [weak radio] selected, token, allowed in
             await radio?.readings(selected, session: token, allowed: allowed) ?? []
@@ -142,7 +148,10 @@ import UIKit
         var observed: TimeInterval = 0
         if let (wall, priorInstant) = previous {
             let change = start.timeIntervalSince(wall)
-            observed = Double(priorInstant.duration(to: instant).components.seconds)
+            // Do not lose nearly a second on each interval. Even a small
+            // truncation can incorrectly preserve a row at its expiry.
+            let duration = priorInstant.duration(to: instant).components
+            observed = Double(duration.seconds) + Double(duration.attoseconds) / 1e18
             guard observed >= 0, change >= 0, abs(change - observed) < 10 else { return }
         }
         let screen = source.brightness()

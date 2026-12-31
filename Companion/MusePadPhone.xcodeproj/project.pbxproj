@@ -4,6 +4,9 @@
     classes = {};
     objectVersion = 56;
     objects = {
+        680A00000000000000000023 = {isa = PBXBuildFile; fileRef = 680B00000000000000000023; };
+        680A00000000000000000024 = {isa = PBXBuildFile; fileRef = 680B00000000000000000024; };
+        680A00000000000000000025 = {isa = PBXBuildFile; fileRef = 680B00000000000000000025; };
         680A00000000000000000001 = {isa = PBXBuildFile; fileRef = 680B00000000000000000001; };
         680A00000000000000000002 = {isa = PBXBuildFile; fileRef = 680B00000000000000000002; };
         680A00000000000000000003 = {isa = PBXBuildFile; fileRef = 680B00000000000000000003; };
@@ -14,6 +17,10 @@
         680A00000000000000000008 = {isa = PBXBuildFile; fileRef = 680B00000000000000000008; };
         680A00000000000000000017 = {isa = PBXBuildFile; fileRef = 680B00000000000000000017; };
         680A00000000000000000018 = {isa = PBXBuildFile; fileRef = 680B00000000000000000018; };
+        680A00000000000000000019 = {isa = PBXBuildFile; fileRef = 680B00000000000000000019; };
+        680A00000000000000000020 = {isa = PBXBuildFile; fileRef = 680B00000000000000000020; };
+        680A00000000000000000021 = {isa = PBXBuildFile; fileRef = 680B00000000000000000021; };
+        680A00000000000000000022 = {isa = PBXBuildFile; fileRef = 680B00000000000000000022; };
         680A00000000000000000016 = {isa = PBXBuildFile; fileRef = 680B00000000000000000016; };
         680A00000000000000000015 = {isa = PBXBuildFile; fileRef = 680B00000000000000000015; };
 
@@ -21,6 +28,10 @@
         680B00000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneBeacon.swift; sourceTree = "<group>"; };
         680B00000000000000000017 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MusePad/Phone/CompanionNoteInput.swift"; sourceTree = "<group>"; };
         680B00000000000000000018 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MusePad/Phone/CompanionCallPause.swift"; sourceTree = "<group>"; };
+        680B00000000000000000019 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MusePad/Phone/PhoneDirectory.swift"; sourceTree = "<group>"; };
+        680B00000000000000000020 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MusePad/Phone/CompanionDial.swift"; sourceTree = "<group>"; };
+        680B00000000000000000021 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PhoneDialConfirmation.swift"; sourceTree = "<group>"; };
+        680B00000000000000000022 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PhoneNumberPicker.swift"; sourceTree = "<group>"; };
         680B00000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteImage.swift; sourceTree = "<group>"; };
         680B00000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneNoteComposer.swift; sourceTree = "<group>"; };
         680B00000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MusePad/Phone/NearbyProtocol.swift"; sourceTree = "<group>"; };
@@ -41,25 +52,41 @@
         680B00000000000000000011 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
         680B00000000000000000012 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MusePadPhone.app; sourceTree = BUILT_PRODUCTS_DIR; };
 
+        680B00000000000000000023 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteImageTests.swift; sourceTree = "<group>"; };
+        680B00000000000000000024 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneNumberPickerTests.swift; sourceTree = "<group>"; };
+        680B00000000000000000025 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneBeaconTests.swift; sourceTree = "<group>"; };
+        680B00000000000000000026 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MusePadPhoneTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+
         680C00000000000000000001 = {
             isa = PBXGroup;
             children = (
                 680B00000000000000000001, 680B00000000000000000002,
                 680B00000000000000000017,
                 680B00000000000000000018,
+                680B00000000000000000019,
+                680B00000000000000000020,
+                680B00000000000000000021,
+                680B00000000000000000022,
                 680B00000000000000000016,
                 680B00000000000000000015,
                 680B00000000000000000003, 680B00000000000000000004,
                 680B00000000000000000005, 680B00000000000000000006,
                 680B00000000000000000007, 680B00000000000000000008,
-                680B00000000000000000011, 680C00000000000000000002,
+                680B00000000000000000011, 680C00000000000000000003, 680C00000000000000000002,
             );
             sourceTree = "<group>";
         };
         680C00000000000000000002 = {
             isa = PBXGroup;
-            children = (680B00000000000000000012,);
+            children = (680B00000000000000000012, 680B00000000000000000026,);
             name = Products;
+            sourceTree = "<group>";
+        };
+
+        680C00000000000000000003 = {
+            isa = PBXGroup;
+            children = (680B00000000000000000023, 680B00000000000000000024, 680B00000000000000000025,);
+            path = Tests;
             sourceTree = "<group>";
         };
 
@@ -82,6 +109,10 @@
                 680A00000000000000000004, 680A00000000000000000005,
                 680A00000000000000000017,
                 680A00000000000000000018,
+                680A00000000000000000019,
+                680A00000000000000000020,
+                680A00000000000000000021,
+                680A00000000000000000022,
                 680A00000000000000000016,
                 680A00000000000000000015,
             );
@@ -99,9 +130,56 @@
             files = (680A00000000000000000006, 680A00000000000000000007, 680A00000000000000000008,);
             runOnlyForDeploymentPostprocessing = 0;
         };
+        680D00000000000000000005 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = 680F00000000000000000009;
+            buildPhases = (680D00000000000000000006, 680D00000000000000000007, 680D00000000000000000008,);
+            buildRules = ();
+            dependencies = (680D00000000000000000010,);
+            name = MusePadPhoneTests;
+            productName = MusePadPhoneTests;
+            productReference = 680B00000000000000000026;
+            productType = "com.apple.product-type.bundle.unit-test";
+        };
+        680D00000000000000000006 = {
+            isa = PBXSourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (680A00000000000000000023, 680A00000000000000000024, 680A00000000000000000025,);
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        680D00000000000000000007 = {
+            isa = PBXFrameworksBuildPhase;
+            buildActionMask = 2147483647;
+            files = ();
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        680D00000000000000000008 = {
+            isa = PBXResourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = ();
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        680D00000000000000000009 = {
+            isa = PBXContainerItemProxy;
+            containerPortal = 680E00000000000000000001;
+            proxyType = 1;
+            remoteGlobalIDString = 680D00000000000000000001;
+            remoteInfo = MusePadPhone;
+        };
+        680D00000000000000000010 = {
+            isa = PBXTargetDependency;
+            target = 680D00000000000000000001;
+            targetProxy = 680D00000000000000000009;
+        };
         680E00000000000000000001 = {
             isa = PBXProject;
-            attributes = {BuildIndependentTargetsInParallel = YES; LastUpgradeCheck = 1600; };
+            attributes = {
+                BuildIndependentTargetsInParallel = YES;
+                LastUpgradeCheck = 1600;
+                TargetAttributes = {
+                    680D00000000000000000005 = {TestTargetID = 680D00000000000000000001; };
+                };
+            };
             buildConfigurationList = 680F00000000000000000005;
             compatibilityVersion = "Xcode 14.0";
             developmentRegion = en;
@@ -111,7 +189,7 @@
             productRefGroup = 680C00000000000000000002;
             projectDirPath = "";
             projectRoot = "";
-            targets = (680D00000000000000000001,);
+            targets = (680D00000000000000000001, 680D00000000000000000005,);
         };
 
         680F00000000000000000001 = {
@@ -178,6 +256,44 @@
                 TARGETED_DEVICE_FAMILY = 1;
             };
             name = Release;
+        };
+        680F00000000000000000007 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                BUNDLE_LOADER = "$(TEST_HOST)";
+                CODE_SIGN_STYLE = Automatic;
+                GENERATE_INFOPLIST_FILE = YES;
+                LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+                PRODUCT_BUNDLE_IDENTIFIER = studio.musepad.nearby.tests;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                SUPPORTS_MACCATALYST = NO;
+                TARGETED_DEVICE_FAMILY = 1;
+                TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MusePadPhone.app/MusePadPhone";
+            };
+            name = Debug;
+        };
+        680F00000000000000000008 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                BUNDLE_LOADER = "$(TEST_HOST)";
+                CODE_SIGN_STYLE = Automatic;
+                GENERATE_INFOPLIST_FILE = YES;
+                LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+                PRODUCT_BUNDLE_IDENTIFIER = studio.musepad.nearby.tests;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                SUPPORTS_MACCATALYST = NO;
+                TARGETED_DEVICE_FAMILY = 1;
+                TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MusePadPhone.app/MusePadPhone";
+            };
+            name = Release;
+        };
+        680F00000000000000000009 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (680F00000000000000000007, 680F00000000000000000008,);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
         };
         680F00000000000000000005 = {
             isa = XCConfigurationList;

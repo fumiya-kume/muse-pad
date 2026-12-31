@@ -72,6 +72,21 @@ import XCTest
         return (bus, phone)
     }
 
+    func makePhoneRoom() -> (RoomController, MusePhone) {
+        let room = RoomController(installFeatures: { _, _ in })
+        room.foreground = true
+        let bus = room.bus
+        let owner = record?.owner
+        bus.link.owner = owner
+        bus.link.status = owner == nil ? .unpaired : .ready
+        bus.link.vaultAccess = .ready
+        bus.passcodeSet = false
+        let phone = installPhone(in: bus)
+        bus.update(RoomConditions(foreground: true, authorized: true, linked: owner != nil,
+                                  ready: owner != nil, owner: owner))
+        return (room, phone)
+    }
+
     func installPhone(in bus: RoomBus) -> MusePhone {
         let device = PhoneDevice(calls: self, load: {
             self.loads += 1

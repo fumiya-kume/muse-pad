@@ -1,4 +1,4 @@
-"NSBluetoothAlwaysUsageDescription" = "設定時にMuseからこのiPadを見つけます。許可した場合は、登録したiPhoneが近くにあるかの確認、手動で送ったメモの受信、iPhoneからの通話状態の通知に応じた音声の中断、選択した照度センサーの読み取りに使います。";
+"NSBluetoothAlwaysUsageDescription" = "設定時にMuseからこのiPadを見つけます。許可した場合は、登録したiPhoneが近くにあるかの確認、手動で送ったメモの受信、両端末で確認した電話番号1件の送受信、iPhoneからの通話状態の通知に応じた音声の中断、選択した照度センサーの読み取りに使います。";
 "NSMicrophoneUsageDescription" = "Museとの会話と、iPad上での音声操作に使います。会話中の音声は接続したMuseに送ります。";
 "NSSpeechRecognitionUsageDescription" = "このiPad上で有効にしたフレーズを認識し、声で操作できるようにします。";
 "NSAppleMusicUsageDescription" = "ライブラリから選んだ音楽を検索して再生します。";

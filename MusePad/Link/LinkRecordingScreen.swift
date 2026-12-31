@@ -231,15 +231,24 @@ struct LinkRecordingNotice: Equatable {
                   "僅限同一次通話的前 64 分鐘。選擇一個不超過 1 GiB 的 M4A 或 WAV 自動分段，或依序選擇現有的 Ogg Opus 片段。提交的每段不超過 8 分鐘、2 MiB，合計最多 128 段、32 MiB。原始檔案不會改變。MusePad 無法錄製系統電話或讀取系統通話記錄。")
     }
 
-    @ViewBuilder private var conversionSource: some View {
+    @ViewBuilder private var fileSharingNotice: some View {
         if let sourceName {
             LabeledContent(cabinText("Original on this iPad", "端末内の元ファイル", "本机原文件", "本機原始檔案")) {
                 Text(verbatim: sourceName)
             }
-            Text(cabinText("Only the listed mono Ogg Opus parts will be shared. The original filename stays here.",
-                           "送るのは一覧にあるモノラルのOgg Opusだけです。元のファイル名は送信しません。",
-                           "仅分享所列的单声道 Ogg Opus 片段。原文件名不会发送。",
-                           "只分享列出的單聲道 Ogg Opus 片段。原始檔名不會傳送。")).font(.footnote)
+            Text(cabinText(
+                "For M4A or WAV, MusePad sends the listed mono Ogg Opus parts only. The original file and its name aren’t sent.",
+                "M4A・WAVから変換した一覧のモノラルOgg Opusだけを送ります。元のファイルやその名前は送りません。",
+                "仅发送由 M4A 或 WAV 转换而成的所列单声道 Ogg Opus 片段。不会发送原文件及其名称。",
+                "只傳送由 M4A 或 WAV 轉換而成的所列單聲道 Ogg Opus 片段。不會傳送原始檔案及其名稱。"))
+                .font(.footnote).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+        } else if !parts.isEmpty || review != nil {
+            Text(cabinText(
+                "Each existing Ogg Opus file is sent in full, including any embedded descriptions or images. Check the files before sharing.",
+                "既存のOgg Opusは、埋め込まれた説明文や画像も含めてファイルごと送ります。共有前に内容をご確認ください。",
+                "已有的 Ogg Opus 文件会完整发送，包括其中可能嵌入的说明或图片。请在分享前检查文件内容。",
+                "現有的 Ogg Opus 檔案會完整傳送，包含其中可能嵌入的說明或圖片。請在分享前檢查檔案內容。"))
+                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -253,7 +262,7 @@ struct LinkRecordingNotice: Equatable {
                              "验证身份并选择 Ogg Opus 文件", "驗證身分並選擇 Ogg Opus 檔案")) { choose(convert: false) }
                 .disabled(!bus.chatAllowed || !room.settingsAllowed || bus.link.status != .ready)
                 .accessibilityIdentifier("recording.ogg")
-            conversionSource
+            fileSharingNotice
             ForEach(rows) { row in
                 HStack {
                     VStack(alignment: .leading) {
@@ -303,7 +312,7 @@ struct LinkRecordingNotice: Equatable {
 
     @ViewBuilder private func contents(_ item: LinkRecordingReview) -> some View {
         Section {
-            conversionSource
+            fileSharingNotice
             LabeledContent(cabinText("Recipient", "相手", "接收方", "接收者"), value: bus.link.name)
             LabeledContent(cabinText("Chat", "会話先", "对话", "對話"), value: item.destination.label)
             Text(cabinText("These files will be shared in this chat. We ask the recipient to delete copies after use. Remote deletion is not guaranteed and summaries may remain. Receiving a file does not confirm transcription.",

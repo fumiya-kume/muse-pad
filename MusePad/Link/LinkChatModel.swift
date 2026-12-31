@@ -638,7 +638,7 @@ struct LinkTurn {
             guard let author = event.message else { matchesUser = false; return }
             matchesUser = receipt.ids.contains(author)
             if matchesUser == true {
-                if requiresProof, room.id != nil, let task = event.task,
+                if requiresProof, let task = event.task,
                    !retired.contains(.task(task)), !foreign.contains(.task(task)) {
                     known.insert(task)
                     try track(.task(task))
@@ -651,11 +651,11 @@ struct LinkTurn {
         // A dedicated subscription may omit the initial owner row. After any
         // author change, neither an implicit side chat nor a shared task ID
         // proves that a new parentless answer belongs to the local sender.
-        // An incomplete side-chat history cannot establish which earlier
-        // turn an unaddressed row came from. Explicit replies, their later
-        // fragments and other messages of the same proved task still work.
-        let strict = requiresProof && room.id != nil
-        let boundary = !strict && (matchesUser ?? (room.id != nil))
+        // After an interrupted private request, an unaddressed reply may
+        // arrive even after the next owner row in Main. Require ancestry
+        // there too. Explicit replies, their fragments and siblings of a
+        // proved task still work, as in a side chat with incomplete history.
+        let boundary = !requiresProof && (matchesUser ?? (room.id != nil))
         let continuation = id.map { belongsToTurn(.message($0)) } == true
         let relatedTask = event.task.map { belongsToTurn(.task($0)) } == true
         let attributable = event.parent.map { known.contains($0) } ??

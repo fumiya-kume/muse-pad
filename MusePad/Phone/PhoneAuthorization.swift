@@ -136,7 +136,7 @@ struct PhoneReview: Identifiable {
 }
 
 enum PhoneAnswer: Equatable {
-    case once, ongoing, dial(PhoneChoice), declined, timeout, cancelled
+    case once, ongoing, dial(PhoneChoice), declined, timeout, cancelled, companion
 }
 
 /// Remember only the final destination shown on a remote dial card. Name
@@ -175,7 +175,7 @@ extension PhonePermissions {
         case .declined, .timeout: self[scope] = .blocked
         case .ongoing:
             if self[scope] == .ask { self[scope] = .ongoing }
-        case .once, .cancelled, .dial: break
+        case .once, .cancelled, .dial, .companion: break
         }
     }
 }

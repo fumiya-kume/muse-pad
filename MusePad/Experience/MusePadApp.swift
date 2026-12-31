@@ -9,7 +9,7 @@ import UIKit
     // Install the notification delegate during launch, before a cold-start
     // response can arrive. Exactly one controller serves every scene.
     init() {
-        let controller = RoomController(notificationCenter: SystemRoomReminderCenter())
+        let controller = RoomController(notificationCenter: SystemRoomReminderCenter(), shortcuts: .shared)
         _room = StateObject(wrappedValue: controller)
     }
 
@@ -160,6 +160,11 @@ private struct CabinWindow: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             if phase == .active, room.showRestore, room.brightnessRecovery == .room {
                 BrightnessRecoveryButton()
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !shielded, let shortcuts = room.shortcuts {
+                RoomShortcutBar(entry: shortcuts)
             }
         }
         .tint(CabinPaint.pine)

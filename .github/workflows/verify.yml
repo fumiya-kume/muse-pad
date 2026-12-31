@@ -128,3 +128,6 @@ jobs:
             -destination 'generic/platform=iOS' -derivedDataPath build-artifacts/PhoneDerivedData \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
           xcrun lipo build-artifacts/PhoneDerivedData/Build/Products/Release-iphoneos/MusePadPhone.app/MusePadPhone -verify_arch arm64
+      - name: Run companion tests on an available iPhone
+        if: always()
+        run: bash Build/phone-simulator.sh

@@ -45,6 +45,23 @@ final class PhoneDomainTests: XCTestCase {
         XCTAssertEqual(try PhoneOperation.parse("phone.call", ["to": "  架空 青葉  "]), .call(to: "架空 青葉"))
     }
 
+    func testCountryCodeCannotStartWithZeroOnEitherDialingRoute() throws {
+        for invalid in ["+0123456789", "＋０１２３４５６７８９", " +0 (202) 555-0100 ", "+00-81-3-0000-0000"] {
+            XCTAssertNil(PhoneDestination(invalid))
+            XCTAssertNil(PhoneDestination.forCompanion(invalid))
+            XCTAssertThrowsError(try PhoneOperation.parse("phone.call", ["to": invalid]))
+            var contact = sample
+            contact.numbers.insert(.init(number: invalid, kind: .mobile), at: 0)
+            XCTAssertEqual(PhoneChoice.options([contact]), PhoneChoice.options([sample]))
+        }
+        for (input, expected) in [("０３－００００－００００", "0300000000"), ("＋８１ ３ ００００ ００００", "+81300000000"),
+                                  ("+1 (202) 555-0100", "+12025550100")] {
+            XCTAssertEqual(PhoneDestination(input)?.number, expected)
+            XCTAssertEqual(PhoneDestination.forCompanion(expected)?.number, expected)
+            XCTAssertEqual(try PhoneOperation.parse("phone.call", ["to": input]), .call(to: input))
+        }
+    }
+
     func testDialRefusalsUseExactNumberAliasesAndExpireWithoutRenewal() throws {
         let instant = ContinuousClock.now
         let choices = PhoneChoice.options([sample])

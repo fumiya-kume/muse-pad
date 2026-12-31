@@ -1,1 +1,1 @@
-"NSBluetoothAlwaysUsageDescription" = "While MusePad is open, let a paired iPad verify this iPhone is nearby, receive notes you send and, with separate permission, pause audio during calls.";
+"NSBluetoothAlwaysUsageDescription" = "While MusePad is open, let a paired iPad verify this iPhone is nearby, receive notes you send and, with separate permission, pause audio during calls. After confirmation on both devices, you can share one selected phone number in either direction.";

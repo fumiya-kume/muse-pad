@@ -15,33 +15,40 @@ struct NoteImage: Transferable {
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType: .image) { received in
-            try Task.checkCancellation()
-            let file = received.file
-            let byteCount = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize
-            guard let byteCount, (1...33_554_432).contains(byteCount) else {
-                throw CompanionNoteInput.Problem.largeImage
-            }
-            let hints = [kCGImageSourceShouldCache: false] as CFDictionary
-            guard let source = CGImageSourceCreateWithURL(file as CFURL, hints),
-                  let fields = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                  let width = fields[kCGImagePropertyPixelWidth] as? Int,
-                  let height = fields[kCGImagePropertyPixelHeight] as? Int else {
-                throw CompanionNoteInput.Problem.unreadableImage
-            }
-            guard (1...32_768).contains(width), (1...32_768).contains(height),
-                  width * height <= 80_000_000 else { throw CompanionNoteInput.Problem.largeImage }
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 2400
-            ]
-            try Task.checkCancellation()
-            guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-                throw CompanionNoteInput.Problem.unreadableImage
-            }
-            return NoteImage(thumbnail: thumbnail)
+            NoteImage(thumbnail: try decodeThumbnail(from: received.file))
         }
+    }
+
+    static func validateDimensions(width: Int, height: Int) throws {
+        guard (1...32_768).contains(width), (1...32_768).contains(height),
+              width * height <= 80_000_000 else { throw CompanionNoteInput.Problem.largeImage }
+    }
+
+    static func decodeThumbnail(from file: URL) throws -> CGImage {
+        try Task.checkCancellation()
+        let byteCount = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        guard let byteCount, (1...33_554_432).contains(byteCount) else {
+            throw CompanionNoteInput.Problem.largeImage
+        }
+        let hints = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, hints),
+              let fields = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = fields[kCGImagePropertyPixelWidth] as? Int,
+              let height = fields[kCGImagePropertyPixelHeight] as? Int else {
+            throw CompanionNoteInput.Problem.unreadableImage
+        }
+        try validateDimensions(width: width, height: height)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2400
+        ]
+        try Task.checkCancellation()
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw CompanionNoteInput.Problem.unreadableImage
+        }
+        return thumbnail
     }
 
     /// This nonisolated async function runs outside the UI actor. Cancel

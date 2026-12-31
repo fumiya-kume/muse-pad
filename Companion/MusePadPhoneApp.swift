@@ -45,6 +45,7 @@ private struct HelperPanel: View {
                               "打开 iPad 上的 MusePad，前往“设置” → “手机”。请仅在私密场所通过蓝牙使用本助手。两台设备均须保持解锁，两个应用均须保持打开。停止后，要求此 iPhone 在附近的 Muse 对话可能会结束。", "開啟 iPad 上的 MusePad，前往「設定」 → 「手機」。請僅在私人場所透過藍牙使用本助手。兩部裝置都必須保持解鎖，兩個 App 都必須保持開啟。停止後，要求此 iPhone 在附近的 Muse 對話可能會結束。"))
                 }
 
+                if !beacon.dialStatus.isEmpty { Text(beacon.dialStatus) }
                 if let code = beacon.comparison {
                     Section {
                         Text(code).font(.title3.monospaced().bold()).textSelection(.disabled)
@@ -79,9 +80,11 @@ private struct HelperPanel: View {
                         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                     }.frame(minHeight: 44)
                 } footer: {
-                    Text(cabinText("Pairing allows the two devices to verify proximity. It does not share contacts, notifications, calls, audio or playback. It cannot verify who is holding the phone.",
-                                   "登録した端末同士が近くにあるかを確認します。連絡先、通知、通話、音声、再生情報は共有されません。端末を持つ人の本人確認はできません。",
-                              "配对后，两台设备可以确认彼此在附近。配对不会分享联系人、通知、通话、音频或播放内容，也无法确认谁拿着手机。", "配對後，兩部裝置可以確認彼此在附近。配對不會分享聯絡人、通知、通話、音訊或播放內容，也無法確認誰拿著手機。"))
+                    Text(cabinText(
+                        "Pairing verifies proximity. It cannot tell who is holding this phone. Pairing alone shares no contacts, notifications, calls, audio or playback. To choose a number on this iPhone, start in the iPad’s Phone settings and confirm on both screens.",
+                        "登録で確認するのは端末の近さです。持ち主の本人確認はできません。登録だけでは連絡先、通知、通話、音声、再生情報を共有しません。このiPhoneで番号を1件選ぶにはiPadの「スマートフォン」設定で開始し、両画面で確認します。",
+                        "配对可确认设备是否在附近，无法确认谁拿着手机。仅配对不会共享联系人、通知、通话、音频或播放信息。要在这台 iPhone 上选择一个号码，请在 iPad 的“手机”设置中发起并在两端确认。",
+                        "配對可確認裝置是否在附近，無法確認誰拿著手機。只配對不會分享聯絡人、通知、通話、音訊或播放資訊。若要在這部 iPhone 上選擇一個號碼，請在 iPad 的「手機」設定中發起並在兩端確認。"))
                 }
                 if beacon.live, let request = beacon.callConsent.scope {
                     CallActivityChoice(beacon: beacon, request: request)
@@ -148,6 +151,16 @@ private struct HelperPanel: View {
                 Color(red: 0.04, green: 0.19, blue: 0.18).ignoresSafeArea()
                     .overlay { Image(systemName: "lock.fill").font(.largeTitle).foregroundStyle(.white) }
             }
+        }
+        .fullScreenCover(isPresented: Binding(get: {
+            beacon.dial.id != nil && phase == .active
+        }, set: { _ in })) {
+            if let id = beacon.dial.id {
+                PhoneDialConfirmation(beacon: beacon, request: id).id(id)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            beacon.resetDial()
         }
         .onChange(of: phase, initial: true) { _, current in
             if current != .active { removing = false }

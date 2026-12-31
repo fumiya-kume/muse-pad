@@ -271,6 +271,21 @@ struct RoomSettings: View {
                 }
             } header: {
                 Text(cabinText("System", "システム", "系统", "系統"))
+            } footer: {
+                if room.registrationAvailable {
+                    Text(cabinText(
+                        "To return to the room, ask Siri to open MusePad or use Open App in Shortcuts. Opening MusePad won’t start a conversation.",
+                        "部屋に戻るには、Siriに「MusePadを開いて」と頼むか、「ショートカット」の「Appを開く」を使います。開くだけで会話は始まりません。",
+                        "要返回房间，请让 Siri 打开 MusePad，或使用“快捷指令”中的“打开 App”。打开 MusePad 不会自动开始对话。",
+                        "若要返回房間，請讓 Siri 打開 MusePad，或使用「捷徑」中的「打開 App」。打開 MusePad 不會自動開始對話。"))
+                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                    Text(cabinText(
+                        "Close these settings. In Shortcuts, run “Show timer controls” or “Show the updates page” under MusePad. When the room is awake and idle, tap the button that appears. Start the timer or check for updates separately.",
+                        "この設定を閉じ、「ショートカット」でMusePadの「タイマーの操作画面を表示」か「更新画面を表示」を実行します。待機中の部屋に出るボタンをタップしてください。タイマーの開始や更新の確認は別の操作です。",
+                        "关闭此设置页，在“快捷指令”中运行 MusePad 的“显示计时器控制项”或“显示更新页面”。房间唤醒并处于空闲状态时，轻点出现的按钮。启动计时器或检查更新需要另行操作。",
+                        "關閉此設定頁，在「捷徑」中執行 MusePad 的「顯示計時器控制項目」或「顯示更新頁面」。房間喚醒且閒置時，點一下出現的按鈕。啟動計時器或檢查更新須另行操作。"))
+                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .navigationDestination(item: pairingDestination) { page in PairingSteps(page: page) }

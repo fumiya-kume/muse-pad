@@ -254,5 +254,323 @@ final class PhoneCandidateTests: XCTestCase {
             XCTAssertTrue(source.handoffs.isEmpty)
         }
     }
+
+    @MainActor
+    func testIncomingCallOrLostAuthorityBeforeHandoffKeepsMuseConversation() async throws {
+        enum Block: CaseIterable { case atApproval, beforeLaunch, locked, inactive, newPolicy, unavailable }
+        for block in Block.allCases {
+            let source = RegistrationFixture()
+            let (bus, phone) = source.make()
+            bus.link.activeChat = "Main"
+            bus.media.phase = .listen
+            var stops = 0
+            bus.endCall = { [weak bus] in
+                stops += 1
+                bus?.media.phase = .idle
+            }
+            let request = Task { @MainActor in try await phone.perform(.call(to: "+12025550100")) }
+            defer { request.cancel() }
+            let question = try await review(phone)
+            let choice = try XCTUnwrap(question.choices.first)
+            let ringing = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+            // Deliberately withhold the delegate callback. Either the tap
+            // or the next main-actor turn sees the call, never both.
+            if block == .atApproval { source.current = [ringing] }
+            phone.answer(.dial(choice), id: question.id)
+            switch block {
+            case .atApproval: source.current = []
+            case .beforeLaunch: source.current = [ringing]
+            case .locked: source.protectedData = false
+            case .inactive: source.foreground = false
+            case .newPolicy:
+                bus.passcodeSet = true
+                bus.passcodeSet = false
+            case .unavailable: source.canDial = false
+            }
+            do { _ = try await request.value; XCTFail("Unexpected dial result") }
+            catch let error as RoomFailure { XCTAssertFalse(error.reason.hasPrefix("System handoff only.")) }
+            XCTAssertTrue(source.handoffs.isEmpty, String(describing: block))
+            XCTAssertEqual(stops, 0, String(describing: block))
+            XCTAssertTrue(bus.media.inCall)
+            XCTAssertFalse(bus.phonePromptVisible || phone.dialInProgress)
+            XCTAssertNil(phone.operationID)
+        }
+    }
+
+    @MainActor private func showPhoneSettings(_ phone: MusePhone, in room: RoomController) {
+        room.overlay = .settings
+        var sheet = room.bus.conditions
+        sheet.modal = true
+        room.bus.update(sheet)
+        phone.enterSettings(in: room)
+        XCTAssertEqual(phone.dialSettingsSession, room.accessSession)
+    }
+
+    @MainActor
+    func testLateIPadApprovalDuringSettingsDismissalIsCancelledAtTheTap() throws {
+        let source = RegistrationFixture()
+        source.record?.owner = nil
+        let (room, phone) = source.makePhoneRoom()
+        defer { withExtendedLifetime(room) {} }
+        showPhoneSettings(phone, in: room)
+        phone.localNumber("+12025550100")
+        let question = try XCTUnwrap(phone.review)
+        let choice = try XCTUnwrap(question.choices.first)
+        XCTAssertTrue(phone.available(choice))
+        room.overlay = nil
+        // Neither the conditions update nor onDisappear has run.
+        XCTAssertTrue(phone.canConfigure && room.bus.conditions.modal)
+        XCTAssertNil(phone.dialSettingsSession)
+        room.bus.activity = { XCTFail("A dismissed approval was accepted") }
+        phone.answer(.dial(choice), id: question.id)
+        XCTAssertNil(phone.review)
+        XCTAssertNotNil(phone.feedback)
+        XCTAssertTrue(source.handoffs.isEmpty)
+        phone.leaveSettings()
+    }
+
+    @MainActor
+    func testQueuedIPadHandoffNeedsTheSameSettingsSessionBeforeAndAfterClosingMuse() async throws {
+        enum Change: CaseIterable { case none, dismiss, reopen, duringClose }
+        for change in Change.allCases {
+            let source = RegistrationFixture()
+            let (room, phone) = source.makePhoneRoom()
+            defer { withExtendedLifetime(room) {} }
+            let bus = room.bus
+            let visible = bus.conditions
+            showPhoneSettings(phone, in: room)
+            let original = room.accessSession
+            var stops = 0
+            bus.media.phase = .listen
+            bus.endCall = { [weak room] in
+                stops += 1
+                room?.bus.media.phase = .idle
+                if change == .duringClose { room?.overlay = nil }
+            }
+            phone.localNumber("+12025550100")
+            let question = try XCTUnwrap(phone.review)
+            let choice = try XCTUnwrap(question.choices.first)
+            phone.answer(.dial(choice), id: question.id)
+            XCTAssertNil(phone.review)
+            XCTAssertNil(phone.feedback)
+            XCTAssertTrue(source.handoffs.isEmpty)
+            // Stay on the main actor until the dismissal has taken effect.
+            if change == .dismiss {
+                room.overlay = nil
+                bus.update(visible)
+            } else if change == .reopen {
+                room.overlay = nil
+                room.overlay = .settings
+                XCTAssertNotEqual(room.accessSession, original)
+            }
+            XCTAssertTrue(phone.canConfigure)
+            for _ in 0..<400 {
+                if phone.feedback != nil { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertNotNil(phone.feedback, String(describing: change))
+            XCTAssertFalse(phone.dialInProgress)
+            XCTAssertEqual(stops, change == .none || change == .duringClose ? 1 : 0)
+            if change == .none {
+                XCTAssertEqual(source.handoffs.map(\.absoluteString), ["tel:+12025550100"])
+            } else {
+                XCTAssertTrue(source.handoffs.isEmpty, String(describing: change))
+            }
+            phone.leaveSettings()
+            room.overlay = nil
+        }
+    }
+
+    @MainActor
+    func testSettingsDialChecksHeldCallBeforeHandoffAndAllowsEndedSnapshot() async throws {
+        for ended in [false, true] {
+            let source = RegistrationFixture()
+            let (room, phone) = source.makePhoneRoom()
+            defer { withExtendedLifetime(room) {} }
+            showPhoneSettings(phone, in: room)
+            phone.localNumber("+12025550100")
+            let question = try XCTUnwrap(phone.review)
+            let choice = try XCTUnwrap(question.choices.first)
+            phone.answer(.dial(choice), id: question.id)
+            source.current = [.init(id: UUID(), outgoing: true, connected: true, held: !ended, ended: ended)]
+            for _ in 0..<400 {
+                if phone.feedback != nil { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertNotNil(phone.feedback)
+            XCTAssertNil(phone.review)
+            XCTAssertEqual(source.handoffs.map(\.absoluteString), ended ? ["tel:+12025550100"] : [])
+            phone.leaveSettings()
+        }
+    }
+
+    @MainActor
+    func testEmptySnapshotWhileRecheckingInterruptedCallCannotAuthorizeSettingsDial() throws {
+        let source = RegistrationFixture()
+        let (room, phone) = source.makePhoneRoom()
+        let bus = room.bus
+        defer { withExtendedLifetime(room) {} }
+        let original = bus.conditions
+        var away = original
+        away.foreground = false
+        let call = PhoneObservation(id: UUID(), outgoing: false, connected: true, held: false, ended: false)
+        source.current = [call]
+        source.changed?(call)
+        bus.update(away)
+        source.current = []
+        bus.update(original)
+        XCTAssertTrue(phone.awaitingCallCheck || phone.calls.hasPendingReturns)
+        XCTAssertFalse(bus.phoneBusy)
+        showPhoneSettings(phone, in: room)
+        phone.localNumber("+12025550100")
+        let question = try XCTUnwrap(phone.review)
+        phone.answer(.dial(try XCTUnwrap(question.choices.first)), id: question.id)
+        XCTAssertNil(phone.review)
+        XCTAssertNotNil(phone.feedback)
+        XCTAssertTrue(source.handoffs.isEmpty)
+        phone.leaveSettings()
+    }
+
+    @MainActor
+    func testHandoffRechecksCallLockAndAuthorizationAfterClosingMuse() async throws {
+        enum Scenario: CaseIterable {
+            case normal, incoming, locked, inactive, newPolicy, newChat, replacedCall, contacts, stillTalking
+        }
+        for scenario in Scenario.allCases {
+            let source = RegistrationFixture()
+            let (bus, phone) = source.make()
+            defer { withExtendedLifetime(bus) {} }
+            bus.link.activeChat = "Main"
+            let other = LinkDestination(name: "Side", id: UUID())
+            if scenario == .replacedCall {
+                var link = bus.link
+                link.chatNames.append(other.name)
+                link.chatDestinations.append(other)
+                bus.link = link
+            }
+            bus.media.phase = .listen
+            var stops = 0
+            bus.endCall = { [weak bus] in
+                stops += 1
+                guard let bus, scenario != .stillTalking else { return }
+                bus.media.phase = .idle
+                bus.link.activeChat = nil
+                switch scenario {
+                case .incoming:
+                    source.current = [.init(id: UUID(), outgoing: false, connected: false, held: false, ended: false)]
+                case .locked: source.protectedData = false
+                case .inactive: source.foreground = false
+                case .newPolicy:
+                    bus.passcodeSet = true
+                    bus.passcodeSet = false
+                case .newChat: bus.link.chatGeneration += 1
+                case .replacedCall:
+                    var link = bus.link
+                    link.activeChat = other.name
+                    link.activeChatID = other.id
+                    bus.link = link
+                case .contacts: source.contactAccess = .denied
+                case .normal, .stillTalking: break
+                }
+            }
+            let request = Task { @MainActor in try await phone.perform(.call(to: "Sample")) }
+            defer { request.cancel() }
+            let question = try await review(phone)
+            phone.answer(.dial(try XCTUnwrap(question.choices.first)), id: question.id)
+            do { _ = try await request.value; XCTFail("Cannot report a placed call") }
+            catch let error as RoomFailure {
+                XCTAssertEqual(error.reason.hasPrefix("System handoff only."), scenario == .normal, String(describing: scenario))
+            }
+            XCTAssertEqual(stops, 1)
+            XCTAssertEqual(source.handoffs.map(\.absoluteString), scenario == .normal ? ["tel:+12025550100"] : [],
+                           String(describing: scenario))
+            XCTAssertNil(phone.review)
+            XCTAssertNil(phone.operationID)
+            XCTAssertFalse(phone.dialInProgress)
+        }
+    }
+
+    @MainActor
+    func testNamedDialRechecksLimitedSetEvenWhenOnlyTheOtherContactChanges() async throws {
+        let person = try XCTUnwrap(matches(1).first)
+        let other = PhonePerson(identifier: "second", name: "Other", numbers: [
+            .init(number: "+12025550199", kind: .home)])
+        for initial in [PhoneAccess.ask, .ongoing] {
+            let source = RegistrationFixture()
+            source.record?.preferences.selectedContacts = ["selection", "second"]
+            source.record?.preferences.reads.contacts = initial
+            if initial == .ongoing {
+                source.record?.preferences.reads.contactGrant = .limited(["selection", "second"])
+            }
+            source.addressBook = [person, other]
+            let (bus, phone) = source.make()
+            bus.media.phase = .listen
+            var stops = 0
+            bus.endCall = { stops += 1 }
+            let request = Task { @MainActor in try await phone.perform(.call(to: person.name)) }
+            defer { request.cancel() }
+            let question = try await review(phone)
+            let choice = try XCTUnwrap(question.choices.first)
+            XCTAssertEqual(choice.contact, person.identifier)
+            source.addressBook = [person]
+            phone.answer(.dial(choice), id: question.id)
+            do { _ = try await request.value; XCTFail("The original contact scope is no longer valid") }
+            catch let error as RoomFailure { XCTAssertFalse(error.reason.contains(choice.destination.number)) }
+            XCTAssertEqual(source.fetches, 2)
+            XCTAssertEqual(stops, 0)
+            XCTAssertTrue(bus.media.inCall)
+            XCTAssertTrue(source.handoffs.isEmpty)
+            XCTAssertEqual(phone.archive.preferences.reads.contacts, .ask)
+            XCTAssertNil(phone.operationID)
+        }
+    }
+
+    @MainActor
+    func testTypedNumberHandoffNeverRequestsDirectoryOrNearbyAccess() async throws {
+        let source = RegistrationFixture()
+        source.record?.trust = nil
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        let checks = source.permissionChecks
+        let request = Task { @MainActor in try await phone.perform(.call(to: "+12025550100")) }
+        defer { request.cancel() }
+        let question = try await review(phone)
+        let choice = try XCTUnwrap(question.choices.first)
+        XCTAssertNil(choice.contact)
+        source.contactAccess = .denied
+        phone.answer(.dial(choice), id: question.id)
+        do { _ = try await request.value; XCTFail("Cannot report a placed call") }
+        catch let error as RoomFailure { XCTAssertTrue(error.reason.hasPrefix("System handoff only.")) }
+        XCTAssertEqual(source.handoffs.map(\.absoluteString), ["tel:+12025550100"])
+        XCTAssertEqual(source.permissionChecks, checks)
+        XCTAssertEqual(source.fetches, 0)
+        XCTAssertFalse(phone.radio.running)
+    }
+
+    @MainActor
+    func testCachedPresenceCannotAuthorizeDialWithoutLiveProof() async throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        bus.passcodeSet = true
+        bus.trustedDevicePresent = true
+        XCTAssertNotNil(phone.archive.trust)
+        XCTAssertFalse(phone.radio.verifies(phone.archive.trust))
+        let commands = PhoneOperation.commands { try await phone.perform($0) }
+        let command = try XCTUnwrap(commands.first { $0.name == "phone.call" })
+        try await expectNoQuestion("+12025550100", using: command, from: phone,
+                                   reason: "busy: keep the room open and check the current phone connection.")
+        XCTAssertTrue(source.handoffs.isEmpty)
+        // An independently unlocked settings session can still remove the
+        // unavailable phone and keep using the iPad's local capabilities.
+        phone.enterSettings()
+        phone.forget()
+        XCTAssertNil(phone.archive.trust)
+        XCTAssertFalse(bus.trustedDevicePresent)
+        phone.localNumber("+12025550100")
+        let choice = try XCTUnwrap(phone.review?.choices.first)
+        XCTAssertTrue(phone.available(choice))
+        phone.leaveSettings()
+    }
 }
 #endif

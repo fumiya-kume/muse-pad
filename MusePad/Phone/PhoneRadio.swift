@@ -37,6 +37,22 @@ struct PhoneSignalReads {
     }
 }
 
+extension NearbyLease {
+    /// State changes can precede the central's delegate notifications.
+    /// Retire the old proof as soon as any live prerequisite disappears.
+    /// Signal strength and support for measuring it play no role here.
+    mutating func verifyPhone(active: Bool, authorized: Bool, powered: Bool, connected: Bool,
+                              awaitingReplySince sent: ContinuousClock.Instant?,
+                              at now: ContinuousClock.Instant) -> Bool {
+        let timely = sent.map { now >= $0 && now < $0.advanced(by: NearbyWire.responseLimit) } ?? true
+        guard active, authorized, powered, connected, timely, present(at: now) else {
+            revoke()
+            return false
+        }
+        return true
+    }
+}
+
 #if os(iOS)
 import CoreBluetooth
 import SwiftUI
@@ -68,6 +84,8 @@ enum MeasurementLink: Equatable {
     @Published private(set) var accepted = false
     @Published private(set) var status = ""
     @Published private(set) var live = false
+    @Published private(set) var supportsDial = false
+    @Published private(set) var supportsPicker = false
     @Published private(set) var lastSeen: Date?
     @Published private(set) var running = false
     @Published private(set) var deadline: Date?
@@ -78,6 +96,12 @@ enum MeasurementLink: Equatable {
     var noteScope: () -> UUID? = { nil }
     var pauseRequest: () -> UUID? = { nil }
     var pauseReply: (NearbyFrame, UUID) -> Void = { _, _ in }
+    var nextDial: () -> CompanionDialRequest? = { nil }
+    var dialProgress: (UUID, CompanionDialReply?) -> Void = { _, _ in }
+    var dialSelection: (UUID, String) -> Void = { _, _ in }
+    var allowPickerRead: (UUID) -> Bool = { _ in false }
+    var allowDialWrite: (UUID) -> Bool = { _ in false }
+    var authorizeDialRead: (UUID) -> Bool = { _ in false }
     var receive: (NearbyNote) -> Bool = { _ in false }
     var withdraw: (UUID) -> Void = { _ in }
     var stopped: () -> Void = {}
@@ -103,6 +127,8 @@ enum MeasurementLink: Equatable {
     private var receipt: UUID?
     private var requestedScope: UUID?
     private var requestedPause: UUID?
+    private var requestedDial: (id: UUID, step: CompanionDialRequest.Step)?
+    private var pickerSession: UUID?
     private var noteInterval = NotePollInterval()
     private var rangeSession = UUID()
     private var signal = PhoneSignalReads()
@@ -110,7 +136,29 @@ enum MeasurementLink: Equatable {
     private var rangeUnsupported = false
 
     var verified: Bool {
-        live && running && lease.present(at: .now) && UIApplication.shared.isProtectedDataAvailable
+        guard live, running, accepted, sentAcceptance, let peer = candidate, let session,
+              saved == nil || saved?.identity == session.identity else { return false }
+        let app = UIApplication.shared
+        return lease.verifyPhone(active: app.applicationState == .active && app.isProtectedDataAvailable,
+                                 authorized: CBManager.authorization == .allowedAlways,
+                                 powered: manager?.state == .poweredOn,
+                                 connected: peer.state == .connected && peer.delegate === self,
+                                 awaitingReplySince: sent, at: .now)
+    }
+
+    /// Initial pairing is admitted before a trust record exists. Later
+    /// authorizations additionally require the owner's exact saved peer.
+    func verifies(_ selected: PhoneTrust?) -> Bool {
+        guard let selected, verified else { return false }
+        return session?.identity == selected.identity && candidate?.identifier == selected.routingHint
+    }
+
+    /// Exclude this peer from unrelated meter reads even when another
+    /// central sees a different peripheral object with the same identifier.
+    /// Discovery only reserves a candidate. It grants no phone access.
+    func reservedForPhone(_ id: UUID) -> Bool {
+        if let candidate { return candidate.identifier == id }
+        return running && (saved?.routingHint == id || nearby[id] != nil)
     }
 
     func link(for selected: PhoneTrust?) -> MeasurementLink {
@@ -118,8 +166,7 @@ enum MeasurementLink: Equatable {
             return .unavailable
         }
         guard running else { return .disconnected }
-        guard verified, valid, let peer = candidate, peer.state == .connected,
-              session?.identity == selected.identity, peer.identifier == selected.routingHint else { return .unknown }
+        guard verifies(selected), valid else { return .unknown }
         return .connected(rangeSession)
     }
 
@@ -254,6 +301,10 @@ enum MeasurementLink: Equatable {
         receipt = nil
         requestedScope = nil
         requestedPause = nil
+        requestedDial = nil
+        pickerSession = nil
+        supportsPicker = false
+        supportsDial = false
         noteInterval = NotePollInterval()
         permittedUntil = nil
         deadline = nil
@@ -389,6 +440,18 @@ enum MeasurementLink: Equatable {
 
     private func writeNext() {
         guard let channel, let candidate, valid else { fail(); return }
+        if let requestedDial, requestedDial.id == pickerSession {
+            guard supportsPicker, allowPickerRead(requestedDial.id) else { fail(); return }
+        }
+        if let requestedDial, requestedDial.step == .disclose || requestedDial.step == .release ||
+            requestedDial.step == .approveSelection {
+            // Recheck every fragment. A partially written sensitive request
+            // must never be completed after cancellation or a change of owner.
+            guard allowDialWrite(requestedDial.id) else { fail(); return }
+            if chunks.isEmpty, requestedDial.step == .release {
+                guard authorizeDialRead(requestedDial.id), valid else { fail(); return }
+            }
+        }
         if chunks.isEmpty {
             waitingRead = true
             candidate.readValue(for: channel)
@@ -445,6 +508,19 @@ enum MeasurementLink: Equatable {
                     pauseReply(frame, requestedPause)
                     guard valid else { return }
                 }
+                let supported = requestedDial == nil ? frame.dialReply == .supported : frame.dialReply != nil
+                if supportsDial != supported { supportsDial = supported }
+                let picker = supported && frame.pickerAvailable == true
+                if supportsPicker != picker { supportsPicker = picker }
+                if let requestedDial {
+                    if let number = frame.selectedNumber, requestedDial.id == pickerSession,
+                       requestedDial.step == .check, picker {
+                        dialSelection(requestedDial.id, number)
+                    } else {
+                        dialProgress(requestedDial.id, frame.dialReply)
+                    }
+                    guard valid else { return }
+                }
                 if let note = frame.note, mayReceive(), let requestedScope {
                     let outcome = NoteReceipt.review(note, requested: requestedScope, current: noteScope(), receive: receive)
                     guard valid else { return }
@@ -458,6 +534,7 @@ enum MeasurementLink: Equatable {
                     wait = CompanionCallPause.interval(for: frame, requested: requestedPause,
                                                         current: pauseRequest(), noteDelay: wait)
                 }
+                if requestedDial != nil { wait = min(wait, .milliseconds(250)) }
             }
             nextPoll = Task { [weak self, wait] in
                 do { try await Task.sleep(for: wait) } catch { return }
@@ -473,8 +550,12 @@ enum MeasurementLink: Equatable {
         let enabled = live && mayReceive()
         requestedScope = enabled ? noteScope() : nil
         requestedPause = live ? pauseRequest() : nil
+        let dial = live && supportsDial ? nextDial() : nil
+        if dial?.id != pickerSession { pickerSession = nil }
+        if dial?.step == .pick { pickerSession = dial?.id }
+        requestedDial = dial.map { ($0.id, $0.step) }
         let request = NearbyFrame(accepted: accepted, acceptsNotes: enabled, receipt: receipt,
-                                  noteScope: requestedScope, pauseScope: requestedPause)
+                                  noteScope: requestedScope, pauseScope: requestedPause, dialRequest: dial)
         let bytes = try link.seal(request)
         session = link
         receipt = nil

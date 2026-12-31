@@ -2,6 +2,12 @@
 import Combine
 import Foundation
 
+private extension MeterOption {
+    // The suffix is visible in the picker. The full local identifier
+    // breaks ties without trusting a name or the order of advertisements.
+    var searchOrder: String { String(id.uuidString.suffix(6)) + id.uuidString }
+}
+
 /// One visible selection at a time. Names never leave this visit to settings.
 /// A successful test is a local preview, not approval to use the accessory.
 @MainActor final class LightMeterSetup: ObservableObject {
@@ -13,6 +19,8 @@ import Foundation
     }
 
     @Published private(set) var options = [MeterOption]()
+    @Published private(set) var filter = ""
+    @Published private(set) var hasMore = false
     @Published private(set) var scanning = false
     @Published private(set) var testing = false
     @Published private(set) var review: Review?
@@ -38,6 +46,8 @@ import Foundation
         scanning = false
         testing = false
         options = []
+        filter = ""
+        hasMore = false
         review = nil
         failure = nil
     }
@@ -56,9 +66,42 @@ import Foundation
         }
     }
 
-    func scan(_ phone: MusePhone) {
+    func setFilter(_ text: String, in phone: MusePhone) {
+        guard phone.canConfigure, phone.device.foreground(), !scanning, !testing, review == nil else { return }
+        let scalars = text.unicodeScalars.prefix(80).filter {
+            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) &&
+                $0.properties.generalCategory != .format
+        }
+        let value = String(String.UnicodeScalarView(scalars))
+        guard value != filter else { return }
+        if !options.isEmpty || failure != nil { dismiss() }
+        filter = value
+    }
+
+    // Each page is a new, owner-initiated scan. Retain at most 32 names,
+    // even when the next scan reports the same devices in reverse order.
+    private func consider(_ option: MeterOption, after cursor: String?) {
+        if let cursor, option.searchOrder <= cursor { return }
+        guard filter.isEmpty || option.name.localizedCaseInsensitiveContains(filter) ||
+                String(option.id.uuidString.suffix(6)).caseInsensitiveCompare(filter) == .orderedSame,
+              !options.contains(where: { $0.id == option.id }) else { return }
+        if options.count < 32 {
+            options.append(option)
+            return
+        }
+        if !hasMore { hasMore = true }
+        guard let last = options.indices.max(by: { options[$0].searchOrder < options[$1].searchOrder }),
+              option.searchOrder < options[last].searchOrder else { return }
+        options[last] = option
+    }
+
+    func scan(_ phone: MusePhone, nextPage: Bool = false) {
         guard phone.canConfigure, phone.device.foreground(), !scanning, !testing else { return }
+        let cursor = nextPage ? options.last?.searchOrder : nil
+        guard !nextPage || (hasMore && cursor != nil) else { return }
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
         dismiss()
+        filter = query
         let token = visit
         let current = permission(phone)
         scanning = true
@@ -67,14 +110,14 @@ import Foundation
             guard current() else { self.dismiss(); return }
             do {
                 try await self.discover(current) { [weak self] option in
-                    guard let self, current(), self.scanning, self.options.count < 32,
-                          !self.options.contains(where: { $0.id == option.id }) else { return }
-                    self.options.append(option)
+                    guard let self, current(), self.scanning else { return }
+                    self.consider(option, after: cursor)
                 }
                 guard current() else {
                     if self.visit == token { self.dismiss() }
                     return
                 }
+                if self.hasMore || nextPage { self.options.sort { $0.searchOrder < $1.searchOrder } }
                 self.scanning = false
                 if self.options.isEmpty { self.failure = .missing }
             } catch {
