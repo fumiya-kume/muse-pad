@@ -243,9 +243,15 @@ final class BrowserWebKitTests: XCTestCase {
             let store = web.configuration.websiteDataStore
             guard store.identifier != nil else { throw failure("Missing isolated WebKit profile") }
             let startup = ContinuousClock.now.advanced(by: .seconds(30))
-            store.httpCookieStore.getAllCookies { [weak self] cookies in
-                self?.emptyStore = cookies.isEmpty
+            // Keep the deadline independent of WebKit's reply. A late reply
+            // must neither retain the page nor update a canceled fixture.
+            let probe = Task { @MainActor [weak self, cookies = store.httpCookieStore] in
+                guard !Task.isCancelled else { return }
+                let empty = await cookies.allCookies().isEmpty
+                guard !Task.isCancelled else { return }
+                self?.emptyStore = empty
             }
+            defer { probe.cancel() }
             while emptyStore == nil { try await pause(until: startup, stage: "isolated WebKit store startup") }
             guard emptyStore == true else { throw failure("Nonempty initial WebKit profile") }
             guard service.web === web, !service.recovering, recoveries.requests.isEmpty else {
