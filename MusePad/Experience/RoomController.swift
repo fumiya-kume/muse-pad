@@ -696,7 +696,7 @@ enum NativeCard {
         protection.reload()
         bus.passcodeSet = protection.configured
         now = .now
-        sync()
+        sync(resumingExpiredTimer: resting == .automatic && timer.finished(at: now))
         scheduleExpiry()
         reminders.synchronize(force: true)
         handleIdle()
@@ -831,7 +831,7 @@ enum NativeCard {
         currentConditions().allowsReleaseTransition(on: bus)
     }
 
-    func sync() {
+    func sync(resumingExpiredTimer: Bool = false) {
         defer { shortcuts?.refresh() }
         if recoveringAtRest && registrationAvailable { closeOverlay() }
         restoreOwnerRest()
@@ -878,7 +878,7 @@ enum NativeCard {
         reconcileReview()
         if let pending = preparingConversation, !pending.current(in: self) { cancelPreparedConversation() }
         bus.update(currentConditions())
-        reminders.synchronize()
+        reminders.synchronize(resumingExpiredTimer: resumingExpiredTimer)
         UIApplication.shared.isIdleTimerDisabled = foreground && registrationAvailable && (inConversation || bus.trainingVisible ||
             (bus.browserVisible && bus.browserPlaying && !bus.phoneBusy && !bus.phoneCardVisible) ||
             (keepAwake && overlay == nil && !bus.browserVisible))
