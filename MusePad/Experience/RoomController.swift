@@ -998,7 +998,11 @@ enum NativeCard {
     }
 
     func touch() {
-        activity.touch()
+        touch(at: .now)
+    }
+
+    func touch(at date: Date) {
+        activity.touch(at: date)
         planIdle()
     }
 
