@@ -184,6 +184,12 @@ private struct CallCountChoice: View {
             if beacon.callConsent.countsApproved {
                 Label(cabinText("Sharing counts for this connection", "この接続中だけ件数を共有中",
                                 "仅此次连接共享数量", "只在本次連線分享數量"), systemImage: "number")
+                Text(cabinText(
+                    "Stopping here while the iPad reads counts may disconnect MusePad. If audio stays paused, check that all calls have ended, then release the pause on the iPad. Sharing after reconnection needs approval on both devices.",
+                    "iPadが件数を読み取る途中で共有を止めると、接続が切れることがあります。音声が一時停止したままなら、すべての通話の終了を確認し、iPadで一時停止を解除してください。再接続後の共有には両端末で再度許可が必要です。",
+                    "iPad 读取通话数量时，若在此停止共享，连接可能会断开。若音频仍暂停，请确认所有通话已结束，再在 iPad 上解除暂停。重新连接后，需在两台设备上重新授权才能共享。",
+                    "iPad 讀取通話數量時，若在此停止分享，連線可能會中斷。若音訊仍暫停，請確認所有通話已結束，再於 iPad 上解除暫停。重新連線後，需在兩部裝置上重新授權才能分享。"))
+                    .font(.callout)
                 Button(cabinText("Stop sharing counts", "件数の共有を停止",
                                  "停止共享数量", "停止分享數量"), role: .destructive) {
                     beacon.stopCallCounts(request)
@@ -215,10 +221,10 @@ private struct CallCountChoice: View {
             Text(cabinText("Call counts", "通話の件数", "通话数量", "通話數量"))
         } footer: {
             Text(cabinText(
-                "Counts are for temporary display only. They never control calls or audio. They contain no names, phone numbers, call IDs, times, audio or history. You can stop sharing counts separately on either device.",
-                "件数は一時表示専用で、通話や音声の操作には使いません。名前・電話番号・通話ID・時刻・音声・履歴は含みません。どちらの端末からでも、件数の共有だけを停止できます。",
-                "数量仅供临时显示，不控制通话或音频。不会共享姓名、电话号码、通话标识、时间、音频或历史记录。可在任一设备上单独停止共享数量。",
-                "數量僅供暫時顯示，不控制通話或音訊。不會分享姓名、電話號碼、通話識別碼、時間、音訊或歷史記錄。可在任一裝置上單獨停止分享數量。"))
+                "Counts are for temporary display only. They never control calls or audio. They contain no names, phone numbers, call IDs, times, audio or history. You can stop sharing counts on either device.",
+                "件数は一時表示専用で、通話や音声の操作には使いません。名前・電話番号・通話ID・時刻・音声・履歴は含みません。どちらの端末からでも件数の共有を停止できます。",
+                "数量仅供临时显示，不控制通话或音频。不会共享姓名、电话号码、通话标识、时间、音频或历史记录。可在任一设备上停止共享数量。",
+                "數量僅供暫時顯示，不控制通話或音訊。不會分享姓名、電話號碼、通話識別碼、時間、音訊或歷史記錄。可在任一裝置上停止分享數量。"))
         }
     }
 }

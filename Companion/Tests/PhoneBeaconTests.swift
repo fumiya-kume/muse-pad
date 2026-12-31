@@ -383,6 +383,69 @@ final class PhoneBeaconTests: XCTestCase {
         }
     }
 
+    @MainActor func testStoppingCountsDuringAnIdleReadLeavesAnExistingPauseForManualRelease() throws {
+        let now = ContinuousClock.now
+        var tablet = CompanionCallPause()
+        var phone = CompanionCallConsent()
+        tablet.request()
+        let activity = try XCTUnwrap(tablet.scope)
+        phone.update(activity)
+        phone.allow(activity)
+        tablet.receive(NearbyFrame(accepted: true, pauseScope: activity, callActivity: false),
+                       requested: activity, at: now)
+        tablet.requestCounts()
+        let counts = try XCTUnwrap(tablet.countScope)
+        phone.updateCounts(counts)
+        phone.allowCounts(counts)
+        let poll = NearbyFrame(accepted: true, pauseScope: activity, countScope: counts)
+        let call = ObservedCall(extra: (false, true, false))
+        let active = phone.observe(poll, verified: true, calls: [call])
+        tablet.receive(NearbyFrame(accepted: true, pauseScope: activity, callActivity: active.activity,
+                                   callCounts: active.counts), requested: activity, requestedCounts: counts, at: now)
+        XCTAssertEqual(tablet.currentCounts(at: now)?.connected, 1)
+        XCTAssertTrue(tablet.blocking)
+
+        // The next report contains zero calls. Only the first fragment was
+        // read before the owner stopped sharing counts on the iPhone.
+        let idle = phone.observe(poll, verified: true, calls: [ObservedCall(hasEnded: true)])
+        XCTAssertEqual(idle.activity, false)
+        XCTAssertEqual(idle.counts?.total, 0)
+        let frame = NearbyFrame(accepted: true, pauseScope: activity, callActivity: idle.activity,
+                                callCounts: idle.counts)
+        let pending = PhoneReadReply(bytes: bytes, frame: frame, dialID: nil, countScope: counts)
+        XCTAssertTrue(pending.includesCounts)
+        XCTAssertEqual(read(pending, scope: activity, countScope: counts).status, .success)
+        phone.stopCounts(counts)
+        XCTAssertTrue(phone.approved)
+        XCTAssertFalse(phone.countsApproved)
+        let denied = read(pending, offset: 2, scope: phone.approved ? phone.scope : nil,
+                          countScope: phone.countsApproved ? phone.countScope : nil)
+        XCTAssertEqual(denied.status, .readNotPermitted)
+        XCTAssertNil(denied.value)
+
+        // Model the iPad losing the connection on the failed read. A late
+        // idle report cannot clear this pause or grant access on reconnect.
+        tablet.withdraw()
+        let manual = try XCTUnwrap(tablet.manual)
+        XCTAssertNil(tablet.currentCounts(at: now))
+        tablet.receive(frame, requested: activity, requestedCounts: counts, at: now)
+        tablet.receive(frame, requested: activity, requestedCounts: counts, at: now.advanced(by: .seconds(9)))
+        tablet.request()
+        XCTAssertEqual(tablet.manual, manual)
+        XCTAssertTrue(tablet.blocking)
+        XCTAssertNil(tablet.scope)
+        tablet.resume(manual)
+        XCTAssertFalse(tablet.blocking)
+        tablet.request()
+        let next = try XCTUnwrap(tablet.scope)
+        XCTAssertNotEqual(next, activity)
+        phone.update(next)
+        phone.allow(activity)
+        phone.allowCounts(counts)
+        XCTAssertFalse(phone.approved)
+        XCTAssertFalse(phone.countsApproved)
+    }
+
     @MainActor func testCountConsentMessagesNeedOnlyActivityWhileRevokedSamplesCannotTriggerDial() {
         let scope = UUID(), request = UUID()
         for decision in [CompanionCallCounts.waiting, .declined] {
