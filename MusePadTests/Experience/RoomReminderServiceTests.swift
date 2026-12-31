@@ -1243,12 +1243,13 @@ final class RoomReminderServiceTests: XCTestCase {
         XCTAssertEqual(center.requests, 0)
     }
 
-    @MainActor private func checkColdTapDuringRegistration(_ kind: RoomReminderKind, manualRest: Bool) async throws {
+    @MainActor private func checkColdTapDuringRegistration(_ kind: RoomReminderKind, manualRest: Bool,
+                                                          owner: String? = "first", tapFirst: Bool = true) async throws {
         let name = "MusePadTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         let center = Center()
-        let first = fixture(center, defaults: defaults, owner: "first")
+        let first = fixture(center, defaults: defaults, owner: owner)
         first.reminders.set(kind, enabled: true)
         await waitFor { first.reminders.choices[kind] != nil && first.reminders.asking == nil }
         first.closeOverlay()
@@ -1278,8 +1279,8 @@ final class RoomReminderServiceTests: XCTestCase {
             bus.onChange { [weak bus] conditions in
                 guard conditions.foreground, let bus, bus.link.vaultAccess == .checking else { return }
                 var restored = RoomLinkState()
-                restored.owner = "first"
-                restored.status = .reconnecting
+                restored.owner = owner
+                restored.status = owner == nil ? .unpaired : .reconnecting
                 restored.vaultAccess = .ready
                 bus.link = restored
             }
@@ -1288,14 +1289,18 @@ final class RoomReminderServiceTests: XCTestCase {
             center.finishReads()
             room.phaseChanged(.background, protectedData: true)
         }
-        room.reminders.receive(id: request.identifier, receipt: receipt, delivered: first.timer.end ?? .now)
+        let delivery = first.timer.end ?? .now
+        if tapFirst { room.reminders.receive(id: request.identifier, receipt: receipt, delivered: delivery) }
         room.attachWindow(UUID())
         XCTAssertFalse(room.registrationAvailable)
         let before = center.reads
         center.holdAccess = true
         room.phaseChanged(.active, protectedData: true)
         room.bus.passcodeSet = true
-        XCTAssertEqual(room.bus.link.verifiedMediaOwner, "first")
+        if !tapFirst { room.reminders.receive(id: request.identifier, receipt: receipt, delivered: delivery) }
+        XCTAssertTrue(room.registrationAvailable)
+        XCTAssertFalse(room.ownerRestPending)
+        XCTAssertEqual(room.bus.link.verifiedMediaOwner, owner)
         XCTAssertEqual(room.resting, manualRest ? .manual : .awake)
         XCTAssertEqual(room.expired, kind == .timer)
         XCTAssertEqual(room.reminders.choices[kind], receipt)
@@ -1348,6 +1353,63 @@ final class RoomReminderServiceTests: XCTestCase {
     @MainActor func testColdDailyTapRespectsManualRestWhenRegistrationReturnsDuringFirstSync() async throws {
         try await checkColdTapDuringRegistration(.release, manualRest: true)
         try await checkColdTapDuringRegistration(.release, manualRest: false)
+    }
+
+    @MainActor func testColdOfflineRemindersRespectSavedManualRestOnEitherSideOfVerification() async throws {
+        for kind in [RoomReminderKind.timer, .release] {
+            for tapFirst in [true, false] {
+                for manual in [true, false] {
+                    try await checkColdTapDuringRegistration(kind, manualRest: manual, owner: nil, tapFirst: tapFirst)
+                }
+            }
+        }
+    }
+
+    @MainActor func testOfflineRecoveryRetiresOldTapAndAppliesRestBeforeANewTapCanNavigate() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        let first = fixture(center, defaults: defaults)
+        first.reminders.set(.release, enabled: true)
+        await waitFor { center.scheduled.count == 1 }
+        let daily = try XCTUnwrap(center.scheduled.values.first)
+        first.closeOverlay()
+        first.sleep(manual: true)
+        first.phaseChanged(.background, protectedData: true)
+
+        let room = RoomController(defaults: defaults, notificationCenter: center, installFeatures: { _, _ in })
+        defer { center.finishReads(); room.phaseChanged(.background, protectedData: true) }
+        room.reminders.receive(id: daily.id, receipt: daily.receipt, delivered: .now)
+        room.attachWindow(UUID())
+        room.phaseChanged(.active, protectedData: true)
+        XCTAssertFalse(room.registrationAvailable)
+        XCTAssertTrue(room.reminders.hasPendingResponse)
+        room.bus.link.vaultAccess = .locked
+        room.sync()
+        XCTAssertFalse(room.reminders.hasPendingResponse)
+        XCTAssertTrue(center.scheduled.isEmpty)
+        XCTAssertNil(room.overlay)
+
+        // The notification service can see successful verification before
+        // the room has mounted that same local room's rest policy.
+        let before = center.reads
+        center.holdAccess = true
+        room.bus.link.vaultAccess = .ready
+        room.reminders.synchronize()
+        XCTAssertTrue(room.ownerRestPending)
+        let renewed = try XCTUnwrap(room.reminders.choices[.release])
+        XCTAssertNotEqual(renewed, daily.receipt)
+        room.reminders.receive(id: daily.id, receipt: renewed, delivered: .now)
+        XCTAssertTrue(room.reminders.hasPendingResponse)
+        room.sync()
+        await checkScheduleOnly(room, center, after: before)
+        XCTAssertEqual(room.resting, .manual)
+        XCTAssertTrue(room.bus.conditions.manualRest)
+        room.wake()
+        XCTAssertEqual(room.resting, .awake)
+        XCTAssertNil(room.overlay)
+        XCTAssertEqual(center.requests, 0)
     }
 
     @MainActor func testColdRegistrationFailureWithdrawsOnlyRoomNotificationsAndRestoresOwnerChoices() async throws {

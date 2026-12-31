@@ -185,7 +185,20 @@ enum NativeCard {
     private var phoneInProgress = false
     private var temporaryWake: UUID?
     private var displayedNotes = Set<UUID>()
-    private var mountedRestOwner: String?
+    // A verified unpaired room is distinct from a registration that has
+    // not been read yet. Keep existing paired owners' saved values intact.
+    private enum RestOwner: Equatable {
+        case unpaired
+        case paired(String)
+
+        var marker: Data {
+            switch self {
+            case .unpaired: return Data("unpaired".utf8) // Distinct from every 32-byte owner digest.
+            case .paired(let owner): return Data(SHA256.hash(data: Data(owner.utf8)))
+            }
+        }
+    }
+    private var mountedRestOwner: RestOwner?
     private let manualRestKey = "room.manualRestOwner"
     private var tourVisit = UUID()
     private var serviceAdvice: (owner: String, suspended: Bool, since: Date?)?
@@ -787,24 +800,29 @@ enum NativeCard {
         } else { touch() }
     }
 
+    private var verifiedRestOwner: RestOwner? {
+        guard registrationAvailable else { return nil }
+        if let owner = bus.link.owner { return .paired(owner) }
+        return .unpaired
+    }
+
     // The foreground transition can restore the registration synchronously,
     // before SwiftUI observes the new owner. Keep taps pending until the room
     // has applied that owner's saved rest choice.
     var ownerRestPending: Bool {
-        guard let owner = bus.link.verifiedMediaOwner else { return false }
+        guard let owner = verifiedRestOwner else { return false }
         return mountedRestOwner != owner
     }
 
     private func restoreOwnerRest() {
         // Wait for verified registration. An inaccessible vault cannot
         // activate a microphone or revoke a prior explicit rest request.
-        guard displayWindow != nil, let owner = bus.link.verifiedMediaOwner,
+        guard displayWindow != nil, let owner = verifiedRestOwner,
               mountedRestOwner != owner else { return }
         let changed = mountedRestOwner != nil
         mountedRestOwner = owner
         let saved = defaults.data(forKey: manualRestKey)
-        let digest = Data(SHA256.hash(data: Data(owner.utf8)))
-        if saved == digest { resting = .manual }
+        if saved == owner.marker { resting = .manual }
         else if changed || saved != nil {
             defaults.removeObject(forKey: manualRestKey)
             resting = .awake
@@ -1171,8 +1189,8 @@ enum NativeCard {
         cancelIdle()
         temporaryWake = nil
         if manual { reminders.retireTap() }
-        if manual, displayWindow != nil, let owner = bus.link.verifiedMediaOwner {
-            defaults.set(Data(SHA256.hash(data: Data(owner.utf8))), forKey: manualRestKey)
+        if manual, displayWindow != nil, let owner = verifiedRestOwner {
+            defaults.set(owner.marker, forKey: manualRestKey)
         }
         resting = manual ? .manual : .automatic
         sync()
@@ -1184,10 +1202,8 @@ enum NativeCard {
     }
 
     private func resumeFromRest() {
-        if resting == .manual, displayWindow != nil, let mountedRestOwner,
-           bus.link.verifiedMediaOwner != mountedRestOwner { return }
-        if resting == .manual, displayWindow != nil, bus.link.verifiedMediaOwner == mountedRestOwner,
-           mountedRestOwner != nil {
+        if resting == .manual, displayWindow != nil {
+            guard foreground, let mountedRestOwner, verifiedRestOwner == mountedRestOwner else { return }
             defaults.removeObject(forKey: manualRestKey)
         }
         temporaryWake = nil

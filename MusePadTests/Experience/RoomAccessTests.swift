@@ -526,6 +526,122 @@ extension RoomAccessTests {
         XCTAssertTrue(bus.conditions.autoRest)
     }
 
+    @MainActor private func mountRestRoom(_ defaults: UserDefaults, owner: String? = nil,
+                                         access: LinkVaultAccess = .ready, removal: Bool = false) -> RoomController {
+        let room = RoomController(defaults: defaults, installFeatures: { _, _ in })
+        room.attachWindow(UUID())
+        room.bus.link.owner = owner
+        room.bus.link.status = owner == nil ? .unpaired : .ready
+        room.bus.link.vaultAccess = access
+        room.bus.link.removalTicket = removal ? UUID() : nil
+        room.foreground = true
+        room.sync()
+        return room
+    }
+
+    @MainActor func testOfflineManualRestSurvivesUnverifiedLaunchUntilAnExplicitWake() throws {
+        for access in [LinkVaultAccess.checking, .locked, .corrupt, .ready] {
+            let suite = "MusePadTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let first = mountRestRoom(defaults)
+            first.sleep(manual: true)
+            first.phaseChanged(.background, protectedData: false)
+            first.wake()
+            XCTAssertEqual(first.resting, .manual)
+
+            // Even a readable vault does not authorize a room during removal.
+            let restored = mountRestRoom(defaults, access: access, removal: access == .ready)
+            XCTAssertFalse(restored.registrationAvailable)
+            restored.bus.passcodeSet = true
+            restored.present(.settings)
+            let recovery = try XCTUnwrap(restored.unlockTarget)
+            XCTAssertEqual(recovery.destination, .registrationRecovery)
+            XCTAssertTrue(restored.acceptUnlock(recovery))
+            XCTAssertEqual(restored.destination(for: .unlock), .registrationRecovery)
+            XCTAssertNil(restored.memoAccess)
+            restored.bus.link.removalTicket = nil
+            restored.bus.link.vaultAccess = .ready
+            XCTAssertTrue(restored.ownerRestPending)
+            restored.sync()
+            XCTAssertFalse(restored.ownerRestPending)
+            XCTAssertNil(restored.overlay)
+            XCTAssertFalse(restored.unlocked)
+            XCTAssertFalse(restored.acceptUnlock(recovery))
+            XCTAssertEqual(restored.resting, .manual)
+            XCTAssertTrue(restored.bus.conditions.manualRest)
+
+            restored.bus.link.vaultAccess = .locked
+            restored.sync()
+            restored.wake()
+            XCTAssertEqual(restored.resting, .manual)
+            restored.bus.link.vaultAccess = .ready
+            restored.sync()
+            restored.wake()
+            XCTAssertEqual(restored.resting, .awake)
+            XCTAssertFalse(restored.bus.conditions.manualRest)
+            restored.phaseChanged(.background, protectedData: true)
+            let next = mountRestRoom(defaults)
+            XCTAssertEqual(next.resting, .awake)
+            next.phaseChanged(.background, protectedData: true)
+        }
+    }
+
+    @MainActor func testFirstRegistrationAndRemovalDoNotTransferManualRest() throws {
+        let suite = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let room = mountRestRoom(defaults)
+        defer { room.phaseChanged(.background, protectedData: true) }
+        room.sleep(manual: true)
+        // Enrollment can stop without ever establishing an account.
+        room.bus.link.status = .enrolling
+        room.sync()
+        room.bus.link.status = .unpaired
+        room.sync()
+        XCTAssertEqual(room.resting, .manual)
+
+        // The first verified account can be published in a single update.
+        // Even a synthetic owner named like the offline marker is separate.
+        var paired = room.bus.link
+        paired.status = .reconnecting
+        paired.owner = "unpaired"
+        room.bus.link = paired
+        XCTAssertTrue(room.ownerRestPending)
+        room.sync()
+        XCTAssertEqual(room.resting, .awake)
+        XCTAssertFalse(room.bus.conditions.manualRest)
+        room.sleep(manual: true)
+        room.bus.discardOwner()
+        room.bus.link = RoomLinkState()
+        room.sync()
+        XCTAssertFalse(room.registrationAvailable)
+        room.bus.link.vaultAccess = .ready
+        room.sync()
+        XCTAssertTrue(room.registrationAvailable)
+        XCTAssertEqual(room.resting, .awake)
+        XCTAssertFalse(room.bus.conditions.manualRest)
+    }
+
+    @MainActor func testColdLaunchDoesNotInheritRestAcrossOfflineAndPairedRooms() throws {
+        let changes: [(String?, String?)] = [(nil, "first"), ("first", nil), ("first", "second")]
+        for (from, to) in changes {
+            let suite = "MusePadTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let first = mountRestRoom(defaults, owner: from)
+            first.sleep(manual: true)
+            first.phaseChanged(.background, protectedData: true)
+            let other = mountRestRoom(defaults, owner: to)
+            XCTAssertEqual(other.resting, .awake)
+            XCTAssertFalse(other.bus.conditions.manualRest)
+            other.phaseChanged(.background, protectedData: true)
+            let again = mountRestRoom(defaults, owner: from)
+            XCTAssertEqual(again.resting, .awake)
+            again.phaseChanged(.background, protectedData: true)
+        }
+    }
+
     @MainActor func testManualRestRemountsOnlyOnTheVerifiedOriginalRoom() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
