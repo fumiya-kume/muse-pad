@@ -111,7 +111,11 @@ enum NativeCard {
         didSet { defaults.set(keepAwake, forKey: "room.awake"); sync() }
     }
     @Published var muted = false {
-        didSet { defaults.set(muted, forKey: "room.muted"); sync() }
+        didSet {
+            if muted != oldValue { reminders.retireTap() }
+            defaults.set(muted, forKey: "room.muted")
+            sync()
+        }
     }
     private var widgetUnlock = UUID()
     private var widgetReview = UUID()
@@ -267,6 +271,8 @@ enum NativeCard {
     }
 
     var restingCoverVisible: Bool { resting != .awake && !bus.phoneCardVisible }
+    // A note may briefly reveal the room without ending its automatic rest.
+    var underlyingRest: CabinRest { resting == .awake && temporaryWake != nil ? .automatic : resting }
     var verifiedOwner: Bool {
         foreground && reviewCurrent && (unlocked || (registrationAvailable && bus.trustedDevicePresent && bus.presenceAllowed))
     }
@@ -660,7 +666,7 @@ enum NativeCard {
         overlay = nil
         unlocked = false
         resolveApproval(false)
-        phaseChanged(.background)
+        phaseChanged(.background, protectedData: false)
     }
 
     func phaseChanged(_ phase: ScenePhase) {
@@ -668,6 +674,7 @@ enum NativeCard {
     }
 
     func phaseChanged(_ phase: ScenePhase, protectedData: Bool) {
+        if !protectedData { reminders.retireTap() }
         if !protectedData || phase == .background || (foreground && phase != .active) {
             shortcuts?.retire()
         }
@@ -696,7 +703,7 @@ enum NativeCard {
         protection.reload()
         bus.passcodeSet = protection.configured
         now = .now
-        sync(resumingExpiredTimer: resting == .automatic && timer.finished(at: now))
+        sync()
         scheduleExpiry()
         reminders.synchronize(force: true)
         handleIdle()
@@ -805,6 +812,9 @@ enum NativeCard {
     /// Service activity and visual refreshes do not count as the user
     /// taking over the room after a temporary interruption.
     func userInput() {
+        // A schedule refresh can change cards without a new user choice.
+        // Only a real interaction supersedes the pending notification here.
+        reminders.retireTap()
         temporaryWake = nil
         touch()
     }
@@ -831,7 +841,7 @@ enum NativeCard {
         currentConditions().allowsReleaseTransition(on: bus)
     }
 
-    func sync(resumingExpiredTimer: Bool = false) {
+    func sync() {
         defer { shortcuts?.refresh() }
         if recoveringAtRest && registrationAvailable { closeOverlay() }
         restoreOwnerRest()
@@ -878,7 +888,7 @@ enum NativeCard {
         reconcileReview()
         if let pending = preparingConversation, !pending.current(in: self) { cancelPreparedConversation() }
         bus.update(currentConditions())
-        reminders.synchronize(resumingExpiredTimer: resumingExpiredTimer)
+        reminders.synchronize()
         UIApplication.shared.isIdleTimerDisabled = foreground && registrationAvailable && (inConversation || bus.trainingVisible ||
             (bus.browserVisible && bus.browserPlaying && !bus.phoneBusy && !bus.phoneCardVisible) ||
             (keepAwake && overlay == nil && !bus.browserVisible))
@@ -1121,6 +1131,7 @@ enum NativeCard {
         unlocked = false
         cancelIdle()
         temporaryWake = nil
+        if manual { reminders.retireTap() }
         if manual, displayWindow != nil, let owner = bus.link.verifiedMediaOwner {
             defaults.set(Data(SHA256.hash(data: Data(owner.utf8))), forKey: manualRestKey)
         }
@@ -1129,6 +1140,11 @@ enum NativeCard {
     }
 
     func wake() {
+        reminders.retireTap()
+        resumeFromRest()
+    }
+
+    private func resumeFromRest() {
         if resting == .manual, displayWindow != nil, let mountedRestOwner,
            bus.link.verifiedMediaOwner != mountedRestOwner { return }
         if resting == .manual, displayWindow != nil, bus.link.verifiedMediaOwner == mountedRestOwner,
@@ -1195,6 +1211,7 @@ enum NativeCard {
     func tapMuse() {
         guard foreground, registrationAvailable, resting == .awake, !deciding, !editingDraft, !bus.media.noteRecording,
               overlay == nil, !bus.browserVisible, preparingConversation == nil else { return }
+        reminders.retireTap()
         touch()
         if inConversation || rightOccupied {
             if bus.media.phase == .speak { bus.interrupt() }
@@ -1311,6 +1328,7 @@ enum NativeCard {
     }
 
     func closeCard() {
+        reminders.retireTap()
         touch()
         if temporary != nil || secondary != nil { _ = hideSpotlight() }
         else { move(to: .center) }
@@ -1456,7 +1474,9 @@ enum NativeCard {
         let delay = end.timeIntervalSinceNow
         if delay <= 0 {
             expired = true
-            if resting == .automatic { wake() }
+            // Timer feedback is automatic. It does not supersede the tap
+            // which may still be waiting for notification authorization.
+            if resting == .automatic { resumeFromRest() }
             return
         }
         expiryTask = Task { [weak self] in
