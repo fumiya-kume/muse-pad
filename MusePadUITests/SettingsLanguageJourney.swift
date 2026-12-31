@@ -72,29 +72,57 @@ fileprivate extension LocalizedSettingsForm {
     private func visit(_ name: String, title: String, labels: Labels, inspect: (XCUIElement) -> Void) {
         let context = labels.tag + " " + name
         print("MusePad settings", context, "open")
-        let row = app.buttons[name]
-        guard reveal(row, name, headerTitle: labels.done), row.label == title, row.isEnabled else {
+        let rows = app.buttons.matching(identifier: name)
+        let row = rows.firstMatch
+        guard reveal(row, name, headerTitle: labels.done), rows.count == 1,
+              row.label == title, row.isEnabled else {
             XCTFail("Expected the settings row " + name + " in " + labels.tag)
             return
         }
         row.tap()
-        // Require the selected page's title and its own native return control.
-        let child = app.navigationBars[title]
-        let back = child.buttons[labels.settings]
-        guard reachable(back, within: 8), back.label == labels.settings else {
+        // A native bar can export its title as its name or as a separate
+        // heading. Only inspect the bar, never a matching switch or list row.
+        let bars = app.navigationBars
+        let bar = bars.firstMatch
+        let named = bars.matching(identifier: title).firstMatch
+        let headings = bar.staticTexts.matching(NSPredicate(format: "label == %@", title))
+        let returns = bar.buttons.matching(NSPredicate(format: "label == %@", labels.settings))
+        let back = returns.firstMatch
+        var child: XCUIElement?
+        func destinationFrame() -> CGRect? {
+            guard bars.count == 1, let navigation = try? bar.snapshot(), !navigation.frame.isEmpty,
+                  returns.count == 1, let control = try? back.snapshot(),
+                  control.label == labels.settings, control.isEnabled, back.isHittable,
+                  navigation.frame.intersects(control.frame), !row.exists || !row.isHittable else { return nil }
+            let count = headings.count
+            if count == 1 {
+                guard let heading = try? headings.firstMatch.snapshot(), heading.label == title,
+                      !heading.frame.isEmpty, navigation.frame.intersects(heading.frame),
+                      !heading.frame.intersects(control.frame) else { return nil }
+                child = headings.firstMatch
+            } else if count == 0, named.exists, navigation.label == title || navigation.identifier == title {
+                child = named
+            } else { return nil }
+            return control.frame
+        }
+        guard stableTapTarget(context, within: 8, observe: destinationFrame) else {
             if app.state == .runningForeground {
-                // Log only known test IDs and counts, never page text or field values.
-                let hasBar = child.exists
-                print("MusePad settings", context, "expected bar", hasBar,
-                      "buttons in bar", hasBar ? child.buttons.count : 0, "expected return", hasBar && back.exists)
+                // A missing destination and a missing native title require
+                // different fixes. Report only fixed IDs, geometry and counts.
+                print("MusePad settings", context, "bars", bars.count, "named", named.exists,
+                      "headings", headings.count, "return buttons", returns.count,
+                      "parent row hittable", row.exists && row.isHittable,
+                      "master controls", app.descendants(matching: .any).matching(identifier: "shortcuts.master").count,
+                      "browser action", app.buttons["browser.open"].exists)
+                if back.exists { print("MusePad settings return", context, back.frame, back.isEnabled, back.isHittable) }
             }
-            XCTFail("Expected a usable Settings return button after opening " + context)
+            XCTFail("Expected the translated heading and a usable Settings return button after opening " + context)
             return
         }
         print("MusePad settings", context, "inspect")
         inspect(back)
-        guard reachable(back), back.label == labels.settings else {
-            XCTFail("Lost the Settings return button while inspecting " + context)
+        guard reachable(back), destinationFrame() != nil, let child else {
+            XCTFail("Lost the Settings return button or heading while inspecting " + context)
             return
         }
         print("MusePad settings", context, "return")

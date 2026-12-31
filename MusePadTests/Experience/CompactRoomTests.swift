@@ -122,6 +122,50 @@ final class CompactRoomTests: XCTestCase {
         }
     }
 
+    @MainActor func testEachSDKLinkHasOneActivationForTouchAndVoiceOver() {
+        for language in CabinLanguage.allCases {
+            let links = PairingTokenLinks(language: language)
+            let terms = language.select("Review SDK terms", "SDK利用規約を確認", "查看 SDK 条款", "檢視 SDK 條款")
+            let token = language.select("Get your personal SDK token", "自分のSDKトークンを取得",
+                                        "获取个人 SDK 令牌", "取得個人 SDK 權杖")
+            let control = PairingTokenLinks.Control(frame: .zero)
+            for (page, name, id, expected) in [
+                (links.terms, terms, "setup.sdkTerms", "https://gadgets.muse.ai/sdk-terms"),
+                (links.token, token, "setup.getToken", "https://gadgets.muse.ai/settings/sdk-tokens")
+            ] {
+                // Reconfigure the same view as a layout update would. Capture
+                // all requests locally, including any obsolete callbacks.
+                var opened = [String]()
+                control.configure(page, pointSize: 17, enabled: true) { _ in XCTFail("Outdated link action") }
+                control.configure(page, pointSize: 35, enabled: true) { opened.append($0.absoluteString) }
+                control.frame = CGRect(origin: .zero, size: control.fitting(width: 220))
+                control.layoutIfNeeded()
+                XCTAssertTrue(control.isAccessibilityElement)
+                XCTAssertTrue(control.accessibilityTraits.contains(.link))
+                XCTAssertFalse(control.accessibilityTraits.contains(.button))
+                XCTAssertEqual(control.accessibilityLabel, name)
+                XCTAssertEqual(control.accessibilityIdentifier, id)
+                XCTAssertFalse(control.subviews.contains(where: { $0.isAccessibilityElement }))
+                XCTAssertGreaterThanOrEqual(control.bounds.height, 44)
+                let point = CGPoint(x: control.bounds.midX, y: control.bounds.midY)
+                XCTAssertTrue(control.hitTest(point, with: nil) === control)
+                XCTAssertTrue(opened.isEmpty)
+                control.sendActions(for: .touchUpInside)
+                XCTAssertEqual(opened, [expected])
+                XCTAssertTrue(control.accessibilityActivate())
+                XCTAssertEqual(opened, [expected, expected])
+
+                control.configure(page, pointSize: 17, enabled: false) { _ in XCTFail("Disabled link") }
+                control.sendActions(for: .touchUpInside)
+                XCTAssertFalse(control.accessibilityActivate())
+                control.configure(page, pointSize: 17, enabled: true) { _ in XCTFail("Retired link") }
+                PairingTokenLinks.Page.dismantleUIView(control, coordinator: ())
+                control.sendActions(for: .touchUpInside)
+                XCTAssertFalse(control.accessibilityActivate())
+            }
+        }
+    }
+
     @MainActor func testTokenCorrectionKeepsItsOwnActionBelowTheTranslatedErrorAtLargeSizes() {
         let room = makeRoom()
         for language in CabinLanguage.allCases {

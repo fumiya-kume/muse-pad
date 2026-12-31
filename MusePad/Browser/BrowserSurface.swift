@@ -439,7 +439,6 @@ struct BrowserSettings: View {
                           "网站登录状态与小组件相互独立。解除配对时会清除网站登录状态。", "網站登入狀態與小工具彼此獨立。解除配對時會清除網站登入狀態。"))
             }
         }
-        .navigationTitle(cabinText("Shared browser", "共有ブラウザ", "共享浏览器", "共享瀏覽器"))
         // Keep the scrolled form mounted but unreachable until this exact
         // review ends. The two actions are independent, named controls.
         .disabled(review != nil)

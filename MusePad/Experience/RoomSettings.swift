@@ -95,8 +95,27 @@ struct RoomSettings: View {
     @Environment(\.openURL) private var openURL
     @State private var verificationFailed = false
     @State private var pairingPage: UUID?
+    @State private var accessPage: AccessPage?
     @State private var showingReleases = false
     @State private var showingReminders = false
+
+    enum AccessPage: Hashable {
+        case shortcuts, browser
+
+        var title: String {
+            switch self {
+            case .shortcuts: return cabinText("Voice shortcuts", "音声ショートカット", "语音快捷操作", "語音快捷操作")
+            case .browser: return cabinText("Shared browser", "共有ブラウザ", "共享浏览器", "共享瀏覽器")
+            }
+        }
+
+        @MainActor func destination(in bus: RoomBus) -> (() -> AnyView)? {
+            switch self {
+            case .shortcuts: return bus.shortcutSettings
+            case .browser: return bus.browserSettings
+            }
+        }
+    }
 
     private var pairingDestination: Binding<UUID?> {
         let shown = pairingPage
@@ -170,11 +189,11 @@ struct RoomSettings: View {
                         }
                     }
                     setting(cabinText("Conversation", "会話", "对话", "對話"), "waveform", bus.mediaSettings)
-                    setting(cabinText("Voice shortcuts", "音声ショートカット", "语音快捷操作", "語音快捷操作"), "mic", bus.shortcutSettings)
+                    accessLink(.shortcuts, symbol: "mic")
                         .accessibilityIdentifier("settings.shortcuts")
                     setting(cabinText("Music", "ミュージック", "音乐", "音樂"), "music.note", bus.musicSettings)
                     setting(cabinText("Phone", "スマートフォン", "手机", "手機"), "iphone", bus.phoneSettings)
-                    setting(cabinText("Shared browser", "共有ブラウザ", "共享浏览器", "共享瀏覽器"), "safari", bus.browserSettings)
+                    accessLink(.browser, symbol: "safari")
                         .accessibilityIdentifier("settings.browser")
                     Toggle(cabinText("Lock microphone", "マイクをロック", "锁定麦克风", "鎖定麥克風"), isOn: $room.muted)
                         .accessibilityIdentifier("settings.mute")
@@ -297,6 +316,15 @@ struct RoomSettings: View {
         .navigationDestination(item: pairingDestination) { page in PairingSteps(page: page) }
         // Keep the destination outside the lazy settings row, including when
         // enlarged text causes the form to reuse cells during navigation.
+        .navigationDestination(item: $accessPage) { page in
+            if let content = page.destination(in: bus) {
+                // One title for the row and its destination. Navigation stays
+                // outside the form's disabled or temporarily hidden controls.
+                content()
+                    .navigationTitle(Text(verbatim: page.title))
+                    .navigationBarTitleDisplayMode(.inline)
+            }
+        }
         .navigationDestination(isPresented: $showingReleases) {
             VersionPage(releases: room.releases, inSettings: true)
         }
@@ -304,6 +332,25 @@ struct RoomSettings: View {
             ReminderSettings(reminders: room.reminders)
         }
         .navigationTitle(Self.pageTitle)
+    }
+
+    @ViewBuilder private func accessLink(_ page: AccessPage, symbol: String) -> some View {
+        if page.destination(in: bus) != nil {
+            Button { accessPage = page } label: {
+                HStack {
+                    Label(page.title, systemImage: symbol)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.forward").font(.footnote.bold()).foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: page.title))
+        }
     }
 
     @ViewBuilder private func setting(_ label: String, _ symbol: String, _ page: (() -> AnyView)?) -> some View {
@@ -746,43 +793,139 @@ struct PairingOfflineOption: View {
 
 struct PairingTokenLinks: View {
     var language: CabinLanguage = .current
-    @Environment(\.openURL) private var openURL
     @Environment(\.dynamicTypeSize) private var typography
     @Environment(\.horizontalSizeClass) private var widthClass
 
+    private var hint: String {
+        language.select("Opens a web page.", "ウェブページが開きます。", "打开网页。", "開啟網頁。")
+    }
+
+    var terms: Page {
+        Page(title: language.select("Review SDK terms", "SDK利用規約を確認", "查看 SDK 条款", "檢視 SDK 條款"),
+             destination: URL(string: "https://gadgets.muse.ai/sdk-terms")!, identifier: "setup.sdkTerms", hint: hint)
+    }
+
+    var token: Page {
+        Page(title: language.select("Get your personal SDK token", "自分のSDKトークンを取得",
+                                    "获取个人 SDK 令牌", "取得個人 SDK 權杖"),
+             destination: URL(string: "https://gadgets.muse.ai/settings/sdk-tokens")!, identifier: "setup.getToken", hint: hint)
+    }
+
     var body: some View {
-        // Keep a single pair of controls when the form changes size. Each
-        // link owns its visible text, full touch target and accessibility name.
         let layout = typography.isAccessibilitySize || widthClass == .compact
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
             : AnyLayout(HStackLayout(spacing: 22))
         layout {
-            link(language.select("Review SDK terms", "SDK利用規約を確認", "查看 SDK 条款", "檢視 SDK 條款"),
-                 destination: URL(string: "https://gadgets.muse.ai/sdk-terms")!, id: "setup.sdkTerms")
-            link(language.select("Get your personal SDK token", "自分のSDKトークンを取得", "获取个人 SDK 令牌", "取得個人 SDK 權杖"),
-                 destination: URL(string: "https://gadgets.muse.ai/settings/sdk-tokens")!, id: "setup.getToken")
+            terms
+            token
         }
         .accessibilityElement(children: .contain)
     }
 
-    private func link(_ title: String, destination: URL, id: String) -> some View {
-        Link(destination: destination) {
-            Text(verbatim: title)
-                .lineLimit(nil)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
+    struct Page: UIViewRepresentable {
+        let title: String
+        let destination: URL
+        let identifier: String
+        let hint: String
+        @ScaledMetric(relativeTo: .body) var pointSize: CGFloat = 17
+
+        func makeUIView(context: Context) -> Control { Control(frame: .zero) }
+
+        func updateUIView(_ control: Control, context: Context) {
+            let open = context.environment.openURL
+            control.configure(self, pointSize: pointSize, enabled: context.environment.isEnabled) { open($0) }
         }
-        .buttonStyle(.borderless)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(verbatim: title))
-        .accessibilityHint(Text(verbatim: language.select("Opens a web page.", "ウェブページが開きます。",
-                                                        "打开网页。", "開啟網頁。")))
-        .accessibilityRemoveTraits(.isButton)
-        .accessibilityAddTraits(.isLink)
-        .accessibilityAction { openURL(destination) }
-        .accessibilityIdentifier(id)
+
+        func sizeThatFits(_ proposal: ProposedViewSize, uiView: Control, context: Context) -> CGSize? {
+            uiView.fitting(width: proposal.width)
+        }
+
+        static func dismantleUIView(_ control: Control, coordinator: ()) { control.retire() }
+    }
+
+    // Each destination owns one native accessibility element. A separate
+    // SwiftUI activation on a Link can also expose its backing button.
+    final class Control: UIControl {
+        private let caption = UILabel()
+        private var openPage: (() -> Void)?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isAccessibilityElement = true
+            caption.isAccessibilityElement = false
+            caption.isUserInteractionEnabled = false
+            caption.numberOfLines = 0
+            caption.textColor = tintColor
+            addSubview(caption)
+            addTarget(self, action: #selector(activatePage), for: .touchUpInside)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func configure(_ page: Page, pointSize: CGFloat, enabled: Bool, open: @escaping (URL) -> Void) {
+            let destination = page.destination
+            openPage = { open(destination) }
+            isEnabled = enabled
+            accessibilityTraits = enabled ? .link : [.link, .notEnabled]
+            accessibilityLabel = page.title
+            accessibilityIdentifier = page.identifier
+            accessibilityHint = page.hint
+            if caption.text != page.title || caption.font.pointSize != pointSize {
+                caption.text = page.title
+                caption.font = .systemFont(ofSize: pointSize)
+                invalidateIntrinsicContentSize()
+            }
+        }
+
+        func fitting(width: CGFloat?) -> CGSize {
+            let available = width.flatMap { $0.isFinite ? $0 : nil } ?? caption.intrinsicContentSize.width
+            let size = CGSize(width: max(44, available), height: CGFloat.greatestFiniteMagnitude)
+            return CGSize(width: size.width, height: max(44, ceil(caption.sizeThatFits(size).height)))
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            caption.frame = bounds
+        }
+
+        override func tintColorDidChange() {
+            super.tintColorDidChange()
+            caption.textColor = tintColor
+        }
+
+        override var isHighlighted: Bool {
+            didSet { caption.alpha = isHighlighted ? 0.55 : 1 }
+        }
+
+        override var canBecomeFocused: Bool { isEnabled }
+
+        override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            let activate = isFocused && presses.contains { press in
+                if press.type == .select { return true }
+                guard let key = press.key, key.modifierFlags.intersection([.control, .alternate, .command]).isEmpty else {
+                    return false
+                }
+                return key.keyCode == .keyboardReturnOrEnter || key.keyCode == .keyboardSpacebar
+            }
+            if activate { sendActions(for: .touchUpInside) }
+            else { super.pressesEnded(presses, with: event) }
+        }
+
+        @objc private func activatePage() {
+            guard isEnabled else { return }
+            openPage?()
+        }
+
+        override func accessibilityActivate() -> Bool {
+            guard isEnabled, openPage != nil else { return false }
+            sendActions(for: .touchUpInside)
+            return true
+        }
+
+        func retire() {
+            openPage = nil
+            isEnabled = false
+        }
     }
 }
 
