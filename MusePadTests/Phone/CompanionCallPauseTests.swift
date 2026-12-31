@@ -1,4 +1,7 @@
 import XCTest
+#if os(iOS)
+import Combine
+#endif
 @testable import MusePad
 
 final class CompanionCallPauseTests: XCTestCase {
@@ -243,6 +246,20 @@ final class CompanionCallPauseTests: XCTestCase {
         }
     }
 
+    func testActivityApprovalExplainsCallChecksAndHowToRetryInEveryLanguage() {
+        XCTAssertNil(CompanionPauseAccess.checkingCalls.session)
+        XCTAssertNil(CompanionPauseAccess.settingsUnavailable.session)
+        for language in CabinLanguage.allCases {
+            let waiting = CompanionPauseAccess.checkingCalls.explanation(in: language) ?? ""
+            let reopen = CompanionPauseAccess.settingsUnavailable.explanation(in: language) ?? ""
+            XCTAssertTrue(waiting.contains("iPad"))
+            XCTAssertTrue(waiting.contains(language.select("all calls have ended", "すべての通話が終わり", "所有通话结束", "所有通話結束")))
+            XCTAssertTrue(waiting.contains(language.select("check is complete", "確認が完了", "检查完成", "檢查完成")))
+            XCTAssertTrue(reopen.contains(language.select("Phone settings", "「スマートフォン」設定", "“手机”设置", "「手機」設定")))
+            XCTAssertNil(CompanionPauseAccess.ready(UUID()).explanation(in: language))
+        }
+    }
+
     func testInitialPairingAndReconnectionExplainDifferentIdentityChecks() {
         let first = PhoneConnectionGuide(registered: false)
         let saved = PhoneConnectionGuide(registered: true)
@@ -367,6 +384,59 @@ final class CompanionCallPauseTests: XCTestCase {
             XCTAssertFalse(bus.trustedDevicePresent)
             XCTAssertFalse(phone.radio.running)
         }
+    }
+
+    @MainActor func testActivityButtonWaitsForTheLastCallCheckEvenWithoutACardAndRequiresTheSameVisit() throws {
+        let source = RegistrationFixture()
+        let (room, phone) = source.makePhoneRoom()
+        let bus = room.bus
+        let visible = bus.conditions
+        let call = PhoneObservation(id: UUID(), outgoing: false, connected: true, held: false, ended: false)
+        source.current = [call]
+        let observe = try XCTUnwrap(source.changed)
+        observe(call)
+        phone.dismissCall(call.id)
+        var away = visible
+        away.foreground = false
+        bus.update(away)
+        source.current = []
+        bus.update(visible)
+        room.overlay = .settings
+        var sheet = visible
+        sheet.modal = true
+        bus.update(sheet)
+        phone.enterSettings(in: room)
+        let visit = try XCTUnwrap(phone.dialSettingsSession)
+        XCTAssertFalse(bus.phoneBusy || bus.phoneCardVisible)
+        XCTAssertTrue(phone.canReduceAccess)
+        XCTAssertEqual(phone.companionPauseAccess, .checkingCalls)
+        // Removing the old return card cannot end the separate audio check.
+        phone.disconnect()
+        XCTAssertTrue(phone.awaitingCallCheck)
+        XCTAssertFalse(phone.calls.hasPendingReturns)
+        XCTAssertEqual(phone.companionPauseAccess, .checkingCalls)
+        XCTAssertNil(phone.companionPauseAccess.session)
+
+        var updates = 0
+        let observation = phone.objectWillChange.sink { _ in updates += 1 }
+        phone.reconcileObservedCalls(at: ContinuousClock.now.advanced(by: .seconds(9)))
+        observation.cancel()
+        XCTAssertGreaterThan(updates, 0)
+        XCTAssertFalse(phone.awaitingCallCheck)
+        XCTAssertEqual(phone.companionPauseAccess, .ready(visit))
+        // The current OS snapshot can change before its callback arrives.
+        source.current = [call]
+        XCTAssertEqual(phone.companionPauseAccess, .checkingCalls)
+        source.current = []
+        room.overlay = nil
+        room.overlay = .settings
+        XCTAssertEqual(phone.companionPauseAccess, .settingsUnavailable)
+        phone.enterSettings(in: room)
+        XCTAssertNotEqual(room.accessSession, visit)
+        XCTAssertEqual(phone.companionPauseAccess, .ready(room.accessSession))
+        XCTAssertNil(phone.companionPause.scope)
+        XCTAssertNil(phone.radio.pauseRequest())
+        phone.leaveSettings()
     }
 
     @MainActor func testSavedTrustAndNotePermissionCannotEnableObservationWithoutLiveApproval() {

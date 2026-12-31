@@ -676,7 +676,13 @@ private final class PhoneRoomLifetime {
     }
 
     private func needsCallSnapshot(at now: ContinuousClock.Instant) -> Bool {
-        if !audioChecks.isEmpty { audioChecks = audioChecks.filter { now <= $0.value } }
+        if !audioChecks.isEmpty {
+            let remaining = audioChecks.filter { now <= $0.value }
+            // With no returning card, the last check can expire without
+            // another call event to refresh the permission button.
+            if remaining.isEmpty { objectWillChange.send() }
+            audioChecks = remaining
+        }
         return callWindow.monitoring || !audioChecks.isEmpty
     }
 
@@ -1251,9 +1257,14 @@ extension MusePhone {
         if companionPause.card != card { publishCall() }
     }
 
+    var companionPauseAccess: CompanionPauseAccess {
+        guard !localCallPriority else { return .checkingCalls }
+        guard companionPause.scope == nil, let settings = dialSettingsSession else { return .settingsUnavailable }
+        return .ready(settings)
+    }
+
     func requestCompanionPause(connection: UUID) {
-        guard let settings = dialSettingsSession, !localCallPriority,
-              companionConnection == connection, companionPause.scope == nil else { return }
+        guard let settings = companionPauseAccess.session, companionConnection == connection else { return }
         pauseOwner = registration
         pauseConnection = connection
         companionPause.request(settings: settings, limit: companionQuestionLimit)
