@@ -335,6 +335,83 @@ final class PairingOfflineTests: XCTestCase {
         XCTAssertEqual(example.bus.memo, "散歩の予定")
     }
 
+    @MainActor func testHiddenPhoneCallAllowsOfflineExitButOnlyANewVisitCanStartPairing() async throws {
+        for step in [PairingStep.token, .bluetooth] {
+            let example = try OfflinePairingRoom(.settings)
+            defer { example.close() }
+            let bus = example.bus
+            let room = example.room
+            let timer = room.timer
+            let oldVisit = RegistrationCallCheck(bus)
+            let oldButton = example.shown(step)
+            XCTAssertTrue(oldVisit.permits(bus))
+            bus.phoneBusy = true
+            room.sync()
+            XCTAssertNil(room.overlay)
+            XCTAssertFalse(bus.phoneCardVisible)
+            room.present(.setup)
+            room.showPairingPage(UUID(), session: room.accessSession)
+            XCTAssertEqual(room.overlay, .setup)
+            XCTAssertTrue(bus.registrationHeldForCall)
+            let held = RegistrationCallCheck(bus)
+            XCTAssertFalse(held.permits(bus))
+            XCTAssertFalse(example.review.request(in: bus))
+            example.leave(oldButton, from: step)
+            XCTAssertEqual(room.overlay, .setup)
+            example.leave(example.shown(step), from: step)
+            XCTAssertNil(room.overlay)
+            XCTAssertTrue(example.started.isEmpty)
+            XCTAssertEqual(example.draftsDiscarded, 1)
+            bus.phoneBusy = false
+            room.sync()
+            XCTAssertFalse(bus.registrationHeldForCall)
+            XCTAssertFalse(oldVisit.permits(bus) || held.permits(bus))
+            XCTAssertTrue(example.started.isEmpty)
+            XCTAssertEqual(bus.link.tokenSuffix, "••••")
+            XCTAssertEqual(bus.memo, "散歩の予定")
+            XCTAssertEqual(room.timer, timer)
+            room.present(.settings)
+            room.showPairingPage(UUID(), session: room.accessSession)
+            XCTAssertTrue(RegistrationCallCheck(bus).permits(bus))
+            XCTAssertTrue(example.started.isEmpty)
+            let started = try await example.start()
+            XCTAssertEqual(example.started, [started])
+            bus.stopPairing()
+            XCTAssertEqual(example.stopped, [started])
+            XCTAssertEqual(bus.link.tokenSuffix, "••••")
+            XCTAssertEqual(bus.memo, "散歩の予定")
+            XCTAssertEqual(room.timer, timer)
+        }
+    }
+
+    @MainActor func testRegistrationCallPauseNamesTheRecoveryStepsAtLargeTypeInFourLanguages() throws {
+        for language in CabinLanguage.allCases {
+            let notice = RegistrationCallHelp(language: language)
+            let message = notice.message
+            let token = language.select("save a token", "トークンの保存", "保存令牌", "儲存權杖")
+            let end = language.select("all calls to end", "すべての通話が終わる", "所有通话结束", "所有通話結束")
+            let release = language.select("manually release", "手動で解除", "手动解除", "手動解除")
+            let path = language.select("Settings → Phone", "「設定」→「スマートフォン」", "“设置”→“手机”", "「設定」→「手機」")
+            let retry = language.select("try again", "もう一度操作", "再试一次", "再試一次")
+            var remaining = message[...]
+            for step in [token, "Muse", end, "iPhone"] {
+                let range = try XCTUnwrap(remaining.range(of: step))
+                remaining = remaining[range.upperBound...]
+            }
+            let recovery = try XCTUnwrap(remaining.range(of: retry))
+            XCTAssertTrue(remaining[..<recovery.lowerBound].contains(release))
+            XCTAssertTrue(remaining[..<recovery.lowerBound].contains(path))
+            XCTAssertFalse(message.contains("Bluetooth"))
+            XCTAssertFalse(message.contains(language.select("passcode", "パスコード", "密码", "密碼")))
+            let host = UIHostingController(rootView: notice.environment(\.dynamicTypeSize, .accessibility5))
+            host.safeAreaRegions = []
+            let narrow = host.sizeThatFits(in: CGSize(width: 220, height: 6000))
+            let wide = host.sizeThatFits(in: CGSize(width: 600, height: 6000))
+            XCTAssertLessThanOrEqual(narrow.width, 220.5)
+            XCTAssertGreaterThan(narrow.height, wide.height)
+        }
+    }
+
     @MainActor func testRegistrationNoticeExplainsTimerAndReminderChoicesAtLargeTypeInFourLanguages() {
         let current = PairingReminderNotice().message
         XCTAssertTrue(current.contains(RoomSettings.pageTitle))

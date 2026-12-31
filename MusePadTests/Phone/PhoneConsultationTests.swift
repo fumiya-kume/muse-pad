@@ -254,6 +254,47 @@ extension PhoneConsultationTests {
         }
     }
 
+    @MainActor func testUnpairedCallNoteGuideDelaysMuseSetupUntilAllCallsEnd() throws {
+        let source = RegistrationFixture()
+        source.record?.owner = nil
+        let (bus, phone) = source.make(owner: nil)
+        var call = PhoneObservation(id: UUID(), outgoing: true, connected: true, held: false, ended: false)
+        source.current = [call]
+        source.changed?(call)
+        phone.dismissCall(call.id)
+        phone.enterSettings()
+        defer { phone.leaveSettings() }
+        bus.update(RoomConditions(foreground: true, modal: true, authorized: true, phoneBusy: true))
+        XCTAssertTrue(bus.phoneBusy)
+        XCTAssertFalse(bus.phoneCardVisible)
+        XCTAssertTrue(phone.canReduceAccess)
+        XCTAssertFalse(phone.canReadConsultation || phone.canConfigure)
+        for language in CabinLanguage.allCases {
+            let guide = try XCTUnwrap(phone.consultationGuide(in: language))
+            let end = language.select("all calls to end", "すべての通話が終わる", "所有通话结束", "所有通話結束")
+            let manual = language.select("manually release", "手動で解除", "手动解除", "手動解除")
+            let pair = language.select("Settings → Pair Muse", "「設定」→「Museと接続」", "“设置”→“配对 Muse”", "「設定」→「配對 Muse」")
+            let reset = language.select("won’t carry over", "引き継がれません", "不会保留", "不會保留")
+            var remaining = guide[...]
+            for step in [end, manual, pair, reset] {
+                let range = try XCTUnwrap(remaining.range(of: step))
+                remaining = remaining[range.upperBound...]
+            }
+        }
+        call.ended = true
+        source.current = []
+        source.changed?(call)
+        bus.update(RoomConditions(foreground: true, modal: true, authorized: true))
+        XCTAssertFalse(bus.phoneBusy)
+        XCTAssertTrue(phone.canConfigure)
+        XCTAssertFalse(phone.canReadConsultation || phone.radio.running || bus.link.sending)
+        XCTAssertNotNil(phone.archive.trust)
+        XCTAssertNil(phone.consultationOwner)
+        XCTAssertEqual(source.erases, 0)
+        let after = try XCTUnwrap(phone.consultationGuide(in: .current))
+        XCTAssertFalse(after.contains(CabinLanguage.current.select("manually release", "手動で解除", "手动解除", "手動解除")))
+    }
+
     @MainActor func testHiddenCallAndLockCannotExposeNotesOrLeaveTextInTheHistory() throws {
         let source = RegistrationFixture()
         let (bus, phone) = source.make()
