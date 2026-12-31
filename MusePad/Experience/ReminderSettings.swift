@@ -54,8 +54,29 @@ struct RoomReminderLink: View {
     }
 }
 
+private struct ReminderReadOnlyNotice: View {
+    let duringCall: Bool
+
+    var body: some View {
+        let text = duringCall
+            ? cabinText("Wait until the call ends to turn off a reminder, change its time or retry. If audio stays paused, check Settings → Phone.",
+                        "通話中は閲覧のみです。通知の停止・時刻の変更・再試行は通話後に行ってください。音声の一時停止が続く場合は「設定」→「スマートフォン」を確認してください。",
+                        "通话期间仅可查看。请在通话结束后关闭提醒、更改时间或重试。若音频仍暂停，请查看“设置”→“手机”。",
+                        "通話期間僅可檢視。請在通話結束後關閉提醒、更改時間或重試。若音訊仍暫停，請查看「設定」→「手機」。")
+            : cabinText("Reminders are read-only for now. Try again after the current task finishes.",
+                        "現在は閲覧のみです。進行中の操作が終わってから再試行してください。",
+                        "目前仅可查看提醒。请在当前操作结束后重试。",
+                        "目前僅可檢視提醒。請在目前操作結束後重試。")
+        Label(text, systemImage: duringCall ? "phone.fill" : "pause.circle")
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("reminders.readOnly")
+    }
+}
+
 struct ReminderSettings: View {
     @ObservedObject var reminders: RoomReminders
+    @EnvironmentObject private var bus: RoomBus
     @EnvironmentObject private var room: RoomController
     @Environment(\.openURL) private var openURL
     @State private var showingHours = false
@@ -66,22 +87,47 @@ struct ReminderSettings: View {
 
     static var title: String { cabinText("Local reminders", "このiPadの通知", "本机提醒", "本機提醒") }
 
-    private func toggle(_ kind: RoomReminderKind) -> some View {
+    @ViewBuilder private func toggle(_ kind: RoomReminderKind) -> some View {
         let enabled = reminders.choices[kind] != nil
-        return Toggle(isOn: Binding(get: { reminders.choices[kind] != nil },
-                                    set: { value in reminders.set(kind, enabled: value) })) {
+        Toggle(isOn: Binding(get: { reminders.choices[kind] != nil },
+                             set: { value in reminders.set(kind, enabled: value) })) {
             HStack {
                 Text(kind.label).fixedSize(horizontal: false, vertical: true)
                 if reminders.asking == kind { ProgressView() }
             }
             .frame(minHeight: 44)
         }
-        .disabled(!enabled && (reminders.asking != nil || reminders.access == .denied))
+        .disabled(!reminders.canSet(kind, enabled: !enabled))
         .accessibilityIdentifier("reminders." + kind.rawValue)
+
+        if let offer = reminders.permissionRetry, offer.kind == kind {
+            Text(cabinText(
+                "The notification permission request didn’t finish. This reminder is still off.",
+                "通知の許可を確認できませんでした。この通知はオフのままです。",
+                "未能完成通知权限请求。此提醒仍处于关闭状态。",
+                "未能完成通知權限要求。此提醒仍為關閉狀態。"))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("reminders.permissionError")
+            Button {
+                reminders.retryPermission(offer)
+            } label: {
+                Text(cabinText("Try turning on “\(kind.label)” again", "「\(kind.label)」をもう一度オンにする",
+                               "重试开启“\(kind.label)”", "重試開啟「\(kind.label)」"))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44)
+            }
+            .disabled(!reminders.canSet(kind, enabled: true))
+            .accessibilityIdentifier("reminders.retryPermission." + kind.rawValue)
+            .id(offer.id)
+        }
     }
 
     var body: some View {
+        let duringCall = bus.phoneBusy || bus.phoneCardVisible || bus.media.inCall
         Form {
+            if !reminders.editable {
+                Section { ReminderReadOnlyNotice(duringCall: duringCall) }
+            }
             Section {
                 Text(cabinText("Choose what MusePad can show when it is closed. Reminders may appear on the Lock Screen. They omit widget names, requests and messages.",
                                "アプリを閉じているときに受け取る通知を選べます。ロック画面にも表示される場合があります。ウィジェット名、依頼文、メッセージは含みません。",
@@ -101,16 +147,21 @@ struct ReminderSettings: View {
                 }
                 if reminders.access == .denied || reminders.access == .quiet {
                     Button(cabinText("Open notification settings", "通知設定を開く", "打开通知设置", "開啟通知設定")) {
+                        guard reminders.readyForAction else { return }
                         if let url = URL(string: UIApplication.openNotificationSettingsURLString) { openURL(url) }
-                    }.accessibilityIdentifier("reminders.settings")
+                    }
+                    .disabled(!reminders.readyForAction)
+                    .accessibilityIdentifier("reminders.settings")
                 }
                 if reminders.problem {
                     Text(cabinText("Some reminders could not be scheduled. Check notification settings and try again.",
                                    "一部の通知を登録できませんでした。通知設定を確認して再試行してください。",
                                    "部分提醒未能安排。请检查通知设置后重试。", "部分提醒無法排定。請檢查通知設定後再試。"))
                     Button(cabinText("Try again", "再試行", "重试", "重試")) {
-                        reminders.synchronize(force: true)
-                    }.accessibilityIdentifier("reminders.retry")
+                        reminders.retry()
+                    }
+                    .disabled(!reminders.readyForAction)
+                    .accessibilityIdentifier("reminders.retry")
                 }
             } footer: {
                 Text(cabinText("Reminders are silent. Focus, notification summaries and iPadOS settings may delay or hide them.",
@@ -140,12 +191,15 @@ struct ReminderSettings: View {
             Section {
                 toggle(.release)
                 let hour = ReminderHours.time(reminders.choices.hour)
-                ReminderButton(action: { showingHours = true }) {
+                ReminderButton(action: {
+                    if reminders.readyForAction { showingHours = true }
+                }) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(ReminderHours.title)
                         Text(verbatim: hour).monospacedDigit().foregroundStyle(.secondary)
                     }
                 }
+                .disabled(!reminders.readyForAction)
                 .accessibilityLabel(ReminderHours.title)
                 .accessibilityValue(hour)
                 .accessibilityIdentifier("reminders.hour")
@@ -160,7 +214,7 @@ struct ReminderSettings: View {
             ReminderHours(reminders: reminders, done: { showingHours = false })
         }
         .navigationTitle(Self.title)
-        .onAppear { reminders.synchronize(force: true) }
+        .onAppear { if reminders.editable { reminders.synchronize(force: true) } }
         .onDisappear { reminders.cancelPrompt() }
     }
 }
@@ -169,6 +223,7 @@ struct ReminderSettings: View {
 /// the selection unchanged. Only tapping an hour writes the preference.
 private struct ReminderHours: View {
     @ObservedObject var reminders: RoomReminders
+    @EnvironmentObject private var bus: RoomBus
     let done: () -> Void
 
     static var title: String { cabinText("Local time", "通知時刻（現地時間）", "当地时间", "當地時間") }
@@ -178,13 +233,13 @@ private struct ReminderHours: View {
     }
 
     var body: some View {
+        let duringCall = bus.phoneBusy || bus.phoneCardVisible || bus.media.inCall
         ScrollViewReader { reader in
             List(0..<24, id: \.self) { hour in
                 let selected = hour == reminders.choices.hour
                 let time = Self.time(hour)
                 Button {
-                    reminders.chooseHour(hour)
-                    done()
+                    if reminders.chooseHour(hour) { done() }
                 } label: {
                     HStack {
                         Text(verbatim: time).monospacedDigit()
@@ -199,11 +254,17 @@ private struct ReminderHours: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(!reminders.readyForAction)
                 .accessibilityLabel(time)
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier("reminders.hour.\(hour)")
             }
             .onAppear { reader.scrollTo(reminders.choices.hour, anchor: .center) }
+        }
+        .safeAreaInset(edge: .top) {
+            if !reminders.editable {
+                ReminderReadOnlyNotice(duringCall: duringCall).padding()
+            }
         }
         .navigationTitle(Self.title)
     }
