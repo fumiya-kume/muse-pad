@@ -108,6 +108,11 @@ struct LinkRecordingNotice: Equatable {
     let link: MuseLink
     @EnvironmentObject private var room: RoomController
     @State private var choosing = false
+    @State private var confirmConversion = false
+    @State private var converting = false
+    @State private var progress: Int?
+    @State private var sourceName: String?
+    @State private var selectionAccess: LinkTransferAccess?
     @State private var parts: [LinkRecordingPart] = []
     @State private var start = Date()
     @State private var duration = ""
@@ -135,11 +140,11 @@ struct LinkRecordingNotice: Equatable {
 
     private var selectionVisible: Bool {
         guard let owner else { return true }
-        return owner == bus.link.verifiedMediaOwner && owner == bus.conditions.owner &&
+        return selectionAccess?.revoked == false && owner == bus.link.verifiedMediaOwner && owner == bus.conditions.owner &&
             room.foreground && room.settingsAllowed && bus.chatAllowed && !bus.phoneBusy && !bus.phoneCardVisible
     }
 
-    var body: some View {
+    private var recordingForm: some View {
         Form {
             if let notice = LinkRecordingNotice.current(in: room) {
                 Section {
@@ -157,34 +162,61 @@ struct LinkRecordingNotice: Equatable {
             }
             if selectionVisible {
                 if let review { contents(review) }
-                else { editing.disabled(operation != nil || bus.recordingNotice?.finished == false) }
+                else if progress == nil { editing.disabled(operation != nil || bus.recordingNotice?.finished == false) }
                 if !status.isEmpty { Text(status) }
-                if operation != nil { ProgressView() }
+                if let progress {
+                    ProgressView(value: Double(progress), total: 100) {
+                        Text(cabinText("Converting on this iPad", "このiPadで変換中", "正在此 iPad 上转换", "正在這部 iPad 上轉換"))
+                    } currentValueLabel: {
+                        Text(verbatim: "\(progress)%").monospacedDigit()
+                    }.accessibilityIdentifier("recording.converting")
+                } else if operation != nil { ProgressView() }
                 if review == nil && (operation != nil || !parts.isEmpty) {
                     Button(cabinText("Cancel and discard selection", "取消して選択を破棄", "取消并清除所选文件", "取消並清除所選檔案"), role: .cancel) { clear() }
                 }
             }
         }
         .navigationTitle(cabinText("Call recording", "通話記録の提出", "提交通话录音", "提交通話錄音"))
-        .fileImporter(isPresented: $choosing, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
-            guard let urls = try? result.get(), !urls.isEmpty, owner != nil,
-                  owner == bus.link.verifiedMediaOwner, room.settingsAllowed, room.foreground else { return }
-            load(urls)
+        .privacySensitive()
+        .alert(cabinText("Convert a recording on this iPad?", "このiPadで通話記録を変換しますか？",
+                         "在此 iPad 上转换录音？", "要在這部 iPad 上轉換錄音嗎？"), isPresented: $confirmConversion) {
+            Button(cabinText("I have permission. Choose file", "許可を得たファイルを選ぶ",
+                             "我已获许可，选择文件", "我已獲許可，選擇檔案")) { choose(convert: true) }
+            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {}
+        } message: {
+            Text(cabinText(
+                "Only choose audio both parties have agreed you may use. MusePad will convert the file to mono Ogg Opus in memory and split it into parts. You can review or discard them before sending.",
+                "双方から使用の許可を得た音声だけを選んでください。端末のメモリ内でモノラルのOgg Opusに変換・分割します。送信前に内容を確認し、破棄することもできます。",
+                "请仅选择双方均同意使用的音频。MusePad 将在本机内存中转换为单声道 Ogg Opus 并分段。发送前可检查或舍弃片段。",
+                "請只選擇雙方均同意使用的音訊。MusePad 會在本機記憶體中轉為單聲道 Ogg Opus 並分段。傳送前可以檢查或捨棄片段。"))
         }
-        .onChange(of: parts.map(\.id)) { _, _ in permitted = false }
-        .onChange(of: duration) { _, _ in permitted = false }
-        .onChange(of: start) { _, _ in permitted = false }
-        .onChange(of: bus.link.owner) { _, _ in clear() }
-        .onChange(of: bus.link.verifiedMediaOwner) { _, current in
-            if let owner, owner != current { clear() }
+        .fileImporter(isPresented: $choosing, allowedContentTypes: converting ? [.mpeg4Audio, .wav] : [.data],
+                      allowsMultipleSelection: !converting) { [id = attempt, access = selectionAccess] result in
+            guard id == attempt, let access, access === selectionAccess, operation == nil else { return }
+            guard let urls = try? result.get(), !urls.isEmpty, selectionVisible, owner != nil,
+                  access.permits() else { clear(); return }
+            load(urls, access: access, convert: converting)
         }
-        .onChange(of: bus.conditions.foreground) { _, active in if !active && owner != nil { clear() } }
-        .onChange(of: bus.conditions.authorized) { _, active in if !active && owner != nil { clear() } }
-        .onChange(of: bus.chatPermissionRevision) { _, _ in clear() }
-        .onChange(of: bus.link.status) { _, state in if state != .ready { revokeReview() } }
-        .onChange(of: bus.link.selectionID) { _, _ in revokeReview() }
-        .onChange(of: bus.link.selection) { _, _ in revokeReview() }
-        .onDisappear { clear() }
+    }
+
+    var body: some View {
+        recordingForm
+            .onChange(of: parts.map(\.id)) { _, _ in permitted = false }
+            .onChange(of: duration) { _, _ in permitted = false }
+            .onChange(of: start) { _, _ in permitted = false }
+            .onChange(of: bus.link.owner) { _, _ in clear() }
+            .onChange(of: bus.link.verifiedMediaOwner) { _, current in
+                if let owner, owner != current { clear() }
+            }
+            .onChange(of: bus.conditions.foreground) { _, active in if !active && owner != nil { clear() } }
+            .onChange(of: bus.conditions.authorized) { _, active in if !active && owner != nil { clear() } }
+            .onChange(of: bus.chatPermissionRevision) { _, _ in clear() }
+            .onChange(of: bus.link.status) { _, state in if state != .ready { clear() } }
+            .onChange(of: bus.link.selectionID) { _, _ in clear() }
+            .onChange(of: bus.link.selection) { _, _ in clear() }
+            .onChange(of: bus.link.chatGeneration) { _, _ in clear() }
+            .onChange(of: selectionAccess?.revoked) { _, revoked in if revoked == true { clear() } }
+            .onDisappear { clear() }
     }
 
     private var minimumSeconds: Int {
@@ -193,16 +225,35 @@ struct LinkRecordingNotice: Equatable {
     }
 
     private var limitsText: String {
-        cabinText("Select existing Ogg Opus files from the first 64 minutes of one call, in order. Each file may be up to 8 minutes and 2 MiB. Up to 128 files and 32 MiB in total. MusePad leaves your originals intact and cannot record phone calls or read system call history.",
-                  "同じ通話の最初の64分以内に収まる既存のOgg Opus音声を順番に選んでください。1件8分・2 MiBまで、合計128件・32 MiBまでです。元のファイルは変更しません。MusePadは電話の録音やシステムの通話履歴の読み取りはできません。",
-                  "请按顺序选择同一次通话前 64 分钟内已有的 Ogg Opus 音频。每个文件不超过 8 分钟和 2 MiB，合计不超过 128 个文件和 32 MiB。MusePad 不会改动原文件，也无法录制电话通话或读取系统通话记录。",
-                  "請依序選擇同一次通話前 64 分鐘內已有的 Ogg Opus 音訊。每個檔案不超過 8 分鐘和 2 MiB，合計不超過 128 個檔案和 32 MiB。MusePad 不會改動原始檔案，也無法錄製電話通話或讀取系統通話記錄。")
+        cabinText("Use only the first 64 minutes of one call. Select one M4A or WAV up to 1 GiB for automatic splitting, or select existing Ogg Opus parts in order. Each submitted part must fit 8 minutes and 2 MiB, with up to 128 parts and 32 MiB total. Originals stay unchanged. MusePad cannot record system calls or read the system call log.",
+                  "同じ通話の最初の64分以内が対象です。自動分割するM4AかWAVを1件（1 GiBまで）、または既存のOgg Opusを順番に選びます。提出は1件8分・2 MiBまで、合計128件・32 MiBまでです。元のファイルは変更しません。電話の録音やシステムの通話履歴の読み取りはできません。",
+                  "仅限同一次通话的前 64 分钟。选择一个不超过 1 GiB 的 M4A 或 WAV 自动分段，或按顺序选择已有的 Ogg Opus 片段。提交的每段不超过 8 分钟、2 MiB，总计最多 128 段、32 MiB。原文件不会改变。MusePad 无法录制系统电话或读取系统通话记录。",
+                  "僅限同一次通話的前 64 分鐘。選擇一個不超過 1 GiB 的 M4A 或 WAV 自動分段，或依序選擇現有的 Ogg Opus 片段。提交的每段不超過 8 分鐘、2 MiB，合計最多 128 段、32 MiB。原始檔案不會改變。MusePad 無法錄製系統電話或讀取系統通話記錄。")
+    }
+
+    @ViewBuilder private var conversionSource: some View {
+        if let sourceName {
+            LabeledContent(cabinText("Original on this iPad", "端末内の元ファイル", "本机原文件", "本機原始檔案")) {
+                Text(verbatim: sourceName)
+            }
+            Text(cabinText("Only the listed mono Ogg Opus parts will be shared. The original filename stays here.",
+                           "送るのは一覧にあるモノラルのOgg Opusだけです。元のファイル名は送信しません。",
+                           "仅分享所列的单声道 Ogg Opus 片段。原文件名不会发送。",
+                           "只分享列出的單聲道 Ogg Opus 片段。原始檔名不會傳送。")).font(.footnote)
+        }
     }
 
     @ViewBuilder private var editing: some View {
         Section {
-            Button(cabinText("Verify and choose files", "本人確認してファイルを選ぶ", "验证身份并选择文件", "驗證身分並選擇檔案"), action: choose)
+            Button(cabinText("Verify and convert an M4A or WAV", "本人確認してM4A・WAVを変換",
+                             "验证身份并转换 M4A 或 WAV", "驗證身分並轉換 M4A 或 WAV")) { confirmConversion = true }
                 .disabled(!bus.chatAllowed || !room.settingsAllowed || bus.link.status != .ready)
+                .accessibilityIdentifier("recording.convert")
+            Button(cabinText("Verify and choose Ogg Opus files", "本人確認してOgg Opusを選ぶ",
+                             "验证身份并选择 Ogg Opus 文件", "驗證身分並選擇 Ogg Opus 檔案")) { choose(convert: false) }
+                .disabled(!bus.chatAllowed || !room.settingsAllowed || bus.link.status != .ready)
+                .accessibilityIdentifier("recording.ogg")
+            conversionSource
             ForEach(rows) { row in
                 HStack {
                     VStack(alignment: .leading) {
@@ -217,7 +268,10 @@ struct LinkRecordingNotice: Equatable {
                         } label: { Image(systemName: "arrow.up") }
                             .accessibilityLabel(cabinText("Move up", "上へ移動", "上移", "上移")).buttonStyle(.borderless)
                     }
-                    Button(role: .destructive) { parts.removeAll { $0.id == row.id } } label: {
+                    Button(role: .destructive) {
+                        parts.removeAll { $0.id == row.id }
+                        if parts.isEmpty { clear() }
+                    } label: {
                         Image(systemName: "minus.circle")
                     }.buttonStyle(.borderless).accessibilityLabel(cabinText("Remove", "一覧から外す", "移除", "移除"))
                 }
@@ -249,6 +303,7 @@ struct LinkRecordingNotice: Equatable {
 
     @ViewBuilder private func contents(_ item: LinkRecordingReview) -> some View {
         Section {
+            conversionSource
             LabeledContent(cabinText("Recipient", "相手", "接收方", "接收者"), value: bus.link.name)
             LabeledContent(cabinText("Chat", "会話先", "对话", "對話"), value: item.destination.label)
             Text(cabinText("These files will be shared in this chat. We ask the recipient to delete copies after use. Remote deletion is not guaranteed and summaries may remain. Receiving a file does not confirm transcription.",
@@ -276,7 +331,7 @@ struct LinkRecordingNotice: Equatable {
         }
     }
 
-    private func choose() {
+    private func choose(convert: Bool) {
         clear()
         let id = attempt
         let binding = bus.link.verifiedMediaOwner
@@ -288,45 +343,97 @@ struct LinkRecordingNotice: Equatable {
                 if attempt == id { status = cabinText("Verify your identity first.", "先に本人確認を完了してください。", "请先验证身份。", "請先驗證身分。") }
                 return
             }
+            do {
+                let chat = try link.chats.destination()
+                // Keep one non-renewable authorization from the picker through
+                // the last packet. An interrupted selection cannot be rebound.
+                selectionAccess = try link.transferAccess(.chat(chat, ""), in: room)
+            } catch {
+                status = cabinText("Check the connection and chat.", "接続と会話先を確認してください。", "请检查连接和目标对话。", "請檢查連線和目標對話。")
+                return
+            }
             owner = binding
+            converting = convert
             choosing = true
         }
     }
 
-    private func load(_ urls: [URL]) {
+    private func load(_ urls: [URL], access: LinkTransferAccess, convert: Bool) {
         let id = attempt
         operation = Task { @MainActor in
-            defer { if attempt == id { operation = nil } }
-            do {
-                guard urls.count <= LinkRecordingLimits.files else { throw LinkFailure.tooLarge }
-                var selected: [LinkRecordingPart] = []
-                var limits = LinkRecordingLimits()
-                for url in urls {
-                    try Task.checkCancellation()
-                    let file = try await LinkRecordingPart.read(url, maximum: min(LinkRecordingLimits.part, limits.remaining))
-                    try limits.include(file)
-                    selected.append(file)
+            defer {
+                if attempt == id {
+                    operation = nil
+                    progress = nil
                 }
-                guard !Task.isCancelled, id == attempt, room.foreground, room.settingsAllowed,
-                      owner != nil, owner == bus.link.verifiedMediaOwner else { return }
+            }
+            do {
+                guard !urls.isEmpty, urls.count <= LinkRecordingLimits.files else { throw LinkFailure.tooLarge }
+                var selected: [LinkRecordingPart] = []
+                if convert {
+                    guard urls.count == 1, let url = urls.first else { throw LinkFailure.invalid }
+                    selected = try await LinkRecordingConversion.read(url) { value in
+                        guard !Task.isCancelled, attempt == id, access === selectionAccess, access.permits(),
+                              selectionVisible, !bus.link.sending else { return false }
+                        let percent = Int(100 * value)
+                        if progress != percent { progress = percent }
+                        return true
+                    }
+                } else {
+                    var limits = LinkRecordingLimits()
+                    for url in urls {
+                        try Task.checkCancellation()
+                        guard attempt == id, access.permits() else { throw LinkFailure.refused }
+                        let file = try await LinkRecordingPart.read(url, maximum: min(LinkRecordingLimits.part, limits.remaining))
+                        try limits.include(file)
+                        selected.append(file)
+                    }
+                }
+                try Task.checkCancellation()
+                guard attempt == id, access === selectionAccess, access.permits(), selectionVisible,
+                      owner != nil, owner == bus.link.verifiedMediaOwner else { throw LinkFailure.refused }
+                sourceName = convert ? urls.first?.lastPathComponent : nil
                 parts = selected
                 status = ""
             } catch {
-                if attempt == id {
-                    status = cabinText("Nothing was selected. Check the format, length and size of each file and the totals. ",
+                guard attempt == id else { return }
+                clear()
+                if error is CancellationError { return }
+                if (error as? LinkFailure) == .storage {
+                    status = cabinText("This file could not be opened. Check access in Files and choose it again.",
+                                       "ファイルを開けません。「ファイル」でアクセスを確認し、選び直してください。",
+                                       "无法打开文件。请在“文件”中检查访问权限并重新选择。",
+                                       "無法開啟檔案。請在「檔案」中檢查取用權限並重新選擇。")
+                } else if (error as? LinkFailure) == .refused {
+                    status = cabinText("Access changed. Review the destination and choose again.",
+                                       "アクセス状況が変わりました。提出先を確認し、選び直してください。",
+                                       "访问权限已更改。请核对接收方并重新选择。",
+                                       "取用權限已變更。請核對接收者並重新選擇。")
+                } else if convert, (error as? LinkFailure) == .unavailable {
+                    status = cabinText("This iPad could not convert the audio. You can still choose existing Ogg Opus parts.",
+                                       "このiPadで音声を変換できませんでした。既存のOgg Opusを選ぶ方法もあります。",
+                                       "此 iPad 无法转换音频。仍可选择已有的 Ogg Opus 片段。",
+                                       "這部 iPad 無法轉換音訊。仍可選擇現有的 Ogg Opus 片段。")
+                } else if convert {
+                    status = cabinText("Choose an unprotected M4A or WAV with one mono or stereo audio track at 8–96 kHz. Check its length and size.",
+                                       "保護されていない、音声1トラック（モノラルまたはステレオ、8〜96 kHz）のM4A・WAVを選び、長さと容量も確認してください。",
+                                       "请选择未受保护的 M4A 或 WAV，需为单条单声道或立体声音轨，采样率 8–96 kHz。请检查时长和大小。",
+                                       "請選擇未受保護的 M4A 或 WAV，需為單條單聲道或立體聲音軌，取樣率 8–96 kHz。請檢查長度和大小。")
+                } else {
+                    status = cabinText("Nothing was selected. Check the format, length and size of each file and the totals.",
                                        "選択を取りやめました。各ファイルの形式・長さ・容量と全体の合計を確認してください。",
                                        "未选择任何文件。请检查各文件的格式、时长、大小及合计。",
-                                       "未選取任何檔案。請檢查各檔案的格式、長度、大小及總計。") + limitsText
+                                       "未選取任何檔案。請檢查各檔案的格式、長度、大小及總計。")
                 }
             }
         }
     }
 
     private func prepare() {
-        guard permitted, let owner, owner == bus.link.verifiedMediaOwner, let seconds = Int(duration) else { return }
+        guard permitted, operation == nil, let owner, owner == bus.link.verifiedMediaOwner,
+              let seconds = Int(duration), let access = selectionAccess, access.permits() else { return }
         do {
             let chat = try link.chats.destination()
-            let access = try link.transferAccess(.chat(chat, ""), in: room)
             review = try LinkRecordingReview(parts: parts, date: start, seconds: seconds, owner: owner,
                                              destination: chat, client: link.chats.client(), access: access)
             // The review is now the sole owner of the selected files.
@@ -343,11 +450,7 @@ struct LinkRecordingNotice: Equatable {
         }, completion: {
             guard attempt == id else { return }
             operation = nil
-            review = nil
-            owner = nil
-            permitted = false
-            duration = ""
-            start = .now
+            clear()
         })
         if operation == nil { clear() }
     }
@@ -362,6 +465,12 @@ struct LinkRecordingNotice: Equatable {
         operation = nil
         review?.revoke()
         review = nil
+        selectionAccess?.invalidate()
+        selectionAccess = nil
+        progress = nil
+        sourceName = nil
+        converting = false
+        confirmConversion = false
         parts = []
         owner = nil
         permitted = false

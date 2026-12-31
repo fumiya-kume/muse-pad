@@ -170,3 +170,99 @@ enum LinkOggOpus {
         return value
     }
 }
+
+extension LinkOggOpus {
+    /// One independently encoded, mono Opus stream. Only the platform codec
+    /// produces packets. Group complete packets so even a last, trimmed packet
+    /// can end on an ordinary page, without any continuation across files.
+    struct Writer {
+        static let frame = 960
+        private static let maximumPacket = 1_275
+        private static let pageSize = 40 // At most 6 lacing values per packet.
+        private let serial = UInt32.random(in: 1...UInt32.max)
+        private var pages = Data()
+        private var pending = [UInt8]()
+        private var lengths = [UInt8]()
+        private var sequence = 2
+        private(set) var packets = 0
+
+        private static func little(_ n: Int, count: Int = 4) -> [UInt8] {
+            (0..<count).map { UInt8(truncatingIfNeeded: n >> (8 * $0)) }
+        }
+
+        private static let vendor = Array("MusePad".utf8)
+        private static var headerBytes: Int { 28 + 19 + 28 + 16 + vendor.count }
+
+        private func page(number: Int, position: Int, flags: UInt8, lacing: [UInt8],
+                          body: [UInt8]) -> [UInt8] {
+            var page = Array("OggS".utf8)
+            page += [0, flags]
+            page += Self.little(position, count: 8)
+            page += Self.little(Int(serial))
+            page += Self.little(number)
+            page += [0, 0, 0, 0, UInt8(lacing.count)]
+            page += lacing
+            page += body
+            let crc = LinkOggOpus.checksum(page, 0, page.count)
+            page.replaceSubrange(22..<26, with: Self.little(Int(crc)))
+            return page
+        }
+
+        /// Reserve enough room for every still-buffered codec packet, including
+        /// priming, before taking the next source frames. The actual output is
+        /// checked again after framing. No partial attachment can be emitted.
+        func fits(samples: Int, priming: Int) -> Bool {
+            guard (1...LinkOggOpus.partSamples).contains(samples), (0...65_535).contains(priming) else {
+                return false
+            }
+            let required = (samples + priming + Self.frame - 1) / Self.frame
+            let future = max(0, required - packets)
+            let current = pages.count + Self.headerBytes + lengths.count + pending.count + (pending.isEmpty ? 0 : 27)
+            return current + future * (Self.maximumPacket + 6 + 27) <= LinkRecordingLimits.part
+        }
+
+        mutating func append(_ packet: Data) throws {
+            try Task.checkCancellation()
+            guard let first = packet.first, first & 4 == 0, packet.count <= Self.maximumPacket,
+                  try LinkOggOpus.packetSamples(Array(packet)) == Self.frame else { throw LinkFailure.invalid }
+            if packets > 0 && packets.isMultiple(of: Self.pageSize) {
+                pages.append(contentsOf: page(number: sequence, position: packets * Self.frame,
+                                              flags: 0, lacing: lengths, body: pending))
+                pending.removeAll(keepingCapacity: true)
+                lengths.removeAll(keepingCapacity: true)
+                sequence += 1
+            }
+            // Exact multiples of 255 require the trailing zero as well.
+            lengths += repeatElement(255, count: packet.count / 255)
+            lengths.append(UInt8(packet.count % 255))
+            pending.append(contentsOf: packet)
+            packets += 1
+            guard pages.count + pending.count + lengths.count + Self.headerBytes + 27 <= LinkRecordingLimits.part else {
+                throw LinkFailure.tooLarge
+            }
+        }
+
+        func finish(samples: Int, priming: Int) throws -> Data {
+            try Task.checkCancellation()
+            guard fits(samples: samples, priming: priming), packets > 0,
+                  (packets - 1) * Self.frame < samples + priming, samples + priming <= packets * Self.frame
+            else { throw LinkFailure.invalid }
+            var head = Array("OpusHead".utf8)
+            head += [1, 1]
+            head += Self.little(priming, count: 2)
+            head += Self.little(LinkOggOpus.rate)
+            head += [0, 0, 0]
+            var tags = Array("OpusTags".utf8)
+            tags += Self.little(Self.vendor.count)
+            tags += Self.vendor
+            tags += Self.little(0)
+            var file = Data(page(number: 0, position: 0, flags: 2, lacing: [UInt8(head.count)], body: head))
+            file.append(contentsOf: page(number: 1, position: 0, flags: 0, lacing: [UInt8(tags.count)], body: tags))
+            file.append(pages)
+            file.append(contentsOf: page(number: sequence, position: samples + priming,
+                                         flags: 4, lacing: lengths, body: pending))
+            guard file.count <= LinkRecordingLimits.part else { throw LinkFailure.tooLarge }
+            return file
+        }
+    }
+}

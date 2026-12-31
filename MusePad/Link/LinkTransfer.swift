@@ -232,9 +232,10 @@ extension MuseLink {
                           systemImage: "waveform.badge.plus")
                 }
             } footer: {
-                Text(cabinText("For existing Ogg Opus audio only. Choose the files and review the call details and destination separately.",
-                               "お持ちのOgg Opus音声専用です。ファイルを選び、日時・長さと会話先を確認してから送ります。",
-                          "仅限已有的 Ogg Opus 音频。选择文件后，请单独核对通话详情和接收方。", "僅限已有的 Ogg Opus 音訊。選擇檔案後，請另外核對通話詳情和接收者。"))
+                Text(cabinText("Convert a saved M4A or WAV on this iPad, or select Ogg Opus files. Review the recording and destination before sharing.",
+                               "保存済みのM4A・WAVをこのiPadで変換するか、Ogg Opusを選びます。記録の内容と会話先を確認してから共有できます。",
+                               "在此 iPad 上转换已保存的 M4A 或 WAV，或选择 Ogg Opus 文件。分享前请核对录音内容和接收方。",
+                               "在這部 iPad 上轉換已儲存的 M4A 或 WAV，或選擇 Ogg Opus 檔案。分享前請核對錄音內容與接收者。"))
             }
             Section {
                 Button {
