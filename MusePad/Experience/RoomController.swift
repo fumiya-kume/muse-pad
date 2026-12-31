@@ -176,7 +176,7 @@ enum NativeCard {
     @Published var compactSecondary = false
     @Published var expired = false
     private var activity = RoomInactivity()
-    private var awakeAtDeparture = false
+    private var restAtDeparture: CabinRest?
     private(set) var reviewTimer = RoomReviewTimer()
     private var reviewTask: Task<Void, Never>?
     private(set) var idleDeadline: Date?
@@ -692,7 +692,7 @@ enum NativeCard {
         // Capture the first departure, including active → inactive → background.
         // A temporary interruption over a resting room does not count as awake.
         if foreground, phase != .active || !protectedData {
-            awakeAtDeparture = underlyingRest == .awake
+            restAtDeparture = underlyingRest
         }
         if !protectedData { reminders.retireTap() }
         if !protectedData || phase == .background || (foreground && phase != .active) {
@@ -720,13 +720,14 @@ enum NativeCard {
             sync()
             return
         }
-        let returningAwake = awakeAtDeparture && underlyingRest == .awake
-        awakeAtDeparture = false
+        let returningAwake = restAtDeparture == .awake && underlyingRest == .awake
+        let returningAsleep = restAtDeparture == .automatic && underlyingRest == .automatic
+        restAtDeparture = nil
         protection.reload()
         bus.passcodeSet = protection.configured
         now = .now
         sync()
-        scheduleExpiry()
+        scheduleExpiry(returningAsleep: returningAsleep)
         reminders.synchronize(force: true)
         handleIdle(returningAwake: returningAwake)
     }
@@ -1058,7 +1059,7 @@ enum NativeCard {
         case .stay: break
         case .recenter: resumeSchedule()
         case .dim:
-            if returningAwake { reminders.dimmingOnReturn() }
+            if returningAwake { reminders.recordReturn(.dimmed) }
             sleep(manual: false)
         }
         planIdle()
@@ -1556,7 +1557,7 @@ enum NativeCard {
         reminders.clockChanged()
     }
 
-    private func scheduleExpiry() {
+    private func scheduleExpiry(returningAsleep: Bool = false) {
         expiryTask?.cancel()
         // Report each end once, even when the finished timer stays on its
         // card through several departures. Resetting it arms the next run.
@@ -1564,9 +1565,12 @@ enum NativeCard {
         let delay = end.timeIntervalSinceNow
         if delay <= 0 {
             expired = true
-            // Timer feedback is automatic. It does not supersede the tap
-            // which may still be waiting for notification authorization.
-            if resting == .automatic { resumeFromRest() }
+            // Keep the finished state on the card. Changing rest under a
+            // decision or its PIN would cancel the owner's pending answer.
+            if resting == .automatic, !deciding, overlay == nil, !bus.phoneBusy, !bus.phoneCardVisible {
+                if returningAsleep { reminders.recordReturn(.timerWake) }
+                resumeFromRest()
+            }
             return
         }
         expiryTask = Task { [weak self] in

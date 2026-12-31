@@ -94,12 +94,16 @@ enum RoomReminderAccess: Equatable {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
     }
 
-    // The notification response can arrive on either side of activation.
-    // Only the dim caused by that activation may be lifted by a daily tap.
+    // A response can arrive on either side of activation. Preserve the
+    // distinction between a new dim and a timer lifting an existing rest.
+    enum RestChange { case dimmed, timerWake }
+
     private struct DailyReturn {
+        let change: RestChange
         let receipt: UUID
         let session: UUID
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        var rest: CabinRest { change == .dimmed ? .automatic : .awake }
     }
 
     // A permission request that threw is neither a denial nor a scheduled
@@ -133,6 +137,7 @@ enum RoomReminderAccess: Equatable {
     private var tap: Tap?
     private var routing: Task<Void, Never>?
     private var dailyReturn: DailyReturn?
+    var hasPendingResponse: Bool { tap != nil || routing != nil }
 
     init(defaults: UserDefaults, center: RoomReminderCenter? = nil) {
         self.defaults = defaults
@@ -179,7 +184,7 @@ enum RoomReminderAccess: Equatable {
     /// lock is not an owner switch and must not erase the saved preferences.
     func synchronize(force: Bool = false) {
         guard center != nil, let room else { return }
-        if let dailyReturn, !active || room.resting != .automatic || room.protecting ||
+        if let dailyReturn, !active || room.resting != dailyReturn.rest || room.protecting ||
             dailyReturn.session != room.accessSession || dailyReturn.deadline < .now {
             self.dailyReturn = nil
         }
@@ -466,11 +471,11 @@ enum RoomReminderAccess: Equatable {
         }
     }
 
-    func dimmingOnReturn() {
-        guard active, let room, room.underlyingRest == .awake, !room.ownerRestPending, !room.protecting,
+    func recordReturn(_ change: RestChange) {
+        guard active, let room, !room.ownerRestPending, !room.protecting,
               room.currentConditions().allowsReleaseTransition(on: room.bus),
               let receipt = choices[.release] else { return }
-        dailyReturn = DailyReturn(receipt: receipt, session: room.accessSession)
+        dailyReturn = DailyReturn(change: change, receipt: receipt, session: room.accessSession)
     }
 
     private func cancelRouting() {
@@ -496,11 +501,16 @@ enum RoomReminderAccess: Equatable {
         guard active, !room.ownerRestPending, tap.session == room.accessSession, !room.protecting,
               room.currentConditions().allowsReleaseTransition(on: room.bus) else { return false }
         switch room.underlyingRest {
-        case .awake: return true
+        case .awake:
+            // An elapsed timer can wake a previously sleeping room. A
+            // late daily response must not take over that same return.
+            if dailyReturn?.change == .timerWake { return destination(tap, in: room) == .timer }
+            return true
         case .automatic:
             let kind = destination(tap, in: room)
             if kind == .timer { return true }
-            guard kind == .release, room.resting == .automatic, let dailyReturn else { return false }
+            guard kind == .release, room.resting == .automatic, let dailyReturn,
+                  dailyReturn.change == .dimmed else { return false }
             return dailyReturn.session == tap.session && dailyReturn.receipt == tap.receipt &&
                 dailyReturn.deadline >= .now
         case .manual: return false

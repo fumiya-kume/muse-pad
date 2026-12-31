@@ -1,4 +1,5 @@
 #if os(iOS)
+import Combine
 import SwiftUI
 import XCTest
 @testable import MusePad
@@ -6,8 +7,8 @@ import XCTest
 final class RoomAccessTests: XCTestCase {
     /// Exercise the real room, sheet and decision lifecycle without mounting
     /// an account, spawning foreground services or prompting for permissions.
-    @MainActor private func makeRoom() -> RoomController {
-        let room = RoomController(installFeatures: { _, _ in })
+    @MainActor private func makeRoom(defaults: UserDefaults = .standard) -> RoomController {
+        let room = RoomController(defaults: defaults, installFeatures: { _, _ in })
         let bus = room.bus
         bus.link.owner = "local-fixture"
         bus.link.status = .ready
@@ -573,6 +574,77 @@ extension RoomAccessTests {
 
 #if os(iOS)
 extension RoomAccessTests {
+    @MainActor func testTimerEndsOnceWithoutAnsweringOrDismissingAQuestionOverRest() async throws {
+        for manual in [true, false] {
+            for pin in [true, false] {
+                for answer in [true, false] {
+                    let name = "MusePadTests." + UUID().uuidString
+                    let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+                    defer { defaults.removePersistentDomain(forName: name) }
+                    let room = makeRoom(defaults: defaults)
+                    defer { room.phaseChanged(.background, protectedData: true) }
+                    room.bus.passcodeSet = pin
+                    room.timer.start(at: .now)
+                    room.sleep(manual: manual)
+                    let initial = room.bus.conditions
+                    let (id, result) = try await request(room)
+                    let question = try XCTUnwrap(room.approval)
+                    let screen = room.accessSession
+                    let field = room.unlockTarget
+                    let reviewLimit = room.reviewTimer.deadline
+                    XCTAssertEqual(field != nil, pin)
+                    var reports = 0
+                    let observation = room.$expired.sink { if $0 { reports += 1 } }
+                    defer { observation.cancel() }
+
+                    // Move the timer end across the present without changing
+                    // either of the two clocks protecting this question.
+                    var elapsed = CabinTimer()
+                    elapsed.start(at: Date.now.addingTimeInterval(-600))
+                    room.timer = elapsed
+                    room.clockChanged()
+                    room.sync()
+                    XCTAssertTrue(room.expired)
+                    XCTAssertEqual(reports, 1)
+                    XCTAssertEqual(room.resting, manual ? .manual : .automatic)
+                    XCTAssertEqual(room.overlay, .consent)
+                    XCTAssertEqual(room.accessSession, screen)
+                    XCTAssertEqual(room.unlockTarget, field)
+                    XCTAssertEqual(room.approval?.id, id)
+                    XCTAssertEqual(room.approval?.limit, question.limit)
+                    XCTAssertEqual(room.approval?.deadline, question.deadline)
+                    XCTAssertEqual(room.reviewTimer.deadline, reviewLimit)
+                    XCTAssertTrue(room.bus.conditions.pendingDecision && room.bus.conditions.holdInput)
+                    XCTAssertFalse(room.unlocked)
+                    if answer {
+                        if let field { XCTAssertTrue(room.acceptUnlock(field)) }
+                        room.answerReview(true, id: id)
+                    } else {
+                        room.expireApproval(id: id, at: question.limit)
+                        if let field { XCTAssertFalse(room.acceptUnlock(field)) }
+                        room.answerReview(true, id: id)
+                    }
+                    let allowed = await result.value
+                    XCTAssertEqual(allowed, answer)
+                    room.sync()
+                    XCTAssertNil(room.approval)
+                    XCTAssertNil(room.overlay)
+                    XCTAssertFalse(room.unlocked)
+                    if !answer {
+                        XCTAssertEqual(room.bus.conditions, initial)
+                        XCTAssertTrue(room.restingCoverVisible)
+                        room.phaseChanged(.inactive, protectedData: true)
+                        room.phaseChanged(.active, protectedData: true)
+                        XCTAssertEqual(room.resting, manual ? .manual : .automatic)
+                    }
+                    XCTAssertTrue(room.expired)
+                    XCTAssertEqual(room.timer, elapsed)
+                    XCTAssertEqual(reports, 1)
+                }
+            }
+        }
+    }
+
     @MainActor func testNotesArrivingDuringSleepingConsentNeitherDismissNorExtendTheQuestion() async throws {
         for manual in [true, false] {
             for notesFirst in [true, false] {

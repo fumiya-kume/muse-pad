@@ -675,6 +675,68 @@ final class RoomReminderServiceTests: XCTestCase {
         }
     }
 
+    /// A later wake or tap would cancel any lingering route. Inspect both the
+    /// queued response and the actual permission reads before doing either.
+    @MainActor private func checkScheduleOnly(_ room: RoomController, _ center: Center, after baseline: Int,
+                                              file: StaticString = #filePath, line: UInt = #line) async {
+        let session = room.accessSession
+        XCTAssertFalse(room.reminders.hasPendingResponse, file: file, line: line)
+        XCTAssertNil(room.overlay, file: file, line: line)
+        await waitFor({ !center.pendingReads.isEmpty }, file: file, line: line)
+        let reads = Set(center.pendingReads.keys)
+        XCTAssertEqual(reads, Set([baseline + 1]), file: file, line: line)
+        center.finishReads()
+        await waitFor({ reads.isSubset(of: center.completedReads) && !room.reminders.hasPendingResponse },
+                      file: file, line: line)
+        XCTAssertEqual(center.reads, baseline + 1, file: file, line: line)
+        XCTAssertEqual(room.accessSession, session, file: file, line: line)
+        XCTAssertNil(room.overlay, file: file, line: line)
+        XCTAssertNil(room.unlockTarget, file: file, line: line)
+    }
+
+    @MainActor func testFirstExpiryFromPriorRestTakesPriorityOverDailyTapAcrossActivation() async throws {
+        for phase in TapPhase.allCases {
+            let name = "MusePadTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let center = Center()
+            let (room, _, daily, _) = try await backgroundTimer(center, defaults: defaults)
+            defer { center.finishReads(); room.phaseChanged(.background, protectedData: true) }
+            let original = room.timer
+            let before = center.reads
+            center.holdAccess = true
+            let delivery = Date.now
+            phase.restore(room) {
+                room.reminders.receive(id: daily.id, receipt: daily.receipt, delivered: delivery)
+            }
+            room.bus.passcodeSet = true
+            await checkScheduleOnly(room, center, after: before)
+            XCTAssertTrue(room.expired)
+            XCTAssertEqual(room.timer, original)
+            XCTAssertEqual(room.resting, .awake)
+            XCTAssertNil(room.bus.selectedWidget)
+
+            // A later decision is independent of the return that reported
+            // expiry. The same grant still needs normal owner verification.
+            switch phase {
+            case .beforeDirectActivation, .afterDirectActivation:
+                room.open(NativeCard.today)
+            case .beforeInactive, .duringInactive, .afterInactiveAndActive:
+                room.phaseChanged(.inactive, protectedData: true)
+                room.phaseChanged(.active, protectedData: true)
+                room.bus.passcodeSet = true
+            }
+            room.reminders.receive(id: daily.id, receipt: daily.receipt, delivered: .now)
+            await waitFor { room.overlay == .unlock }
+            XCTAssertEqual(room.unlockTarget?.destination, .updates)
+            XCTAssertFalse(room.settingsAllowed)
+            XCTAssertEqual(room.timer, original)
+            XCTAssertEqual(room.releases.state, .initial)
+            XCTAssertFalse(room.bus.media.capturing || room.inConversation)
+            XCTAssertEqual(center.requests, 0)
+        }
+    }
+
     @MainActor func testReportedTimerExpiryDoesNotWakeTheRoomAgainForADailyReminder() async throws {
         for phase in [TapPhase.beforeInactive, .afterInactiveAndActive] {
             let name = "MusePadTests." + UUID().uuidString
@@ -695,14 +757,12 @@ final class RoomReminderServiceTests: XCTestCase {
             XCTAssertEqual(room.resting, .automatic)
 
             // Returning with the same deadline cannot make this a new expiry.
+            let before = center.reads
             center.holdAccess = true
             phase.restore(room) {
                 room.reminders.receive(id: daily.id, receipt: daily.receipt, delivered: .now)
             }
-            await waitFor { !center.pendingReads.isEmpty }
-            let reads = Set(center.pendingReads.keys)
-            center.finishReads()
-            await waitFor { reads.isSubset(of: center.completedReads) }
+            await checkScheduleOnly(room, center, after: before)
             XCTAssertEqual(room.resting, .automatic)
             XCTAssertTrue(room.expired)
             XCTAssertEqual(room.timer, original)
@@ -756,11 +816,7 @@ final class RoomReminderServiceTests: XCTestCase {
         XCTAssertTrue(room.expired)
         XCTAssertEqual(room.resting, .automatic)
         room.reminders.receive(id: oldTimer.id, receipt: oldTimer.receipt, delivered: end)
-        await waitFor { !center.pendingReads.isEmpty }
-        let reads = Set(center.pendingReads.keys)
-        center.finishReads()
-        await waitFor { reads.isSubset(of: center.completedReads) }
-        XCTAssertEqual(center.reads, before + 1, "A retired timer cannot request navigation")
+        await checkScheduleOnly(room, center, after: before)
         XCTAssertEqual(room.resting, .automatic)
         XCTAssertNil(room.bus.selectedWidget)
 
@@ -895,6 +951,7 @@ final class RoomReminderServiceTests: XCTestCase {
         enum Block: CaseIterable { case oldDelivery, oldReceipt, denied, call, lock, card }
         for block in Block.allCases {
             try await withBackgroundReminder(.release, minutes: 11) { room, center, tap in
+                let before = center.reads
                 center.holdAccess = true
                 let daily = try XCTUnwrap(center.scheduled.values.first { $0.kind == .release })
                 TapPhase.afterInactiveAndActive.restore(room) {
@@ -910,7 +967,9 @@ final class RoomReminderServiceTests: XCTestCase {
                 // The schedule always checks authorization. A valid tap also
                 // needs a read, which we hold until the interruption occurs.
                 let stale = block == .oldDelivery || block == .oldReceipt
-                await self.waitFor { center.pendingReads.count >= (stale ? 1 : 2) }
+                let expected = stale ? 1 : 2
+                XCTAssertEqual(room.reminders.hasPendingResponse, !stale)
+                await self.waitFor { center.pendingReads.count == expected }
                 XCTAssertNil(room.overlay)
                 switch block {
                 case .denied: center.status = .denied
@@ -926,7 +985,8 @@ final class RoomReminderServiceTests: XCTestCase {
                 let visit = room.cardVisit
                 let reads = Set(center.pendingReads.keys)
                 center.finishReads()
-                await self.waitFor { reads.isSubset(of: center.completedReads) }
+                await self.waitFor { reads.isSubset(of: center.completedReads) && !room.reminders.hasPendingResponse }
+                XCTAssertEqual(center.reads, before + expected)
                 if block == .lock { room.phaseChanged(.active, protectedData: true) }
                 room.sync()
                 XCTAssertNil(room.overlay)
@@ -964,11 +1024,7 @@ final class RoomReminderServiceTests: XCTestCase {
                     room.bus.phoneBusy = false
                 }
                 tap()
-                await self.waitFor { !center.pendingReads.isEmpty }
-                let reads = Set(center.pendingReads.keys)
-                center.finishReads()
-                await self.waitFor { reads.isSubset(of: center.completedReads) }
-                XCTAssertEqual(center.reads, before + 1, "Only the schedule may check permission")
+                await self.checkScheduleOnly(room, center, after: before)
                 XCTAssertEqual(room.resting, .automatic)
                 XCTAssertNil(room.overlay)
             }
@@ -1011,7 +1067,7 @@ final class RoomReminderServiceTests: XCTestCase {
                 let visit = room.cardVisit
                 let reads = Set(center.pendingReads.keys)
                 center.finishReads()
-                await self.waitFor { reads.isSubset(of: center.completedReads) }
+                await self.waitFor { reads.isSubset(of: center.completedReads) && !room.reminders.hasPendingResponse }
                 room.sync()
                 XCTAssertEqual(room.cardVisit, visit)
                 XCTAssertEqual(room.bus.selectedWidget, NativeCard.today)
@@ -1022,18 +1078,17 @@ final class RoomReminderServiceTests: XCTestCase {
 
     @MainActor func testDailyReminderDoesNotWakeAnAlreadyRestingRoom() async throws {
         for rest in [CabinRest.automatic, .manual] {
-            for phase in TapPhase.allCases {
-                try await withBackgroundReminder(.release, rest: rest) { room, center, tap in
-                    center.holdAccess = true
-                    phase.restore(room, tap: tap)
-                    await self.waitFor { !center.pendingReads.isEmpty }
-                    let reads = Set(center.pendingReads.keys)
-                    center.finishReads()
-                    await self.waitFor { reads.isSubset(of: center.completedReads) }
-                    XCTAssertEqual(room.resting, rest)
-                    XCTAssertNil(room.overlay)
-                    room.wake()
-                    XCTAssertNil(room.overlay)
+            for minutes in [5, 11] {
+                for phase in TapPhase.allCases {
+                    try await withBackgroundReminder(.release, minutes: minutes, rest: rest) { room, center, tap in
+                        let before = center.reads
+                        center.holdAccess = true
+                        phase.restore(room, tap: tap)
+                        await self.checkScheduleOnly(room, center, after: before)
+                        XCTAssertEqual(room.resting, rest)
+                        room.wake()
+                        XCTAssertNil(room.overlay)
+                    }
                 }
             }
         }
@@ -1050,11 +1105,7 @@ final class RoomReminderServiceTests: XCTestCase {
             let baseline = center.reads
             center.holdAccess = true
             room.phaseChanged(.active, protectedData: true)
-            await self.waitFor { !center.pendingReads.isEmpty }
-            let reads = Set(center.pendingReads.keys)
-            center.finishReads()
-            await self.waitFor { reads.isSubset(of: center.completedReads) }
-            XCTAssertEqual(center.reads, baseline + 1, "Only the schedule may refresh after a lock")
+            await self.checkScheduleOnly(room, center, after: baseline)
             XCTAssertEqual(room.cardVisit, visit)
             XCTAssertEqual(room.resting, .awake)
             XCTAssertNil(room.overlay)
@@ -1081,13 +1132,10 @@ final class RoomReminderServiceTests: XCTestCase {
             if block == .daily { room.reminders.receive(id: daily.id, receipt: daily.receipt, delivered: .now) }
             if block == .locked { room.phaseChanged(.background, protectedData: false) }
             room.phaseChanged(.active, protectedData: true)
-            if block == .manual {
-                XCTAssertEqual(room.resting, .manual)
-                room.wake()
-            }
             // Foreground restoration always checks the schedule. Only a valid
             // timer tap can have an additional permission read in flight.
             let inFlight = [Block.denied, .call, .card, .cancelled].contains(block)
+            XCTAssertEqual(room.reminders.hasPendingResponse, inFlight)
             await waitFor { center.pendingReads.count == (inFlight ? 2 : 1) }
             switch block {
             case .denied: center.status = .denied
@@ -1100,10 +1148,16 @@ final class RoomReminderServiceTests: XCTestCase {
             }
             let reads = Set(center.pendingReads.keys)
             center.finishReads()
-            await waitFor { reads.isSubset(of: center.completedReads) }
+            await waitFor { reads.isSubset(of: center.completedReads) && !room.reminders.hasPendingResponse }
             room.sync()
             XCTAssertEqual(room.bus.selectedWidget, block == .card ? NativeCard.today : nil)
             XCTAssertNil(room.overlay)
+            if block == .manual {
+                XCTAssertEqual(room.resting, .manual)
+                room.wake()
+                XCTAssertNil(room.bus.selectedWidget)
+                XCTAssertNil(room.overlay)
+            }
             XCTAssertEqual(room.releases.state, .initial)
             XCTAssertEqual(center.requests, 0)
         }
@@ -1144,7 +1198,7 @@ final class RoomReminderServiceTests: XCTestCase {
             }
             XCTAssertEqual(room.accessSession, session)
             center.finishRead(id)
-            await waitFor { center.completedReads.contains(id) }
+            await waitFor { center.completedReads.contains(id) && !service.hasPendingResponse }
             XCTAssertNil(room.overlay)
             XCTAssertEqual(room.bus.selectedWidget, NativeCard.today)
             XCTAssertEqual(room.releases.state, .initial)
@@ -1237,6 +1291,7 @@ final class RoomReminderServiceTests: XCTestCase {
         room.reminders.receive(id: request.identifier, receipt: receipt, delivered: first.timer.end ?? .now)
         room.attachWindow(UUID())
         XCTAssertFalse(room.registrationAvailable)
+        let before = center.reads
         center.holdAccess = true
         room.phaseChanged(.active, protectedData: true)
         room.bus.passcodeSet = true
@@ -1247,10 +1302,13 @@ final class RoomReminderServiceTests: XCTestCase {
 
         // Complete the system callbacks before a second sync could restore
         // rest and hide an early transition. Every launch checks the schedule.
-        await waitFor { !center.pendingReads.isEmpty }
+        XCTAssertEqual(room.reminders.hasPendingResponse, !manualRest)
+        let expected = manualRest ? 1 : 2
+        await waitFor { center.pendingReads.count == expected }
         let reads = Set(center.pendingReads.keys)
         center.finishReads()
-        await waitFor { reads.isSubset(of: center.completedReads) }
+        await waitFor { reads.isSubset(of: center.completedReads) && !room.reminders.hasPendingResponse }
+        XCTAssertEqual(center.reads, before + expected)
         if manualRest {
             XCTAssertEqual(room.resting, .manual)
             XCTAssertEqual(room.bus.panel, .center)
@@ -1354,7 +1412,7 @@ final class RoomReminderServiceTests: XCTestCase {
             }
             let before = center.reads
             room.reminders.receive(id: release.id, receipt: release.receipt, delivered: .now)
-            await waitFor { center.reads > before }
+            await waitFor { center.reads > before && !room.reminders.hasPendingResponse }
             XCTAssertNil(room.overlay)
             let renewed = try XCTUnwrap(center.scheduled[release.id])
             room.reminders.receive(id: renewed.id, receipt: renewed.receipt, delivered: .now)
@@ -1435,7 +1493,7 @@ final class RoomReminderServiceTests: XCTestCase {
                                                 at: end, choices: restored.reminders.choices, end: restored.timer.end), .timer)
         let reads = center.reads
         restored.reminders.receive(id: release.id, receipt: release.receipt, delivered: .now)
-        await waitFor { center.reads > reads }
+        await waitFor { center.reads > reads && !restored.reminders.hasPendingResponse }
         XCTAssertNil(restored.overlay)
         let current = try XCTUnwrap(center.scheduled[release.id])
         restored.phaseChanged(.background)
