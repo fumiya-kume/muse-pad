@@ -18,6 +18,134 @@ final class PhoneRestrictionTests: XCTestCase {
         XCTAssertTrue(phone.archive.preferences.selectedContacts.isEmpty && phone.directory.isEmpty)
     }
 
+    @MainActor func testDisablingRetriesStopsOnlyThePendingAutomaticAttemptAndKeepsLocalWork() throws {
+        for automatic in [true, false] {
+            for required in [true, false] {
+                let source = RegistrationFixture()
+                source.record?.preferences.recordsEnvironment = false
+                source.record?.preferences.requiresPhone = required
+                let (bus, phone) = source.make()
+                phone.enterSettings()
+                defer { phone.leaveSettings(); bus.update(RoomConditions()) }
+                XCTAssertTrue(phone.commit { $0.preferences.autoConnect = true })
+                var expected = try XCTUnwrap(source.record)
+                expected.preferences.autoConnect = false
+                var stale = try XCTUnwrap(expected.trust)
+                stale.lastProof = stale.lastProof.addingTimeInterval(300)
+                let window = PhoneSearchWindow(automatic: automatic, at: .now)
+                XCTAssertTrue(phone.radio.reserveSearch(window, saved: expected.trust))
+                phone.choose(.once)
+                let picker = try XCTUnwrap(phone.choosing)
+                let epoch = phone.epoch
+
+                phone.setAutoConnect(false)
+
+                XCTAssertEqual(phone.radio.running, !automatic)
+                if automatic {
+                    XCTAssertNil(phone.radio.deadline)
+                    XCTAssertNil(phone.radio.search)
+                } else {
+                    XCTAssertEqual(phone.radio.deadline, window.displayDeadline)
+                    XCTAssertEqual(phone.radio.search?.deadline, window.deadline)
+                }
+                XCTAssertFalse(phone.radio.admit(stale))
+                XCTAssertEqual(bus.presenceAllowed, !required)
+                XCTAssertFalse(bus.trustedDevicePresent)
+                XCTAssertEqual(phone.epoch, epoch)
+                XCTAssertEqual(phone.choosing?.id, picker.id)
+                XCTAssertEqual(phone.archive, expected)
+                XCTAssertEqual(source.record, expected)
+                XCTAssertNil(source.restriction)
+                XCTAssertTrue(source.handoffs.isEmpty)
+            }
+        }
+    }
+
+    @MainActor func testWithdrawingAutomaticSearchKeepsAnIndependentLightMeterScan() async throws {
+        let source = RegistrationFixture()
+        source.record?.preferences.recordsEnvironment = false
+        let (bus, phone) = source.make()
+        phone.enterSettings()
+        defer { phone.leaveSettings(); bus.update(RoomConditions()) }
+        XCTAssertTrue(phone.commit { $0.preferences.autoConnect = true })
+        let trust = try XCTUnwrap(phone.archive.trust)
+        XCTAssertTrue(phone.radio.reserveSearch(.init(automatic: true, at: .now), saved: trust))
+        let meter = phone.environment.meter
+        let first = MeterOption(id: UUID(), advertised: "Desk one")
+        let second = MeterOption(id: UUID(), advertised: "Desk two")
+        meter.discover = { [weak phone] permitted, found in
+            let phone = try XCTUnwrap(phone)
+            found(first)
+            phone.setAutoConnect(false)
+            XCTAssertTrue(permitted())
+            found(second)
+        }
+        meter.setFilter("Desk", in: phone)
+        meter.scan(phone)
+        let end = ContinuousClock.now.advanced(by: .seconds(2))
+        while meter.scanning && ContinuousClock.now < end { await Task.yield() }
+        XCTAssertFalse(meter.scanning || phone.radio.running)
+        XCTAssertEqual(meter.filter, "Desk")
+        XCTAssertEqual(meter.options, [first, second])
+        XCTAssertNil(meter.failure)
+        XCTAssertNil(source.record?.lightSensor)
+        XCTAssertEqual(source.record?.trust, trust)
+        XCTAssertEqual(source.record?.preferences.autoConnect, false)
+    }
+
+    @MainActor func testDisablingRetriesDuringACallDoesNotReleasePriorityOrPresenceRequirement() throws {
+        let source = RegistrationFixture()
+        source.record?.preferences.requiresPhone = true
+        source.record?.preferences.recordsEnvironment = false
+        let (bus, phone) = source.make()
+        defer { phone.leaveSettings(); bus.update(RoomConditions()) }
+        XCTAssertTrue(phone.commit { $0.preferences.autoConnect = true })
+        let call = PhoneObservation(id: UUID(), outgoing: false, connected: true, held: false, ended: false)
+        let changed = try XCTUnwrap(source.changed)
+        changed(call)
+        phone.dismissCall(call.id)
+        phone.enterSettings()
+        XCTAssertTrue(phone.callInProgress && phone.canReduceAccess)
+        phone.setAutoConnect(false)
+        phone.setAutoConnect(true)
+        XCTAssertTrue(phone.callInProgress && bus.phoneBusy)
+        XCTAssertFalse(phone.canConfigure || phone.radio.running || bus.presenceAllowed || bus.trustedDevicePresent)
+        XCTAssertTrue(phone.archive.preferences.requiresPhone)
+        XCTAssertEqual(source.record?.preferences.autoConnect, false)
+    }
+
+    @MainActor func testStoppingVerificationTurnsOffRetriesAndFailedSavesStillRequireRecovery() throws {
+        for explicitStop in [true, false] {
+            for failSave in [true, false] {
+                let source = RegistrationFixture()
+                source.record?.preferences.requiresPhone = true
+                source.record?.preferences.recordsEnvironment = false
+                let (bus, phone) = source.make()
+                phone.enterSettings()
+                defer { phone.leaveSettings(); bus.update(RoomConditions()) }
+                XCTAssertTrue(phone.commit { $0.preferences.autoConnect = true })
+                var expected = try XCTUnwrap(source.record)
+                expected.preferences.autoConnect = false
+                XCTAssertTrue(phone.radio.reserveSearch(.init(automatic: !explicitStop, at: .now), saved: expected.trust))
+                source.failSave = failSave
+                if explicitStop { phone.disconnect() }
+                else { phone.setAutoConnect(false) }
+                if failSave {
+                    assertPaused(phone, bus)
+                    XCTAssertNotNil(source.restriction)
+                    XCTAssertEqual(source.record?.preferences.autoConnect, true)
+                    source.failSave = false
+                    phone.recover(erase: false)
+                }
+                XCTAssertTrue(phone.usable)
+                XCTAssertFalse(phone.radio.running || bus.presenceAllowed || bus.trustedDevicePresent)
+                XCTAssertEqual(phone.archive, expected)
+                XCTAssertEqual(source.record, expected)
+                XCTAssertNil(source.restriction)
+            }
+        }
+    }
+
     @MainActor func testDeclineAndTimeoutCannotReopenOngoingReadEvenAfterFailedManualRetry() async throws {
         for refusal in [PhoneAnswer.declined, .timeout] {
             let source = RegistrationFixture()

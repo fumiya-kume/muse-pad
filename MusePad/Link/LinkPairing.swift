@@ -115,13 +115,42 @@ enum LinkBluetoothHelp {
                                    "这台 iPad 限制使用蓝牙。限制解除前无法配对。",
                                    "這部 iPad 限制使用藍牙。限制解除前無法配對。")
         case .denied:
-            return language.select("Bluetooth access was denied. To pair later, allow Bluetooth for MusePad in Settings and start again.",
-                                   "Bluetoothの使用が許可されていません。後で接続するには、設定でMusePadのBluetooth使用を許可し、もう一度開始してください。",
-                                   "未获准使用蓝牙。如要稍后配对，请在“设置”中允许 MusePad 使用蓝牙，然后重新开始。",
-                                   "未獲准使用藍牙。若要稍後配對，請在「設定」中允許 MusePad 使用藍牙，然後重新開始。")
+            return language.select("Bluetooth access was denied. To pair later, allow Bluetooth for MusePad in iPad Settings and start again.",
+                                   "Bluetoothの使用が許可されていません。後で接続するには、iPadの「設定」でMusePadのBluetooth使用を許可し、もう一度開始してください。",
+                                   "未获准使用蓝牙。如要稍后配对，请在 iPad 的“设置”中允许 MusePad 使用蓝牙，然后重新开始。",
+                                   "未獲准使用藍牙。若要稍後配對，請在 iPad 的「設定」中允許 MusePad 使用藍牙，然後重新開始。")
         default: return nil
         }
     }
+
+    /// A change in iPad Settings ends a previous refusal. It does not
+    /// authorize discovery or prove that the radio is switched on.
+    static func afterRefusal(_ authorization: CBManagerAuthorization, in language: CabinLanguage = .current) -> String {
+        if let explanation = refusal(authorization, in: language) { return explanation }
+        switch authorization {
+        case .allowedAlways:
+            return language.select(
+                "Bluetooth access is allowed. Choose Start pairing when you’re ready.",
+                "Bluetoothの使用が許可されました。準備ができたら「ペアリングを開始」を選んでください。",
+                "已允许使用蓝牙。准备好后，请选择“开始配对”。",
+                "已允許使用藍牙。準備好後，請選擇「開始配對」。")
+        case .notDetermined:
+            return language.select(
+                "Bluetooth permission is undecided. Choose Start pairing to request access.",
+                "Bluetoothの使用許可は未選択です。「ペアリングを開始」を選び、許可を求められたら回答してください。",
+                "尚未选择是否允许使用蓝牙。请选择“开始配对”以请求权限。",
+                "尚未選擇是否允許使用藍牙。請選擇「開始配對」以要求權限。")
+        default:
+            return language.select("Bluetooth access is unavailable. Try pairing again later.",
+                                   "Bluetoothを利用できません。後でペアリングをやり直してください。",
+                                   "蓝牙不可用。请稍后重新配对。", "藍牙無法使用。請稍後重新配對。")
+        }
+    }
+}
+
+enum LinkPairingDetail {
+    case message(String?)
+    case bluetooth(CBManagerAuthorization)
 }
 
 @MainActor final class LinkPairing: NSObject, @preconcurrency CBPeripheralManagerDelegate {
@@ -131,7 +160,7 @@ enum LinkBluetoothHelp {
     private let connected: () -> Bool
     private let update: (Date, String) -> Void
     private let commit: (LinkAccount, LinkVM) throws -> Void
-    private let ended: (String?) -> Void
+    private let ended: (LinkPairingDetail) -> Void
     private var manager: CBPeripheralManager?
     private let serviceID = CBUUID(string: "7FDD3D1C-38EA-46CF-8B46-314ECF5F240C")
     private let incoming = CBMutableCharacteristic(
@@ -158,7 +187,7 @@ enum LinkBluetoothHelp {
     init(identity: LinkIdentity, sdk: String, api: LinkAPI = LinkAPI(),
          connected: @escaping () -> Bool, update: @escaping (Date, String) -> Void,
          commit: @escaping (LinkAccount, LinkVM) throws -> Void,
-         ended: @escaping (String?) -> Void) {
+         ended: @escaping (LinkPairingDetail) -> Void) {
         self.identity = identity
         self.sdk = sdk
         self.api = api
@@ -171,9 +200,9 @@ enum LinkBluetoothHelp {
     func start(previousDeadline: Date? = nil) {
         guard manager == nil else { return }
         window = LinkPairingWindow(previous: previousDeadline)
-        guard window.cutoff > Date() else { ended(LinkPairingAccess.stopped); return }
+        guard window.cutoff > Date() else { ended(.message(LinkPairingAccess.stopped)); return }
         let authorization = CBManager.authorization
-        if let reason = LinkBluetoothHelp.refusal(authorization) { ended(reason); return }
+        if authorization == .denied || authorization == .restricted { ended(.bluetooth(authorization)); return }
         requestingAuthorization = authorization == .notDetermined
         limit(LinkPairingWindow.duration, cabinText("Checking Bluetooth…", "Bluetoothを確認中です…", "正在检查蓝牙…", "正在檢查藍牙…"))
         manager = CBPeripheralManager(delegate: self, queue: .main,
@@ -207,6 +236,10 @@ enum LinkBluetoothHelp {
     }
 
     func stop(_ message: String? = nil) {
+        retireRadio(.message(message))
+    }
+
+    private func retireRadio(_ detail: LinkPairingDetail) {
         guard let radio = manager else { return }
         manager = nil
         added = false
@@ -219,7 +252,7 @@ enum LinkBluetoothHelp {
         resetPeer()
         deadline?.cancel()
         deadline = nil
-        ended(message)
+        ended(detail)
     }
 
     private func finish(_ outcome: LinkPeer.Outcome) {
@@ -248,10 +281,14 @@ enum LinkBluetoothHelp {
         switch peripheral.state {
         case .unknown: break
         case .unauthorized:
-            stop(LinkBluetoothHelp.refusal(CBManager.authorization) ??
-                 cabinText("Bluetooth access is unavailable. Try pairing again later.",
-                           "Bluetoothを利用できません。後でペアリングをやり直してください。",
-                           "蓝牙不可用。请稍后重新配对。", "藍牙無法使用。請稍後重新配對。"))
+            let authorization = CBManager.authorization
+            if authorization == .denied || authorization == .restricted {
+                retireRadio(.bluetooth(authorization))
+            } else {
+                stop(cabinText("Bluetooth access is unavailable. Try pairing again later.",
+                               "Bluetoothを利用できません。後でペアリングをやり直してください。",
+                               "蓝牙不可用。请稍后重新配对。", "藍牙無法使用。請稍後重新配對。"))
+            }
         case .poweredOff:
             stop(cabinText("Turn on Bluetooth before pairing.", "Bluetoothをオンにしてからペアリングしてください。", "请先打开蓝牙再配对。", "請先開啟藍牙再配對。"))
         case .resetting:

@@ -175,6 +175,131 @@ final class PairingOfflineTests: XCTestCase {
         }
     }
 
+    @MainActor func testPermissionChangesAfterRefusalRequireManualRestartInFourLanguages() async throws {
+        for language in CabinLanguage.allCases {
+            let example = try OfflinePairingRoom(.settings)
+            defer { example.close() }
+            let bus = example.bus
+            let gate = example.gate
+            let timer = example.room.timer
+            let first = try await example.start()
+            example.holdForPrompt()
+            MuseLink.permissionResumeFailed(in: bus, revision: gate.revision, authorization: .denied)
+            XCTAssertFalse(gate.waitingPermission)
+            XCTAssertTrue(gate.showingBluetoothDetail(in: bus))
+            XCTAssertEqual(bus.link.status, .unpaired)
+            example.room.leavePairingPage(example.page)
+            example.page = UUID()
+            example.room.showPairingPage(example.page, session: example.room.accessSession)
+            let revision = gate.revision
+            let stopped = example.stopped
+            var expected = bus.link
+            let start = language.select("Start pairing", "ペアリングを開始", "开始配对", "開始配對")
+            let settings = language.select("Settings", "設定", "设置", "設定")
+            for access in [CBManagerAuthorization.allowedAlways, .denied, .restricted, .notDetermined, .allowedAlways] {
+                gate.refreshBluetoothDetail(in: bus, authorization: access, language: language)
+                let detail = try XCTUnwrap(bus.link.pairingDetail)
+                XCTAssertEqual(detail.contains(settings), access == .denied)
+                XCTAssertEqual(detail.contains(start), access == .allowedAlways || access == .notDetermined)
+                if access == .allowedAlways {
+                    XCTAssertTrue(detail.contains(language.select("is allowed", "許可されました", "已允许", "已允許")))
+                } else if access == .notDetermined {
+                    XCTAssertTrue(detail.contains(language.select("undecided", "未選択", "尚未选择", "尚未選擇")))
+                } else {
+                    XCTAssertEqual(detail, LinkBluetoothHelp.refusal(access, in: language))
+                    if access == .denied { XCTAssertTrue(detail.contains("iPad") && detail.contains("MusePad")) }
+                }
+                expected.pairingDetail = detail
+                XCTAssertEqual(bus.link, expected)
+                XCTAssertEqual(gate.revision, revision)
+                XCTAssertNil(gate.permissionDeadline)
+                XCTAssertEqual(example.started, [first])
+                XCTAssertEqual(example.stopped, stopped)
+            }
+            XCTAssertEqual(bus.memo, "散歩の予定")
+            XCTAssertEqual(bus.link.tokenSuffix, "••••")
+            XCTAssertEqual(example.room.timer, timer)
+            XCTAssertNotNil(PairingStep.bluetooth.startNotice(in: bus.link, waiting: gate.waitingPermission))
+            XCTAssertThrowsError(try gate.resume(binding: example.binding, bus: bus, permitted: true))
+            let next = try await example.start()
+            XCTAssertNotEqual(next, first)
+            XCTAssertFalse(gate.showingBluetoothDetail(in: bus))
+        }
+    }
+
+    @MainActor func testDirectSetupReturnAfterRadioRefusalCannotReuseConsentOrConsumeAnotherPrompt() async throws {
+        let example = try OfflinePairingRoom(.setup)
+        defer { example.close() }
+        let bus = example.bus
+        let gate = example.gate
+        let first = try await example.start()
+        // Simulate a radio ending before the user leaves to change permission.
+        gate.ended(first)
+        gate.display(.bluetooth(.denied), in: bus)
+        bus.link.status = .unpaired
+        let previous = example.room.accessSession
+        example.room.phaseChanged(.background, protectedData: true)
+        XCTAssertEqual(example.room.overlay, .setup)
+        XCTAssertNotEqual(previous, example.room.accessSession)
+        example.room.foreground = true
+        example.room.sync()
+        gate.refreshBluetoothDetail(in: bus, authorization: .allowedAlways)
+        XCTAssertEqual(bus.link.pairingDetail, LinkBluetoothHelp.afterRefusal(.allowedAlways))
+        XCTAssertEqual(example.started, [first])
+        XCTAssertThrowsError(try gate.resume(binding: example.binding, bus: bus, permitted: true))
+        example.page = example.room.accessSession
+        example.room.showPairingPage(example.page, session: example.room.accessSession)
+        let second = try await example.start()
+        XCTAssertNotEqual(first, second)
+        example.holdForPrompt()
+        let deadline = try XCTUnwrap(gate.permissionDeadline)
+        let revision = gate.revision
+        gate.refreshBluetoothDetail(in: bus, authorization: .restricted)
+        XCTAssertEqual(gate.permissionDeadline, deadline)
+        XCTAssertEqual(gate.revision, revision)
+        XCTAssertEqual(example.started, [first, second])
+        XCTAssertFalse(gate.showingBluetoothDetail(in: bus))
+    }
+
+    @MainActor func testBluetoothRefreshLeavesOtherDiagnosticsAndRegistrationsUntouched() throws {
+        let example = try OfflinePairingRoom()
+        defer { example.close() }
+        let gate = example.gate
+        let bus = example.bus
+        func unexpectedRead() -> CBManagerAuthorization {
+            XCTFail("No permission check is needed for this state")
+            return .allowedAlways
+        }
+        gate.refreshBluetoothDetail(in: bus, authorization: unexpectedRead())
+        XCTAssertNil(bus.link.pairingDetail)
+        gate.display(.bluetooth(.restricted), in: bus)
+        gate.refreshBluetoothDetail(in: bus, authorization: .denied)
+        let denial = try XCTUnwrap(bus.link.pairingDetail)
+        XCTAssertEqual(denial, LinkBluetoothHelp.refusal(.denied))
+        // Even identical text from a different source is not permission state.
+        gate.display(.message(denial), in: bus)
+        gate.refreshBluetoothDetail(in: bus, authorization: unexpectedRead())
+        XCTAssertEqual(bus.link.pairingDetail, denial)
+        gate.display(.bluetooth(.denied), in: bus)
+        bus.link.pairingDetail = LinkPairingAccess.stopped
+        gate.refreshBluetoothDetail(in: bus, authorization: unexpectedRead())
+        XCTAssertEqual(bus.link.pairingDetail, LinkPairingAccess.stopped)
+        let original = bus.link
+        let changes: [(inout RoomLinkState) -> Void] = [
+            { $0.vaultAccess = .locked }, { $0.status = .damaged }, { $0.status = .enrolling },
+            { $0.tokenSuffix = nil }, { $0.owner = "existing"; $0.status = .reconnecting }
+        ]
+        for change in changes {
+            bus.link = original
+            gate.display(.bluetooth(.denied), in: bus)
+            change(&bus.link)
+            let before = bus.link
+            gate.refreshBluetoothDetail(in: bus, authorization: unexpectedRead())
+            XCTAssertEqual(bus.link, before)
+        }
+        XCTAssertTrue(example.started.isEmpty)
+    }
+
     @MainActor func testAChangedRegistrationRetiresItsOldPromptAndKeepsTheCurrentMessage() async throws {
         let example = try OfflinePairingRoom(.settings)
         defer { example.close() }

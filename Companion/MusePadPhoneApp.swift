@@ -1,4 +1,5 @@
 #if os(iOS)
+import CoreBluetooth
 import SwiftUI
 import UIKit
 
@@ -76,9 +77,13 @@ private struct HelperPanel: View {
                             removing = true
                         }.frame(minHeight: 44)
                     }
-                    Button(cabinText("Open iPhone Settings", "iPhoneの設定を開く", "打开 iPhone 设置", "開啟 iPhone 設定")) {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                    }.frame(minHeight: 44)
+                    if beacon.needsSettings {
+                        Button(cabinText("Open iPhone Settings", "iPhoneの設定を開く", "打开 iPhone 设置", "開啟 iPhone 設定")) {
+                            guard phase == .active, beacon.needsSettings, CBManager.authorization == .denied,
+                                  let url = URL(string: UIApplication.openSettingsURLString) else { return }
+                            openURL(url)
+                        }.frame(minHeight: 44)
+                    }
                 } footer: {
                     Text(cabinText(
                         "Pairing verifies proximity. It cannot tell who is holding this phone. Pairing alone shares no contacts, notifications, calls, audio or playback. To choose a number on this iPhone, start in the iPad’s Phone settings and confirm on both screens.",

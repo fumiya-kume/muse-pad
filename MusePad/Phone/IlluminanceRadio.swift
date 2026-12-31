@@ -36,7 +36,17 @@ import CoreBluetooth
 import UIKit
 
 enum MeterIssue: Error, Equatable {
-    case permission, off, unsupported, missing, timeout, ambiguous, invalid, disconnected, expired, busy
+    case bluetooth(NearbyBluetoothIssue)
+    case unsupported, missing, timeout, ambiguous, invalid, disconnected, expired, busy
+
+    static func beforeUse(_ authorization: CBManagerAuthorization, searching: Bool) -> Self? {
+        NearbyBluetoothIssue.beforeUse(authorization, mayRequest: searching).map(Self.bluetooth)
+    }
+
+    var offersSettings: Bool {
+        if case .bluetooth(let issue) = self { return issue.offersSettings }
+        return false
+    }
 }
 
 struct MeterOption: Identifiable, Equatable {
@@ -113,11 +123,7 @@ struct MeterOption: Identifiable, Equatable {
     private func begin(seconds: Int) throws {
         guard foreground, allowed(), !Task.isCancelled, manager == nil, phase == .opening else { throw CancellationError() }
         // Only pressing the search button may ask for Bluetooth permission.
-        switch CBManager.authorization {
-        case .allowedAlways: break
-        case .notDetermined where selected == nil: break
-        default: throw MeterIssue.permission
-        }
+        if let issue = MeterIssue.beforeUse(CBManager.authorization, searching: selected == nil) { throw issue }
         deadline = .now.advanced(by: .seconds(seconds))
         manager = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
     }
@@ -131,7 +137,9 @@ struct MeterOption: Identifiable, Equatable {
             try await Task.sleep(for: .milliseconds(100))
         }
         if let issue { throw issue }
-        guard phase == .scanning, foreground, allowed(), !Task.isCancelled else { throw CancellationError() }
+        guard foreground, allowed(), !Task.isCancelled else { throw CancellationError() }
+        if phase == .opening { throw MeterIssue.bluetooth(.refusal(CBManager.authorization)) }
+        guard phase == .scanning else { throw CancellationError() }
     }
 
     func read(holdingFor seconds: Int) async throws -> MeterReading {
@@ -144,6 +152,7 @@ struct MeterOption: Identifiable, Equatable {
         }
         if let issue { throw issue }
         guard allowed(), foreground, !Task.isCancelled else { throw CancellationError() }
+        if phase == .opening { throw MeterIssue.bluetooth(.refusal(CBManager.authorization)) }
         guard phase == .complete, let result, connected else { throw MeterIssue.timeout }
         deadline = .now.advanced(by: .seconds(seconds))
         // Keep the confirmation live until the protected reply is released,
@@ -192,9 +201,9 @@ struct MeterOption: Identifiable, Equatable {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         guard central === manager, current else { return }
         switch central.state {
-        case .unauthorized: fail(.permission)
+        case .unauthorized: fail(.bluetooth(.refusal(CBManager.authorization)))
         case .unsupported: fail(.unsupported)
-        case .poweredOff: fail(.off)
+        case .poweredOff: fail(.bluetooth(.off))
         case .poweredOn:
             guard phase == .opening else { return }
             if let selected {

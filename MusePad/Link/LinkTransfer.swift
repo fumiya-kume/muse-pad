@@ -204,6 +204,30 @@ extension MuseLink {
     }
 }
 
+/// The conversation gate does not expose whether there is a saved pairing.
+/// Both transfer screens can give the actual settings choices without looking
+/// up a device, changing the requirement or overriding a call's audio priority.
+enum LinkTransferPhoneHelp {
+    @MainActor static func current(in bus: RoomBus, language: CabinLanguage = .current) -> String? {
+        guard !bus.chatAllowed else { return nil }
+        return message(in: language, audioPriority: bus.phoneBusy || bus.conditions.phoneBusy)
+    }
+
+    static func message(in language: CabinLanguage = .current, audioPriority: Bool = false) -> String {
+        let pause = language.select(
+            "New files can’t be shared right now. Open Settings → Phone. If audio remains paused, check on your iPhone that all calls have ended before manually resuming audio.",
+            "現在、新しいファイルは共有できません。「設定」→「スマートフォン」を開いてください。音声の一時停止が続く場合は、iPhoneですべての通話が終わったことを確認してから手動で解除します。",
+            "目前无法分享新文件。请打开“设置”→“手机”。如果音频仍处于暂停状态，请先在 iPhone 上确认所有通话均已结束，再手动恢复音频。",
+            "目前無法分享新檔案。請開啟「設定」→「手機」。如果音訊仍處於暫停狀態，請先在 iPhone 上確認所有通話均已結束，再手動恢復音訊。")
+        guard !audioPriority else { return pause }
+        return pause + "\n\n" + language.select(
+            "Review “Require iPhone to talk”. If it’s on and no iPhone is paired, start pairing in MusePad on iPhone, then choose “Find an iPhone” on iPad. If already paired, allow presence on iPhone and choose “Reconnect” on iPad for a manual connection.",
+            "「会話にはiPhoneが必要」を確認してください。オンで未登録の場合は、iPhone版MusePadで登録を開始し、iPadで「iPhoneを探す」を選びます。登録済みの場合は、iPhoneで在席確認を許可し、手動でつなぐにはiPadで「再接続」を選びます。",
+            "请检查“对话时必须有 iPhone 在附近”。如果已开启且尚未配对，请在 iPhone 版 MusePad 上开始配对，然后在 iPad 上选择“查找 iPhone”。如果已配对，请在 iPhone 上允许确认在附近。要手动连接，请在 iPad 上选择“重新连接”。",
+            "請檢查「對話時必須有 iPhone 在附近」。如果已開啟且尚未配對，請在 iPhone 版 MusePad 上開始配對，然後在 iPad 上選擇「尋找 iPhone」。如果已配對，請在 iPhone 上允許確認在附近。若要手動連線，請在 iPad 上選擇「重新連線」。")
+    }
+}
+
 @MainActor private struct LinkFileScreen: View {
     @ObservedObject var bus: RoomBus
     @EnvironmentObject private var room: RoomController
@@ -281,10 +305,10 @@ extension MuseLink {
                 Button(cabinText("Review transfer", "送信内容を確認", "核对传输内容", "核對傳輸內容"), action: prepare)
                     .disabled(file == nil || bus.link.status != .ready || bus.link.sending ||
                               !bus.chatAllowed || !room.settingsAllowed)
-                if !bus.chatAllowed {
-                    Text(cabinText("Reconnect the required phone before sharing a file.",
-                                   "ファイルを送るには、指定したスマートフォンを再接続してください。",
-                              "请重新连接所需的手机再分享文件。", "請重新連線至所需的手機再分享檔案。"))
+                if let help = LinkTransferPhoneHelp.current(in: bus) {
+                    Text(verbatim: help)
+                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("transfer.phoneHelp")
                 }
                 if operation != nil { ProgressView() }
                 if !status.isEmpty { Text(status).foregroundStyle(.secondary) }

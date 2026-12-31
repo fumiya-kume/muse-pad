@@ -277,17 +277,21 @@ extension LinkMaterialTests {
         XCTAssertEqual(room.destination(for: .unlock), .settings)
     }
 
-    @MainActor private func recordingReview(in room: RoomController, client: LinkChatClient) throws -> LinkRecordingReview {
-        let owner = try XCTUnwrap(room.bus.link.verifiedMediaOwner)
+    @MainActor private func recordingAccess(in room: RoomController, owner: String) throws -> LinkTransferAccess {
         let entry = room.accessSession
         let settings = LinkTransferAccess.Settings(
             foreground: room.$foreground, overlay: room.$overlay, entry: room.overlay,
             destination: { [weak room] in room?.destination(for: $0) },
             unlocked: room.$unlocked, verifiedLocally: room.unlocked)
-        let access = try LinkTransferAccess.review(in: room.bus, settings: settings, owner: owner,
+        return try LinkTransferAccess.review(in: room.bus, settings: settings, owner: owner,
             target: .chat(.main, ""), notifications: NotificationCenter()) { [weak room] in
                 room?.accessSession == entry
             }
+    }
+
+    @MainActor private func recordingReview(in room: RoomController, client: LinkChatClient) throws -> LinkRecordingReview {
+        let owner = try XCTUnwrap(room.bus.link.verifiedMediaOwner)
+        let access = try recordingAccess(in: room, owner: owner)
         return try LinkRecordingReview(parts: [part(1), part(2), part(3)], date: Date(timeIntervalSince1970: 12),
             seconds: 210, owner: owner, destination: .main, client: client, access: access)
     }
@@ -481,6 +485,69 @@ extension LinkMaterialTests {
             XCTAssertTrue(item.documents.isEmpty)
             XCTAssertEqual(peer.seen.filter { $0.path == "/chat/stream" }.count, 1)
         }
+    }
+
+    @MainActor func testCompleteReceiptOnReturnWithoutAPasscodeDoesNotPromptReselectionOrPreventANewChoice() async throws {
+        let room = try recordingRoom()
+        let bus = room.bus
+        let peer = LinkTestService()
+        defer { room.phaseChanged(.background); peer.mux.close() }
+        let client = LinkChatClient(mux: peer.mux, node: "node")
+        peer.handle = { [weak peer] frame in
+            guard let peer, frame.kind == 2 else { return }
+            try peer.send(frame.stream, status: 200, end: frame.path == "/chat/stream")
+        }
+        let item = try recordingReview(in: room, client: client)
+        let prior = LinkRecordingVisit(owner: item.owner, in: room)
+        let pending = try XCTUnwrap(LinkRecordingNotice.submit(item, in: bus, send: { progress in
+            try await item.submit(approved: true, scope: item.owner, client: client,
+                                  current: .main, authorized: { true }, progress: progress)
+        }))
+        await pending.value
+        let complete = try XCTUnwrap(LinkRecordingNotice.current(in: room))
+        XCTAssertTrue(complete.finished)
+        XCTAssertEqual(complete.accepted, 3)
+        XCTAssertEqual(complete.remaining, 0)
+        XCTAssertNil(complete.uncertain)
+        XCTAssertFalse(complete.needsReview)
+        XCTAssertFalse(item.access.permits())
+        XCTAssertTrue(item.documents.isEmpty)
+        room.closeOverlay()
+        XCTAssertNil(LinkRecordingNotice.current(in: room))
+        bus.passcodeSet = false
+        var checks = 0
+        bus.authorizeOwner = { checks += 1; return true }
+        room.present(.settings)
+        XCTAssertEqual(room.overlay, .settings)
+        XCTAssertFalse(room.verifiedOwner)
+        XCTAssertEqual(LinkRecordingNotice.current(in: room), complete)
+        XCTAssertNil(LinkRecordingGuidance.current(in: room, interrupted: prior))
+        XCTAssertFalse(LinkRecordingPasscodeHelp.needed(in: room))
+        XCTAssertNil(LinkRecordingNotice.submit(item, in: bus, send: { _ in XCTFail("Old approval was reused") }))
+        XCTAssertEqual(checks, 0)
+        for language in CabinLanguage.allCases {
+            let receipt = complete.message(in: language)
+            let again = language.select("again", "選び直", "重新选择", "重新選擇")
+            XCTAssertTrue(receipt.contains(language.select("All 3 parts received", "3件すべて受領",
+                                                           "全部 3 个片段均已接收", "全部 3 個片段均已接收")))
+            XCTAssertFalse(receipt.contains(again))
+            XCTAssertFalse(LinkRecordingPasscodeHelp(language: language).steps.contains(again))
+            XCTAssertFalse(LinkRecordingGuidance.interrupted.message(in: language).contains(again))
+        }
+
+        let fresh = try recordingAccess(in: room, owner: item.owner)
+        let choice = try LinkRecordingChoice(in: room, observing: fresh)
+        XCTAssertEqual(checks, 0)
+        let granted = await choice.verify()
+        XCTAssertTrue(granted === fresh)
+        XCTAssertEqual(checks, 1)
+        choice.cancel()
+        XCTAssertFalse(fresh.permits())
+        XCTAssertEqual(LinkRecordingNotice.current(in: room), complete)
+        complete.dismiss(in: room)
+        XCTAssertNil(bus.recordingNotice)
+        XCTAssertTrue(LinkRecordingPasscodeHelp.needed(in: room))
+        XCTAssertEqual(peer.seen.filter { $0.path == "/chat/stream" }.count, 3)
     }
 
     @MainActor func testRecordingReceiptShowsAllOnlyAfterAllRepliesAndAStaleDismissCannotHideANewerOne() async throws {

@@ -1,3 +1,66 @@
+/// Match the two setup paths and explain recovery without changing the
+/// presence requirement or releasing the owner's audio pause.
+struct PhoneConnectionGuide {
+    let registered: Bool
+
+    func setup(in language: CabinLanguage = .current) -> String {
+        if registered {
+            return language.select(
+                "To reconnect, open both MusePad apps in private and allow presence on the registered iPhone. If reconnecting manually, choose its session here. MusePad verifies the saved pairing. The five code groups appear only during initial pairing.",
+                "再接続するときは、周囲に人がいない場所で両方のMusePadを開き、登録したiPhoneで在席確認を許可してください。手動で再接続するときは、ここでそのセッションを選びます。保存した登録情報で確認するため、5組のコードは初回登録時だけ表示されます。",
+                "重新连接时，请在私密场所打开两台设备上的 MusePad，并在已配对的 iPhone 上允许确认在附近。手动重新连接时，在此选择该会话。MusePad 会验证已保存的配对信息。仅首次配对时显示五组代码。",
+                "重新連線時，請在私人場所開啟兩部裝置上的 MusePad，並在已配對的 iPhone 上允許確認在附近。手動重新連線時，在此選擇該工作階段。MusePad 會驗證已儲存的配對資訊。只有首次配對時會顯示五組代碼。")
+        }
+        return language.select(
+            "Use the separate MusePad iPhone helper. Open both apps in a private place, start pairing on iPhone, then find the session here. Compare all five code groups on both devices. A device name or speaker connection proves nothing.",
+            "別途インストールするiPhone版MusePadを使います。周囲に人がいない場所で両アプリを開き、iPhoneで登録を開始してからここで検索します。両方に表示された5組のコードをすべて照合してください。端末名やスピーカー接続だけでは確認できません。",
+            "请使用单独的 MusePad iPhone 助手。在私密场所打开两个应用，先在 iPhone 上开始配对，再在这里查找配对会话。请对照两台设备核对全部五组代码。设备名称或扬声器连接都不能证明身份。",
+            "請使用獨立的 MusePad iPhone 助手。在私人場所開啟兩個 App，先在 iPhone 上開始配對，再在這裡尋找配對工作階段。請比對兩部裝置上的全部五組代碼。裝置名稱或揚聲器連線都不能證明身分。")
+    }
+
+    static func stopTitle(live: Bool, autoConnect: Bool, in language: CabinLanguage = .current) -> String {
+        switch (live, autoConnect) {
+        case (true, true):
+            return language.select("Disconnect and turn off automatic reconnection", "切断して自動再接続をオフにする",
+                                   "断开连接并关闭自动重新连接", "中斷連線並關閉自動重新連線")
+        case (false, true):
+            return language.select("Stop verification and turn off automatic reconnection", "確認を中止して自動再接続をオフにする",
+                                   "停止验证并关闭自动重新连接", "停止驗證並關閉自動重新連線")
+        case (true, false):
+            return language.select("Disconnect", "切断", "断开连接", "中斷連線")
+        case (false, false):
+            return language.select("Stop verification", "確認を中止", "停止验证", "停止驗證")
+        }
+    }
+
+    func restriction(required: Bool, verified: Bool, pause: CompanionCallPause, callInProgress: Bool,
+                     in language: CabinLanguage = .current) -> String? {
+        guard required, !verified else { return nil }
+        let connection = registered
+            ? language.select("reconnect your iPhone", "再接続", "重新连接 iPhone", "重新連接 iPhone")
+            : language.select("pair an iPhone", "iPhoneを登録", "配对 iPhone", "配對 iPhone")
+        if pause.manual != nil {
+            return language.select(
+                "Conversation paused. Check on your iPhone that all calls have ended. Manually release any remaining audio pause in Settings → Phone. Then \(connection) or review the restriction.",
+                "会話を停止中です。iPhoneですべての通話が終わったことを確認してください。音声の一時停止が続いている場合は「設定」→「スマートフォン」で手動で解除してください。その後、\(connection)するか、制限を見直してください。",
+                "对话已暂停。请先在 iPhone 上确认所有通话均已结束。如果音频仍处于暂停状态，请到“设置”→“手机”手动解除暂停。然后可\(connection)或调整限制。",
+                "對話已暫停。請先在 iPhone 上確認所有通話均已結束。如果音訊仍處於暫停狀態，請到「設定」→「手機」手動解除暫停。然後可\(connection)或調整限制。")
+        }
+        if callInProgress {
+            return language.select(
+                "Conversation paused. Once all calls have ended, \(connection) or review the restriction in Settings → Phone.",
+                "会話を停止中です。すべての通話が終わってから、「設定」→「スマートフォン」で\(connection)するか、制限を見直してください。",
+                "对话已暂停。请等所有通话结束后，再到“设置”→“手机”\(connection)或调整限制。",
+                "對話已暫停。請等所有通話結束後，再到「設定」→「手機」\(connection)或調整限制。")
+        }
+        return language.select(
+            "Conversation paused. In Settings → Phone, \(connection) or turn off the restriction.",
+            "会話を停止中です。「設定」→「スマートフォン」で\(connection)するか、制限をオフにしてください。",
+            "对话已暂停。请在“设置”→“手机”\(connection)或关闭此限制。",
+            "對話已暫停。請在「設定」→「手機」\(connection)或關閉此限制。")
+    }
+}
+
 #if os(iOS)
 import Combine
 import Contacts
@@ -6,6 +69,35 @@ import CryptoKit
 import Foundation
 import SwiftUI
 import UIKit
+
+/// The Bluetooth prompt may briefly inactivate the app. Only the original
+/// Phone settings visit may continue that search, on the first return.
+struct PhoneBluetoothReturn {
+    enum Outcome {
+        case resume(PhoneSearchWindow)
+        case refusal(CBManagerAuthorization)
+        case expired
+    }
+
+    private var request: (visit: UUID, window: PhoneSearchWindow)?
+
+    mutating func begin(_ authorization: CBManagerAuthorization, visit: UUID?, window: PhoneSearchWindow?) {
+        request = nil
+        guard authorization == .notDetermined, let visit, let window, !window.automatic else { return }
+        request = (visit, window)
+    }
+
+    mutating func cancel() { request = nil }
+
+    mutating func consume(visit: UUID?, at now: ContinuousClock.Instant = .now, date: Date = .now,
+                          authorization: @autoclosure () -> CBManagerAuthorization) -> Outcome? {
+        defer { self.request = nil }
+        guard let request, visit == request.visit else { return nil }
+        guard !request.window.expired(at: now, date: date) else { return .expired }
+        let result = authorization()
+        return result == .allowedAlways ? .resume(request.window) : .refusal(result)
+    }
+}
 
 struct PhoneArchive: Codable, Equatable {
     var owner: String?
@@ -219,7 +311,7 @@ private final class PhoneRoomLifetime {
     private var resetting = false
     private enum OwnerErase { case idle, pending, cleared }
     private var ownerErase = OwnerErase.idle
-    private var resumePermission: Date?
+    private var resumePermission = PhoneBluetoothReturn()
 
     init(_ bus: RoomBus, device: PhoneDevice) {
         self.bus = bus
@@ -383,7 +475,7 @@ private final class PhoneRoomLifetime {
         })
         subscriptions.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification,
                                                  object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.resumePermission = nil }
+            MainActor.assumeIsolated { self?.resumePermission.cancel() }
         })
     }
 
@@ -424,7 +516,7 @@ private final class PhoneRoomLifetime {
             bus.trustedDevicePresent = false
         }
         settingsVisible = false
-        resumePermission = nil
+        resumePermission.cancel()
         lastAttempt = nil
         deniedDestinations = PhoneDialRefusals()
         excludePriorCalls(recheckOnRestore: true)
@@ -493,12 +585,17 @@ private final class PhoneRoomLifetime {
         if first || archive.owner != incoming || (!loaded && !damaged) {
             if loaded && archive.owner != incoming && !reset() { return }
             restore(for: incoming)
-            guard usable else { return }
+            guard usable else { resumePermission.cancel(); return }
             if settingsVisible { refreshDirectory() }
-            if let requested = resumePermission, requested > .now, canConfigure,
-               CBManager.authorization == .allowedAlways {
-                resumePermission = nil
-                connect()
+            if let result = resumePermission.consume(visit: dialSettingsSession, authorization: CBManager.authorization) {
+                switch result {
+                case .resume(let window):
+                    radio.start(saved: archive.trust, automatic: false, resuming: window)
+                case .refusal(let permission):
+                    radio.reportBluetoothRefusal(permission)
+                case .expired:
+                    radio.reportBluetoothExpiry()
+                }
             }
             scheduleReconnect()
         }
@@ -834,7 +931,7 @@ private final class PhoneRoomLifetime {
         excludePriorCalls(recheckOnRestore: true)
         excludeCurrentCalls = true
         deniedDestinations = PhoneDialRefusals()
-        resumePermission = nil
+        resumePermission.cancel()
         lastAttempt = nil
         endSession(saveProof: false)
         damaged = false
@@ -928,6 +1025,7 @@ private final class PhoneRoomLifetime {
     }
 
     func leaveSettings() {
+        resumePermission.cancel()
         closeConsultation()
         environment.meter.dismiss()
         settingsRoom = nil
@@ -944,19 +1042,28 @@ private final class PhoneRoomLifetime {
 // MARK: - Confirmation of a particular nearby peer
 
 extension MusePhone {
+    var connectionGuide: PhoneConnectionGuide { PhoneConnectionGuide(registered: archive.trust != nil) }
+
+    var requiredPhoneMessage: String? {
+        connectionGuide.restriction(required: archive.preferences.requiresPhone, verified: radio.verified,
+                                    pause: companionPause, callInProgress: callInProgress)
+    }
+
     func connect() {
         guard canConfigure, !radio.running else { return }
         reconnect?.cancel()
         lastAttempt = .now
-        resumePermission = CBManager.authorization == .notDetermined ? Date.now.addingTimeInterval(120) : nil
+        let permission = CBManager.authorization
+        let visit = dialSettingsSession
         radio.start(saved: archive.trust, automatic: false)
+        resumePermission.begin(permission, visit: visit, window: radio.search)
     }
 
     func disconnect() {
         guard canReduceAccess else { return }
         cancelCallReturn()
         notes = NoteRecovery()
-        resumePermission = nil
+        resumePermission.cancel()
         reconnect?.cancel()
         if archive.preferences.autoConnect { _ = commit { $0.preferences.autoConnect = false } }
         radio.stop()
@@ -969,7 +1076,8 @@ extension MusePhone {
         let next = lastAttempt?.advanced(by: .seconds(30)) ?? .now
         reconnect = Task { [weak self] in
             do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
-            guard let self, self.usable, !self.callInProgress, !self.radio.running, self.archive.preferences.autoConnect,
+            guard !Task.isCancelled, let self, self.usable, !self.callInProgress, !self.radio.running,
+                  self.archive.preferences.autoConnect,
                   let saved = self.archive.trust else { return }
             self.lastAttempt = .now
             self.radio.start(saved: saved, automatic: true)
@@ -978,6 +1086,7 @@ extension MusePhone {
 
     private func admit(_ proof: PhoneTrust) -> Bool {
         guard usable, radio.verified else { return false }
+        resumePermission.cancel()
         if let pinned = archive.trust {
             guard pinned.identity == proof.identity else { return false }
             if pinned.routingHint != proof.routingHint || proof.lastProof.timeIntervalSince(pinned.lastProof) >= 60 {
@@ -1013,6 +1122,7 @@ extension MusePhone {
 
     private func lostPhone() {
         guard active, !resetting else { return }
+        if device.foreground() { resumePermission.cancel() }
         notes.disconnected(date: .now, at: .now)
         retireCompanionPause()
         // Close any required gate before persistence or a UI notification.
@@ -1021,11 +1131,7 @@ extension MusePhone {
             _ = commit { $0.trust?.lastProof = seen }
         }
         invalidate()
-        if archive.preferences.requiresPhone {
-            bus?.notify(cabinText("Conversation paused. Reconnect your trusted iPhone or change Phone settings.",
-                                 "会話を停止しました。登録したiPhoneに再接続するか、設定で制限を変更してください。",
-                      "对话已暂停。请重新连接受信任的 iPhone 或更改“手机”设置。", "對話已暫停。請重新連線至受信任的 iPhone，或更改「手機」設定。"))
-        }
+        if let message = requiredPhoneMessage { bus?.notify(message) }
         publishAccess()
         updateGuide()
         scheduleReconnect()
@@ -1043,8 +1149,14 @@ extension MusePhone {
     }
 
     func setAutoConnect(_ enabled: Bool) {
-        guard canChangePermission(enabling: enabled), archive.trust != nil else { return }
-        if commit({ $0.preferences.autoConnect = enabled }) { scheduleReconnect() }
+        guard canChangePermission(enabling: enabled), archive.trust != nil,
+              commit({ $0.preferences.autoConnect = enabled }) else { return }
+        if enabled {
+            scheduleReconnect()
+        } else {
+            reconnect?.cancel()
+            radio.cancelAutomaticSearch()
+        }
     }
 
     func forget() {
@@ -1053,7 +1165,7 @@ extension MusePhone {
         guard canReduceAccess else { return }
         invalidate()
         reconnect?.cancel()
-        resumePermission = nil
+        resumePermission.cancel()
         excludePriorCalls()
         closeConsultation(erase: true)
         if commit({ $0.forgetPhone() }) {
@@ -1152,7 +1264,7 @@ extension MusePhone {
         if next.blocking && !previouslyBlocking {
             publishAccess()
             invalidate()
-            resumePermission = nil
+            resumePermission.cancel()
             reconnect?.cancel()
         }
         // The view observes counts directly. A fresh sample alone must
@@ -1223,7 +1335,7 @@ extension MusePhone {
         if calls.busy && !wasBusy {
             publishAccess()
             invalidate()
-            resumePermission = nil
+            resumePermission.cancel()
             reconnect?.cancel()
             if radio.running && !radio.verified { radio.stop() }
         }

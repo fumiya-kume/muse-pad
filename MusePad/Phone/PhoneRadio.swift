@@ -98,12 +98,18 @@ struct PhoneSearchWindow {
     let automatic: Bool
     let seconds: Int
     let deadline: ContinuousClock.Instant
+    let displayDeadline: Date
     private var interrupted = false
 
-    init(automatic: Bool, at now: ContinuousClock.Instant) {
+    init(automatic: Bool, at now: ContinuousClock.Instant, date: Date = .now) {
         self.automatic = automatic
         seconds = automatic ? 15 : 120
         deadline = now.advanced(by: .seconds(seconds))
+        displayDeadline = date.addingTimeInterval(Double(seconds))
+    }
+
+    func expired(at now: ContinuousClock.Instant = .now, date: Date = .now) -> Bool {
+        now >= deadline || date >= displayDeadline
     }
 
     mutating func interrupt() { interrupted = true }
@@ -177,7 +183,7 @@ enum MeasurementLink: Equatable {
     private var candidate: CBPeripheral?
     private var channel: CBCharacteristic?
     private var saved: PhoneTrust?
-    private var search: PhoneSearchWindow?
+    private(set) var search: PhoneSearchWindow?
     private var handshake: NearbyHandshake?
     private var session: NearbySession?
     private var chunks = [Data]()
@@ -301,39 +307,91 @@ enum MeasurementLink: Equatable {
     private var valid: Bool {
         guard running, UIApplication.shared.isProtectedDataAvailable,
               UIApplication.shared.applicationState == .active else { return false }
-        if let search, ContinuousClock.now >= search.deadline { return false }
+        if search?.expired() == true { return false }
         if let sent, ContinuousClock.now >= sent.advanced(by: NearbyWire.responseLimit) { return false }
         return !live || verified
     }
 
-    func start(saved: PhoneTrust?, automatic: Bool) {
+    /// A permission sheet may have retired the original manager. A late
+    /// answer must never interrupt another search or reopen the connection.
+    func reportBluetoothRefusal(_ authorization: CBManagerAuthorization) {
+        guard !running else { return }
+        show(NearbyBluetoothIssue.refusal(authorization))
+    }
+
+    func reportBluetoothExpiry() {
+        guard !running else { return }
+        needsSettings = false
+        status = NearbyBluetoothIssue.expired
+    }
+
+    private func show(_ issue: NearbyBluetoothIssue) {
+        needsSettings = issue.offersSettings
+        status = issue.explanation(on: .iPad)
+    }
+
+    func start(saved: PhoneTrust?, automatic: Bool, resuming: PhoneSearchWindow? = nil) {
         guard !running, !automatic || saved != nil, UIApplication.shared.isProtectedDataAvailable,
               UIApplication.shared.applicationState == .active else { return }
-        running = true
-        self.saved = saved
-        accepted = saved != nil
-        needsSettings = false
-        status = cabinText("Looking for MusePad on iPhone…", "iPhoneのMusePadを探しています…",
-                  "正在查找 iPhone 上的 MusePad…", "正在尋找 iPhone 上的 MusePad…")
-        let window = PhoneSearchWindow(automatic: automatic, at: .now)
-        search = window
-        deadline = Date.now.addingTimeInterval(Double(window.seconds))
+        if let resuming {
+            guard !automatic, !resuming.automatic else { return }
+            guard !resuming.expired() else { reportBluetoothExpiry(); return }
+        }
+        // An automatic retry may have been scheduled before access changed.
+        if let issue = NearbyBluetoothIssue.beforeUse(CBManager.authorization, mayRequest: !automatic && resuming == nil) {
+            show(issue)
+            return
+        }
+        let window = resuming ?? PhoneSearchWindow(automatic: automatic, at: .now)
+        guard reserveSearch(window, saved: saved) else { return }
         manager = CBCentralManager(delegate: self, queue: .main,
                                    options: [CBCentralManagerOptionShowPowerAlertKey: false])
         watch = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard !Task.isCancelled else { return }
                 self?.checkExpiry()
             }
         }
+    }
+
+    /// Record the attempt before creating the central. Selecting a saved
+    /// target is not a proof. Only an accepted reply can make it live.
+    func reserveSearch(_ window: PhoneSearchWindow, saved: PhoneTrust?) -> Bool {
+        guard !running, !window.automatic || saved != nil else { return false }
+        guard !window.expired() else { reportBluetoothExpiry(); return false }
+        running = true
+        self.saved = saved
+        accepted = saved != nil
+        needsSettings = false
+        status = NearbyBluetoothIssue.waitingForState
+        search = window
+        deadline = window.displayDeadline
+        return true
+    }
+
+    /// Turning off retries withdraws an unverified automatic attempt,
+    /// including a pending handshake. No established phone access was
+    /// lost, so leave unrelated iPad work and any call pause alone.
+    func cancelAutomaticSearch() {
+        guard running, !live, search?.automatic == true else { return }
+        clearConnection(nil, forget: false, bluetooth: nil)
     }
 
     func stop(_ reason: String? = nil, forget: Bool = false) {
         stop(reason, forget: forget, expiredSearch: nil)
     }
 
-    private func stop(_ reason: String?, forget: Bool, expiredSearch: PhoneTrust?) {
+    private func stop(_ reason: String?, forget: Bool, expiredSearch: PhoneTrust?,
+                      bluetooth: NearbyBluetoothIssue? = nil) {
         let wasRunning = running
+        clearConnection(reason, forget: forget, bluetooth: bluetooth)
+        guard wasRunning else { return }
+        if let expiredSearch { searchExpired(expiredSearch) }
+        else { stopped() }
+    }
+
+    private func clearConnection(_ reason: String?, forget: Bool, bluetooth: NearbyBluetoothIssue?) {
         running = false
         live = false
         rangeSession = UUID()
@@ -377,10 +435,12 @@ enum MeasurementLink: Equatable {
         noteInterval = NotePollInterval()
         search = nil
         deadline = nil
-        status = reason ?? cabinText("Disconnected", "未接続", "已断开连接", "已中斷連線")
-        guard wasRunning else { return }
-        if let expiredSearch { searchExpired(expiredSearch) }
-        else { stopped() }
+        if let bluetooth {
+            show(bluetooth)
+        } else {
+            needsSettings = false
+            status = reason ?? cabinText("Disconnected", "未接続", "已断开连接", "已中斷連線")
+        }
     }
 
     func select(_ id: UUID) {
@@ -403,6 +463,10 @@ enum MeasurementLink: Equatable {
 
     private func checkExpiry() {
         if running && !valid {
+            if let search, !search.automatic, search.expired() {
+                stop(NearbyBluetoothIssue.expired)
+                return
+            }
             let reason = cabinText("Verification expired. Open MusePad on iPhone and reconnect.",
                                    "確認期限が切れました。iPhoneのMusePadを開いて再接続してください。",
                                    "验证已过期。请在 iPhone 上打开 MusePad 并重新连接。", "驗證已過期。請在 iPhone 上開啟 MusePad 並重新連線。")
@@ -445,22 +509,26 @@ enum MeasurementLink: Equatable {
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         guard central === manager, running else { return }
+        guard search?.expired() != true else { checkExpiry(); return }
         switch central.state {
         case .poweredOn:
             rangeUnsupported = false
-            if candidate == nil { central.scanForPeripherals(withServices: [serviceID], options: nil) }
+            if candidate == nil {
+                status = cabinText("Looking for MusePad on iPhone…", "iPhoneのMusePadを探しています…",
+                                   "正在查找 iPhone 上的 MusePad…", "正在尋找 iPhone 上的 MusePad…")
+                central.scanForPeripherals(withServices: [serviceID], options: nil)
+            }
         case .poweredOff:
-            stop(cabinText("Turn on Bluetooth and reconnect.", "Bluetoothをオンにして再接続してください。", "请打开蓝牙并重新连接。", "請開啟藍牙並重新連線。"))
+            stop(nil, forget: false, expiredSearch: nil, bluetooth: .off)
         case .unauthorized:
-            needsSettings = true
-            stop(cabinText("Allow Bluetooth in iPad Settings.", "iPadの設定でBluetoothを許可してください。",
-                      "请在 iPad 设置中允许使用蓝牙。", "請在 iPad 設定中允許使用藍牙。"))
+            stop(nil, forget: false, expiredSearch: nil, bluetooth: .refusal(CBManager.authorization))
         case .unsupported:
             rangeUnsupported = true
             stop(cabinText("This device does not provide Bluetooth LE.", "この端末ではBluetooth LEを使えません。", "此设备不支持低功耗蓝牙。", "此裝置不支援低耗電藍牙。"))
         case .unknown, .resetting:
             search?.interrupt()
             if candidate != nil { stop(cabinText("Bluetooth interrupted.", "Bluetoothが中断されました。", "蓝牙已中断。", "藍牙已中斷。")) }
+            else { status = NearbyBluetoothIssue.waitingForState }
         @unknown default: fail()
         }
     }
@@ -643,7 +711,7 @@ enum MeasurementLink: Equatable {
             }
             nextPoll = Task { [weak self, wait] in
                 do { try await Task.sleep(for: wait) } catch { return }
-                guard let self, self.valid else { return }
+                guard !Task.isCancelled, let self, self.valid else { return }
                 do { try self.poll() } catch { self.fail() }
             }
         } catch { fail() }

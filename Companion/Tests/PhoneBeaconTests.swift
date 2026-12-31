@@ -1,9 +1,100 @@
 import CoreBluetooth
 import Foundation
+import SwiftUI
 import XCTest
 @testable import MusePadPhone
 
 final class PhoneBeaconTests: XCTestCase {
+    func testPermissionDoesNotRestartTheVisibleOrMonotonicPairingDeadline() {
+        let now = ContinuousClock.now
+        let date = Date(timeIntervalSinceReferenceDate: 1_000)
+        let original = PhoneBeaconPrompt.Window(at: now, date: date)
+        XCTAssertEqual(original.deadline, date.addingTimeInterval(120))
+        XCTAssertEqual(original.limit, now.advanced(by: .seconds(120)))
+        func interrupted() -> PhoneBeaconPrompt {
+            var prompt = PhoneBeaconPrompt()
+            prompt.begin(.notDetermined, window: original)
+            return prompt.holding(during: .inactive, unlocked: true)
+        }
+        var live = interrupted()
+        let answer = live.consume(.allowedAlways, at: now.advanced(by: .seconds(119)), date: date.addingTimeInterval(119))
+        XCTAssertEqual(answer, .resume(original))
+        XCTAssertNil(live.consume(.allowedAlways, at: now, date: date))
+        XCTAssertTrue(original.expired(at: now.advanced(by: .seconds(120)), date: date))
+        for (elapsed, displayed) in [(120, 119), (119, 120), (121, 121), (125, -600)] {
+            var late = interrupted()
+            XCTAssertEqual(late.consume(.allowedAlways, at: now.advanced(by: .seconds(elapsed)),
+                                        date: date.addingTimeInterval(Double(displayed))), .expired)
+            XCTAssertNil(late.consume(.allowedAlways, at: now, date: date))
+        }
+    }
+
+    func testOnlyAnUninterruptedFirstQuestionCanResumeTheBeaconOnce() {
+        let window = PhoneBeaconPrompt.Window()
+        var first = PhoneBeaconPrompt()
+        first.begin(.notDetermined, window: window)
+        let refusals: [(CBManagerAuthorization, NearbyBluetoothIssue)] = [
+            (.denied, .denied), (.restricted, .restricted), (.notDetermined, .undecided)
+        ]
+        for (authorization, issue) in refusals {
+            var pending = first.holding(during: .inactive, unlocked: true)
+            XCTAssertEqual(pending.consume(authorization), .blocked(issue))
+            XCTAssertNil(pending.consume(.allowedAlways))
+        }
+        var background = first.holding(during: .background, unlocked: true)
+        var locked = first.holding(during: .inactive, unlocked: false)
+        var stopped = first.holding(during: .inactive, unlocked: true)
+        stopped.cancel()
+        XCTAssertNil(locked.consume(.allowedAlways))
+        XCTAssertNil(background.consume(.allowedAlways))
+        XCTAssertNil(stopped.consume(.allowedAlways))
+        for value in [CBManagerAuthorization.allowedAlways, .denied, .restricted] {
+            first.begin(value, window: window)
+            XCTAssertNil(first.consume(.allowedAlways))
+        }
+    }
+
+    @MainActor func testBluetoothFailureOnlyOffersSettingsForUserDenialAndStopClearsIt() {
+        // No scene activation, storage read, permission request or manager.
+        let beacon = PhoneBeacon()
+        XCTAssertFalse(beacon.needsSettings)
+        for issue in [NearbyBluetoothIssue.denied, .restricted, .off, .undecided, .unavailable, .denied] {
+            beacon.reportBluetoothIssue(issue)
+            XCTAssertEqual(beacon.needsSettings, issue == .denied)
+            XCTAssertEqual(beacon.status, issue.explanation(on: .iPhone))
+            XCTAssertFalse(beacon.running)
+            XCTAssertFalse(beacon.live)
+            XCTAssertNil(beacon.deadline)
+            XCTAssertTrue(beacon.sessionName.isEmpty)
+        }
+        beacon.stop()
+        XCTAssertFalse(beacon.needsSettings)
+        XCTAssertNotEqual(beacon.status, NearbyBluetoothIssue.denied.explanation(on: .iPhone))
+    }
+
+    func testManualBluetoothStartAndReturnFromPermissionInEveryLanguage() {
+        XCTAssertNil(NearbyBluetoothIssue.beforeUse(.notDetermined, mayRequest: true))
+        XCTAssertEqual(NearbyBluetoothIssue.beforeUse(.notDetermined, mayRequest: false), .undecided)
+        XCTAssertEqual(NearbyBluetoothIssue.refusal(.allowedAlways), .unavailable)
+        for manual in [true, false] {
+            XCTAssertNil(NearbyBluetoothIssue.beforeUse(.allowedAlways, mayRequest: manual))
+            XCTAssertEqual(NearbyBluetoothIssue.beforeUse(.denied, mayRequest: manual), .denied)
+            XCTAssertEqual(NearbyBluetoothIssue.beforeUse(.restricted, mayRequest: manual), .restricted)
+        }
+        let issues: [NearbyBluetoothIssue] = [.denied, .restricted, .undecided, .off, .unavailable]
+        for language in CabinLanguage.allCases {
+            let messages = issues.map { $0.explanation(on: .iPhone, in: language) }
+            XCTAssertEqual(Set(messages).count, issues.count)
+            for (issue, text) in zip(issues, messages) {
+                XCTAssertTrue(text.contains(language.select("Bluetooth", "Bluetooth", "蓝牙", "藍牙")))
+                XCTAssertEqual(text.contains(language.select("Settings", "設定", "设置", "設定")), issue == .denied)
+                XCTAssertEqual(text.contains(language.select("restricted", "制限", "限制", "限制")), issue == .restricted)
+                XCTAssertFalse(text.contains("iPad"))
+                if issue == .denied || issue == .restricted { XCTAssertTrue(text.contains("iPhone")) }
+            }
+        }
+    }
+
     func testRemovingTheOnlyQueuedNoteClearsTheHintBeforeAndAfterReconnect() {
         let scope = UUID(), now = ContinuousClock.now
         let note = NearbyNote(id: UUID(), text: "one", source: "example.note")

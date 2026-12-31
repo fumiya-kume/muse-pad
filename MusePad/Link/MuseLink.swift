@@ -76,7 +76,9 @@ import CoreBluetooth
             guard let self, let bus else { return }
             self.registration.invalidate()
             if self.pairingID == id { self.pairing?.stop(message) }
-            else if self.pairingID == nil && bus.link.owner == nil { bus.link.pairingDetail = message }
+            else if self.pairingID == nil && bus.link.owner == nil {
+                bus.pairingAccess.display(.message(message), in: bus)
+            }
             if let message { bus.notify(message) }
         }
         bus.unpair = { [weak self] review, approved in
@@ -178,9 +180,13 @@ import CoreBluetooth
             }
             return
         }
-        let message = LinkBluetoothHelp.refusal(authorization) ?? LinkPairingAccess.stopped
-        gate.cancel(message)
-        bus.link.pairingDetail = message
+        if let message = LinkBluetoothHelp.refusal(authorization) {
+            gate.cancel(message)
+            gate.display(.bluetooth(authorization), in: bus)
+        } else {
+            gate.cancel(LinkPairingAccess.stopped)
+            gate.display(.message(LinkPairingAccess.stopped), in: bus)
+        }
     }
 
     private func watchNetwork() {
@@ -439,11 +445,12 @@ import CoreBluetooth
             bus.link.deviceName = device.name
             bus.link.tokenSuffix = entry.sdk.map { _ in "••••" }
             if entry.account != nil {
-                bus.link.pairingDetail = nil
+                bus.pairingAccess.display(.message(nil), in: bus)
                 try attach(entry, vm: nil)
             } else {
                 bus.link.status = entry.repair == true ? .damaged : .unpaired
                 bus.link.vaultAccess = .ready
+                bus.pairingAccess.refreshBluetoothDetail(in: bus, authorization: CBManager.authorization)
             }
         } catch LinkVaultIssue.corrupt {
             blockRegistration(.corrupt)
@@ -524,7 +531,7 @@ import CoreBluetooth
         sdk = token
         bus.link.tokenSuffix = "••••"
         bus.link.status = .unpaired
-        bus.link.pairingDetail = nil
+        bus.pairingAccess.display(.message(nil), in: bus)
     }
 
     private func startPairing(_ approval: LinkPairingAccess.Approval?) throws {
@@ -587,13 +594,13 @@ import CoreBluetooth
                 }
                 try self.attach(entry, vm: vm)
             }
-        }, ended: { [weak self] message in
+        }, ended: { [weak self] detail in
             guard let self, let bus = self.bus, self.pairingID == id else { return }
             bus.pairingAccess.ended(id)
             self.pairingID = nil
             self.pairing = nil
             bus.link.pairingEnds = nil
-            bus.link.pairingDetail = message
+            bus.pairingAccess.display(detail, in: bus)
             if bus.link.status == .enrolling { bus.link.status = .unpaired }
         })
         pairing = setup
