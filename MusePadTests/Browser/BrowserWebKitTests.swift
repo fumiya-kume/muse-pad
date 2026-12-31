@@ -1,4 +1,5 @@
 #if os(iOS)
+import Combine
 import XCTest
 import WebKit
 @testable import MusePad
@@ -40,6 +41,65 @@ final class BrowserWebKitTests: XCTestCase {
         var requests: [URLRequest] = []
     }
 
+    /// Own one test's store until WebKit finishes removing it. In particular,
+    /// the teardown block must not itself keep the detached WKWebView alive.
+    @MainActor private final class BrowserArea {
+        private struct Page {
+            weak var view: WKWebView?
+        }
+
+        private let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        private var pages: [Page] = []
+        private var observation: AnyCancellable?
+        lazy var stores = BrowserStores(directory: directory)
+        var fixture: Fixture?
+
+        func observe(_ browser: MuseBrowser) {
+            // Include children and replacements, even if already closed by
+            // the time the test returns. Never extend a page's lifetime.
+            observation = browser.$web.sink { [weak self] view in
+                if let view { self?.pages.append(Page(view: view)) }
+            }
+        }
+
+        func finish() async throws {
+            await fixture?.finish()
+            fixture = nil
+            observation = nil
+            let release = ContinuousClock.now.advanced(by: .seconds(30))
+            while pages.contains(where: { $0.view != nil }) {
+                guard ContinuousClock.now < release else {
+                    throw Failure(description: "D13 timed out releasing an isolated WebKit page")
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let retired = Result { try stores.erase() }.mapError { _ in
+                Failure(description: "D13 failed to retire the isolated WebKit profile")
+            }
+            XCTAssertNoThrow(try retired.get())
+            guard case .success = retired else { return }
+            // Some approval tests never reach creation of a WebKit profile.
+            guard !pages.isEmpty || FileManager.default.fileExists(atPath: directory.path) else { return }
+            let file = directory.appending(path: "Profiles.json")
+            let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+            while true {
+                // BrowserStores records completion only after WebKit confirms
+                // removal. Don't launch another named store concurrently.
+                let profiles: BrowserProfiles
+                do { profiles = try JSONDecoder().decode(BrowserProfiles.self, from: Data(contentsOf: file)) }
+                catch { throw Failure(description: "D13 failed to read the profile during teardown") }
+                guard profiles.active == nil else { throw Failure(description: "D13 profile still active after erase") }
+                if profiles.retired.isEmpty { break }
+                guard ContinuousClock.now < deadline else {
+                    throw Failure(description: "D13 timed out removing the isolated WebKit store")
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            do { try FileManager.default.removeItem(at: directory) }
+            catch { throw Failure(description: "D13 failed to remove the isolated profile directory") }
+        }
+    }
+
     @MainActor private final class Fixture {
         let bus: RoomBus
         let service: MuseBrowser
@@ -50,6 +110,7 @@ final class BrowserWebKitTests: XCTestCase {
         // Each probe must observe the exact title for the current fixture
         // stage, including pages that echo a private field into their title.
         var expectedTitle = "Garden book"
+        private var emptyStore: Bool?
         private var observed = "not probed"
         private var invocation: Task<RoomCommand.Object, Error>?
         private var held: RoomReply?
@@ -57,7 +118,7 @@ final class BrowserWebKitTests: XCTestCase {
         private var action = "initialization"
         private let target = URL(string: "https://reading.example/notes")!
 
-        init() async throws {
+        init(area: BrowserArea) async throws {
             let deadline = ContinuousClock.now.advanced(by: .seconds(20))
             var foreground: UIWindowScene?
             repeat {
@@ -69,18 +130,17 @@ final class BrowserWebKitTests: XCTestCase {
             guard let scene = foreground, UIApplication.shared.isProtectedDataAvailable else {
                 throw Failure(description: "D13 setup timed out waiting for a foreground, unlocked scene")
             }
-            previousKey = scene.keyWindow
             window = UIWindow(windowScene: scene)
-            let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
             let bus = RoomBus()
             self.bus = bus
             let log = RecoveryLog()
             self.recoveries = log
-            let service = MuseBrowser(stores: BrowserStores(directory: directory)) { _, request in
+            let service = MuseBrowser(stores: area.stores) { _, request in
                 // Observe recovery without making a network request.
                 log.requests.append(request)
             }
             self.service = service
+            area.observe(service)
             service.install(in: bus)
             bus.link.owner = "fixture"
             bus.link.vaultAccess = .ready
@@ -90,9 +150,13 @@ final class BrowserWebKitTests: XCTestCase {
             conditions.ready = true
             conditions.owner = bus.link.owner
             bus.update(conditions)
-            try service.present()
-            let web = try XCTUnwrap(service.web)
-            self.web = web
+            do { try service.present() }
+            catch { throw Failure(description: "D13 could not create the isolated WebKit page") }
+            web = try XCTUnwrap(service.web)
+        }
+
+        private func presentWindow() {
+            previousKey = window.windowScene?.keyWindow
             let host = UIViewController()
             window.rootViewController = host
             web.frame = host.view.bounds
@@ -173,6 +237,27 @@ final class BrowserWebKitTests: XCTestCase {
         }
 
         func loaded() async throws {
+            // Even loadHTMLString needs WebKit's storage process. Make one
+            // local query on this page's own fresh profile before presenting
+            // the window and starting the single, separately timed navigation.
+            let store = web.configuration.websiteDataStore
+            guard store.identifier != nil else { throw failure("Missing isolated WebKit profile") }
+            let startup = ContinuousClock.now.advanced(by: .seconds(30))
+            // Keep the deadline independent of WebKit's reply. A late reply
+            // must neither retain the page nor update a canceled fixture.
+            let probe = Task { @MainActor [weak self, cookies = store.httpCookieStore] in
+                guard !Task.isCancelled else { return }
+                let empty = await cookies.allCookies().isEmpty
+                guard !Task.isCancelled else { return }
+                self?.emptyStore = empty
+            }
+            defer { probe.cancel() }
+            while emptyStore == nil { try await pause(until: startup, stage: "isolated WebKit store startup") }
+            guard emptyStore == true else { throw failure("Nonempty initial WebKit profile") }
+            guard service.web === web, !service.recovering, recoveries.requests.isEmpty else {
+                throw failure("Initial page lost during store startup")
+            }
+            presentWindow()
             let deadline = ContinuousClock.now.advanced(by: .seconds(15))
             while !attached { try await pause(until: deadline, stage: "window presentation") }
             guard web.loadHTMLString(BrowserWebKitTests.sample, baseURL: target) != nil else {
@@ -413,7 +498,6 @@ final class BrowserWebKitTests: XCTestCase {
             invocation?.cancel()
             service.decline()
             service.close()
-            XCTAssertNoThrow(try service.stores.erase())
             if let pending = invocation { _ = await pending.result }
             invocation = nil
             held?.finish()
@@ -431,9 +515,16 @@ final class BrowserWebKitTests: XCTestCase {
         }
     }
 
+    @MainActor private func browserArea() -> BrowserArea {
+        let area = BrowserArea()
+        addTeardownBlock { try await area.finish() }
+        return area
+    }
+
     @MainActor private func readyFixture() async throws -> Fixture {
-        let fixture = try await Fixture()
-        addTeardownBlock { await fixture.finish() }
+        let area = browserArea()
+        let fixture = try await Fixture(area: area)
+        area.fixture = fixture
         try await fixture.loaded()
         return fixture
     }
@@ -1352,6 +1443,13 @@ final class BrowserWebKitTests: XCTestCase {
     }
 
     #if DEBUG
+    @MainActor private func approvalBrowser() -> MuseBrowser {
+        let area = browserArea()
+        let browser = MuseBrowser(stores: area.stores)
+        area.observe(browser)
+        return browser
+    }
+
     @MainActor private func unlockedBrowserScene() async throws -> UIWindowScene {
         let deadline = ContinuousClock.now.advanced(by: .seconds(20))
         repeat {
@@ -1372,15 +1470,13 @@ final class BrowserWebKitTests: XCTestCase {
         let host = UIViewController()
         window.rootViewController = host
         window.makeKeyAndVisible()
-        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        let browser = MuseBrowser(stores: BrowserStores(directory: directory))
+        let browser = approvalBrowser()
         let room = RoomController(display: RoomPreviewScreen(), defaults: RoomPreviewDefaults.isolated(),
                                   installFeatures: { bus, _ in browser.install(in: bus) })
         let bus = room.bus
         defer {
             room.phaseChanged(.background)
             browser.close()
-            XCTAssertNoThrow(try browser.stores.erase())
             let restore = window.isKeyWindow
             window.isHidden = true
             window.rootViewController = nil
@@ -1488,15 +1584,13 @@ final class BrowserWebKitTests: XCTestCase {
 
     @MainActor func testInterruptionAfterOwnerDecisionAndBeforeWebViewCancelsInitialOpen() async throws {
         _ = try await unlockedBrowserScene()
-        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        let browser = MuseBrowser(stores: BrowserStores(directory: directory))
+        let browser = approvalBrowser()
         let room = RoomController(display: RoomPreviewScreen(), defaults: RoomPreviewDefaults.isolated(),
                                   installFeatures: { bus, _ in browser.install(in: bus) })
         let bus = room.bus
         defer {
             room.phaseChanged(.background)
             browser.close()
-            XCTAssertNoThrow(try browser.stores.erase())
         }
         room.foreground = true
         bus.link.owner = "synthetic-browser"
@@ -1566,15 +1660,13 @@ final class BrowserWebKitTests: XCTestCase {
 
     @MainActor func testActiveThreadChangeClosesTheActualBrowserUnlockAndRejectsItsLatePIN() async throws {
         _ = try await unlockedBrowserScene()
-        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        let browser = MuseBrowser(stores: BrowserStores(directory: directory))
+        let browser = approvalBrowser()
         let room = RoomController(display: RoomPreviewScreen(), defaults: RoomPreviewDefaults.isolated(),
                                   installFeatures: { bus, _ in browser.install(in: bus) })
         let bus = room.bus
         defer {
             room.phaseChanged(.background)
             browser.close()
-            XCTAssertNoThrow(try browser.stores.erase())
         }
         room.foreground = true
         bus.link.owner = "synthetic-browser"

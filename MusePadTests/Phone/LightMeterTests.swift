@@ -176,6 +176,162 @@ final class LightMeterTests: XCTestCase {
         XCTAssertTrue(bus.lines.isEmpty)
     }
 
+    @MainActor private func openMeterSettings(_ source: RegistrationFixture) -> (RoomController, MusePhone) {
+        source.record?.preferences.recordsEnvironment = false
+        let (room, phone) = source.makePhoneRoom()
+        room.overlay = .settings
+        var sheet = room.bus.conditions
+        sheet.modal = true
+        room.bus.update(sheet)
+        phone.enterSettings(in: room)
+        XCTAssertTrue(phone.canConfigure)
+        return (room, phone)
+    }
+
+    @MainActor func testOptionalPhoneSearchExpiryKeepsMeterFilterAndDiscoveries() async throws {
+        let source = RegistrationFixture()
+        let (room, phone) = openMeterSettings(source)
+        defer { phone.leaveSettings(); withExtendedLifetime(room) {} }
+        let trust = try XCTUnwrap(phone.archive.trust)
+        let meter = phone.environment.meter
+        let first = MeterOption(id: UUID(), advertised: "Desk East")
+        let second = MeterOption(id: UUID(), advertised: "Desk West")
+        var resume: CheckedContinuation<Void, Never>?
+        defer { resume?.resume() }
+        phone.environment.source.meterAllowed = { true }
+        meter.discover = { permitted, found in
+            found(first)
+            await withCheckedContinuation { resume = $0 }
+            XCTAssertTrue(permitted())
+            found(MeterOption(id: UUID(), advertised: "Hall"))
+            found(second)
+        }
+        meter.setFilter("  Desk  ", in: phone)
+        meter.scan(phone)
+        try await waitForMeter { resume != nil }
+        XCTAssertEqual(meter.options, [first])
+        // Deliver the automatic search timeout without starting Core Bluetooth.
+        phone.radio.searchExpired(trust)
+        XCTAssertTrue(meter.scanning)
+        XCTAssertEqual(meter.filter, "Desk")
+        XCTAssertEqual(meter.options, [first])
+        resume?.resume()
+        resume = nil
+        try await waitForMeter { !meter.scanning }
+        XCTAssertEqual(meter.filter, "Desk")
+        XCTAssertEqual(meter.options, [first, second])
+        XCTAssertNil(meter.failure)
+        XCTAssertNil(meter.review)
+        XCTAssertNil(source.record?.lightSensor)
+        XCTAssertEqual(source.record?.trust, trust)
+    }
+
+    @MainActor func testOptionalPhoneSearchExpiryKeepsMeterTestAndOriginalReviewUntilSelection() async throws {
+        for duringMeasurement in [false, true] {
+            let source = RegistrationFixture()
+            let original = UUID()
+            source.record?.lightSensor = original
+            source.record?.preferences.reads[.light] = .ongoing
+            let (room, phone) = openMeterSettings(source)
+            defer { phone.leaveSettings(); withExtendedLifetime(room) {} }
+            let trust = try XCTUnwrap(phone.archive.trust)
+            let meter = phone.environment.meter
+            let option = MeterOption(id: UUID(), advertised: "Desk")
+            var reads = [UUID]()
+            var closed = 0
+            meter.discover = { _, found in found(option) }
+            phone.environment.source.meterAllowed = { true }
+            phone.environment.source.measure = { [weak phone] id, _, permitted in
+                reads.append(id)
+                if duringMeasurement {
+                    let phone = try XCTUnwrap(phone)
+                    XCTAssertTrue(phone.environment.meter.testing)
+                    phone.radio.searchExpired(trust)
+                }
+                XCTAssertTrue(permitted())
+                return MeterReading(amount: try XCTUnwrap(Illuminance(lux: 23.5)),
+                                    valid: permitted, close: { closed += 1 })
+            }
+            meter.scan(phone)
+            try await waitForMeter { !meter.scanning }
+            meter.test(option, in: phone)
+            try await waitForMeter { !meter.testing }
+            let review = try XCTUnwrap(meter.review)
+            if !duringMeasurement { phone.radio.searchExpired(trust) }
+            XCTAssertEqual(meter.review?.id, review.id)
+            XCTAssertEqual(meter.review?.deadline, review.deadline)
+            XCTAssertEqual(meter.review?.amount.lux, 23.5)
+            XCTAssertEqual(source.record?.lightSensor, original)
+            XCTAssertEqual(source.record?.preferences.reads[.light], .ongoing)
+            XCTAssertEqual(closed, 0)
+            meter.use(review.id, in: phone)
+            XCTAssertEqual(source.record?.lightSensor, option.id)
+            XCTAssertEqual(source.record?.preferences.reads[.light], .ask)
+            XCTAssertEqual(source.record?.trust, trust)
+            XCTAssertNil(source.record?.environment)
+            XCTAssertNil(meter.review)
+            XCTAssertNil(meter.failure)
+            XCTAssertEqual(reads, [option.id])
+            XCTAssertEqual(closed, 1)
+        }
+    }
+
+    @MainActor func testMeterReviewCannotOutlivePhoneStopRequiredPresenceOrLostAccess() async throws {
+        enum Interruption: CaseIterable { case stopped, requiredPhone, settings, dismissed, meterAccess, incomingCall }
+        for interruption in Interruption.allCases {
+            let source = RegistrationFixture()
+            source.record?.preferences.requiresPhone = interruption == .requiredPhone
+            let (room, phone) = openMeterSettings(source)
+            defer { phone.leaveSettings(); withExtendedLifetime(room) {} }
+            let trust = try XCTUnwrap(phone.archive.trust)
+            let meter = phone.environment.meter
+            let option = MeterOption(id: UUID(), advertised: "Desk")
+            var allowed = true
+            var closed = 0
+            meter.discover = { _, found in found(option) }
+            phone.environment.source.meterAllowed = { allowed }
+            phone.environment.source.measure = { _, _, permitted in
+                return MeterReading(amount: try XCTUnwrap(Illuminance(lux: 24)),
+                                    valid: permitted, close: { closed += 1 })
+            }
+            meter.scan(phone)
+            try await waitForMeter { !meter.scanning }
+            meter.test(option, in: phone)
+            try await waitForMeter { !meter.testing }
+            let review = try XCTUnwrap(meter.review)
+            switch interruption {
+            case .stopped:
+                // An explicit stop and loss of an established link share this callback.
+                phone.radio.stopped()
+            case .requiredPhone:
+                XCTAssertTrue(phone.archive.preferences.requiresPhone)
+                phone.radio.searchExpired(trust)
+            case .settings:
+                var state = room.bus.conditions
+                state.authorized = false
+                room.bus.update(state)
+                XCTAssertFalse(phone.canConfigure)
+            case .dismissed:
+                // A swipe can clear the binding before the sheet's onDisappear.
+                room.overlay = nil
+                phone.radio.searchExpired(trust)
+            case .meterAccess:
+                allowed = false
+            case .incomingCall:
+                source.changed?(.init(id: UUID(), outgoing: false, connected: false, held: false, ended: false))
+                XCTAssertTrue(phone.callInProgress)
+            }
+            meter.use(review.id, in: phone)
+            XCTAssertNil(meter.review, "\(interruption)")
+            XCTAssertEqual(closed, 1, "\(interruption)")
+            allowed = true
+            meter.use(review.id, in: phone)
+            XCTAssertNil(source.record?.lightSensor, "\(interruption)")
+            XCTAssertNil(source.record?.environment)
+            XCTAssertEqual(source.record?.trust, trust)
+        }
+    }
+
     @MainActor func testOnlyExplicitSelectionAfterALiveTestCanChangeTheSource() async throws {
         let source = RegistrationFixture()
         source.record?.trust = nil

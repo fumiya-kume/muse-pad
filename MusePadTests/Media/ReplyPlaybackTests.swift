@@ -188,14 +188,23 @@ extension ReplyPlaybackTests {
         p.receive(480, level: 440)
         try XCTUnwrap(p.done.first)()
         let start = max(p.call.replyGapUntil, p.call.gate.releaseTime)
-        for n in 0...15 {
+        let expected = [CallClock.Outcome](repeating: .waiting(nil), count: 10) + [
+            .waiting(5), .waiting(4), .waiting(3), .waiting(2), .waiting(1), .finish
+        ]
+        for n in expected.indices {
             p.receive(480, level: 0)
             try XCTUnwrap(p.done.last)()
             let t = start + Double(n)
+            if n >= 10 {
+                // The previous display must hold until the exact transition, including hangup.
+                let before = t.nextDown
+                let prior = p.call.clock.check(now: before, available: p.call.acceptsInput(at: before),
+                                               busy: p.call.speaking(at: before))
+                XCTAssertEqual(prior, expected[n - 1], "Just before \(n) seconds")
+            }
             let result = p.call.clock.check(now: t, available: p.call.acceptsInput(at: t),
                                             busy: p.call.speaking(at: t))
-            if n == 10 { XCTAssertEqual(result, .waiting(5)) }
-            if n == 15 { XCTAssertEqual(result, .finish) }
+            XCTAssertEqual(result, expected[n], "At \(n) seconds")
         }
     }
 }

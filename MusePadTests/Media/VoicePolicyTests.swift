@@ -47,6 +47,49 @@ final class VoicePolicyTests: XCTestCase {
         }
     }
 
+    func testSilentReplyCountdownAcrossFractionalUptimeBoundaries() {
+        // Double spacing increases at 512 seconds. Cross it during the
+        // countdown or before the warning, with rounding in either direction.
+        for (start, warning, end) in [(501.002, 511.002, 516.002),
+                                      (503.002, 513.002, 518.002),
+                                      (501.008, 511.008, 516.008)] {
+            var clock = CallClock(now: 500, preset: .standard)
+            clock.replyAudio(audible: true)
+            XCTAssertEqual(clock.check(now: start, available: true, busy: false), .waiting(nil))
+            for offset in 0..<5 {
+                let boundary = warning + Double(offset)
+                let previous: Int? = offset == 0 ? nil : 6 - offset
+                clock.replyAudio(audible: false)
+                XCTAssertEqual(clock.check(now: boundary - 0.001, available: true, busy: false),
+                               .waiting(previous), "Before \(boundary)")
+                XCTAssertEqual(clock.check(now: boundary, available: true, busy: false),
+                               .waiting(5 - offset), "At \(boundary)")
+            }
+            clock.replyAudio(audible: false)
+            XCTAssertEqual(clock.check(now: end - 0.001, available: true, busy: false), .waiting(1))
+            XCTAssertEqual(clock.check(now: end, available: true, busy: false), .finish, "At \(end)")
+        }
+    }
+
+    func testFractionalUptimeCallCeilingAndFinalReplyGrace() {
+        // Both deadlines cross 2,048 seconds of uptime. Subtracting the
+        // origin from either timestamp understates elapsed time by one ulp.
+        var ordinary = CallClock(now: 1_501.008, preset: .standard)
+        XCTAssertEqual(ordinary.check(now: 3_301.007, available: true, busy: false), .waiting(nil))
+        ordinary.meter(level: 120, samples: 1_920)
+        XCTAssertEqual(ordinary.check(now: 3_301.008, available: false, busy: false), .finish)
+
+        var replying = CallClock(now: 1_501.008, preset: .standard)
+        replying.replyAudio(audible: true)
+        XCTAssertEqual(replying.check(now: 3_301.007, available: false, busy: true), .waiting(nil))
+        XCTAssertEqual(replying.check(now: 3_301.008, available: false, busy: true), .waiting(nil))
+
+        var completed = replying
+        XCTAssertEqual(completed.check(now: 3_361.008, available: true, busy: false), .finish)
+        XCTAssertEqual(replying.check(now: 3_421.007, available: false, busy: true), .waiting(nil))
+        XCTAssertEqual(replying.check(now: 3_421.008, available: false, busy: true), .finish)
+    }
+
     func testQuietSpeechAndCeiling() {
         var clock = CallClock(now: 0, preset: .standard)
         _ = clock.check(now: 0, available: true, busy: false)

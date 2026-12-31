@@ -92,6 +92,29 @@ extension NearbyLease {
     }
 }
 
+/// The search deadline ends at verification. Expiry of a later live
+/// connection always follows the ordinary loss-of-access path.
+struct PhoneSearchWindow {
+    let automatic: Bool
+    let seconds: Int
+    let deadline: ContinuousClock.Instant
+    private var interrupted = false
+
+    init(automatic: Bool, at now: ContinuousClock.Instant) {
+        self.automatic = automatic
+        seconds = automatic ? 15 : 120
+        deadline = now.advanced(by: .seconds(seconds))
+    }
+
+    mutating func interrupt() { interrupted = true }
+
+    func expiredWithoutPeer(at now: ContinuousClock.Instant, candidate: Bool, live: Bool,
+                            active: Bool, unlocked: Bool, authorized: Bool, powered: Bool, scanning: Bool) -> Bool {
+        automatic && !interrupted && now >= deadline && !candidate && !live &&
+            active && unlocked && authorized && powered && scanning
+    }
+}
+
 #if os(iOS)
 import CoreBluetooth
 import SwiftUI
@@ -145,6 +168,7 @@ enum MeasurementLink: Equatable {
     var receive: (NearbyNote) -> Bool = { _ in false }
     var withdraw: (UUID) -> Void = { _ in }
     var stopped: () -> Void = {}
+    var searchExpired: (PhoneTrust) -> Void = { _ in }
 
     private let serviceID = CBUUID(string: NearbyWire.service)
     private let channelID = CBUUID(string: NearbyWire.exchange)
@@ -153,13 +177,12 @@ enum MeasurementLink: Equatable {
     private var candidate: CBPeripheral?
     private var channel: CBCharacteristic?
     private var saved: PhoneTrust?
-    private var automatic = false
+    private var search: PhoneSearchWindow?
     private var handshake: NearbyHandshake?
     private var session: NearbySession?
     private var chunks = [Data]()
     private var waitingRead = false
     private var sentAcceptance = false
-    private var permittedUntil: ContinuousClock.Instant?
     private var sent: ContinuousClock.Instant?
     private var lease = NearbyLease()
     private var watch: Task<Void, Never>?
@@ -278,7 +301,7 @@ enum MeasurementLink: Equatable {
     private var valid: Bool {
         guard running, UIApplication.shared.isProtectedDataAvailable,
               UIApplication.shared.applicationState == .active else { return false }
-        if let permittedUntil, ContinuousClock.now >= permittedUntil { return false }
+        if let search, ContinuousClock.now >= search.deadline { return false }
         if let sent, ContinuousClock.now >= sent.advanced(by: NearbyWire.responseLimit) { return false }
         return !live || verified
     }
@@ -287,15 +310,14 @@ enum MeasurementLink: Equatable {
         guard !running, !automatic || saved != nil, UIApplication.shared.isProtectedDataAvailable,
               UIApplication.shared.applicationState == .active else { return }
         running = true
-        self.automatic = automatic
         self.saved = saved
         accepted = saved != nil
         needsSettings = false
         status = cabinText("Looking for MusePad on iPhone…", "iPhoneのMusePadを探しています…",
                   "正在查找 iPhone 上的 MusePad…", "正在尋找 iPhone 上的 MusePad…")
-        let seconds = automatic ? 15 : 120
-        permittedUntil = ContinuousClock.now.advanced(by: .seconds(seconds))
-        deadline = Date.now.addingTimeInterval(Double(seconds))
+        let window = PhoneSearchWindow(automatic: automatic, at: .now)
+        search = window
+        deadline = Date.now.addingTimeInterval(Double(window.seconds))
         manager = CBCentralManager(delegate: self, queue: .main,
                                    options: [CBCentralManagerOptionShowPowerAlertKey: false])
         watch = Task { [weak self] in
@@ -307,6 +329,10 @@ enum MeasurementLink: Equatable {
     }
 
     func stop(_ reason: String? = nil, forget: Bool = false) {
+        stop(reason, forget: forget, expiredSearch: nil)
+    }
+
+    private func stop(_ reason: String?, forget: Bool, expiredSearch: PhoneTrust?) {
         let wasRunning = running
         running = false
         live = false
@@ -349,10 +375,12 @@ enum MeasurementLink: Equatable {
         supportsPicker = false
         supportsDial = false
         noteInterval = NotePollInterval()
-        permittedUntil = nil
+        search = nil
         deadline = nil
         status = reason ?? cabinText("Disconnected", "未接続", "已断开连接", "已中斷連線")
-        if wasRunning { stopped() }
+        guard wasRunning else { return }
+        if let expiredSearch { searchExpired(expiredSearch) }
+        else { stopped() }
     }
 
     func select(_ id: UUID) {
@@ -375,9 +403,21 @@ enum MeasurementLink: Equatable {
 
     private func checkExpiry() {
         if running && !valid {
-            stop(cabinText("Verification expired. Open MusePad on iPhone and reconnect.",
-                           "確認期限が切れました。iPhoneのMusePadを開いて再接続してください。",
-                      "验证已过期。请在 iPhone 上打开 MusePad 并重新连接。", "驗證已過期。請在 iPhone 上開啟 MusePad 並重新連線。"))
+            let reason = cabinText("Verification expired. Open MusePad on iPhone and reconnect.",
+                                   "確認期限が切れました。iPhoneのMusePadを開いて再接続してください。",
+                                   "验证已过期。请在 iPhone 上打开 MusePad 并重新连接。", "驗證已過期。請在 iPhone 上開啟 MusePad 並重新連線。")
+            // Only the deadline of an uninterrupted, empty automatic scan
+            // can expire without losing a possible phone authorization.
+            guard let saved, let search, search.expiredWithoutPeer(
+                at: .now, candidate: candidate != nil || !nearby.isEmpty || session != nil || handshake != nil,
+                live: live, active: UIApplication.shared.applicationState == .active,
+                unlocked: UIApplication.shared.isProtectedDataAvailable, authorized: CBManager.authorization == .allowedAlways,
+                powered: manager?.state == .poweredOn, scanning: manager?.isScanning == true
+            ) else {
+                stop(reason)
+                return
+            }
+            stop(reason, forget: false, expiredSearch: saved)
         }
     }
 
@@ -419,6 +459,7 @@ enum MeasurementLink: Equatable {
             rangeUnsupported = true
             stop(cabinText("This device does not provide Bluetooth LE.", "この端末ではBluetooth LEを使えません。", "此设备不支持低功耗蓝牙。", "此裝置不支援低耗電藍牙。"))
         case .unknown, .resetting:
+            search?.interrupt()
             if candidate != nil { stop(cabinText("Bluetooth interrupted.", "Bluetoothが中断されました。", "蓝牙已中断。", "藍牙已中斷。")) }
         @unknown default: fail()
         }
@@ -427,11 +468,11 @@ enum MeasurementLink: Equatable {
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
         let id = peripheral.identifier
-        guard central === manager, valid, candidate == nil, nearby[id] == nil else { return }
-        if automatic, id != saved?.routingHint { return }
+        guard central === manager, valid, let search, candidate == nil, nearby[id] == nil else { return }
+        if search.automatic, id != saved?.routingHint { return }
         guard nearby.count < 20 else { return }
         nearby[id] = peripheral
-        if automatic {
+        if search.automatic {
             select(id)
         } else {
             let hint = advertisementData[CBAdvertisementDataLocalNameKey] as? String
@@ -559,7 +600,7 @@ enum MeasurementLink: Equatable {
                 if first {
                     comparison = nil
                     deadline = nil
-                    permittedUntil = nil
+                    search = nil
                     status = cabinText("Verified iPhone nearby", "登録したiPhoneを確認済み",
                               "已确认 iPhone 在附近", "已確認 iPhone 在附近")
                 }

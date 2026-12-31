@@ -73,6 +73,87 @@ final class NearbyTests: XCTestCase {
         XCTAssertFalse(independent.ownerVerified)
     }
 
+    func testOnlyAnUninterruptedEmptyAutomaticSearchExpiresWithoutALostPhone() {
+        enum State: CaseIterable { case empty, candidate, live, inactive, locked, denied, poweredOff, notScanning }
+        let start = ContinuousClock.now
+        let automatic = PhoneSearchWindow(automatic: true, at: start)
+        let manual = PhoneSearchWindow(automatic: false, at: start)
+        XCTAssertEqual(automatic.deadline, start.advanced(by: .seconds(15)))
+        XCTAssertEqual(manual.deadline, start.advanced(by: .seconds(120)))
+
+        func missed(_ window: PhoneSearchWindow, at now: ContinuousClock.Instant, _ state: State) -> Bool {
+            window.expiredWithoutPeer(at: now, candidate: state == .candidate, live: state == .live,
+                                      active: state != .inactive, unlocked: state != .locked, authorized: state != .denied,
+                                      powered: state != .poweredOff, scanning: state != .notScanning)
+        }
+        XCTAssertFalse(missed(automatic, at: start.advanced(by: .milliseconds(14_999)), .empty))
+        XCTAssertTrue(missed(automatic, at: automatic.deadline, .empty))
+        let late = manual.deadline.advanced(by: .seconds(1))
+        for state in State.allCases {
+            XCTAssertFalse(missed(manual, at: late, state), String(describing: state))
+            XCTAssertEqual(missed(automatic, at: late, state), state == .empty, String(describing: state))
+        }
+        var interrupted = automatic
+        interrupted.interrupt()
+        XCTAssertFalse(missed(interrupted, at: automatic.deadline, .empty))
+    }
+
+    #if os(iOS)
+    @MainActor func testOptionalPhoneSearchPreservesOnlyTheSamePasscodeUnlockedVisit() throws {
+        enum Change: CaseIterable { case none, relocked, phoneOnly, newVisit, wrongTarget }
+        for change in Change.allCases {
+            let source = RegistrationFixture()
+            source.record?.preferences.allowOwnerAccess = true
+            let room = RoomController(installFeatures: { _, _ in })
+            let bus = room.bus
+            room.foreground = true
+            bus.link.owner = source.record?.owner
+            bus.link.status = .ready
+            bus.link.vaultAccess = .ready
+            bus.passcodeSet = true
+            let phone = source.installPhone(in: bus)
+            bus.update(room.currentConditions())
+            room.expectedOverlay = .settings
+            room.overlay = .unlock
+            XCTAssertTrue(room.acceptUnlock(try XCTUnwrap(room.unlockTarget)))
+            bus.update(room.currentConditions())
+            phone.enterSettings(in: room)
+            defer { phone.leaveSettings(); room.overlay = nil }
+            XCTAssertTrue(phone.archive.preferences.allowOwnerAccess)
+            XCTAssertTrue(bus.chatAllowed && room.unlocked && !bus.trustedDevicePresent)
+            XCTAssertEqual(phone.dialSettingsSession, room.accessSession)
+            let original = try XCTUnwrap(phone.archive.trust)
+            var target = original
+            phone.choose(.once)
+            let picker = try XCTUnwrap(phone.choosing)
+            switch change {
+            case .none: break
+            case .relocked: room.unlocked = false
+            case .phoneOnly:
+                room.unlocked = false
+                bus.trustedDevicePresent = true
+                XCTAssertTrue(room.settingsAllowed)
+            case .newVisit:
+                room.overlay = nil
+                room.overlay = .unlock
+                XCTAssertTrue(room.acceptUnlock(try XCTUnwrap(room.unlockTarget)))
+            case .wrongTarget:
+                target = PhoneTrust(identity: original.identity, routingHint: UUID(), lastProof: original.lastProof)
+            }
+            phone.radio.searchExpired(target)
+            if change == .none {
+                XCTAssertEqual(phone.choosing?.id, picker.id)
+                XCTAssertTrue(room.settingsAllowed)
+                phone.radio.stopped()
+            }
+            XCTAssertNil(phone.choosing, String(describing: change))
+            XCTAssertFalse(bus.trustedDevicePresent)
+            XCTAssertEqual(phone.archive.trust, original)
+            XCTAssertTrue(source.handoffs.isEmpty)
+        }
+    }
+    #endif
+
     func testHelperNotesAreBoundedAndDirectional() {
         let note = NearbyNote(id: UUID(), text: "お知らせ", source: "test.source")
         XCTAssertTrue(note.valid)

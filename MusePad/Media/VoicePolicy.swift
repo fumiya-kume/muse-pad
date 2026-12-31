@@ -83,18 +83,22 @@ struct CallClock {
     }
 
     mutating func check(now: Double, available: Bool, busy: Bool) -> Outcome {
-        let age = now - started
-        if age >= 1_920 || (age >= 1_800 && !busy) { return .finish }
+        if now >= started + 1_920 || (now >= started + 1_800 && !busy) { return .finish }
         guard available && !busy else {
             idleStart = nil
             speechSamples = 0
             return .waiting(nil)
         }
-        if idleStart == nil { idleStart = now }
+        let idleSince = idleStart ?? now
+        idleStart = idleSince
         let seconds = preset.seconds(first: first, question: question)
-        let remaining = seconds - (now - (idleStart ?? now))
-        if remaining <= 0 { return .finish }
-        return .waiting(remaining <= 5 ? Int(ceil(remaining)) : nil)
+        // Add each whole-second offset directly to the origin. Subtracting
+        // timestamps or counting back from a rounded deadline can shift a tick.
+        if now >= idleSince + seconds { return .finish }
+        for tick in 1...5 where now >= idleSince + (seconds - Double(tick)) {
+            return .waiting(tick)
+        }
+        return .waiting(nil)
     }
 }
 
