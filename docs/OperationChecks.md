@@ -27,8 +27,8 @@
 | 全体の使い方を調べる<br>`muserooms.guide` | Assembly [185](../MusePadTests/Experience/AssemblyTests.swift#L185) |
 | 分野ごとの操作方法を調べる<br>`device.guide` | Assembly [185](../MusePadTests/Experience/AssemblyTests.swift#L185)<br>TrainingRegistration [64](../MusePadTests/Media/TrainingRegistrationTests.swift#L64)、[95](../MusePadTests/Media/TrainingRegistrationTests.swift#L95) |
 | 端末の状態を確認する<br>`muserooms.health` | Assembly [201](../MusePadTests/Experience/AssemblyTests.swift#L201)<br>LinkReconnect [222](../MusePadTests/Link/LinkReconnectTests.swift#L222) |
-| 公開版の有無を調べる<br>`muserooms.update` | ReleaseService [17](../MusePadTests/Experience/ReleaseServiceTests.swift#L17)、[87](../MusePadTests/Experience/ReleaseServiceTests.swift#L87)、[197](../MusePadTests/Experience/ReleaseServiceTests.swift#L197)、[233](../MusePadTests/Experience/ReleaseServiceTests.swift#L233) |
-| 公開された版の変更内容を確認する<br>`muserooms.history` | ReleaseService [17](../MusePadTests/Experience/ReleaseServiceTests.swift#L17)、[87](../MusePadTests/Experience/ReleaseServiceTests.swift#L87)、[197](../MusePadTests/Experience/ReleaseServiceTests.swift#L197)、[233](../MusePadTests/Experience/ReleaseServiceTests.swift#L233) |
+| 公開版の有無を調べる<br>`muserooms.update` | ReleaseService [66](../MusePadTests/Experience/ReleaseServiceTests.swift#L66)、[136](../MusePadTests/Experience/ReleaseServiceTests.swift#L136)、[246](../MusePadTests/Experience/ReleaseServiceTests.swift#L246)、[282](../MusePadTests/Experience/ReleaseServiceTests.swift#L282) |
+| 公開された版の変更内容を確認する<br>`muserooms.history` | ReleaseService [66](../MusePadTests/Experience/ReleaseServiceTests.swift#L66)、[136](../MusePadTests/Experience/ReleaseServiceTests.swift#L136)、[246](../MusePadTests/Experience/ReleaseServiceTests.swift#L246)、[282](../MusePadTests/Experience/ReleaseServiceTests.swift#L282) |
 
 ### 会話先
 
@@ -94,13 +94,13 @@
 
 | 操作 | 関連する試験と行番号 |
 | --- | --- |
-| 背景を設定する<br>`display.set_scene` | RoomPictures [85](../MusePadTests/Content/RoomPicturesTests.swift#L85)、[303](../MusePadTests/Content/RoomPicturesTests.swift#L303)、[353](../MusePadTests/Content/RoomPicturesTests.swift#L353)、[408](../MusePadTests/Content/RoomPicturesTests.swift#L408)<br>SpaceOperations [5](../MusePadTests/Content/SpaceOperationsTests.swift#L5) |
-| 背景を解除する<br>`display.clear_scene` | RoomPictures [353](../MusePadTests/Content/RoomPicturesTests.swift#L353)、[408](../MusePadTests/Content/RoomPicturesTests.swift#L408) |
+| 背景を設定する<br>`display.set_scene` | RoomPictures [85](../MusePadTests/Content/RoomPicturesTests.swift#L85)、[303](../MusePadTests/Content/RoomPicturesTests.swift#L303)、[353](../MusePadTests/Content/RoomPicturesTests.swift#L353)、[447](../MusePadTests/Content/RoomPicturesTests.swift#L447)<br>SpaceOperations [5](../MusePadTests/Content/SpaceOperationsTests.swift#L5) |
+| 背景を解除する<br>`display.clear_scene` | RoomPictures [353](../MusePadTests/Content/RoomPicturesTests.swift#L353)、[447](../MusePadTests/Content/RoomPicturesTests.swift#L447) |
 | 背景や動作の制作条件を調べる<br>`scene.brief` | MuseContent [246](../MusePadTests/Content/MuseContentTests.swift#L246)、[271](../MusePadTests/Content/MuseContentTests.swift#L271)<br>SpaceOperations [27](../MusePadTests/Content/SpaceOperationsTests.swift#L27) |
-| 部屋の動作を追加する<br>`scene.add_action` | RoomPictures [353](../MusePadTests/Content/RoomPicturesTests.swift#L353)、[408](../MusePadTests/Content/RoomPicturesTests.swift#L408)<br>SpaceOperations [5](../MusePadTests/Content/SpaceOperationsTests.swift#L5) |
+| 部屋の動作を追加する<br>`scene.add_action` | RoomPictures [353](../MusePadTests/Content/RoomPicturesTests.swift#L353)、[447](../MusePadTests/Content/RoomPicturesTests.swift#L447)<br>SpaceOperations [5](../MusePadTests/Content/SpaceOperationsTests.swift#L5) |
 | 登録した動作を再生する<br>`scene.action` | RoomPictures [303](../MusePadTests/Content/RoomPicturesTests.swift#L303)、[353](../MusePadTests/Content/RoomPicturesTests.swift#L353) |
-| 部屋の動作を一覧にする<br>`scene.list` | RoomPictures [353](../MusePadTests/Content/RoomPicturesTests.swift#L353)、[408](../MusePadTests/Content/RoomPicturesTests.swift#L408) |
-| 登録した動作を削除する<br>`scene.remove_action` | RoomPictures [353](../MusePadTests/Content/RoomPicturesTests.swift#L353)、[408](../MusePadTests/Content/RoomPicturesTests.swift#L408) |
+| 部屋の動作を一覧にする<br>`scene.list` | RoomPictures [353](../MusePadTests/Content/RoomPicturesTests.swift#L353)、[447](../MusePadTests/Content/RoomPicturesTests.swift#L447) |
+| 登録した動作を削除する<br>`scene.remove_action` | RoomPictures [353](../MusePadTests/Content/RoomPicturesTests.swift#L353)、[447](../MusePadTests/Content/RoomPicturesTests.swift#L447) |
 
 ### カード
 
@@ -129,19 +129,19 @@
 
 | 操作 | 関連する試験と行番号 |
 | --- | --- |
-| 発信画面へ引き継ぐ<br>`phone.call` | ProtectedShortcut [6](../MusePadTests/Media/ProtectedShortcutTests.swift#L6)<br>PhoneCandidate [162](../MusePadTests/Phone/PhoneCandidateTests.swift#L162)<br>PhoneDomain [25](../MusePadTests/Phone/PhoneDomainTests.swift#L25)、[115](../MusePadTests/Phone/PhoneDomainTests.swift#L115)、[133](../MusePadTests/Phone/PhoneDomainTests.swift#L133) |
-| 共有を許可した連絡先を検索する<br>`phone.contacts` | ProtectedShortcut [6](../MusePadTests/Media/ProtectedShortcutTests.swift#L6)<br>PhoneDisclosure [110](../MusePadTests/Phone/PhoneDisclosureTests.swift#L110)<br>PhoneDomain [115](../MusePadTests/Phone/PhoneDomainTests.swift#L115)、[133](../MusePadTests/Phone/PhoneDomainTests.swift#L133) |
-| iPadで観測した通話の状態を確認する<br>`phone.calls` | ProtectedShortcut [6](../MusePadTests/Media/ProtectedShortcutTests.swift#L6)<br>PhoneDomain [115](../MusePadTests/Phone/PhoneDomainTests.swift#L115)、[133](../MusePadTests/Phone/PhoneDomainTests.swift#L133) |
-| 共有を許可したiPhoneのメモを確認する<br>`phone.notifications` | ProtectedShortcut [6](../MusePadTests/Media/ProtectedShortcutTests.swift#L6)<br>PhoneDomain [115](../MusePadTests/Phone/PhoneDomainTests.swift#L115)、[133](../MusePadTests/Phone/PhoneDomainTests.swift#L133) |
+| 発信画面へ引き継ぐ<br>`phone.call` | ProtectedShortcut [6](../MusePadTests/Media/ProtectedShortcutTests.swift#L6)<br>PhoneCandidate [162](../MusePadTests/Phone/PhoneCandidateTests.swift#L162)<br>PhoneDomain [25](../MusePadTests/Phone/PhoneDomainTests.swift#L25)、[132](../MusePadTests/Phone/PhoneDomainTests.swift#L132)、[150](../MusePadTests/Phone/PhoneDomainTests.swift#L150) |
+| 共有を許可した連絡先を検索する<br>`phone.contacts` | ProtectedShortcut [6](../MusePadTests/Media/ProtectedShortcutTests.swift#L6)<br>PhoneDisclosure [110](../MusePadTests/Phone/PhoneDisclosureTests.swift#L110)<br>PhoneDomain [132](../MusePadTests/Phone/PhoneDomainTests.swift#L132)、[150](../MusePadTests/Phone/PhoneDomainTests.swift#L150) |
+| iPadで観測した通話の状態を確認する<br>`phone.calls` | ProtectedShortcut [6](../MusePadTests/Media/ProtectedShortcutTests.swift#L6)<br>PhoneDomain [132](../MusePadTests/Phone/PhoneDomainTests.swift#L132)、[150](../MusePadTests/Phone/PhoneDomainTests.swift#L150) |
+| 共有を許可したiPhoneのメモを確認する<br>`phone.notifications` | ProtectedShortcut [6](../MusePadTests/Media/ProtectedShortcutTests.swift#L6)<br>PhoneDomain [132](../MusePadTests/Phone/PhoneDomainTests.swift#L132)、[150](../MusePadTests/Phone/PhoneDomainTests.swift#L150) |
 
 ### 明るさと近さ
 
 | 操作 | 関連する試験と行番号 |
 | --- | --- |
-| 現在の画面の明るさを確認する<br>`light.now` | EnvironmentHistory [9](../MusePadTests/Phone/EnvironmentHistoryTests.swift#L9)<br>PhoneDomain [115](../MusePadTests/Phone/PhoneDomainTests.swift#L115) |
-| 明るさの履歴を確認する<br>`light.log` | EnvironmentHistory [9](../MusePadTests/Phone/EnvironmentHistoryTests.swift#L9)<br>PhoneDomain [115](../MusePadTests/Phone/PhoneDomainTests.swift#L115) |
-| 登録したiPhoneが近くにあるかを調べる<br>`phone.nearby` | EnvironmentHistory [9](../MusePadTests/Phone/EnvironmentHistoryTests.swift#L9)<br>PhoneDomain [115](../MusePadTests/Phone/PhoneDomainTests.swift#L115) |
-| iPhoneの近さの履歴を確認する<br>`phone.nearby_log` | EnvironmentHistory [9](../MusePadTests/Phone/EnvironmentHistoryTests.swift#L9)<br>PhoneDomain [115](../MusePadTests/Phone/PhoneDomainTests.swift#L115) |
+| 現在の画面の明るさを確認する<br>`light.now` | EnvironmentHistory [9](../MusePadTests/Phone/EnvironmentHistoryTests.swift#L9)<br>PhoneDomain [132](../MusePadTests/Phone/PhoneDomainTests.swift#L132) |
+| 明るさの履歴を確認する<br>`light.log` | EnvironmentHistory [9](../MusePadTests/Phone/EnvironmentHistoryTests.swift#L9)<br>PhoneDomain [132](../MusePadTests/Phone/PhoneDomainTests.swift#L132) |
+| 登録したiPhoneが近くにあるかを調べる<br>`phone.nearby` | EnvironmentHistory [9](../MusePadTests/Phone/EnvironmentHistoryTests.swift#L9)<br>PhoneDomain [132](../MusePadTests/Phone/PhoneDomainTests.swift#L132) |
+| iPhoneの近さの履歴を確認する<br>`phone.nearby_log` | EnvironmentHistory [9](../MusePadTests/Phone/EnvironmentHistoryTests.swift#L9)<br>PhoneDomain [132](../MusePadTests/Phone/PhoneDomainTests.swift#L132) |
 
 ## iPad内の音声操作
 
