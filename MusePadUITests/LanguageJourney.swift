@@ -401,7 +401,13 @@ import UIKit
         let pair = app.buttons["room.pair"]
         let tour = app.buttons["room.tour"]
         let close = app.buttons["sheet.close"]
-        XCTAssertTrue(reachable(pair, within: 15), labels.tag)
+        let opening = UnpairedRoomOpening(app, orientation: .portrait)
+        guard opening.check("language " + labels.tag, ready: {
+            reachable(pair, within: 15)
+        }) else {
+            XCTFail("Expected a tappable pairing invitation in " + labels.tag)
+            return
+        }
         XCTAssertTrue(reachable(tour), labels.tag)
         XCTAssertTrue(reachable(settings), labels.tag)
         XCTAssertFalse(pair.frame.intersects(tour.frame), labels.tag)
