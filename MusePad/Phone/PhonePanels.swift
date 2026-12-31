@@ -223,7 +223,16 @@ struct PhoneDecisionPanel: View {
                 }
                 if !question.local, phone.dialJob == nil, let status = phone.voiceEvent { voiceHint(status) }
                 if let job = phone.dialJob, job.source.review == question.id {
-                    if job.offer.picksNumber {
+                    if job.offer.awaitingReceipt {
+                        ProgressView(cabinText("Waiting for iPhone confirmation…", "iPhoneからの確認待ち…",
+                                               "正在等待 iPhone 确认…", "正在等候 iPhone 確認…"))
+                        Text(cabinText(
+                            "The final step can no longer be cancelled here. Check the iPhone. Do not repeat the request.",
+                            "最終操作はこの画面から取り消せません。依頼を繰り返さず、iPhoneを確認してください。",
+                            "无法在此处取消最后一步。请检查 iPhone，不要重复请求。",
+                            "無法在此處取消最後一步。請檢查 iPhone，請勿重複要求。"))
+                            .accessibilityIdentifier("phone.companion.receipt")
+                    } else if job.offer.picksNumber {
                         CompanionSelectionPanel(phone: phone, job: job)
                     } else {
                         CompanionDialWaiting()
@@ -252,17 +261,19 @@ struct PhoneDecisionPanel: View {
         // Refusal must remain reachable without scrolling past long privacy
         // notices, candidate lists or large text in the available 40 seconds.
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            Button(role: .cancel) { phone.answer(.declined, id: question.id) } label: {
-                Text(question.local ? cabinText("Cancel", "キャンセル", "取消", "取消") : cabinText("Decline", "拒否", "拒绝", "拒絕"))
-                    .frame(maxWidth: .infinity, minHeight: 44)
+            if phone.dialJob?.offer.awaitingReceipt != true {
+                Button(role: .cancel) { phone.answer(.declined, id: question.id) } label: {
+                    Text(question.local ? cabinText("Cancel", "キャンセル", "取消", "取消") : cabinText("Decline", "拒否", "拒绝", "拒絕"))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityIdentifier("phone.cancel")
+                .disabled(phone.verificationPending)
+                .padding(.horizontal, 22)
+                .padding(.vertical, 8)
+                .background(.regularMaterial)
             }
-            .buttonStyle(.bordered)
-            .keyboardShortcut(.cancelAction)
-            .accessibilityIdentifier("phone.cancel")
-            .disabled(phone.verificationPending)
-            .padding(.horizontal, 22)
-            .padding(.vertical, 8)
-            .background(.regularMaterial)
         }
         .privacySensitive()
     }

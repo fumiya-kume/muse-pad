@@ -423,6 +423,92 @@ final class PhoneBeaconTests: XCTestCase {
         XCTAssertEqual(read(expired).status, .readNotPermitted)
     }
 
+    private func preparePickerRelease(on phone: inout CompanionDialInbox, number: String,
+                                      at now: ContinuousClock.Instant) throws -> CompanionDialRequest {
+        let token = UUID()
+        func request(_ step: CompanionDialRequest.Step) -> CompanionDialRequest {
+            CompanionDialRequest(id: token, step: step, milliseconds: 30_000)
+        }
+        XCTAssertEqual(phone.receive(request(.pick), anchor: now, at: now), .waiting)
+        phone.beginPicking(token, at: now)
+        phone.pick(token, number: number, at: now)
+        let preview = try XCTUnwrap(phone.number)
+        XCTAssertEqual(preview, number)
+        phone.share(token, number: preview, at: now)
+        XCTAssertEqual(phone.takeSelection(token, at: now), number)
+        XCTAssertEqual(phone.receive(request(.approveSelection), anchor: now, at: now), .reviewing)
+        phone.open(token, at: now)
+        XCTAssertEqual(phone.receive(request(.check), anchor: now, at: now), .open)
+        return request(.release)
+    }
+
+    @MainActor func testWithdrawalOrExpiryBetweenOpenAndReleaseIsReportedWithoutLaunching() throws {
+        let now = ContinuousClock.now
+        for outcome in [CompanionDialReply.declined, .expired, .unavailable] {
+            var phone = CompanionDialInbox()
+            let release = try preparePickerRelease(on: &phone, number: "+12025550174", at: now)
+            let token = release.id
+            let end = outcome == .expired ? now.advanced(by: .seconds(3)) : now
+            if outcome != .expired { phone.cancel(token, declined: outcome == .declined) }
+            let result = phone.receive(release, anchor: now, at: end)
+            XCTAssertEqual(result, outcome)
+            XCTAssertNil(phone.number)
+            XCTAssertNil(phone.consume(token, at: end))
+            let frame = NearbyFrame(accepted: true, dialReply: result, pickerAvailable: true)
+            XCTAssertTrue(frame.valid(fromTablet: false))
+            let reply = PhoneReadReply(bytes: bytes, frame: frame, dialID: phone.id)
+            XCTAssertFalse(reply.requiresDial)
+            let received = read(reply)
+            XCTAssertEqual(received.status, .success)
+            XCTAssertEqual(received.value, bytes)
+            XCTAssertNil(received.launch)
+            XCTAssertNil(read(reply).launch)
+        }
+    }
+
+    @MainActor func testCancellationAfterReleaseBlocksTheFirstReadEvenDuringANewRequest() throws {
+        let now = ContinuousClock.now
+        var phone = CompanionDialInbox()
+        let release = try preparePickerRelease(on: &phone, number: "+12025550174", at: now)
+        let result = phone.receive(release, anchor: now, at: now)
+        XCTAssertEqual(result, .accepted)
+        let frame = NearbyFrame(accepted: true, dialReply: result, pickerAvailable: true)
+        XCTAssertTrue(frame.valid(fromTablet: false))
+        let old = PhoneReadReply(bytes: bytes, frame: frame, dialID: phone.id)
+        XCTAssertTrue(old.requiresDial)
+
+        // The beacon discards the reply on cancellation. Even a retained
+        // copy must pass the inbox's live request check on its first read.
+        phone.cancel(release.id, declined: true)
+        XCTAssertEqual(phone.state, .declined)
+        XCTAssertNil(phone.id)
+        XCTAssertNil(phone.number)
+        let cancelled = read(old) { phone.current($0, at: now) }
+        XCTAssertEqual(cancelled.status, .readNotPermitted)
+        XCTAssertNil(cancelled.value)
+        XCTAssertNil(cancelled.launch)
+        XCTAssertNil(phone.consume(release.id, at: now))
+
+        let number = "+12025550175"
+        let next = try preparePickerRelease(on: &phone, number: number, at: now)
+        let accepted = phone.receive(next, anchor: now, at: now)
+        XCTAssertEqual(accepted, .accepted)
+        let active = NearbyFrame(accepted: true, dialReply: accepted, pickerAvailable: true)
+        let reply = PhoneReadReply(bytes: bytes, frame: active, dialID: phone.id)
+        let delayed = read(old) { phone.current($0, at: now) }
+        XCTAssertEqual(delayed.status, .readNotPermitted)
+        XCTAssertNil(delayed.value)
+        XCTAssertNil(delayed.launch)
+        XCTAssertNil(phone.consume(release.id, at: now))
+        let first = read(reply) { phone.current($0, at: now) }
+        XCTAssertEqual(first.status, .success)
+        let launch = try XCTUnwrap(first.launch)
+        XCTAssertEqual(launch, next.id)
+        XCTAssertEqual(phone.consume(launch, at: now)?.number, number)
+        XCTAssertNil(read(reply).launch)
+        XCTAssertNil(phone.consume(launch, at: now))
+    }
+
     @MainActor func testOnlyAcceptedFirstReadBySelectedPeerReturnsOneLaunchRequest() {
         let token = UUID()
         for state in [CompanionDialReply.reveal, .open, .accepted] {

@@ -92,6 +92,37 @@ final class PhoneConsultationTests: XCTestCase {
         XCTAssertTrue(notes.entries(fresh).isEmpty)
     }
 
+    func testHeldCallWithoutANoteOutlivesTheEditorAndAnotherCallRevokesTheEndCheck() throws {
+        var notes = PhoneConsultation()
+        let first = UUID(), held = UUID(), incoming = UUID()
+        let input = try XCTUnwrap(notes.begin(first, owner: owner, observed: [held]))
+        XCTAssertTrue(notes.type("Local draft", for: input))
+        notes.lock()
+        notes.ended(first)
+        let reader = try XCTUnwrap(notes.unlock(for: owner))
+        let id = try XCTUnwrap(notes.entries(reader).first?.id)
+        notes.select(id, reader: reader)
+        XCTAssertTrue(notes.needsEndCheck(reader))
+        notes.confirmEnd(id, reader: reader)
+        notes.choose(other, reader: reader)
+        notes.prepare(reader, context: context())
+        let review = try XCTUnwrap(notes.review)
+
+        notes.observeOpenCall(incoming)
+        XCTAssertNil(notes.review)
+        XCTAssertNil(notes.recipient)
+        XCTAssertFalse(notes.submit(review, context: context()))
+        XCTAssertTrue(notes.needsEndCheck(reader))
+        notes.ended(held)
+        XCTAssertTrue(notes.needsEndCheck(reader))
+        notes.ended(incoming)
+        XCTAssertFalse(notes.needsEndCheck(reader))
+        XCTAssertFalse(notes.submit(review, context: context()))
+        notes.choose(other, reader: reader)
+        notes.prepare(reader, context: context())
+        XCTAssertNotNil(notes.review)
+    }
+
     func testOnlyExplicitlyChosenNoteTextRecipientAndCurrentPermissionCanBeSubmitted() throws {
         var notes = PhoneConsultation()
         let reader = try XCTUnwrap(notes.unlock(for: owner))
@@ -234,6 +265,67 @@ extension PhoneConsultationTests {
         XCTAssertNil(phone.consultationOwner)
         XCTAssertNil(phone.consultation.owner)
         XCTAssertTrue(phone.consultation.entries(reader).isEmpty)
+    }
+
+    @MainActor func testMissingSecondCallAfterSwitchNeedsOwnerCheckEvenWhenTheFirstNoteHasEnded() throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        bus.sendConsultation = { _ in XCTFail("No message was authorized") }
+        var a = PhoneObservation(id: UUID(), outgoing: false, connected: true, held: false, ended: false)
+        var b = PhoneObservation(id: UUID(), outgoing: false, connected: false, held: false, ended: false)
+        source.current = [a]
+        source.changed?(a)
+        let input = try XCTUnwrap(phone.beginCallNote(a.id))
+        XCTAssertTrue(phone.consultation.type("First note", for: input))
+        source.current = [a, b]
+        source.changed?(b)
+        XCTAssertNil(phone.consultation.input)
+        a.held = true
+        b.connected = true
+        source.current = [a, b]
+        source.changed?(a)
+        source.changed?(b)
+        XCTAssertEqual(phone.writableCall, b.id)
+        a.ended = true
+        source.current = [b]
+        source.changed?(a)
+
+        // No terminal callback for B. Its card drops after the normal
+        // transfer grace period, but that cannot prove that B has ended.
+        source.current = []
+        let now = ContinuousClock.now
+        phone.reconcileObservedCalls(at: now)
+        phone.reconcileObservedCalls(at: now.advanced(by: .seconds(9)))
+        XCTAssertFalse(bus.phoneBusy)
+        phone.enterSettings()
+        defer { phone.leaveSettings() }
+        bus.update(RoomConditions(foreground: true, modal: true, authorized: true, linked: true,
+                                  ready: true, owner: "owner"))
+        let identity = try XCTUnwrap(phone.consultationOwner)
+        let reader = try XCTUnwrap(phone.consultation.unlock(for: identity))
+        let note = try XCTUnwrap(phone.consultation.entries(reader).first)
+        XCTAssertTrue(note.ended)
+        phone.consultation.select(note.id, reader: reader)
+        let context = try XCTUnwrap(phone.consultationContext)
+        XCTAssertTrue(phone.consultation.needsEndCheck(reader))
+        phone.consultation.choose(.main, reader: reader)
+        phone.consultation.prepare(reader, context: context)
+        XCTAssertNil(phone.consultation.review)
+        phone.consultation.confirmEnd(note.id, reader: reader)
+        phone.consultation.prepare(reader, context: context)
+        XCTAssertNotNil(phone.consultation.review)
+
+        phone.closeConsultation()
+        let fresh = try XCTUnwrap(phone.consultation.unlock(for: identity))
+        phone.consultation.select(note.id, reader: fresh)
+        XCTAssertTrue(phone.consultation.needsEndCheck(fresh))
+        b.ended = true
+        source.changed?(b)
+        XCTAssertFalse(phone.consultation.needsEndCheck(fresh))
+        phone.consultation.choose(.main, reader: fresh)
+        phone.consultation.prepare(fresh, context: try XCTUnwrap(phone.consultationContext))
+        XCTAssertNotNil(phone.consultation.review)
+        XCTAssertTrue(bus.lines.isEmpty)
     }
 
     @MainActor func testOfflineQuestionNeedsFreshReviewAndDoesNotTouchTheChatDraft() async throws {

@@ -38,12 +38,14 @@ struct CompanionDialOffer: Equatable {
         case picking, confirmingSelection, approvingSelection
     }
     enum Action: Equatable { case wait, checkNumber, checkOpen, reject, timeout, cancel }
+    enum Receipt: Equatable { case received, declined, expired, unknown }
     let id = UUID()
     let created: Date
     let limit: ContinuousClock.Instant
     let picksNumber: Bool
     private(set) var selection: PhoneDestination?
     private(set) var state = State.ready
+    private(set) var awaitingReceipt = false
 
     init(created: Date, limit: ContinuousClock.Instant, picksNumber: Bool = false) {
         self.created = created
@@ -126,6 +128,25 @@ struct CompanionDialOffer: Equatable {
     mutating func verified(_ action: Action) {
         if state == .verifyingNumber && action == .checkNumber { state = .disclosing }
         if state == .verifyingOpen && action == .checkOpen { state = .releasing }
+    }
+
+    // The first read of the release reply is the last action the iPad can
+    // authorize. Its result can settle this request, never authorize another.
+    mutating func beginFinalRead(_ request: UUID, date: Date, at now: ContinuousClock.Instant) -> Bool {
+        guard request == id, state == .sent, !awaitingReceipt,
+              remaining(date: date, at: now) > 0 else { return false }
+        awaitingReceipt = true
+        return true
+    }
+
+    func receipt(_ response: CompanionDialReply?, for request: UUID) -> Receipt? {
+        guard awaitingReceipt, request == id else { return nil }
+        switch response {
+        case .accepted: return .received
+        case .declined: return .declined
+        case .expired: return .expired
+        default: return .unknown
+        }
     }
 }
 

@@ -45,9 +45,7 @@ struct PhoneCallNoteComposer: View {
                         .buttonStyle(.bordered)
                 } else {
                     Button {
-                        guard !ConsultationDisplay.captured, phone.writableCall == call,
-                              let owner = phone.consultationOwner,
-                              phone.consultation.begin(call, owner: owner) != nil else { return }
+                        guard !ConsultationDisplay.captured, phone.beginCallNote(call) != nil else { return }
                         rejected = false
                         focused = true
                     } label: {

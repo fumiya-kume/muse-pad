@@ -50,6 +50,11 @@ struct PhoneConsultation {
     private var reader: UUID?
     private var selected: UUID?
     private var confirmedEnd = false
+    // A call without a note may outlast the one the note belongs to. A
+    // missing observer row, even after its display timeout, is not an end.
+    // Retain only pending IDs while these temporary notes exist.
+    private var pendingEnds = Set<UUID>()
+    private var incompleteEnds = false
     private(set) var recipient: LinkDestination?
     private(set) var review: Review?
     private(set) var sending: Review?
@@ -69,7 +74,7 @@ struct PhoneConsultation {
         }
     }
 
-    mutating func begin(_ call: UUID, owner: Owner, at time: Date = .now) -> Input? {
+    mutating func begin(_ call: UUID, owner: Owner, observed: Set<UUID> = [], at time: Date = .now) -> Input? {
         guard !open, sending == nil, self.owner == nil || self.owner == owner else { return nil }
         self.owner = owner
         if let prior = notes.first(where: { $0.call == call }) {
@@ -77,6 +82,8 @@ struct PhoneConsultation {
         } else {
             notes.append(Note(call: call, created: time))
         }
+        observeOpenCall(call)
+        for id in observed where id != call { observeOpenCall(id) }
         input = Input(call: call)
         return input
     }
@@ -99,9 +106,28 @@ struct PhoneConsultation {
         guard token == input else { return }
         input = nil
         notes.removeAll { $0.call == token.call && $0.text.isEmpty }
+        forgetEndsIfEmpty()
+    }
+
+    private mutating func forgetEndsIfEmpty() {
+        guard notes.isEmpty else { return }
+        pendingEnds.removeAll()
+        incompleteEnds = false
+    }
+
+    mutating func observeOpenCall(_ call: UUID) {
+        guard !notes.isEmpty else { return }
+        confirmedEnd = false
+        invalidateRecipient()
+        guard !pendingEnds.contains(call) else { return }
+        // Beyond the observation budget require an explicit check rather
+        // than silently forgetting an unresolved call.
+        if pendingEnds.count < 128 { pendingEnds.insert(call) }
+        else { incompleteEnds = true }
     }
 
     mutating func ended(_ call: UUID) {
+        pendingEnds.remove(call)
         if let input, input.call == call { closeInput(input) }
         if let index = notes.firstIndex(where: { $0.call == call }) { notes[index].ended = true }
     }
@@ -142,6 +168,7 @@ struct PhoneConsultation {
     mutating func discard(_ id: UUID, reader: UUID) {
         guard reader == self.reader, sending == nil, selected == id else { return }
         notes.removeAll { $0.id == id }
+        forgetEndsIfEmpty()
         select(nil, reader: reader)
     }
 
@@ -158,7 +185,7 @@ struct PhoneConsultation {
 
     func needsEndCheck(_ token: UUID) -> Bool {
         guard let note = current(token) else { return true }
-        return !note.ended && !confirmedEnd
+        return !confirmedEnd && (!note.ended || !pendingEnds.isEmpty || incompleteEnds)
     }
 
     mutating func confirmEnd(_ id: UUID, reader: UUID) {
@@ -218,6 +245,7 @@ struct PhoneConsultation {
         review = nil
         confirmedEnd = false
         notes.removeAll { $0.text.isEmpty }
+        forgetEndsIfEmpty()
     }
 }
 
@@ -228,13 +256,25 @@ extension MusePhone {
         return .init(pairing: pairing, registration: registrationRevision)
     }
 
-    var writableCall: UUID? {
+    private var writableSnapshot: (id: UUID, live: [PhoneObservation])? {
         guard consultationOwner != nil, let bus, bus.phoneBusy, bus.phoneCardVisible,
               device.foreground(), !bus.media.inCall, !bus.media.capturing, !bus.media.noteRecording,
               !bus.conditions.manualRest, !bus.conditions.autoRest, !companionPause.blocking,
               !calls.hasPendingReturns, let id = calls.card?.id,
               PhoneConsultation.writable(visible: id, live: calls.active.map(\.event)) == id else { return nil }
-        return PhoneConsultation.writable(visible: id, live: device.calls.current)
+        let live = device.calls.current
+        guard PhoneConsultation.writable(visible: id, live: live) == id else { return nil }
+        return (id, live)
+    }
+
+    var writableCall: UUID? { writableSnapshot?.id }
+
+    func beginCallNote(_ call: UUID) -> PhoneConsultation.Input? {
+        guard let snapshot = writableSnapshot, snapshot.id == call, let owner = consultationOwner else { return nil }
+        // A held call may already be in the OS snapshot when its first
+        // observer callback has not yet reached the call card.
+        let live = snapshot.live.filter { !$0.ended }.map(\.id)
+        return consultation.begin(call, owner: owner, observed: calls.exclusionIDs.union(live))
     }
 
     /// Hidden cards and transient empty snapshots are not evidence of an end.

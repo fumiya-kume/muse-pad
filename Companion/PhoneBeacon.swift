@@ -722,9 +722,19 @@ enum PhoneNoteFeedback {
         dialObserver = nil
         selectedKind = nil
         if answer?.requiresDial == true { answer = nil }
-        dialStatus = cabinText("The request ended. Check both devices before trying again.",
-                               "確認を終了しました。再試行前に両方の端末を確認してください。",
-                               "确认已结束。重试前请检查两台设备。", "確認已結束。再試前請檢查兩部裝置。")
+        switch dial.state {
+        case .declined:
+            dialStatus = cabinText("Request cancelled on this iPhone.", "このiPhoneで依頼を取り消しました。",
+                                   "已在此 iPhone 上取消请求。", "已在這部 iPhone 上取消要求。")
+        case .expired:
+            dialStatus = cabinText("The request expired. The dialer was not opened.",
+                                   "確認期限が切れました。発信画面は開いていません。",
+                                   "请求已过期。未打开拨号界面。", "要求已過期。未開啟撥號畫面。")
+        default:
+            dialStatus = cabinText("The request ended. Check both devices before trying again.",
+                                   "確認を終了しました。再試行前に両方の端末を確認してください。",
+                                   "确认已结束。重试前请检查两台设备。", "確認已結束。再試前請檢查兩部裝置。")
+        }
     }
 
     func resetDial() {

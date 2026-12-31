@@ -20,6 +20,66 @@ final class CompanionDialTests: XCTestCase {
         return phone
     }
 
+    private func release(date: Date, at now: ContinuousClock.Instant) throws
+        -> (CompanionDialOffer, CompanionDialInbox, CompanionDialRequest) {
+        var phone = CompanionDialInbox()
+        var pad = CompanionDialOffer(created: date, limit: now.advanced(by: .seconds(40)))
+        let first = try XCTUnwrap(pad.packet(number: number, date: date, at: now))
+        XCTAssertEqual(phone.receive(first, anchor: now, at: now), .waiting)
+        phone.show(first.id, at: now)
+        let poll = try XCTUnwrap(pad.packet(number: number, date: date, at: now))
+        XCTAssertEqual(pad.reply(phone.receive(poll, anchor: now, at: now)), .checkNumber)
+        pad.verified(.checkNumber)
+        let disclosure = try XCTUnwrap(pad.packet(number: number, date: date, at: now))
+        XCTAssertEqual(phone.receive(disclosure, anchor: now, at: now), .reviewing)
+        phone.open(first.id, at: now)
+        XCTAssertEqual(pad.reply(phone.receive(poll, anchor: now, at: now)), .checkOpen)
+        pad.verified(.checkOpen)
+        let final = try XCTUnwrap(pad.packet(number: number, date: date, at: now))
+        XCTAssertEqual(final.step, .release)
+        return (pad, phone, final)
+    }
+
+    func testFinalReadDistinguishesWithdrawalExpiryReceiptAndLostReplyWithoutAnotherHandoff() throws {
+        let scenarios: [(CompanionDialReply?, PhoneAnswer)] = [
+            (.declined, .declined), (.expired, .timeout), (.accepted, .companion),
+            (.unavailable, .unconfirmed), (nil, .unconfirmed)
+        ]
+        for (reply, outcome) in scenarios {
+            let exchange = try release(date: date, at: start)
+            var pad = exchange.0
+            var phone = exchange.1
+            let final = exchange.2
+            let token = final.id
+            let later = start.advanced(by: .seconds(3))
+            if reply == .declined { phone.cancel(token, declined: true) }
+            if reply == .unavailable { phone.cancel(token) }
+            let instant = reply == .expired ? later : start
+            let reported = phone.receive(final, anchor: start, at: instant)
+            XCTAssertEqual(reported, reply ?? .accepted)
+            XCTAssertNil(pad.receipt(.accepted, for: token))
+            XCTAssertFalse(pad.beginFinalRead(UUID(), date: date, at: instant))
+            XCTAssertFalse(pad.beginFinalRead(token, date: date, at: start.advanced(by: .seconds(40))))
+            XCTAssertTrue(pad.beginFinalRead(token, date: date, at: instant))
+            XCTAssertFalse(pad.beginFinalRead(token, date: date, at: instant))
+            XCTAssertNil(pad.packet(number: number, date: date, at: instant))
+            XCTAssertNil(pad.receipt(reply, for: UUID()))
+            let receipt = try XCTUnwrap(pad.receipt(reply, for: token))
+            XCTAssertEqual(PhoneAnswer(receipt: receipt), outcome)
+            XCTAssertEqual(phone.consume(token, at: instant)?.number, reported == .accepted ? number : nil)
+            XCTAssertNil(phone.consume(token, at: instant))
+            let choice = PhoneChoice(destination: try XCTUnwrap(PhoneDestination(number)))
+            var memory = PhoneDialRefusals()
+            let question = PhoneReview(operation: .call(to: number), choices: [choice], locked: false)
+            memory.record(outcome, for: question, at: instant)
+            XCTAssertEqual(memory.decision(for: choice.destination, at: instant), outcome)
+            let other = try XCTUnwrap(PhoneDestination("+12025550151"))
+            XCTAssertNil(memory.decision(for: other, at: instant))
+            XCTAssertNil(memory.decision(for: choice.destination, at: instant.advanced(by: .seconds(120))))
+            XCTAssertFalse(question.permits(.unconfirmed, id: question.id))
+        }
+    }
+
     func testBothDevicesRequireASeparateChoiceForDisclosureAndForTheFinalRead() throws {
         var phone = CompanionDialInbox()
         var tablet = CompanionDialOffer(created: date, limit: start.advanced(by: .seconds(40)))
@@ -203,6 +263,149 @@ final class CompanionDialTests: XCTestCase {
     }
 
     #if os(iOS)
+    /// Drive the real remote question and its observers. Substitute an
+    /// already issued one-shot read for the two radios, with no system calls.
+    @MainActor private func pendingReceipt(_ phone: MusePhone, bus: RoomBus) async throws
+        -> (PhoneReview, UUID, Task<String, Never>) {
+        let target = number
+        bus.link.activeChat = bus.link.selection
+        bus.media.phase = .listen
+        let operation = Task { @MainActor () -> String in
+            do {
+                let reply = try await phone.perform(.call(to: target))
+                reply.finish()
+                return "Unexpected call result"
+            } catch let failure as RoomFailure { return failure.reason }
+            catch { return "Unexpected error" }
+        }
+        let end = ContinuousClock.now.advanced(by: .seconds(2))
+        while phone.review == nil && ContinuousClock.now < end { await Task.yield() }
+        guard let question = phone.review else {
+            operation.cancel()
+            throw RoomFailure("Missing remote question")
+        }
+        let source = CompanionDialSource(
+            origin: .request, review: question.id, connection: UUID(), session: phone.sessionRevision,
+            epoch: phone.epoch, recipient: phone.recipient, label: "Test", ticket: phone.operationID,
+            policy: bus.trainingPolicyRevision, proof: bus.trainingPhoneRevision, gate: bus.chatPermissionRevision,
+            owner: phone.archive.owner, selection: bus.link.selection, thread: bus.link.selectionID,
+            generation: bus.link.chatGeneration, active: bus.link.activeChat, activeThread: bus.link.activeChatID,
+            grant: nil, contacts: [], picksNumber: false)
+        let exchange = try release(date: .now, at: .now)
+        var job = CompanionDialJob(source: source, choice: try XCTUnwrap(question.choices.first), offer: exchange.0)
+        phone.dialSource = source
+        phone.dialJob = job
+        // The media session closes the active chat synchronously before
+        // returning. Its deferred observer must not destroy the receipt.
+        bus.link.activeChat = nil
+        bus.media.phase = .idle
+        XCTAssertNotEqual(source.recipient, phone.recipient)
+        XCTAssertFalse(job.beginFinalRead(exchange.2.id, recipient: phone.recipient, closing: false, date: .now, at: .now))
+        XCTAssertTrue(job.beginFinalRead(exchange.2.id, recipient: phone.recipient, closing: true, date: .now, at: .now))
+        phone.dialJob = job
+        await Task.yield()
+        XCTAssertEqual(phone.review?.id, question.id)
+        return (question, exchange.2.id, operation)
+    }
+
+    @MainActor func testClosingVoiceRetainsOnlyTheIssuedReceiptAndSuppressesARepeat() async throws {
+        let cases: [(CompanionDialReply?, String, PhoneAnswer)] = [
+            (.declined, "declined:", .declined), (.expired, "no_answer:", .timeout),
+            (.accepted, "iPhone received", .companion), (nil, "iPhone handoff unconfirmed", .unconfirmed)
+        ]
+        for (response, prefix, outcome) in cases {
+            let fixture = RegistrationFixture()
+            let (bus, phone) = fixture.make()
+            defer { withExtendedLifetime(bus) {} }
+            let (question, id, operation) = try await pendingReceipt(phone, bus: bus)
+            defer { operation.cancel() }
+            let choice = try XCTUnwrap(question.choices.first)
+            phone.answer(.dial(choice), id: question.id)
+            phone.answer(.declined, id: question.id)
+            phone.radio.dialProgress(UUID(), .accepted)
+            XCTAssertEqual(phone.review?.id, question.id)
+            XCTAssertNil(phone.radio.nextDial())
+            XCTAssertFalse(phone.radio.allowDialWrite(id))
+            XCTAssertFalse(phone.radio.allowPickerRead(id))
+            XCTAssertFalse(phone.radio.authorizeDialRead(id))
+            phone.radio.dialProgress(id, response)
+            phone.radio.dialProgress(id, .accepted)
+            XCTAssertNil(phone.review)
+            XCTAssertNil(phone.dialJob)
+            let message = await operation.value
+            XCTAssertTrue(message.hasPrefix(prefix))
+            XCTAssertFalse(message.contains("555"))
+            XCTAssertNil(phone.operationID)
+            XCTAssertFalse(bus.phonePromptVisible || bus.media.inCall)
+            XCTAssertTrue(fixture.handoffs.isEmpty)
+            let suppression = try XCTUnwrap(phone.deniedDestinations.decision(for: choice.destination))
+            XCTAssertEqual(suppression, outcome)
+            do {
+                let duplicate = try await phone.perform(.call(to: number))
+                duplicate.finish()
+                XCTFail("Repeated request must not start a new handoff")
+            } catch let failure as RoomFailure {
+                if outcome == .declined || outcome == .timeout {
+                    XCTAssertEqual(failure.reason, message)
+                } else {
+                    XCTAssertTrue(failure.reason.hasPrefix("Repeated handoff blocked."))
+                    XCTAssertNotEqual(failure.reason, message)
+                }
+                XCTAssertFalse(failure.reason.contains("555"))
+            }
+            XCTAssertNil(phone.review)
+            XCTAssertTrue(fixture.handoffs.isEmpty)
+        }
+    }
+
+    @MainActor func testChangedRecipientPolicyOrInterruptionCannotUseAPendingReceipt() async throws {
+        enum Interruption: CaseIterable { case changedChat, policy, incoming, timeout, lostLink }
+        for interruption in Interruption.allCases {
+            let fixture = RegistrationFixture()
+            let (bus, phone) = fixture.make()
+            defer { withExtendedLifetime(bus) {} }
+            let (question, id, operation) = try await pendingReceipt(phone, bus: bus)
+            defer { operation.cancel() }
+            switch interruption {
+            case .changedChat:
+                let selected = bus.link.selection
+                bus.link.selection = "Other"
+                bus.link.selection = selected
+            case .policy:
+                bus.passcodeSet.toggle()
+                bus.passcodeSet.toggle()
+            case .incoming:
+                fixture.changed?(.init(id: UUID(), outgoing: false, connected: false, held: false, ended: false))
+            case .timeout: phone.finish(.timeout)
+            case .lostLink: phone.radio.stopped()
+            }
+            // A stale success arriving before a deferred invalidation must
+            // be just as powerless as one that arrives after it.
+            phone.radio.dialProgress(id, .accepted)
+            phone.radio.dialProgress(id, .declined)
+            let message = await operation.value
+            XCTAssertTrue(message.hasPrefix("iPhone handoff unconfirmed"))
+            XCTAssertFalse(message.contains("555"))
+            let choice = try XCTUnwrap(question.choices.first)
+            if interruption == .lostLink {
+                // The read failed and the caller already received its result.
+                // A delayed acceptance cannot replace it or lift the repeat block.
+                XCTAssertNil(phone.operationID)
+                XCTAssertEqual(phone.deniedDestinations.decision(for: choice.destination), .unconfirmed)
+                phone.radio.dialProgress(id, .accepted)
+                XCTAssertEqual(phone.deniedDestinations.decision(for: choice.destination), .unconfirmed)
+                XCTAssertFalse(phone.radio.allowDialWrite(id))
+            }
+            XCTAssertNil(phone.review)
+            XCTAssertNil(phone.dialJob)
+            XCTAssertNil(phone.radio.nextDial())
+            XCTAssertFalse(phone.radio.authorizeDialRead(id))
+            phone.answer(.dial(choice), id: question.id)
+            XCTAssertTrue(fixture.handoffs.isEmpty)
+            XCTAssertFalse(bus.media.inCall)
+        }
+    }
+
     // Exercise the iPad side before the separate, live BLE proof. A missing
     // connection must not be the reason a stale screen or call check fails.
     @MainActor func testCompanionRoutesWaitForCallRecheckDespiteAnEmptyObserver() throws {

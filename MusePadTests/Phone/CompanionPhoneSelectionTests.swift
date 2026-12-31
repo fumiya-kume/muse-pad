@@ -25,6 +25,70 @@ final class CompanionPhoneSelectionTests: XCTestCase {
         return phone
     }
 
+    func testPickerCancellationBetweenPollsClearsThePeerBeforeAnotherExplicitRequest() throws {
+        var path = PhoneDialPolls()
+        var phone = preview()
+        phone.share(id, number: number, at: start)
+        XCTAssertTrue(path.begin(packet(.pick)))
+        XCTAssertTrue(path.begin(packet(.check)))
+        XCTAssertEqual(path.retire(UUID(), transferring: false), .idle)
+        XCTAssertEqual(path.retire(id, transferring: false), .withdraw)
+        var second = tablet()
+        let requested = CompanionDialRequest(id: second.id, step: .pick, milliseconds: 39_000)
+        // A new offer at this point used to replace the old one in transit.
+        var occupied = phone
+        XCTAssertEqual(occupied.receive(requested, anchor: start, at: start), .unavailable)
+        XCTAssertFalse(path.begin(requested))
+        XCTAssertFalse(path.confirm(.supported))
+        XCTAssertTrue(path.begin(nil))
+        XCTAssertNil(path.current)
+        XCTAssertNil(path.picker)
+        for stale in [CompanionDialReply.waiting, .selected, .accepted, .declined, .unavailable] {
+            XCTAssertFalse(path.confirm(stale))
+            XCTAssertFalse(path.begin(requested))
+        }
+        XCTAssertTrue(path.confirm(phone.receive(nil, anchor: start, at: start)))
+        XCTAssertNil(phone.number)
+        XCTAssertNil(phone.takeSelection(id, at: start))
+        XCTAssertEqual(second.state, .ready)
+        let later = start.advanced(by: .seconds(1))
+        let next = try XCTUnwrap(second.packet(number: nil, date: date, at: later))
+        XCTAssertEqual(next, requested)
+        XCTAssertTrue(path.begin(next))
+        XCTAssertEqual(phone.receive(next, anchor: start, at: later), .waiting)
+        XCTAssertEqual(path.picker, second.id)
+        XCTAssertEqual(path.retire(id, transferring: true), .idle)
+        phone.beginPicking(second.id, at: later)
+        phone.pick(id, number: number, at: later)
+        XCTAssertNil(phone.number)
+        phone.pick(second.id, number: other, at: later)
+        XCTAssertEqual(phone.number, other)
+        XCTAssertNil(phone.takeSelection(second.id, at: later))
+    }
+
+    func testPickerRevocationStopsTheTransferBeforeDecodingOrIssuingAnotherRead() {
+        for step in [CompanionDialRequest.Step.pick, .check, .approveSelection, .release] {
+            var path = PhoneDialPolls()
+            XCTAssertTrue(path.begin(packet(.pick)))
+            XCTAssertTrue(path.begin(packet(step)))
+            if step == .check {
+                XCTAssertTrue(path.permitsReply { $0 == self.id })
+                XCTAssertFalse(path.permitsReply { _ in false })
+            }
+            XCTAssertEqual(path.retire(id, transferring: true), .disconnect)
+            XCTAssertFalse(path.permitsReply { _ in true })
+            XCTAssertFalse(path.begin(packet(.check)))
+            XCTAssertFalse(path.confirm(.supported))
+            path = PhoneDialPolls()
+            XCTAssertNil(path.current)
+            XCTAssertNil(path.picker)
+            XCTAssertFalse(path.withdrawing)
+            XCTAssertEqual(path.retire(id, transferring: false), .idle)
+            XCTAssertTrue(path.begin(nil))
+            XCTAssertTrue(path.permitsReply { _ in XCTFail("No picker"); return false })
+        }
+    }
+
     func testOneLineNeedsShareApprovalThenBothFinalDecisions() throws {
         var pad = tablet()
         var phone = CompanionDialInbox()

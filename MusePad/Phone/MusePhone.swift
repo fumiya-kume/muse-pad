@@ -300,8 +300,14 @@ private final class PhoneRoomLifetime {
                 }
             }
             guard let ticket = self.operationID else { return }
+            let changedRecipient = self.recipient
             Task { @MainActor [weak self] in
                 guard let self, self.operationID == ticket else { return }
+                // A reviewed handoff can synchronously close the active chat.
+                // Keep only its passive receipt, and only for that exact
+                // change. A later switch (including away and back) retires it.
+                if let job = self.dialJob, job.offer.awaitingReceipt, job.source.ticket == ticket,
+                   job.closedRecipient == changedRecipient, self.recipient == changedRecipient { return }
                 self.invalidate()
             }
         }
@@ -1188,7 +1194,10 @@ extension MusePhone {
         callWindow.observe(event, at: instant)
         if excluded || callWindow.expired(event.id, at: instant) { updated.dismiss(event.id) }
         calls = updated
-        if event.ended && consultation.owner != nil { consultation.ended(event.id) }
+        if consultation.owner != nil {
+            if event.ended { consultation.ended(event.id) }
+            else { consultation.observeOpenCall(event.id) }
+        }
         if calls.busy { startCallWatch() }
         if calls.busy && !wasBusy {
             publishAccess()

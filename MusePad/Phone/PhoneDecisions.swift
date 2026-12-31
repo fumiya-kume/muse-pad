@@ -310,6 +310,9 @@ extension MusePhone {
         }
         if choices.count > 1 { return .candidates(query: target, matches: choices) }
         if let choice = choices.first, let refusal = deniedDestinations.decision(for: choice.destination) {
+            if refusal == .companion || refusal == .unconfirmed {
+                throw RoomFailure("Repeated handoff blocked. Check the earlier request on iPhone. Do not retry.")
+            }
             throw failure(refusal)
         }
         guard let privacy = bus?.trainingPolicyRevision, let proof = bus?.trainingPhoneRevision else {
@@ -317,8 +320,10 @@ extension MusePhone {
         }
         let question = PhoneReview(operation: .call(to: target), choices: choices, locked: ownerCheckNeeded)
         let answer = await decide(question, grant: grant)
-        if answer == .companion {
-            throw RoomFailure("Dialer handoff requested. No call placement confirmed. Do not retry.")
+        // These outcomes carry no data or authority. Closing the reviewed
+        // conversation can retire the original command ticket.
+        if answer == .companion || answer == .unconfirmed || answer == .declined || answer == .timeout {
+            throw failure(answer)
         }
         try check(ticket)
         guard case .dial(let choice) = answer, choices.contains(choice) else { throw failure(answer) }
@@ -346,6 +351,8 @@ extension MusePhone {
         switch answer {
         case .timeout: return RoomFailure("no_answer: the decision expired. Do not repeat.")
         case .declined: return RoomFailure("declined: the owner refused. Do not repeat.")
+        case .companion: return RoomFailure("iPhone received the dialer request. No call placement confirmed. Do not retry.")
+        case .unconfirmed: return RoomFailure("iPhone handoff unconfirmed. Check both devices. Do not retry.")
         default: return RoomFailure("Authorization cancelled. No action was approved.")
         }
     }
@@ -471,7 +478,8 @@ extension MusePhone {
     }
 
     func answer(_ answer: PhoneAnswer, id: UUID) {
-        guard let question = review, question.id == id, !verificationPending else { return }
+        guard let question = review, question.id == id, !verificationPending,
+              dialJob?.offer.awaitingReceipt != true else { return }
         guard question.current else { finish(.timeout); return }
         guard question.permits(answer, id: id) else { return }
         if answer == .declined { finish(.declined); return }
@@ -513,19 +521,34 @@ extension MusePhone {
         finish(answer)
     }
 
-    func finish(_ answer: PhoneAnswer) {
+    func finish(_ answer: PhoneAnswer, receiptFor id: UUID? = nil) {
         guard let question = review else { return }
-        let result: PhoneAnswer = bus == nil ? .cancelled : answer
+        let offer = dialJob?.offer
+        let result: PhoneAnswer
+        if let offer, offer.awaitingReceipt, id != offer.id {
+            // The last read may already have reached iPhone. Losing the
+            // sheet, transport or timer cannot prove a rejection or timeout.
+            result = .unconfirmed
+        } else { result = bus == nil ? .cancelled : answer }
         dialCheck?.cancel()
         dialCheck = nil
         if dialJob != nil, question.local, settingsVisible, usable {
-            if result == .companion {
+            switch result {
+            case .companion:
                 feedback = cabinText(
-                    "Asked iPhone to open the dialer. No call is confirmed. Check before trying again.",
-                    "iPhoneに発信画面を依頼しました。発信したかは確認できません。再試行前に確認してください。",
-                    "已请求 iPhone 打开拨号界面，无法确认是否已拨出。重试前请先检查。",
-                    "已要求 iPhone 開啟撥號畫面，無法確認是否已撥出。再試前請先檢查。")
-            } else {
+                    "iPhone received the request. No call is confirmed. Check the iPhone before trying again.",
+                    "iPhoneが依頼を受け取りました。発信したかは確認できません。再試行前にiPhoneを確認してください。",
+                    "iPhone 已收到请求，无法确认是否已拨出。重试前请先检查 iPhone。",
+                    "iPhone 已收到要求，無法確認是否已撥出。再試前請先檢查 iPhone。")
+            case .unconfirmed:
+                feedback = cabinText(
+                    "No confirmation from iPhone. The dialer may already have opened. Check the iPhone before trying again.",
+                    "iPhoneからの確認が取れません。すでに発信画面が開いた可能性があります。再試行前にiPhoneを確認してください。",
+                    "未收到 iPhone 确认。拨号界面可能已经打开。重试前请先检查 iPhone。",
+                    "未收到 iPhone 確認。撥號畫面可能已經開啟。再試前請先檢查 iPhone。")
+            case .declined:
+                feedback = cabinText("Request cancelled.", "依頼を取り消しました。", "已取消请求。", "已取消要求。")
+            default:
                 feedback = cabinText(
                     "The iPhone request ended. Check both devices before trying again.",
                     "iPhoneでの確認を終了しました。再試行前に両方の端末を確認してください。",
@@ -558,6 +581,12 @@ extension MusePhone {
                           "确认已过期，未打开任何内容。", "確認已過期，未開啟任何內容。")
             }
         }
+        if usable, result == .companion || result == .unconfirmed {
+            deniedDestinations.record(result, for: question)
+        }
+        // Retire only after removing the UI and taking its continuation.
+        // A transfer interrupted mid-frame may synchronously stop the radio.
+        if let offer { radio.retireDial(offer.id) }
         pending?.resume(returning: result)
         if result != .cancelled { bus?.activity() }
     }
@@ -701,6 +730,20 @@ struct CompanionDialJob: Equatable {
     let choice: PhoneChoice?
     var offer: CompanionDialOffer
     var checkedUntil: ContinuousClock.Instant?
+    // The closing conversation can change the recipient revision exactly
+    // once. This revision may settle a receipt, never grant another action.
+    var closedRecipient: UUID?
+
+    mutating func beginFinalRead(_ id: UUID, recipient: UUID, closing: Bool, date: Date,
+                                 at instant: ContinuousClock.Instant) -> Bool {
+        let closed = closing && source.active != nil && source.active == source.selection &&
+            source.thread == source.activeThread
+        guard recipient == source.recipient || closed,
+              offer.beginFinalRead(id, date: date, at: instant) else { return false }
+        if closed && recipient != source.recipient { closedRecipient = recipient }
+        checkedUntil = nil
+        return true
+    }
 }
 
 extension MusePhone {
@@ -790,7 +833,7 @@ extension MusePhone {
     }
 
     func nextDial() -> CompanionDialRequest? {
-        guard var job = dialJob else { return nil }
+        guard var job = dialJob, !job.offer.awaitingReceipt else { return nil }
         guard permitsDial(job.choice, from: job.source),
               job.source.picksNumber == job.offer.picksNumber,
               let packet = job.offer.packet(number: job.choice?.destination.number, date: .now, at: .now) else {
@@ -805,7 +848,22 @@ extension MusePhone {
     }
 
     func dialProgress(_ id: UUID, response: CompanionDialReply?) {
-        guard var job = dialJob, job.offer.id == id else { return }
+        guard var job = dialJob, job.offer.id == id, review?.id == job.source.review else { return }
+        if let receipt = job.offer.receipt(response, for: id) {
+            // The authenticated result cannot grant another handoff, read
+            // contacts or restart audio, even if authorization has changed.
+            let source = job.source
+            guard let bus, usable, device.foreground(), device.protectedData(),
+                  recipient == (job.closedRecipient ?? source.recipient), operationID == source.ticket,
+                  source.owner == archive.owner, source.session == sessionRevision, epoch == source.epoch,
+                  bus.trainingPolicyRevision == source.policy, bus.trainingPhoneRevision == source.proof,
+                  bus.chatPermissionRevision == source.gate, review?.current == true else {
+                finish(.cancelled)
+                return
+            }
+            finish(PhoneAnswer(receipt: receipt), receiptFor: id)
+            return
+        }
         guard permitsDial(job.choice, from: job.source) else {
             finish(review?.current == false ? .timeout : .cancelled)
             return
@@ -846,7 +904,7 @@ extension MusePhone {
 
     func allowDialWrite(_ id: UUID) -> Bool {
         guard let job = dialJob, job.offer.id == id, let limit = job.checkedUntil,
-              ContinuousClock.now < limit else { return false }
+              !job.offer.awaitingReceipt, ContinuousClock.now < limit else { return false }
         return permitsDial(job.choice, from: job.source)
     }
 
@@ -858,10 +916,15 @@ extension MusePhone {
               let bus, allowDialWrite(id) else { return false }
         let closing = bus.media.inCall
         if closing { bus.endCall() }
-        guard dialJob?.offer.id == id, !bus.media.inCall,
+        guard var pending = dialJob, pending.offer.id == id, !bus.media.inCall,
               let limit = job.checkedUntil, ContinuousClock.now < limit,
-              permitsDial(job.choice, from: job.source, closingVoice: closing) else { return false }
-        finish(.companion)
+              permitsDial(job.choice, from: job.source, closingVoice: closing),
+              let question = review, question.id == job.source.review,
+              pending.beginFinalRead(id, recipient: recipient, closing: closing, date: .now, at: .now) else { return false }
+        // Suppress an automatic repeat even if the link, owner UI or scene
+        // disappears immediately after this point. Local choices are excluded.
+        deniedDestinations.record(.unconfirmed, for: question)
+        dialJob = pending
         return true
     }
 }
@@ -900,7 +963,7 @@ extension MusePhone {
 
     func allowPickerRead(_ id: UUID) -> Bool {
         guard let job = dialJob, job.offer.id == id, job.offer.picksNumber, job.source.picksNumber,
-              job.choice == nil, permitsDial(nil, from: job.source) else { return false }
+              !job.offer.awaitingReceipt, job.choice == nil, permitsDial(nil, from: job.source) else { return false }
         if let number = job.offer.selection?.number {
             return PhoneDestination.forCompanion(number) != nil
         }
