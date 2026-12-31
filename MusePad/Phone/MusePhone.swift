@@ -18,6 +18,21 @@ struct PhoneConnectionGuide {
             "請使用獨立的 MusePad iPhone 助手。在私人場所開啟兩個 App，先在 iPhone 上開始配對，再在這裡尋找配對工作階段。請比對兩部裝置上的全部五組代碼。裝置名稱或揚聲器連線都不能證明身分。")
     }
 
+    static func stopTitle(live: Bool, autoConnect: Bool, in language: CabinLanguage = .current) -> String {
+        switch (live, autoConnect) {
+        case (true, true):
+            return language.select("Disconnect and turn off automatic reconnection", "切断して自動再接続をオフにする",
+                                   "断开连接并关闭自动重新连接", "中斷連線並關閉自動重新連線")
+        case (false, true):
+            return language.select("Stop verification and turn off automatic reconnection", "確認を中止して自動再接続をオフにする",
+                                   "停止验证并关闭自动重新连接", "停止驗證並關閉自動重新連線")
+        case (true, false):
+            return language.select("Disconnect", "切断", "断开连接", "中斷連線")
+        case (false, false):
+            return language.select("Stop verification", "確認を中止", "停止验证", "停止驗證")
+        }
+    }
+
     func restriction(required: Bool, verified: Bool, pause: CompanionCallPause, callInProgress: Bool,
                      in language: CabinLanguage = .current) -> String? {
         guard required, !verified else { return nil }
@@ -1061,7 +1076,8 @@ extension MusePhone {
         let next = lastAttempt?.advanced(by: .seconds(30)) ?? .now
         reconnect = Task { [weak self] in
             do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
-            guard let self, self.usable, !self.callInProgress, !self.radio.running, self.archive.preferences.autoConnect,
+            guard !Task.isCancelled, let self, self.usable, !self.callInProgress, !self.radio.running,
+                  self.archive.preferences.autoConnect,
                   let saved = self.archive.trust else { return }
             self.lastAttempt = .now
             self.radio.start(saved: saved, automatic: true)
@@ -1133,8 +1149,14 @@ extension MusePhone {
     }
 
     func setAutoConnect(_ enabled: Bool) {
-        guard canChangePermission(enabling: enabled), archive.trust != nil else { return }
-        if commit({ $0.preferences.autoConnect = enabled }) { scheduleReconnect() }
+        guard canChangePermission(enabling: enabled), archive.trust != nil,
+              commit({ $0.preferences.autoConnect = enabled }) else { return }
+        if enabled {
+            scheduleReconnect()
+        } else {
+            reconnect?.cancel()
+            radio.cancelAutomaticSearch()
+        }
     }
 
     func forget() {

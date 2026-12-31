@@ -20,7 +20,55 @@ final class NearbyTests: XCTestCase {
         }
     }
 
+    func testStopTitleNamesEveryChangeForTheCurrentConnectionAndSetting() {
+        for language in CabinLanguage.allCases {
+            let off = language.select("turn off automatic reconnection", "自動再接続をオフ", "关闭自动重新连接", "關閉自動重新連線")
+            for live in [false, true] {
+                let action = live ? language.select("Disconnect", "切断", "断开连接", "中斷連線")
+                                  : language.select("Stop verification", "確認を中止", "停止验证", "停止驗證")
+                let plain = PhoneConnectionGuide.stopTitle(live: live, autoConnect: false, in: language)
+                let both = PhoneConnectionGuide.stopTitle(live: live, autoConnect: true, in: language)
+                XCTAssertEqual(plain, action)
+                XCTAssertTrue(both.hasPrefix(action))
+                XCTAssertTrue(both.contains(off))
+            }
+        }
+    }
+
     #if os(iOS)
+    @MainActor func testWithdrawingAnAutomaticAttemptReleasesTheTargetWithoutReportingLossOrExpiry() {
+        let radio = PhoneRadio()
+        let target = PhoneTrust(identity: .init(key: Data(count: 32)), routingHint: UUID(), lastProof: .now)
+        let automatic = PhoneSearchWindow(automatic: true, at: .now)
+        let manual = PhoneSearchWindow(automatic: false, at: .now)
+        var losses = 0
+        radio.stopped = { losses += 1 }
+        radio.searchExpired = { _ in XCTFail("Disabling retries is not an expired search") }
+
+        // Reserve the same pending state as start(), without a Bluetooth manager.
+        XCTAssertFalse(radio.reserveSearch(automatic, saved: nil))
+        XCTAssertTrue(radio.reserveSearch(automatic, saved: target))
+        XCTAssertTrue(radio.running && radio.accepted && !radio.live)
+        XCTAssertTrue(radio.reservedForPhone(target.routingHint))
+        XCTAssertEqual(radio.deadline, automatic.displayDeadline)
+        XCTAssertFalse(radio.reserveSearch(manual, saved: target))
+        radio.cancelAutomaticSearch()
+        XCTAssertFalse(radio.running || radio.accepted || radio.live || radio.verified)
+        XCTAssertNil(radio.search)
+        XCTAssertNil(radio.deadline)
+        XCTAssertFalse(radio.reservedForPhone(target.routingHint))
+        XCTAssertEqual(losses, 0)
+
+        XCTAssertTrue(radio.reserveSearch(manual, saved: target))
+        radio.cancelAutomaticSearch()
+        XCTAssertTrue(radio.running && radio.accepted)
+        XCTAssertEqual(radio.search?.deadline, manual.deadline)
+        XCTAssertEqual(radio.deadline, manual.displayDeadline)
+        XCTAssertEqual(losses, 0)
+        radio.stop()
+        XCTAssertEqual(losses, 1)
+    }
+
     @MainActor func testBluetoothRefusalDoesNotStartDiscoveryAndOnlyDenialOffersSettings() {
         let radio = PhoneRadio()
         var stops = 0

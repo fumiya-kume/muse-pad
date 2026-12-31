@@ -311,6 +311,11 @@ struct PhoneSettings: View {
                 Toggle(cabinText("Reconnect automatically", "自動再接続", "自动重新连接", "自動重新連線"), isOn: Binding(
                     get: { preferences.autoConnect }, set: { phone.setAutoConnect($0) }))
                     .disabled(phone.callInProgress && !preferences.autoConnect)
+                Text(cabinText("Turning this off stops automatic searches. A manual search or a verified connection will continue.",
+                               "オフにすると自動検索が止まります。手動での検索と確認済みの接続は続きます。",
+                               "关闭后将停止自动搜索。手动搜索和已验证的连接将继续。",
+                               "關閉後會停止自動搜尋。手動搜尋和已驗證的連線會繼續。"))
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             Toggle(cabinText("Require iPhone to talk", "会話にはiPhoneが必要",
                       "对话时必须有 iPhone 在附近", "對話時必須有 iPhone 在附近"), isOn: Binding(
@@ -365,8 +370,10 @@ struct PhoneSettings: View {
                 .disabled(!phone.canConfigure)
             }
         }
-        Button(radio.live ? cabinText("Disconnect and stop reconnecting", "切断して自動再接続を停止", "断开连接并停止重连", "中斷連線並停止重新連線") :
-                   cabinText("Stop verification", "確認を中止", "停止验证", "停止驗證"), role: .destructive) { phone.disconnect() }
+        Button(role: .destructive) { phone.disconnect() } label: {
+            Text(PhoneConnectionGuide.stopTitle(live: radio.live, autoConnect: preferences.autoConnect))
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private var openSettings: some View {

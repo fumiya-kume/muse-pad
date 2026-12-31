@@ -342,22 +342,40 @@ enum MeasurementLink: Equatable {
             show(issue)
             return
         }
-        running = true
-        self.saved = saved
-        accepted = saved != nil
-        needsSettings = false
-        status = NearbyBluetoothIssue.waitingForState
         let window = resuming ?? PhoneSearchWindow(automatic: automatic, at: .now)
-        search = window
-        deadline = window.displayDeadline
+        guard reserveSearch(window, saved: saved) else { return }
         manager = CBCentralManager(delegate: self, queue: .main,
                                    options: [CBCentralManagerOptionShowPowerAlertKey: false])
         watch = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard !Task.isCancelled else { return }
                 self?.checkExpiry()
             }
         }
+    }
+
+    /// Record the attempt before creating the central. Selecting a saved
+    /// target is not a proof. Only an accepted reply can make it live.
+    func reserveSearch(_ window: PhoneSearchWindow, saved: PhoneTrust?) -> Bool {
+        guard !running, !window.automatic || saved != nil else { return false }
+        guard !window.expired() else { reportBluetoothExpiry(); return false }
+        running = true
+        self.saved = saved
+        accepted = saved != nil
+        needsSettings = false
+        status = NearbyBluetoothIssue.waitingForState
+        search = window
+        deadline = window.displayDeadline
+        return true
+    }
+
+    /// Turning off retries withdraws an unverified automatic attempt,
+    /// including a pending handshake. No established phone access was
+    /// lost, so leave unrelated iPad work and any call pause alone.
+    func cancelAutomaticSearch() {
+        guard running, !live, search?.automatic == true else { return }
+        clearConnection(nil, forget: false, bluetooth: nil)
     }
 
     func stop(_ reason: String? = nil, forget: Bool = false) {
@@ -367,6 +385,13 @@ enum MeasurementLink: Equatable {
     private func stop(_ reason: String?, forget: Bool, expiredSearch: PhoneTrust?,
                       bluetooth: NearbyBluetoothIssue? = nil) {
         let wasRunning = running
+        clearConnection(reason, forget: forget, bluetooth: bluetooth)
+        guard wasRunning else { return }
+        if let expiredSearch { searchExpired(expiredSearch) }
+        else { stopped() }
+    }
+
+    private func clearConnection(_ reason: String?, forget: Bool, bluetooth: NearbyBluetoothIssue?) {
         running = false
         live = false
         rangeSession = UUID()
@@ -416,9 +441,6 @@ enum MeasurementLink: Equatable {
             needsSettings = false
             status = reason ?? cabinText("Disconnected", "未接続", "已断开连接", "已中斷連線")
         }
-        guard wasRunning else { return }
-        if let expiredSearch { searchExpired(expiredSearch) }
-        else { stopped() }
     }
 
     func select(_ id: UUID) {
@@ -689,7 +711,7 @@ enum MeasurementLink: Equatable {
             }
             nextPoll = Task { [weak self, wait] in
                 do { try await Task.sleep(for: wait) } catch { return }
-                guard let self, self.valid else { return }
+                guard !Task.isCancelled, let self, self.valid else { return }
                 do { try self.poll() } catch { self.fail() }
             }
         } catch { fail() }
