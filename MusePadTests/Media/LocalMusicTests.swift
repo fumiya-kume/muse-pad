@@ -307,6 +307,94 @@ extension LocalMusicTests {
 
 #if os(iOS)
 extension LocalMusicTests {
+    @MainActor func testLocalPlaybackAndSettingsCheckBothPhoneGatesWithoutRequiringAnOptionalPhone() {
+        let bus = RoomBus()
+        bus.conditions = RoomConditions(foreground: true, modal: true, authorized: true)
+        @MainActor func block(settings: Bool = true) -> LocalMusicRestriction? {
+            LocalMusicRestriction.current(on: bus, phoneActive: false, interrupted: false, settings: settings)
+        }
+        XCTAssertFalse(bus.trustedDevicePresent)
+        XCTAssertNil(block())
+        XCTAssertNil(block(settings: false))
+        bus.presenceAllowed = false
+        XCTAssertEqual(block(), .phone)
+        XCTAssertEqual(block(settings: false), .phone)
+        bus.conditions.presenceAllowed = false
+        bus.presenceAllowed = true
+        XCTAssertEqual(block(), .phone)
+        bus.conditions.presenceAllowed = true
+        XCTAssertNil(block())
+        bus.conditions.phoneBusy = true
+        XCTAssertEqual(block(), .call)
+        bus.conditions.phoneBusy = false
+        XCTAssertEqual(LocalMusicRestriction.current(on: bus, phoneActive: true, interrupted: false, settings: true), .call)
+        XCTAssertEqual(LocalMusicRestriction.current(on: bus, phoneActive: false, interrupted: true, settings: true), .audio)
+        bus.conditions.manualRest = true
+        XCTAssertEqual(block(), .rest)
+        bus.conditions.manualRest = false
+        bus.conditions.autoRest = true
+        XCTAssertEqual(block(), .rest)
+        XCTAssertNil(block(settings: false))
+        bus.conditions.autoRest = false
+        bus.conditions.pendingDecision = true
+        XCTAssertEqual(block(), .settings)
+        bus.conditions.pendingDecision = false
+        bus.conditions.authorized = false
+        XCTAssertEqual(block(), .settings)
+        XCTAssertNil(block(settings: false))
+    }
+
+    @MainActor func testInterruptedLocalReviewNeedsANewChoiceEvenAfterPhoneAndOwnerReturn() throws {
+        let bus = RoomBus()
+        bus.link.owner = "sample"
+        bus.link.vaultAccess = .ready
+        bus.link.status = .ready
+        bus.conditions = RoomConditions(foreground: true, modal: true, authorized: true, owner: "sample")
+        let media = MuseMedia(bus: bus)
+        media.owner = "sample"
+        var review = LocalMusicReviewState()
+        for publishedFirst in [true, false] {
+            let first = try XCTUnwrap(review.begin(generation: media.generation, presence: bus.chatPermissionRevision))
+            XCTAssertTrue(first.matches(media))
+            XCTAssertNil(review.begin(generation: media.generation, presence: bus.chatPermissionRevision))
+            if publishedFirst { bus.presenceAllowed = false } else { bus.conditions.presenceAllowed = false }
+            XCTAssertFalse(first.matches(media))
+            bus.presenceAllowed = true
+            bus.conditions.presenceAllowed = true
+            XCTAssertFalse(first.matches(media))
+            review.finish(first, interrupted: true)
+            XCTAssertTrue(review.interrupted)
+            XCTAssertNil(review.current)
+            let fresh = try XCTUnwrap(review.begin(generation: media.generation, presence: bus.chatPermissionRevision))
+            XCTAssertTrue(fresh.matches(media))
+            XCTAssertFalse(review.interrupted)
+            review.finish(first, interrupted: true)
+            XCTAssertEqual(review.current, fresh)
+            XCTAssertFalse(review.interrupted)
+            review.finish(fresh, interrupted: false)
+            XCTAssertFalse(review.interrupted, "Explicit cancellation does not report an interruption")
+            XCTAssertNil(review.current)
+        }
+        let last = try XCTUnwrap(review.begin(generation: media.generation, presence: bus.chatPermissionRevision))
+        media.owner = nil
+        XCTAssertFalse(last.matches(media))
+        media.owner = "sample"
+        media.generation = UUID()
+        XCTAssertFalse(last.matches(media))
+        XCTAssertFalse(media.device.installed || media.music.usesLocal || media.music.preparingLocal)
+    }
+
+    func testLocalMusicRecoveryGuidanceCoversEveryRoomLanguage() {
+        for language in CabinLanguage.allCases {
+            let route = language.select("Phone", "スマートフォン", "手机", "手機")
+            XCTAssertTrue(LocalMusicRestriction.phone.message(in: language).contains(route))
+            let messages = LocalMusicRestriction.allCases.map { $0.message(in: language) } +
+                [LocalMusicRestriction.interruptedSelection(in: language), LocalMusicRestriction.manualResume(in: language)]
+            XCTAssertTrue(messages.allSatisfy { !$0.isEmpty })
+            XCTAssertEqual(Set(messages).count, messages.count)
+        }
+    }
+
     @MainActor func testFailedPhoneNoteSaveCannotLookLikeAnOrdinaryHangup() throws {
         let fixture = RegistrationFixture()
         let (bus, phone) = fixture.make()

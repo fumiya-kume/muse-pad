@@ -228,13 +228,7 @@ struct VoiceSettings: View {
                 }
                 Text(cabinText("High may trigger more often.", "「高」では誤反応が増えることがあります。",
                  "高灵敏度可能更容易误触发。", "高靈敏度可能更容易誤觸發。")).font(.footnote)
-                Button(media.testing ? cabinText("Stop private test", "テストを停止",
-                 "停止个人测试", "停止個人測試") :
-                       cabinText("Test privately for 15 seconds", "15秒間、端末内でテスト",
-                 "在设备上测试 15 秒", "在裝置上測試 15 秒")) {
-                    if media.testing { media.endTest(matched: false) } else { media.tryOffline() }
-                }
-                if !media.practiceHint.isEmpty { Text(media.practiceHint).font(.callout) }
+                if let bus = media.bus { PrivateTestControls(media: media, bus: bus) }
             }
             if media.choices.profile != nil || media.damaged {
                 Button(cabinText("Delete private practice", "練習データを消去",
@@ -301,6 +295,26 @@ struct VoiceSettings: View {
             Text(cabinText("System volume remains under your control. Voice notes and conversations go to the paired service. Deleting data on this iPad cannot erase remote copies.",
                            "システム音量は変わりません。音声メモと会話は接続先のサービスに届きます。このiPadで削除しても、送信先のデータは消去されません。",
                  "系统音量仍由你控制。语音留言和对话会发送到已配对的服务。删除此 iPad 上的数据无法清除远程副本。", "系統音量仍由你控制。語音留言和對話會傳送至已配對的服務。刪除此 iPad 上的資料無法清除遠端副本。"))
+        }
+    }
+}
+
+private struct PrivateTestControls: View {
+    @ObservedObject var media: MuseMedia
+    @ObservedObject var bus: RoomBus
+
+    var body: some View {
+        let restriction = media.privateTestRestriction
+        Button(media.testing ? cabinText("Stop private test", "テストを停止",
+                                         "停止个人测试", "停止個人測試") :
+               cabinText("Test privately for 15 seconds", "15秒間、端末内でテスト",
+                         "在设备上测试 15 秒", "在裝置上測試 15 秒")) {
+            if media.testing { media.endTest(matched: false) } else { media.tryOffline() }
+        }.disabled(restriction != nil)
+        if let restriction {
+            Text(restriction.message()).font(.callout).fixedSize(horizontal: false, vertical: true)
+        } else if !media.practiceHint.isEmpty {
+            Text(media.practiceHint).font(.callout)
         }
     }
 }

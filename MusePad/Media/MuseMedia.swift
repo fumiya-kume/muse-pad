@@ -101,9 +101,9 @@ private final class MediaRoomLifetime {
     var permissionFromSettings = false
     var gainRequest: Task<Void, Never>?
     var wakeDeliveries: [UUID: Task<Void, Error>] = [:]
-    var interrupted = false
+    @Published var interrupted = false
     var inputRecovery = AudioInputRecovery()
-    private var systemMuted = false
+    @Published private(set) var systemMuted = false
     private var nextMuteCheck = 0.0
     var inputUnavailableMessage: String {
         cabinText("Microphone unavailable. Listening will retry when the input is available.",
@@ -113,6 +113,8 @@ private final class MediaRoomLifetime {
     var blockedUntil = 0.0
     var listeningStarted = 0.0
     var listenerID = UUID()
+    // Speech retries must not shorten the independent post-call or input hold.
+    var speechRetryAfter = 0.0
     var recognitionFailures = 0
     var practiceSample = VoiceSample()
     var practiceDeadline = 0.0
@@ -369,11 +371,15 @@ private final class MediaRoomLifetime {
 
     func eligibleForStandby(microphoneGranted: Bool) -> Bool {
         guard let bus else { return false }
+        // The two local detectors never use Apple's speech recognizer.
+        // Keep its retry deadline in case the owner switches back.
+        let usesSpeech = choices.method == .standard || choices.method == .text
         return canCall && choices.enabled && choices.method != .paused && !waitingForClose && !cleanupPending && !damaged &&
         !bus.link.suspended && !bus.link.awaitingCallEnd && bus.link.chatStorage == .ready &&
         !bus.phoneCardVisible && !bus.phonePromptVisible && !bus.browserVisible && !bus.trainingVisible &&
         bus.spokenPromptID == nil && bus.link.activeChat == nil && !bus.link.chatCreating &&
-        recognitionFailures < 5 && inputRecovery.permits(now) && !permissionWaiting && microphoneGranted &&
+        recognitionFailures < 5 && (!usesSpeech || now >= speechRetryAfter) && inputRecovery.permits(now) &&
+        !permissionWaiting && microphoneGranted &&
         now >= blockedUntil && now >= closingCueUntil && call == nil && speechID == nil &&
         practice == nil && !testing && (sound == nil || sound?.phase == .checking) &&
         !recordingNote && pendingAction == nil &&
@@ -438,6 +444,7 @@ private final class MediaRoomLifetime {
             guard state.foreground else { return }
             invalidate()
             owner = active
+            speechRetryAfter = 0
             recognitionFailures = 0
             damaged = false
             warning = nil
@@ -461,6 +468,7 @@ private final class MediaRoomLifetime {
         }
         if !state.foreground { bus.trustedDevicePresent = false }
         music.phonePriority(state.phoneBusy || bus.phoneBusy)
+        music.validateLocalReview()
         if !physicalAccess {
             // An OS permission sheet briefly deactivates the scene. Lock,
             // loss of the required phone and explicit rest still win.
@@ -613,9 +621,19 @@ private final class MediaRoomLifetime {
     }
 
     func edit(_ change: (inout MediaChoices) -> Void) {
-        var copy = choices
+        let previous = choices
+        var copy = previous
         change(&copy)
-        _ = save(copy, localDecision: true)
+        guard save(copy, localDecision: true) else { return }
+        // Only a deliberate switch to this owner's already saved detector
+        // retires speech failures. Never grant listening or begin capture here.
+        guard previous.method == .standard || previous.method == .text,
+              copy.method == .practice, previous.profile?.valid == true else { return }
+        var expected = previous
+        expected.method = .practice
+        guard copy == expected else { return }
+        recognitionFailures = 0
+        if SpeechWarning.allCases.contains(where: { $0.message == warning }) { warning = nil }
     }
 
     /// Do not wait for a second tap when protected storage becomes writable.

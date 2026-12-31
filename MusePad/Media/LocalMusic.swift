@@ -56,6 +56,97 @@ struct LocalMusicIntent {
 }
 
 #if os(iOS)
+/// The picker, confirmation and preparation are one owner action. A phone
+/// reconnect cannot validate the selection made before it went away.
+struct LocalMusicReview: Equatable {
+    let id = UUID()
+    let generation: UUID
+    let presence: UInt64
+
+    @MainActor func matches(_ media: MuseMedia) -> Bool {
+        guard media.hasCurrentOwner, let bus = media.bus else { return false }
+        return generation == media.generation && bus.chatAllowed && presence == bus.chatPermissionRevision
+    }
+}
+
+struct LocalMusicReviewState {
+    private(set) var current: LocalMusicReview?
+    private(set) var interrupted = false
+
+    mutating func begin(generation: UUID, presence: UInt64) -> LocalMusicReview? {
+        guard current == nil else { return nil }
+        let review = LocalMusicReview(generation: generation, presence: presence)
+        current = review
+        interrupted = false
+        return review
+    }
+
+    mutating func finish(_ review: LocalMusicReview, interrupted: Bool) {
+        guard current == review else { return }
+        current = nil
+        self.interrupted = interrupted
+    }
+}
+
+enum LocalMusicRestriction: CaseIterable {
+    case access, phone, call, audio, rest, settings, systemMusic
+
+    @MainActor static func current(on bus: RoomBus, phoneActive: Bool, interrupted: Bool,
+                                   settings: Bool) -> Self? {
+        let state = bus.conditions
+        if state.phoneBusy || bus.phoneBusy || phoneActive { return .call }
+        if state.manualRest || (settings && state.autoRest) { return .rest }
+        if !bus.chatAllowed { return .phone }
+        if interrupted || bus.trainingVisible { return .audio }
+        if settings && (!state.modal || !state.authorized || state.pendingDecision) { return .settings }
+        return nil
+    }
+
+    func message(in language: CabinLanguage = .current) -> String {
+        switch self {
+        case .access:
+            return language.select("Check Music access in Settings.", "設定でミュージックへのアクセスを確認してください。",
+                                   "请在设置中检查音乐访问权限。", "請在設定中檢查音樂取用權限。")
+        case .phone:
+            return language.select("MusePad playback is unavailable. Check Settings → Phone and reconnect your iPhone if required.",
+                                   "MusePad内で再生できません。設定の「スマートフォン」を確認し、iPhoneが必須の場合は再接続してください。",
+                                   "无法在 MusePad 中播放。请查看“设置”中的“手机”，如需 iPhone，请重新连接。",
+                                   "無法在 MusePad 中播放。請查看「設定」中的「手機」，若需要 iPhone，請重新連接。")
+        case .call:
+            return language.select("Try again after the call ends.", "通話が終わってから再度お試しください。",
+                                   "请在通话结束后重试。", "請在通話結束後再試。")
+        case .audio:
+            return language.select("Try again when audio is available.", "音声が使えるようになったら再度お試しください。",
+                                   "请在音频可用后重试。", "請在音訊可用後再試。")
+        case .rest:
+            return language.select("Wake the room before playing music in MusePad.",
+                                   "MusePad内で再生するには、部屋の休止を解除してください。",
+                                   "请先唤醒房间，再在 MusePad 中播放音乐。", "請先喚醒房間，再於 MusePad 中播放音樂。")
+        case .settings:
+            return language.select("Return to the room and reopen Music settings.",
+                                   "部屋に戻り、もう一度ミュージックの設定を開いてください。",
+                                   "请返回房间并重新打开音乐设置。", "請返回房間並重新開啟音樂設定。")
+        case .systemMusic:
+            return language.select("Pause Music before starting playback in MusePad.",
+                                   "MusePad内で再生するには、先にミュージックを一時停止してください。",
+                                   "请先暂停“音乐”，再在 MusePad 中播放。", "請先暫停「音樂」，再於 MusePad 中播放。")
+        }
+    }
+
+    static func manualResume(in language: CabinLanguage = .current) -> String {
+        language.select("To resume, check the audio output and tap Play on the player card.",
+                        "再開するには出力先を確認し、プレーヤーのカードで「再生」をタップしてください。",
+                        "要继续播放，请检查音频输出并轻点播放器卡片上的“播放”。",
+                        "若要繼續播放，請檢查音訊輸出並點一下播放器卡片上的「播放」。")
+    }
+
+    static func interruptedSelection(in language: CabinLanguage = .current) -> String {
+        language.select("Selection interrupted. When ready, choose songs again and confirm playback.",
+                        "選曲を中断しました。利用できるようになったら曲を選び直し、再生を確認してください。",
+                        "选曲已中断。恢复后请重新选曲并确认播放。", "選曲已中斷。恢復後請重新選曲並確認播放。")
+    }
+}
+
 import AVFoundation
 import MediaPlayer
 
