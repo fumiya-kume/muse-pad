@@ -13,7 +13,6 @@ private struct HelperPanel: View {
     @Environment(\.openURL) private var openURL
     @StateObject private var beacon = PhoneBeacon()
     @State private var removing = false
-    @State private var text = ""
 
     var body: some View {
         NavigationStack {
@@ -65,7 +64,6 @@ private struct HelperPanel: View {
                     if beacon.running {
                         Button(cabinText("Disconnect and stop", "接続を切って停止", "断开连接并停止", "中斷連線並停止"), role: .destructive) {
                             beacon.stop()
-                            text = ""
                         }.frame(minHeight: 44)
                     } else if !beacon.storageLocked {
                         Button(beacon.identity == nil ? cabinText("Start pairing", "登録を開始", "开始配对", "開始配對") :
@@ -94,20 +92,8 @@ private struct HelperPanel: View {
                                            "待傳送的備忘只保存在記憶體中。同一部 iPad 重新連線並確認接收權限後才會傳送。停止或離開 App 會清空佇列。"))
                         }
                         if beacon.allowsNotes || beacon.canQueue {
-                            TextField(cabinText("Short note", "短いメモ", "简短备忘录", "簡短備忘錄"), text: $text, axis: .vertical)
-                                .lineLimit(1...5).privacySensitive()
-                            if !text.isEmpty && beacon.draft(text) == nil {
-                                Text(cabinText("Use a shorter, single-line note.", "1行の短いメモにしてください。",
-                                   "请缩短备忘录，并只用一行。", "請縮短備忘錄，並只用一行。"))
-                            }
-                            Button(beacon.canQueue
-                                   ? cabinText("Queue for reconnection", "再接続したら送る", "重新连接后发送", "重新連線後傳送")
-                                   : cabinText("Send this note to the iPad", "このメモをiPadに送信",
-                                   "将此备忘录发送到 iPad", "將此備忘錄傳送至 iPad")) {
-                                if beacon.send(text) { text = "" }
-                            }
-                            .frame(minHeight: 44)
-                            .disabled(!beacon.maySend || beacon.draft(text) == nil)
+                            PhoneNoteComposer(beacon: beacon, editor: beacon.input.id)
+                                .id(beacon.input.id)
                         } else {
                             Text(cabinText("To receive notes, enable notes from this iPhone on the iPad.",
                                            "メモを送るには、iPadでこのiPhoneのメモの受信を許可してください。",
@@ -145,7 +131,6 @@ private struct HelperPanel: View {
                       "要移除这台 iPad 吗？", "要移除這部 iPad 嗎？"), isPresented: $removing) {
                 Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {}
                 Button(cabinText("Remove", "解除", "移除", "移除"), role: .destructive) {
-                    text = ""
                     beacon.forget()
                 }
             } message: {
@@ -162,11 +147,10 @@ private struct HelperPanel: View {
             }
         }
         .onChange(of: phase, initial: true) { _, current in
-            if current != .active { text = ""; removing = false }
+            if current != .active { removing = false }
             beacon.change(current)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
-            text = ""
             beacon.change(.background)
         }
     }

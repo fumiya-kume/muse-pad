@@ -1073,8 +1073,15 @@ struct VersionPage: View {
                 Text(cabinText("Installation options", "更新方法", "更新方式", "更新方式"))
             } footer: {
                 Text(cabinText("This build cannot install or schedule updates. Obtain a signed build from your distributor or build with Xcode. Opening release notes only shows information.",
-                               "このビルドではインストールや時刻指定はできません。配布元から署名済みアプリを導入するか、Xcodeでビルドしてください。公開版ページでは情報を確認できます。",
+                               "このビルドでは更新のインストールやその時刻の予約はできません。配布元から署名済みアプリを導入するか、Xcodeでビルドしてください。公開版ページでは情報を確認できます。",
                           "此版本无法安装更新或安排更新时间。请通过分发方获取已签名的版本，或使用 Xcode 构建。发布页面仅提供信息。", "此版本無法安裝更新或排定更新時間。請透過發行者取得已簽署的版本，或使用 Xcode 建置。發佈頁面僅提供資訊。"))
+            }
+            Section {
+                RoomReminderLink()
+            } footer: {
+                Text(cabinText("Choose an hour for a daily reminder to check for updates.",
+                               "毎日、選んだ時刻に更新の確認をお知らせできます。",
+                               "可选择每天提醒检查更新的时间。", "可選擇每天提醒檢查更新的時間。"))
             }
             if bus.link.verifiedMediaOwner != nil {
                 Section {

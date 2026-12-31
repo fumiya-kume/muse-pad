@@ -3,8 +3,15 @@ import SwiftUI
 import UIKit
 
 @main
-struct MusePadApp: App {
-    @StateObject private var room = RoomController()
+@MainActor struct MusePadApp: App {
+    @StateObject private var room: RoomController
+
+    // Install the notification delegate during launch, before a cold-start
+    // response can arrive. Exactly one controller serves every scene.
+    init() {
+        let controller = RoomController(notificationCenter: SystemRoomReminderCenter())
+        _room = StateObject(wrappedValue: controller)
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -202,6 +209,7 @@ private struct CabinWindow: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
             room.now = Date()
+            room.clockChanged()
             room.restoreDisplay()
             room.handleIdle()
         }
@@ -210,6 +218,7 @@ private struct CabinWindow: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSCalendarDayChanged)) { _ in
             room.now = Date()
+            room.reminders.synchronize(force: true)
         }
         .task(id: room.foreground) {
             guard room.foreground else { return }

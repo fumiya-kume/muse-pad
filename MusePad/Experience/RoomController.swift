@@ -74,6 +74,7 @@ enum NativeCard {
     let bus = RoomBus()
     let protection: RoomProtection
     let releases: RoomReleases
+    let reminders: RoomReminders
     @Published private(set) var approval: ApprovalRequest?
     @Published var drafts = RoomDrafts()
     @Published var brightnessAllowed = false {
@@ -92,6 +93,7 @@ enum NativeCard {
             guard timer != oldValue else { return }
             if let bytes = try? JSONEncoder().encode(timer) { defaults.set(bytes, forKey: "room.timer") }
             scheduleExpiry()
+            if timer.end != oldValue.end { reminders.timerChanged() }
         }
     }
     @Published var light = CabinLight.automatic {
@@ -335,6 +337,7 @@ enum NativeCard {
     }
 
     init(display: (any BrightnessDisplay)? = nil, defaults: UserDefaults = .standard,
+         notificationCenter: RoomReminderCenter? = nil,
          installFeatures: @MainActor (RoomBus, RoomReleases) -> Void = { bus, releases in
              DisplayCommands.install(in: bus)
              releases.install(in: bus)
@@ -343,6 +346,7 @@ enum NativeCard {
         protection = RoomProtection()
         releases = RoomReleases()
         self.defaults = defaults
+        reminders = RoomReminders(defaults: defaults, center: notificationCenter)
         displayBrightness = RoomBrightness(screen: display ?? UIScreen.main)
         if let bytes = defaults.data(forKey: "room.timer"),
            let saved = try? JSONDecoder().decode(CabinTimer.self, from: bytes) {
@@ -499,7 +503,9 @@ enum NativeCard {
             return try self.applyBrightness(percent)
         }
         bus.onReset { [weak self] in self?.clearOwner() }
+        bus.preparationsChanged = { [weak self] in self?.reminders.preparationsChanged() }
         installFeatures(bus, releases)
+        reminders.connect(self)
     }
 
     #if DEBUG
@@ -508,6 +514,7 @@ enum NativeCard {
     init(preview: RoomPreviewScene) {
         let local = RoomPreviewDefaults.isolated()
         defaults = local
+        reminders = RoomReminders(defaults: local)
         protection = RoomProtection(preview: ())
         releases = RoomReleases(current: "Preview", record: local.unusedRecord, preferences: local, load: { [] })
         displayBrightness = RoomBrightness(screen: RoomPreviewScreen())
@@ -613,6 +620,7 @@ enum NativeCard {
     }
 
     private func clearOwner() {
+        reminders.reset()
         // A replacement may go straight from one verified registration to
         // the next without a frame in which the room appears locked.
         dismissToast()
@@ -680,6 +688,7 @@ enum NativeCard {
         now = .now
         sync()
         scheduleExpiry()
+        reminders.synchronize(force: true)
         handleIdle()
     }
 
@@ -848,6 +857,7 @@ enum NativeCard {
         reconcileReview()
         if let pending = preparingConversation, !pending.current(in: self) { cancelPreparedConversation() }
         bus.update(currentConditions())
+        reminders.synchronize()
         UIApplication.shared.isIdleTimerDisabled = foreground && registrationAvailable && (inConversation || bus.trainingVisible ||
             (bus.browserVisible && bus.browserPlaying && !bus.phoneBusy && !bus.phoneCardVisible) ||
             (keepAwake && overlay == nil && !bus.browserVisible))
@@ -1407,6 +1417,11 @@ enum NativeCard {
             try? await Task.sleep(for: .seconds(seconds))
             if !Task.isCancelled { self?.toast = nil }
         }
+    }
+
+    func clockChanged() {
+        if foreground, !expired { scheduleExpiry() }
+        reminders.clockChanged()
     }
 
     private func scheduleExpiry() {

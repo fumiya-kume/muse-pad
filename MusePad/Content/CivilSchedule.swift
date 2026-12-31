@@ -202,3 +202,33 @@ struct PanelNotice: Codable, Equatable, Identifiable {
         return Occurrence(day: number, trigger: trigger)
     }
 }
+
+extension PanelNotice {
+    /// Project only upcoming request times. This uses the same display day,
+    /// creation cutoff and DST rules as actual dispatch, without claiming a day.
+    func upcomingPreparationTimes(after now: Date, lastDay: Int?, zone: TimeZone) -> [Date] {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let today = calendar.startOfDay(for: now)
+        guard let end = calendar.date(byAdding: .day, value: 7, to: now) else { return [] }
+        // A shortly-after-midnight display has its trigger the day before.
+        return (0...8).compactMap { offset in
+            guard let day = calendar.date(byAdding: .day, value: offset, to: today),
+                  let event = occurrence(on: day, in: calendar),
+                  event.trigger > now, event.trigger <= end,
+                  lastDay.map({ event.day > $0 }) ?? true else { return nil }
+            return event.trigger
+        }
+    }
+}
+
+extension RoomLibrary {
+    /// A single nudge can cover several cards. No name, text or destination
+    /// leaves the content service for the notification system.
+    func preparationTimes(after now: Date, zone: TimeZone) -> [Date] {
+        let dates = notices.flatMap { notice in
+            notice.upcomingPreparationTimes(after: now, lastDay: attempted[notice.name], zone: zone)
+        }
+        return Set(dates).sorted()
+    }
+}

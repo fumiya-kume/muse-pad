@@ -338,6 +338,10 @@ struct RoomWidget: Identifiable, Equatable {
     }
     @Published var widgets: [RoomWidget] = []
     @Published var memo = ""
+    // Local reminders receive only future times. They cannot send a notice,
+    // claim a display day or read the widget request.
+    var preparationTimes: (Date) -> [Date] = { _ in [] }
+    var preparationsChanged: () -> Void = {}
     @Published var scheduledWidget: String?
     @Published var scheduledWidgetsBySide: [RoomPanel: String] = [:]
     @Published var contentRevision = UUID()

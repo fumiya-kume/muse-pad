@@ -216,6 +216,7 @@ struct RoomSettings: View {
                         }
                     }
                     Toggle(cabinText("Keep room awake", "部屋の表示を維持", "保持房间唤醒", "保持房間喚醒"), isOn: $room.keepAwake)
+                    GuidedAccessHelp()
                     Button { room.sleep(manual: true) } label: {
                         Label(cabinText("Rest now", "今すぐ休止", "立即休息", "立即休息"), systemImage: "moon")
                     }
@@ -226,10 +227,10 @@ struct RoomSettings: View {
                     let limit = RoomReviewTimer.minutes(for: room.sleepMinutes)
                     Text(cabinText("Settings close after \(limit) minutes of inactivity.",
                                    "操作がないと、\(limit)分後に設定を閉じます。", "连续 \(limit) 分钟没有操作后，设置会自动关闭。", "連續 \(limit) 分鐘沒有操作後，設定會自動關閉。"))
-                    Text(cabinText("Automatic light changes at 6 AM and 6 PM. To keep this iPad in one app, turn on Guided Access in Settings → Accessibility.",
-                                   "自動の場合は6時と18時に切り替わります。アプリを固定するには「設定」→「アクセシビリティ」でアクセスガイドを有効にします。",
-                                   "自动照明在早上 6 点和晚上 6 点切换。若要将这台 iPad 限制在一个应用中，请前往“设置”→“辅助功能”开启“引导式访问”。",
-                                   "自動照明在早上 6 點和晚上 6 點切換。若要將這部 iPad 限制在單一 App 中，請前往「設定」→「輔助使用」開啟「引導使用模式」。"))
+                    Text(cabinText("Day and night switch at 6 AM and 6 PM. Keep room awake prevents automatic locking while the room is visible. After a restart, open MusePad again.",
+                                   "自動の場合は6時と18時に切り替わります。「部屋の表示を維持」は部屋を表示中の自動ロックを防ぎます。再起動後はMusePadを開き直してください。",
+                                   "自动模式会在早上 6 点和晚上 6 点切换。“保持房间唤醒”可在房间显示时防止自动锁定。重新启动后请再次打开 MusePad。",
+                                   "自動模式會在早上 6 點和晚上 6 點切換。「保持房間喚醒」可在房間顯示時防止自動鎖定。重新啟動後請再次開啟 MusePad。"))
                 }
             }
             Section {
@@ -261,6 +262,7 @@ struct RoomSettings: View {
                 .accessibilityLabel(versions)
                 .accessibilityValue(room.releases.current)
                 .accessibilityIdentifier("settings.releases")
+                if room.registrationAvailable { RoomReminderLink() }
                 Button(cabinText("Open iPad Settings", "iPadの設定を開く", "打开 iPad 设置", "開啟 iPad 設定")) {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 }
