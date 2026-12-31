@@ -764,6 +764,14 @@ enum NativeCard {
         } else { touch() }
     }
 
+    // The foreground transition can restore the registration synchronously,
+    // before SwiftUI observes the new owner. Keep taps pending until the room
+    // has applied that owner's saved rest choice.
+    var ownerRestPending: Bool {
+        guard let owner = bus.link.verifiedMediaOwner else { return false }
+        return mountedRestOwner != owner
+    }
+
     private func restoreOwnerRest() {
         // Wait for verified registration. An inaccessible vault cannot
         // activate a microphone or revoke a prior explicit rest request.
@@ -888,6 +896,12 @@ enum NativeCard {
         reconcileReview()
         if let pending = preparingConversation, !pending.current(in: self) { cancelPreparedConversation() }
         bus.update(currentConditions())
+        // Link can first verify the owner inside update. Publish the owner's
+        // rest policy to media before any notification is allowed to navigate.
+        if displayWindow != nil, ownerRestPending {
+            restoreOwnerRest()
+            bus.update(currentConditions())
+        }
         reminders.synchronize()
         UIApplication.shared.isIdleTimerDisabled = foreground && registrationAvailable && (inConversation || bus.trainingVisible ||
             (bus.browserVisible && bus.browserPlaying && !bus.phoneBusy && !bus.phoneCardVisible) ||

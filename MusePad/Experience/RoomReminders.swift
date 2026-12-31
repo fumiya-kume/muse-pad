@@ -208,7 +208,7 @@ enum RoomReminderAccess: Equatable {
             awaitingRecovery = false
         }
         if changed || force { rebuild(force: true) }
-        if let tap, routing == nil, let center {
+        if let tap, routing == nil, let center, !room.ownerRestPending {
             guard canNavigate(tap, in: room) else { retireTap(); return }
             // Keep the tap through the read. A synchronous idle transition
             // may resolve to automatic rest before this task even starts.
@@ -468,7 +468,7 @@ enum RoomReminderAccess: Equatable {
     }
 
     private func canNavigate(_ tap: Tap, in room: RoomController) -> Bool {
-        guard active, tap.session == room.accessSession, !room.protecting,
+        guard active, !room.ownerRestPending, tap.session == room.accessSession, !room.protecting,
               room.currentConditions().allowsReleaseTransition(on: room.bus) else { return false }
         switch room.underlyingRest {
         case .awake: return true
@@ -512,7 +512,8 @@ extension RoomReminders: UNUserNotificationCenterDelegate {
            let raw = notification.request.content.userInfo["receipt"] as? String, let receipt = UUID(uuidString: raw) {
             let date = notification.date
             await MainActor.run {
-                guard let room = self.room, self.active, room.resting == .awake, !room.protecting,
+                guard let room = self.room, self.active, !room.ownerRestPending,
+                      room.resting == .awake, !room.protecting,
                       room.currentConditions().allowsReleaseTransition(on: room.bus),
                       RoomReminder.destination(id: id, receipt: receipt, delivered: date, at: .now,
                                                choices: self.choices, end: nil) == .release else { return }

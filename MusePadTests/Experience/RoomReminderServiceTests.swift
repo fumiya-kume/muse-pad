@@ -928,6 +928,109 @@ final class RoomReminderServiceTests: XCTestCase {
         XCTAssertEqual(center.requests, 0)
     }
 
+    @MainActor private func checkColdTapDuringRegistration(_ kind: RoomReminderKind, manualRest: Bool) async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        let first = fixture(center, defaults: defaults, owner: "first")
+        first.reminders.set(kind, enabled: true)
+        await waitFor { first.reminders.choices[kind] != nil && first.reminders.asking == nil }
+        first.closeOverlay()
+        if kind == .timer {
+            first.open(NativeCard.timer)
+            first.timer.start(at: .now)
+        }
+        await waitFor { center.scheduled.values.contains { $0.kind == kind } }
+        let item = try XCTUnwrap(center.scheduled.values.first { $0.kind == kind })
+        let request = try XCTUnwrap(SystemRoomReminderCenter.request(for: item, at: .now))
+        let raw = try XCTUnwrap(request.content.userInfo["receipt"] as? String)
+        let receipt = try XCTUnwrap(UUID(uuidString: raw))
+        if manualRest { first.sleep(manual: true) }
+        first.phaseChanged(.background, protectedData: true)
+        XCTAssertEqual(first.resting, manualRest ? .manual : .awake)
+        if kind == .timer {
+            var elapsed = CabinTimer()
+            elapsed.start(at: Date.now.addingTimeInterval(-Double(first.timer.minutes * 60 + 5)))
+            first.timer = elapsed
+            XCTAssertTrue(first.timer.finished(at: .now))
+        }
+        XCTAssertEqual(first.reminders.choices[kind], receipt)
+
+        // Link can publish the verified owner synchronously from the first
+        // foreground update, before SwiftUI has observed the new registration.
+        let room = RoomController(defaults: defaults, notificationCenter: center, installFeatures: { bus, _ in
+            bus.onChange { [weak bus] conditions in
+                guard conditions.foreground, let bus, bus.link.vaultAccess == .checking else { return }
+                var restored = RoomLinkState()
+                restored.owner = "first"
+                restored.status = .reconnecting
+                restored.vaultAccess = .ready
+                bus.link = restored
+            }
+        })
+        defer {
+            center.finishReads()
+            room.phaseChanged(.background, protectedData: true)
+        }
+        room.reminders.receive(id: request.identifier, receipt: receipt, delivered: first.timer.end ?? .now)
+        room.attachWindow(UUID())
+        XCTAssertFalse(room.registrationAvailable)
+        center.holdAccess = true
+        room.phaseChanged(.active, protectedData: true)
+        room.bus.passcodeSet = true
+        XCTAssertEqual(room.bus.link.verifiedMediaOwner, "first")
+        XCTAssertEqual(room.resting, manualRest ? .manual : .awake)
+        XCTAssertEqual(room.expired, kind == .timer)
+        XCTAssertEqual(room.reminders.choices[kind], receipt)
+
+        // Complete the system callbacks before a second sync could restore
+        // rest and hide an early transition. Every launch checks the schedule.
+        await waitFor { !center.pendingReads.isEmpty }
+        let reads = Set(center.pendingReads.keys)
+        center.finishReads()
+        await waitFor { reads.isSubset(of: center.completedReads) }
+        if manualRest {
+            XCTAssertEqual(room.resting, .manual)
+            XCTAssertEqual(room.bus.panel, .center)
+            XCTAssertNil(room.bus.selectedWidget)
+            XCTAssertNil(room.overlay)
+            XCTAssertNil(room.unlockTarget)
+            room.sync()
+            XCTAssertTrue(room.bus.conditions.manualRest)
+            room.wake()
+            XCTAssertEqual(room.resting, .awake)
+            XCTAssertEqual(room.bus.panel, .center)
+            XCTAssertNil(room.bus.selectedWidget)
+            XCTAssertNil(room.overlay)
+            XCTAssertNil(room.unlockTarget)
+        } else if kind == .timer {
+            await waitFor { room.bus.selectedWidget == NativeCard.timer }
+            XCTAssertEqual(room.bus.panel, .widgets)
+            XCTAssertNil(room.overlay)
+        } else {
+            await waitFor { room.overlay == .unlock }
+            let unlock = try XCTUnwrap(room.unlockTarget)
+            XCTAssertEqual(unlock.destination, .updates)
+            XCTAssertFalse(room.settingsAllowed)
+            XCTAssertTrue(room.acceptUnlock(unlock))
+            XCTAssertEqual(room.destination(for: .unlock), .updates)
+        }
+        XCTAssertEqual(center.requests, 0)
+        XCTAssertFalse(room.bus.media.capturing || room.inConversation)
+        XCTAssertEqual(room.releases.state, .initial)
+    }
+
+    @MainActor func testColdTimerTapRespectsManualRestWhenRegistrationReturnsDuringFirstSync() async throws {
+        try await checkColdTapDuringRegistration(.timer, manualRest: true)
+        try await checkColdTapDuringRegistration(.timer, manualRest: false)
+    }
+
+    @MainActor func testColdDailyTapRespectsManualRestWhenRegistrationReturnsDuringFirstSync() async throws {
+        try await checkColdTapDuringRegistration(.release, manualRest: true)
+        try await checkColdTapDuringRegistration(.release, manualRest: false)
+    }
+
     @MainActor func testColdRegistrationFailureWithdrawsOnlyRoomNotificationsAndRestoresOwnerChoices() async throws {
         for access in [LinkVaultAccess.corrupt, .locked] {
             let name = "MusePadTests." + UUID().uuidString
