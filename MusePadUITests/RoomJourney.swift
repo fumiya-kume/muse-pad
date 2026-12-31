@@ -144,12 +144,16 @@ final class UnpairedRoomOpening {
         let other: UIDeviceOrientation = orientation.isPortrait ? .landscapeLeft : .portrait
         print("MusePad opening", stage, "one orientation round trip", orientation.rawValue, other.rawValue)
         XCUIDevice.shared.orientation = other
-        guard Self.waitForWindow(app, orientation: other, seconds: 10), clearSurface() else {
-            print("MusePad opening", stage, "intermediate window unavailable")
+        let intermediate = Self.waitForWindow(app, orientation: other, seconds: 10) && clearSurface()
+        // Always finish the return leg, even if the first window never
+        // settled. Restoring the orientation cannot erase that failure.
+        XCUIDevice.shared.orientation = orientation
+        let returned = Self.waitForWindow(app, orientation: orientation, seconds: 10)
+        guard intermediate else {
+            print("MusePad opening", stage, "intermediate window unavailable", "returned", returned)
             return false
         }
-        XCUIDevice.shared.orientation = orientation
-        guard Self.waitForWindow(app, orientation: orientation, seconds: 10), ready(),
+        guard returned, ready(),
               let current = sample("returned"), current.restored, sample("recheck") == current else {
             print("MusePad opening", stage, "failed after rotation")
             return false
@@ -370,7 +374,9 @@ final class RoomJourney: XCTestCase {
     private func chooseWidget(_ name: String, expecting control: String,
                               file: StaticString = #filePath, line: UInt = #line) {
         let window = app.windows.firstMatch
-        let button = app.buttons.matching(identifier: name).firstMatch
+        let buttons = app.buttons.matching(identifier: name)
+        let button = buttons.firstMatch
+        let destination = app.buttons[control]
         let close = app.buttons["widgets.close"]
         guard eventually(6, {
             guard close.exists, close.isHittable, button.exists, button.isEnabled else { return false }
@@ -384,18 +390,35 @@ final class RoomJourney: XCTestCase {
             return
         }
         describeButton(name)
-        if button.isHittable {
+        let alreadyShown = button.isSelected || destination.exists
+        if alreadyShown || button.isHittable {
+            if alreadyShown {
+                // A restored memo can already be open. An unchanged card
+                // cannot prove that an otherwise unhittable tap landed.
+                guard stableTapTarget(name, within: 6, observe: {
+                    guard close.exists, close.isHittable, !self.app.buttons["sheet.close"].exists,
+                          button.exists, button.isSelected, destination.exists, destination.isEnabled
+                    else { return nil }
+                    return self.actionableFrame(buttons, in: window.frame)
+                }) else {
+                    describeButton(name)
+                    XCTFail("Expected a tappable selected " + name, file: file, line: line)
+                    return
+                }
+                print("MusePad widget", name, "already selected, checking access only")
+            }
             button.tap()
         } else {
-            // Some SwiftUI adaptive labels expose a visible frame but no
-            // accessibility activation point. Exercise the same on-screen tap.
+            // A coordinate tap needs an observable change from an unselected
+            // shortcut and an absent destination to the requested card.
             let frame = button.frame
             let origin = window.coordinate(withNormalizedOffset: .zero)
             origin.withOffset(CGVector(dx: frame.midX - window.frame.minX,
                                        dy: frame.midY - window.frame.minY)).tap()
         }
-        let destination = app.buttons[control]
-        guard eventually(6, { destination.exists && destination.isEnabled && close.exists }) else {
+        guard eventually(6, {
+            destination.exists && destination.isEnabled && close.exists && button.exists && button.isSelected
+        }) else {
             describeButton(name)
             describeButton(control)
             XCTFail(name + " did not reveal " + control, file: file, line: line)
