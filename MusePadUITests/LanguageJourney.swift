@@ -13,8 +13,18 @@ import UIKit
 
 /// Keep both journeys on the same translations, launch settings and scrolling
 /// behavior. Each test owns its own application and runs independently.
-@MainActor struct LocalizedSettingsForm {
+@MainActor final class LocalizedSettingsForm {
     let app = XCUIApplication()
+    private var failures: [String] = []
+
+    // Collect read-only observations across languages. Navigation and tap
+    // preconditions still fail immediately, before any further interaction.
+    func verifyInspection(_ condition: Bool, _ context: String, _ requirement: String) {
+        guard !condition else { return }
+        let issue = context + " " + requirement
+        print("MusePad failed inspection", issue)
+        failures.append(issue)
+    }
 
     struct Labels {
         let tag: String
@@ -265,11 +275,10 @@ import UIKit
             XCTAssertEqual(XCUIDevice.shared.orientation, .portrait, labels.tag)
             journey(labels)
         }
+        if !failures.isEmpty { XCTFail(failures.joined(separator: "\n")) }
     }
 
     func checkLinks(_ labels: Labels, header: String, navigation: XCUIElement? = nil) {
-        // A system link may have no exported identifier. Require the exact
-        // spoken name on the link itself, never a button or adjacent text.
         let terms = app.links.matching(NSPredicate(format: "label == %@", labels.terms))
         let tokenLink = app.links.matching(NSPredicate(format: "label == %@", labels.tokenLink))
         let bar = navigation ?? app.buttons["sheet.close"]
@@ -281,38 +290,60 @@ import UIKit
             let link = links.firstMatch
             if !link.exists { describeLink(name, title: title) }
             guard reveal(link, name, headerTitle: header, before: next, navigation: navigation),
-                  let active = sheet(below: bar, expecting: header) else {
+                  let active = sheet(below: bar, expecting: header), let exposed = try? link.snapshot() else {
                 describeLink(name, title: title)
-                XCTFail("Expected an individually tappable link in " + context)
-                return
+                verifyInspection(false, context, "expected an individually tappable link")
+                continue
             }
             let label = NSPredicate(format: "label == %@", title)
-            XCTAssertEqual(links.count, 1, context)
-            XCTAssertEqual(active.form.links.matching(label).count, 1, context)
-            XCTAssertEqual(active.form.buttons.matching(label).count, 0, context)
-            XCTAssertEqual(link.elementType, .link, context)
-            XCTAssertEqual(link.label, title, context)
-            XCTAssertTrue(link.isEnabled && link.isHittable && active.visible.contains(link.frame), context)
-            XCTAssertGreaterThanOrEqual(link.frame.width, 44, context)
-            XCTAssertGreaterThanOrEqual(link.frame.height, 44, context)
-            // Reject swapped IDs as well as duplicate controls using an ID.
-            let identifier = link.identifier
-            XCTAssertTrue(identifier.isEmpty || identifier == name || identifier == title, context)
+            verifyInspection(links.count == 1 && active.form.links.matching(label).count == 1,
+                             context, "one named link in the active form")
+            verifyInspection(exposed.elementType == .link && exposed.label == title,
+                             context, "link role and exact spoken name")
+            verifyInspection(exposed.isEnabled && link.isHittable && active.visible.contains(exposed.frame),
+                             context, "enabled, visible and hittable")
+            verifyInspection(exposed.frame.width >= 44 && exposed.frame.height >= 44, context, "44 point target")
+
+            // A Link can match both typed queries. Count each node just
+            // once with an untyped query, including a second action with a
+            // matching name OR a reused ID. Never merge nodes by geometry.
+            let sameNameOrID = NSPredicate(format: "label == %@ OR identifier == %@", title, name)
+            let matches = app.descendants(matching: .any).matching(sameNameOrID).allElementsBoundByIndex
+            let nodes = matches.compactMap { try? $0.snapshot() }
+            let actions = nodes.filter { $0.elementType == .link || $0.elementType == .button }
+            let buttons = active.form.buttons.matching(label).allElementsBoundByIndex
             let named = app.links.matching(identifier: name)
-            if named.count > 0 {
-                XCTAssertEqual(named.count, 1, context)
-                XCTAssertTrue(named.firstMatch.label == title && named.firstMatch.frame == link.frame, context)
+            let identified = exposed.identifier == name
+            let correctID = identified || exposed.identifier.isEmpty || exposed.identifier == title
+            print("MusePad SDK control", context, "role", exposed.elementType.rawValue,
+                  "identified", identified, "frame", exposed.frame, "button matches", buttons.count,
+                  "node roles", nodes.map { $0.elementType.rawValue }, "actions", actions.count)
+            verifyInspection(matches.count == nodes.count && actions.count == 1 &&
+                             actions.first?.elementType == .link && actions.first?.identifier == exposed.identifier &&
+                             actions.first?.label == title && actions.first?.frame == exposed.frame,
+                             context, "one independent control across button and link queries")
+            verifyInspection(correctID && named.count == (identified ? 1 : 0),
+                             context, "no swapped or duplicated link identifiers")
+            if let button = buttons.first {
+                let alias = try? button.snapshot()
+                verifyInspection(buttons.count == 1 && alias?.identifier == exposed.identifier &&
+                                 alias?.label == title && alias?.frame == exposed.frame &&
+                                 alias?.isEnabled == true && button.isHittable,
+                                 context, "button match refers to the same enabled link")
             }
         }
-        guard let active = sheet(below: bar, expecting: header) else {
-            XCTFail("Lost pairing while checking links in " + labels.tag)
+        // Both controls share a row. Reject additional unnamed links and
+        // compare the two target rectangles in the same settled viewport.
+        guard let active = sheet(below: bar, expecting: header),
+              terms.firstMatch.exists, tokenLink.firstMatch.exists,
+              let first = try? terms.firstMatch.snapshot(), let second = try? tokenLink.firstMatch.snapshot() else {
+            verifyInspection(false, labels.tag, "both SDK links must be present together")
             return
         }
-        // The two links share one form row. No unnamed third link may hide
-        // behind a separate copy of the expected labels.
-        XCTAssertEqual(active.form.links.count, 2, labels.tag)
-        XCTAssertNotEqual(terms.firstMatch.label, tokenLink.firstMatch.label, labels.tag)
-        XCTAssertFalse(terms.firstMatch.frame.intersects(tokenLink.firstMatch.frame), labels.tag)
+        verifyInspection(active.form.links.count == 2 && first.label != second.label,
+                         labels.tag, "exactly two distinct SDK links")
+        verifyInspection(!first.frame.isEmpty && !second.frame.isEmpty && !first.frame.intersects(second.frame),
+                         labels.tag, "separate SDK link targets")
     }
 
     private func describeLink(_ name: String, title: String) {

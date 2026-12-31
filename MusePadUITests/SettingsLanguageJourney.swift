@@ -26,11 +26,7 @@ fileprivate extension LocalizedSettingsForm {
             checkLinks(labels, header: labels.settings, navigation: back)
         }
         visit("settings.shortcuts", title: labels.shortcuts, labels: labels) { _ in
-            let master = app.switches[labels.shortcuts]
-            let context = labels.tag + " settings.shortcuts master switch"
-            XCTAssertTrue(master.waitForExistence(timeout: 5), context)
-            XCTAssertEqual(master.label, labels.shortcuts, context)
-            XCTAssertFalse(master.isEnabled, context)
+            checkShortcutSwitch(labels)
         }
         visit("settings.browser", title: labels.browser, labels: labels) { back in
             checkSiteCancellation(labels, back: back)
@@ -40,6 +36,37 @@ fileprivate extension LocalizedSettingsForm {
         XCTAssertEqual(done.label, labels.done, context)
         done.tap()
         verifyReturn(context, from: done, to: open, title: labels.settings)
+    }
+
+    private func checkShortcutSwitch(_ labels: Labels) {
+        let context = labels.tag + " settings.shortcuts"
+        let name = NSPredicate(format: "label == %@", labels.shortcuts)
+        let matches = app.switches.matching(name)
+        guard matches.firstMatch.waitForExistence(timeout: 5) else {
+            print("MusePad shortcut switch", context, "missing", "switches", app.switches.count)
+            verifyInspection(false, context, "missing named master switch")
+            return
+        }
+        // Some Forms expose a named wrapper as well as its actual switch.
+        // Require one hierarchy and one disabled control inside it. The
+        // stored on/off preference is independent of whether it can change.
+        let named = matches.allElementsBoundByIndex
+        guard let root = named.first(where: { $0.switches.matching(name).count == named.count - 1 }),
+              let outer = try? root.snapshot(), outer.label == labels.shortcuts else {
+            print("MusePad shortcut switch", context, "named controls", named.count)
+            verifyInspection(false, context, "one named master switch hierarchy")
+            return
+        }
+        let children = root.switches.allElementsBoundByIndex
+        let controls = children.isEmpty ? [root] : children.filter { !$0.switches.firstMatch.exists }
+        guard controls.count == 1, let item = controls.first, let state = try? item.snapshot() else {
+            print("MusePad shortcut switch", context, "named", named.count, "children", children.count)
+            verifyInspection(false, context, "one master switch control")
+            return
+        }
+        print("MusePad shortcut switch", context, "named", named.count, "children", children.count,
+              "enabled", state.isEnabled, "frame", state.frame)
+        verifyInspection(!state.isEnabled && !state.frame.isEmpty, context, "unpaired master switch is disabled")
     }
 
     private func visit(_ name: String, title: String, labels: Labels, inspect: (XCUIElement) -> Void) {
@@ -73,14 +100,14 @@ fileprivate extension LocalizedSettingsForm {
         print("MusePad settings", context, "return")
         back.tap()
         verifyReturn(context, from: child, to: row, title: title,
-                     header: (app.buttons["sheet.close"], labels.done))
+                     header: (app.buttons["sheet.close"], labels.done, name))
     }
 
     /// A pop can expose the parent row while the old navigation bar is still
     /// present. Wait for two matching frames after dismissal without tapping again.
     private func verifyReturn(_ context: String, from child: XCUIElement, to target: XCUIElement,
-                              title: String, header: (control: XCUIElement, title: String)? = nil) {
-        let restored = stableTapTarget(context, within: 10) {
+                              title: String, header: (control: XCUIElement, title: String, targetID: String)? = nil) {
+        func restoredFrame() -> CGRect? {
             guard self.app.state == .runningForeground, !child.exists, target.exists,
                   let row = try? target.snapshot(), row.label == title,
                   row.isEnabled, !row.frame.isEmpty, target.isHittable else { return nil }
@@ -91,14 +118,18 @@ fileprivate extension LocalizedSettingsForm {
             }
             return row.frame
         }
-        if !restored {
-            if app.state == .runningForeground {
-                print("MusePad settings", context, "child remains", child.exists,
-                      "target exists", target.exists, "target hittable", target.exists && target.isHittable)
-                if let header { print("MusePad settings", context, "header exists", header.control.exists) }
-            }
-            XCTFail("Expected dismissal and a stable, usable return target after " + context)
+        if stableTapTarget(context, within: 10, observe: restoredFrame) { return }
+        // A restored toolbar can reduce the height of the form. Only scroll
+        // after the child is gone and the original parent header is usable.
+        if let header, !child.exists, reachable(header.control), header.control.label == header.title,
+           reveal(target, header.targetID, headerTitle: header.title, navigation: header.control),
+           stableTapTarget(context, within: 8, observe: restoredFrame) { return }
+        if app.state == .runningForeground {
+            print("MusePad settings", context, "child remains", child.exists,
+                  "target exists", target.exists, "target hittable", target.exists && target.isHittable)
+            if let header { print("MusePad settings", context, "header exists", header.control.exists) }
         }
+        XCTFail("Expected dismissal and a stable, usable return target after " + context)
     }
 
     private func checkSiteCancellation(_ labels: Labels, back: XCUIElement) {
@@ -118,6 +149,8 @@ fileprivate extension LocalizedSettingsForm {
         // Only this review's named Cancel action may be tapped. Check both
         // choices and the exact translated question while the form is inert.
         guard question.waitForExistence(timeout: 6), question.label == labels.question else {
+            print("MusePad site review", context, "question exists", question.exists,
+                  "cancel count", cancel.count, "erase count", erase.count)
             XCTFail("Expected the website data question in " + context)
             return
         }
@@ -133,13 +166,20 @@ fileprivate extension LocalizedSettingsForm {
         }) else {
             print("MusePad site review", context, "question", question.exists,
                   "cancel count", cancel.count, "erase count", erase.count)
+            for (query, id, title) in [(cancel, "browser.cancelSiteClear", labels.cancel),
+                                       (erase, "browser.confirmSiteClear", labels.erase)] {
+                if query.firstMatch.exists, let control = try? query.firstMatch.snapshot() {
+                    print("MusePad site action", id, "expected", control.label == title,
+                          "enabled", control.isEnabled, "hit", query.firstMatch.isHittable, control.frame)
+                }
+            }
             XCTFail("Expected two distinct, accessible site data decisions in " + context)
             return
         }
         print("MusePad settings", context, "cancel")
         cancel.firstMatch.tap()
         verifyReturn(context, from: question, to: review, title: labels.review,
-                     header: (back, labels.settings))
+                     header: (back, labels.settings, name))
         XCTAssertEqual(cancel.count, 0, context)
         XCTAssertEqual(erase.count, 0, context)
     }
