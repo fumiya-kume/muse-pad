@@ -147,6 +147,102 @@ final class CompanionCallPauseTests: XCTestCase {
         }
     }
 
+    func testAQuestionRequiresTheOriginalSettingsAndTheShorterRestDeadline() throws {
+        let visit = UUID()
+        var tablet = CompanionCallPause()
+        let seconds = RoomReviewTimer.minutes(for: 1) * 60
+        tablet.request(settings: visit, at: start, limit: .seconds(seconds))
+        let first = try XCTUnwrap(tablet.question)
+        XCTAssertTrue(first.current(in: visit, at: start))
+        XCTAssertFalse(first.current(in: nil, at: start))
+        XCTAssertFalse(first.current(in: UUID(), at: start))
+        XCTAssertEqual(first.deadline, start.advanced(by: .seconds(60)))
+        XCTAssertFalse(first.current(in: visit, at: first.deadline))
+        tablet.receive(reply(first.id, true), requested: first.id, at: first.deadline)
+        XCTAssertNil(tablet.scope)
+        XCTAssertFalse(tablet.blocking)
+
+        let nextVisit = UUID()
+        tablet.request(settings: nextVisit, at: first.deadline)
+        let second = try XCTUnwrap(tablet.question)
+        XCTAssertNotEqual(second.id, first.id)
+        tablet.cancelQuestion(first.id)
+        tablet.receive(reply(first.id, true), requested: first.id, at: first.deadline)
+        XCTAssertEqual(tablet.question, second)
+        XCTAssertFalse(tablet.blocking)
+        tablet.cancelQuestion(second.id)
+        tablet.receive(reply(second.id, true), requested: second.id, at: first.deadline)
+        XCTAssertNil(tablet.question)
+        XCTAssertNil(tablet.scope)
+        XCTAssertFalse(tablet.blocking)
+    }
+
+    func testClosingAnUnansweredCountRequestCannotUndoAPauseOrLeakALateCount() throws {
+        var tablet = CompanionCallPause()
+        let visit = UUID()
+        tablet.request(settings: visit, at: start)
+        let audio = try XCTUnwrap(tablet.scope)
+        tablet.receive(reply(audio, false), requested: audio, at: start)
+        XCTAssertNil(tablet.question)
+        tablet.requestCounts(settings: visit, at: start, limit: .seconds(60))
+        let request = try XCTUnwrap(tablet.question)
+        XCTAssertEqual(request.deadline, start.advanced(by: .seconds(60)))
+        var incoming = reply(audio, true)
+        incoming.callCounts = .waiting
+        tablet.receive(incoming, requested: audio, requestedCounts: request.id, at: start)
+        let pause = try XCTUnwrap(tablet.pause)
+        tablet.cancelQuestion(request.id)
+        XCTAssertNil(tablet.question)
+        XCTAssertNil(tablet.countScope)
+        XCTAssertEqual(tablet.scope, audio)
+        XCTAssertEqual(tablet.pause, pause)
+
+        var counts = CompanionCallCounts()
+        counts.observe(outgoing: false, connected: false, held: false, ended: false)
+        incoming.callCounts = counts
+        tablet.receive(incoming, requested: audio, requestedCounts: request.id, at: start)
+        XCTAssertNil(tablet.currentCounts(at: start))
+        XCTAssertEqual(tablet.pause, pause)
+        tablet.withdraw()
+        let hold = try XCTUnwrap(tablet.manual)
+        tablet.receive(reply(audio, false), requested: audio, requestedCounts: request.id, at: request.deadline)
+        XCTAssertEqual(tablet.manual, hold)
+    }
+
+    func testClosingSettingsAfterBothApprovalsDoesNotRevokeEitherOne() throws {
+        var tablet = CompanionCallPause()
+        let visit = UUID()
+        tablet.request(settings: visit, at: start)
+        let audio = try XCTUnwrap(tablet.scope)
+        tablet.receive(reply(audio, false), requested: audio, at: start)
+        tablet.requestCounts(settings: visit, at: start, limit: .seconds(60))
+        let request = try XCTUnwrap(tablet.question)
+        var idle = reply(audio, false)
+        idle.callCounts = CompanionCallCounts()
+        tablet.receive(idle, requested: audio, requestedCounts: request.id, at: start)
+        XCTAssertNil(tablet.question)
+        tablet.cancelQuestion(audio)
+        tablet.cancelQuestion(request.id)
+        for second in 1...901 {
+            tablet.receive(idle, requested: audio, requestedCounts: request.id, at: start.advanced(by: .seconds(second)))
+        }
+        XCTAssertEqual(tablet.scope, audio)
+        XCTAssertEqual(tablet.countScope, request.id)
+        XCTAssertEqual(tablet.countStatus, .sharing)
+        XCTAssertEqual(tablet.status, .listening)
+    }
+
+    func testBothDevicesAndTheMaximumWaitAreExplainedInEveryLanguage() {
+        for language in CabinLanguage.allCases {
+            let text = CompanionCallQuestion.guidance(in: language)
+            XCTAssertTrue(text.contains("iPad"))
+            XCTAssertTrue(text.contains("iPhone"))
+            XCTAssertTrue(text.contains("15"))
+            XCTAssertTrue(text.contains(language.select("Phone settings", "「スマートフォン」設定", "“手机”设置", "「手機」設定")))
+            XCTAssertTrue(text.contains(language.select("Rest after", "自動休止", "自动休息", "自動休息")))
+        }
+    }
+
     func testInitialPairingAndReconnectionExplainDifferentIdentityChecks() {
         let first = PhoneConnectionGuide(registered: false)
         let saved = PhoneConnectionGuide(registered: true)

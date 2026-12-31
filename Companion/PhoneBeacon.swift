@@ -315,12 +315,11 @@ struct PhoneBeaconPrompt {
 
     func allowCallActivity(_ scope: UUID) {
         guard verifiedInForeground, callConsent.scope == scope, !callConsent.approved, !callConsent.withdrawn else { return }
-        callConsent.allow(scope)
-        observer = CXCallObserver()
+        callConsent.confirm(scope, at: .now)
     }
 
     func stopCallActivity(_ scope: UUID) {
-        guard callConsent.scope == scope, callConsent.approved else { return }
+        guard callConsent.scope == scope else { return }
         callConsent.stop(scope)
         observer = nil
         // A dynamic read (including a later offset of a long read) must
@@ -331,7 +330,7 @@ struct PhoneBeaconPrompt {
     func allowCallCounts(_ request: UUID) {
         guard verifiedInForeground, observer != nil, callConsent.approved,
               callConsent.countScope == request, !callConsent.countsWithdrawn else { return }
-        callConsent.allowCounts(request)
+        callConsent.confirm(request, at: .now)
     }
 
     func stopCallCounts(_ request: UUID) {
@@ -473,6 +472,9 @@ struct PhoneBeaconPrompt {
 
     private func checkExpiry() {
         guard !expireSearchIfNeeded() else { return }
+        if let question = callConsent.question, ContinuousClock.now >= question.deadline {
+            callConsent.expire(at: .now)
+        }
         if !withinWindow || !UIApplication.shared.isProtectedDataAvailable {
             interrupted()
         } else if !outbox.notes.isEmpty && !outbox.waiting(at: .now) && !outbox.delivering(at: .now) {
@@ -605,13 +607,16 @@ struct PhoneBeaconPrompt {
             lastSeen = .now
             window = nil
             status = cabinText("Verified iPad nearby", "登録したiPadを確認済み", "已确认 iPad 在附近", "已確認 iPad 在附近")
-            let requestedCalls = wasLive && verifiedInForeground ? frame.pauseScope : nil
-            if requestedCalls != callConsent.scope {
-                observer = nil
-                callConsent.update(requestedCalls)
+            let allowRequests = wasLive && verifiedInForeground
+            var consent = callConsent
+            consent.poll(activity: allowRequests ? frame.pauseScope : nil,
+                         counts: allowRequests ? frame.countScope : nil,
+                         previousReply: sent, at: now)
+            if consent != callConsent {
+                if !consent.approved { observer = nil }
+                else if observer == nil { observer = CXCallObserver() }
+                callConsent = consent
             }
-            let requestedCounts = wasLive && verifiedInForeground ? frame.countScope : nil
-            if requestedCounts != callConsent.countScope { callConsent.updateCounts(requestedCounts) }
             if verifiedInForeground {
                 dialReply = receiveDial(wasLive ? frame.dialRequest : nil, anchor: sent, at: now)
                 if wasLive, dial.picking == .permitted, let request = frame.dialRequest, request.step == .check {
@@ -650,7 +655,7 @@ struct PhoneBeaconPrompt {
         // addresses or history cross the wire, even during note recovery.
         let sample = callConsent.observe(frame, verified: verifiedInForeground, calls: observer?.calls)
         let reply = NearbyFrame(accepted: accepted, note: mayDeliver && withdrawal == nil ? pending : nil,
-                                withdrawn: withdrawal, pauseScope: callConsent.withdrawn ? nil : callConsent.scope,
+                                withdrawn: withdrawal, pauseScope: callConsent.respondingScope,
                                 callActivity: sample.activity, dialReply: dialReply,
                                 pickerAvailable: dialReply == nil ? nil : true, selectedNumber: selectedNumber,
                                 callCounts: sample.counts)

@@ -93,6 +93,9 @@ struct CompanionCallSettings: View {
                         .disabled(!phone.canReduceAccess || phone.ending != nil)
                 }
             } else if let request = current.scope {
+                if current.question?.id == request {
+                    Text(CompanionCallQuestion.guidance()).font(.callout)
+                }
                 Button(cabinText("Stop checking iPhone calls", "iPhoneの通話確認を停止",
                                  "停止检查 iPhone 通话", "停止檢查 iPhone 通話"), role: .destructive) {
                     phone.stopCompanionPause(request)
@@ -106,12 +109,14 @@ struct CompanionCallSettings: View {
                     "この許可でiPhoneから受け取るのは通話の有無だけです。件数の共有には別の許可が必要です。停止表示は周囲からも見えます。相手の情報や音声は共有せず、状況は保存しません。招待が中断された場合は、通話による中断とMuseに伝えます。",
                     "此权限仅共享 iPhone 是否检测到通话。共享通话数量需要另行允许。房间内的人都能看到暂停提示。不会共享对方信息或音频，也不会保存通话状态。如果通话打断了邀请，Muse 会收到中断原因。",
                     "此權限只分享 iPhone 有無偵測到通話。分享通話數量需另行允許。房間裡的人都能看見暫停提示。不會分享對方資訊或音訊，也不會儲存通話狀態。若通話中斷邀請，Muse 會收到中斷原因。"))
+                let settings = phone.dialSettingsSession
                 Button(cabinText("Allow for this connection only", "この接続中だけ許可",
                                  "仅允许本次连接", "只允許本次連線")) {
+                    guard let settings, phone.dialSettingsSession == settings else { return }
                     phone.requestCompanionPause(connection: connection)
                 }
                 .frame(minHeight: 44)
-                .disabled(!phone.canConfigure)
+                .disabled(settings == nil)
                 .accessibilityIdentifier("phone.companion.allow")
             } else {
                 Text(cabinText("Connect your registered iPhone first.", "先に登録したiPhoneに接続してください。",
@@ -174,6 +179,9 @@ private struct CompanionCountSettings: View {
                 .font(.headline)
                 .accessibilityIdentifier("phone.counts.status")
             if let request = current.countScope {
+                if current.question?.id == request {
+                    Text(CompanionCallQuestion.guidance()).font(.callout)
+                }
                 Button(cabinText("Stop sharing counts", "件数の共有を停止", "停止共享数量", "停止分享數量"),
                        role: .destructive) {
                     phone.stopCompanionCounts(request)

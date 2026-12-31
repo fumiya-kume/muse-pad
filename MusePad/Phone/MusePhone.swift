@@ -406,8 +406,12 @@ private final class PhoneRoomLifetime {
         radio.admit = { [weak self] proof in self?.admit(proof) == true }
         radio.stopped = { [weak self] in self?.lostPhone() }
         radio.searchExpired = { [weak self] target in self?.searchExpired(target) }
-        radio.pauseRequest = { [weak self] in self?.verifiedPauseRequest }
+        radio.pauseRequest = { [weak self] in
+            self?.checkCompanionQuestion()
+            return self?.verifiedPauseRequest
+        }
         radio.countRequest = { [weak self] request in
+            self?.checkCompanionQuestion()
             guard let self, self.verifiedPauseRequest == request else { return nil }
             return self.companionPause.countScope
         }
@@ -608,6 +612,7 @@ private final class PhoneRoomLifetime {
             if !banners.cards.isEmpty { banners.clear() }
         }
         if !state.authorized && settingsVisible { leaveSettings() }
+        checkCompanionQuestion()
         if review?.local == true, settingsSession != nil, !state.modal || dialSettingsSession == nil {
             finish(.cancelled)
         }
@@ -1017,6 +1022,7 @@ private final class PhoneRoomLifetime {
         settingsRoom = room
         settingsSession = room?.accessSession
         settingsVisible = true
+        checkCompanionQuestion()
         speechApproval = nil
         refreshContactAuthorization()
         checkSpeechPermission()
@@ -1025,6 +1031,7 @@ private final class PhoneRoomLifetime {
     }
 
     func leaveSettings() {
+        checkCompanionQuestion(leaving: true)
         resumePermission.cancel()
         closeConsultation()
         environment.meter.dismiss()
@@ -1209,6 +1216,23 @@ extension MusePhone {
                                           localPriority: localCallPriority, at: .now)
     }
 
+    private var companionQuestionLimit: Duration {
+        .seconds(60 * RoomReviewTimer.minutes(for: settingsRoom?.sleepMinutes ?? 0))
+    }
+
+    // A reply may race dismissal or a call, before onDisappear or the
+    // scheduled settings timeout. Recheck on both sides of each radio poll.
+    // An established permission no longer belongs to the settings sheet.
+    private func checkCompanionQuestion(leaving: Bool = false) {
+        guard let question = companionPause.question else { return }
+        guard leaving || !question.current(in: dialSettingsSession, at: .now) || localCallPriority else { return }
+        companionPause.cancelQuestion(question.id)
+        if companionPause.scope == nil {
+            pauseConnection = nil
+            pauseOwner = nil
+        }
+    }
+
     var companionCountSettingsSession: UUID? {
         guard companionPause.canRequestCounts, let session = dialSettingsSession,
               verifiedPauseRequest != nil, !localCallPriority else { return nil }
@@ -1217,7 +1241,7 @@ extension MusePhone {
 
     func requestCompanionCounts(_ request: UUID, settings: UUID) {
         guard companionCountSettingsSession == settings, companionPause.scope == request else { return }
-        companionPause.requestCounts()
+        companionPause.requestCounts(settings: settings, limit: companionQuestionLimit)
     }
 
     func stopCompanionCounts(_ request: UUID) {
@@ -1228,10 +1252,11 @@ extension MusePhone {
     }
 
     func requestCompanionPause(connection: UUID) {
-        guard canConfigure, companionConnection == connection, companionPause.scope == nil else { return }
+        guard let settings = dialSettingsSession, !localCallPriority,
+              companionConnection == connection, companionPause.scope == nil else { return }
         pauseOwner = registration
         pauseConnection = connection
-        companionPause.request()
+        companionPause.request(settings: settings, limit: companionQuestionLimit)
     }
 
     func stopCompanionPause(_ request: UUID) {
@@ -1249,6 +1274,7 @@ extension MusePhone {
     }
 
     private func receiveCallActivity(_ frame: NearbyFrame, requested: UUID) {
+        checkCompanionQuestion()
         guard verifiedPauseRequest == requested else { return }
         var next = companionPause
         next.receive(frame, requested: requested, requestedCounts: radio.requestedCounts, at: .now)
