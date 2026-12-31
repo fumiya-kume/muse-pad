@@ -183,16 +183,129 @@ final class PhoneVoiceTests: XCTestCase {
 }
 
 #if os(iOS)
+import Combine
+
 @MainActor private final class PhoneVoiceTestSession: LinkVoiceSession {
     var discarded = 0
     var sends = 0
+    var closes = 0
+    var onClose: (() -> Void)?
     func discardInput() { discarded += 1 }
     func send(_ frame: Data) { sends += 1 }
-    func close() {}
+    func close() {
+        closes += 1
+        onClose?()
+    }
     func interrupt() {}
 }
 
 extension PhoneVoiceTests {
+    @MainActor func testOnlyTheReviewedNumberEndsMuseAudioBeforeOneSystemHandoff() async throws {
+        for confirm in [false, true] {
+            let source = RegistrationFixture()
+            source.record?.trust = nil
+            source.record?.preferences.spokenDecisions = false
+            let (bus, phone) = source.make()
+            let media = MuseMedia(bus: bus)
+            // Install the product end-call handler without starting a device
+            // stream, a speech recognizer or a transport.
+            media.device.gain = 0
+            media.bind()
+            bus.link.activeChat = bus.link.selection
+            let run = LiveAudioCall(origin: .tap, video: false, now: media.now, chat: bus.link.selection,
+                                    previous: [], wait: .standard, chatGeneration: bus.link.chatGeneration)
+            let session = PhoneVoiceTestSession()
+            run.session = session
+            run.ready = true
+            media.call = run
+            media.attachPhoneVoice(to: run)
+            bus.media.phase = .listen
+            bus.media.capturing = true
+            bus.media.level = 0.5
+            let sample = [Int16](repeating: 480, count: 480)
+            run.pacer.add(sample)
+            XCTAssertEqual(run.pacer.count, 1)
+            run.bufferedAnswer = [.audio(Data(count: 48))]
+            session.onClose = { [weak bus, weak media, weak run] in
+                XCTAssertTrue(source.handoffs.isEmpty)
+                XCTAssertNil(media?.call)
+                XCTAssertEqual(run?.pacer.count, 0)
+                XCTAssertEqual(run?.bufferedAnswer.isEmpty, true)
+                XCTAssertNil(bus?.phoneVoiceInput)
+                XCTAssertNil(bus?.widgetVoiceInput)
+                bus?.link.activeChat = nil
+            }
+            // Observe the synchronous publication from finishCall. The
+            // simulated system opener must still have no URL at this point.
+            var idle = 0
+            let observer = bus.$media.dropFirst().sink { state in
+                guard state.phase == .idle else { return }
+                idle += 1
+                XCTAssertEqual(session.closes, 1)
+                XCTAssertNil(run.session)
+                XCTAssertFalse(state.capturing)
+                XCTAssertEqual(state.level, 0)
+                XCTAssertTrue(source.handoffs.isEmpty)
+            }
+            defer { observer.cancel(); session.onClose = nil }
+
+            let number = "+12025550158"
+            let task = Task { @MainActor in try await phone.perform(.call(to: number)) }
+            defer { task.cancel() }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while phone.review == nil && ContinuousClock.now < deadline { await Task.yield() }
+            let question = try XCTUnwrap(phone.review)
+            let choice = try XCTUnwrap(question.choices.first)
+            XCTAssertEqual(choice.destination.number, number)
+            XCTAssertTrue(bus.phonePromptVisible)
+            XCTAssertTrue(run.privacyHeld)
+            XCTAssertEqual(session.discarded, 1)
+            XCTAssertFalse(bus.media.capturing)
+            media.microphone(sample, in: run)
+            XCTAssertEqual(run.pacer.count, 0)
+            let other = PhoneChoice(destination: try XCTUnwrap(PhoneDestination("+12025550159")))
+            phone.answer(.dial(other), id: question.id)
+            phone.answer(.dial(choice), id: UUID())
+            XCTAssertEqual(phone.review?.id, question.id)
+            XCTAssertTrue(media.call === run && bus.media.inCall)
+            XCTAssertFalse(run.bufferedAnswer.isEmpty)
+            XCTAssertEqual(session.closes, 0)
+            XCTAssertTrue(source.handoffs.isEmpty)
+
+            phone.answer(confirm ? .dial(choice) : .declined, id: question.id)
+            phone.answer(.dial(choice), id: question.id)
+            do {
+                let reply = try await task.value
+                reply.finish()
+                XCTFail("A handoff must never report a placed call")
+            } catch let failure as RoomFailure {
+                XCTAssertTrue(failure.reason.hasPrefix(confirm ? "System handoff only." : "declined:"))
+            }
+            XCTAssertFalse(bus.phonePromptVisible)
+            XCTAssertNil(phone.review)
+            XCTAssertEqual(session.closes, confirm ? 1 : 0)
+            XCTAssertEqual(idle, confirm ? 1 : 0)
+            XCTAssertEqual(source.handoffs.map(\.absoluteString), confirm ? ["tel:" + number] : [])
+            if confirm {
+                XCTAssertNil(media.call)
+                XCTAssertNil(bus.link.activeChat)
+                media.microphone(sample, in: run)
+                media.device.gain = 1
+                media.play(Data(count: 48), in: run) { _, _ in
+                    XCTFail("A reply for the closed conversation must not restart output")
+                }
+                XCTAssertEqual(run.pacer.count, 0)
+                XCTAssertTrue(run.bufferedAnswer.isEmpty)
+                XCTAssertFalse(bus.media.capturing || bus.media.inCall)
+            } else {
+                XCTAssertTrue(media.call === run && bus.media.inCall)
+                XCTAssertNotNil(run.session)
+            }
+            XCTAssertEqual(session.sends, 0)
+            XCTAssertEqual(source.speechRequests, 0)
+        }
+    }
+
     @MainActor func testDisplayingEvenATouchOnlyPromptImmediatelyClosesBothRemoteAudioQueues() async {
         let bus = RoomBus()
         let media = MuseMedia(bus: bus)
