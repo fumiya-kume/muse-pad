@@ -1,9 +1,9 @@
 #!/bin/bash
 set -euo pipefail
-# Local use from the project root: bash Build/simulator.sh [auto|mini|pro13]
+# Local use from the project root: bash Build/simulator.sh [auto|mini|pro13|a16]
 model=${1-auto}
-if (( $# > 1 )) || [[ "$model" != auto && "$model" != mini && "$model" != pro13 ]]; then
-  echo "Usage: bash Build/simulator.sh [auto|mini|pro13]" >&2
+if (( $# > 1 )) || [[ "$model" != auto && "$model" != mini && "$model" != pro13 && "$model" != a16 ]]; then
+  echo "Usage: bash Build/simulator.sh [auto|mini|pro13|a16]" >&2
   exit 2
 fi
 mkdir -p build-artifacts
@@ -17,7 +17,7 @@ device=$(python3 -I -B - "$model" <<'PY'
 import json, re, sys
 
 requested = sys.argv[1]
-kinds = {"auto": "iPad", "mini": "iPad mini", "pro13": "iPad Pro 13-inch"}
+kinds = {"auto": "iPad", "mini": "iPad mini", "pro13": "iPad Pro 13-inch", "a16": "iPad (A16)"}
 devices = json.load(open("build-artifacts/devices.json"))["devices"]
 sdk = open("build-artifacts/sdk.txt").read().strip()
 maximum = tuple(int(field) for field in sdk.split(".")[:2])
@@ -41,6 +41,10 @@ for runtime, entries in devices.items():
         if requested == "mini" and words[:2] != ["ipad", "mini"]:
             continue
         if requested == "pro13" and words[:4] != ["ipad", "pro", "13", "inch"]:
+            continue
+        # Match the complete base model (iPad-A16 or iPad (A16)).
+        # A chip name in a different model or a custom suffix is insufficient.
+        if requested == "a16" and not re.fullmatch(r"ipad[ -]+(?:a16|\(a16\))-?", hardware.lower()):
             continue
         if requested == "auto" and not name.startswith("iPad"):
             continue

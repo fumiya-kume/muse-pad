@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       ipad_model:
-        description: 'iPad simulator (auto, iPad mini, or 13-inch iPad Pro)'
+        description: 'iPad simulator (auto, iPad mini, 13-inch iPad Pro, or iPad (A16))'
         type: choice
-        options: [auto, mini, pro13]
+        options: [auto, mini, pro13, a16]
         default: auto
         required: false
 
