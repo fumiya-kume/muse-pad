@@ -1,17 +1,13 @@
 #if os(iOS)
+import CoreBluetooth
 import SwiftUI
 import UIKit
 
 extension MeterIssue {
     var explanation: String {
         switch self {
-        case .permission:
-            return cabinText("Allow Bluetooth access in iPad Settings, then search again.",
-                             "iPadの設定でBluetoothを許可し、もう一度探してください。",
-                             "请在 iPad 设置中允许使用蓝牙，然后重新搜索。", "請在 iPad 設定中允許使用藍牙，再重新搜尋。")
-        case .off:
-            return cabinText("Turn on Bluetooth and search again.", "Bluetoothをオンにして探し直してください。",
-                             "请打开蓝牙后重新搜索。", "請開啟藍牙後重新搜尋。")
+        case .bluetooth(let issue):
+            return issue.explanation(on: .iPad)
         case .busy:
             return cabinText("This device is in use. Try again later or choose another light sensor.",
                              "この機器は使用中です。時間をおいて試すか、別の照度センサーを選んでください。",
@@ -143,7 +139,7 @@ struct LightMeterSettings: View {
                        role: .cancel) { meter.dismiss() }
                     .accessibilityIdentifier("meter.cancel")
             }
-            if let failure = meter.failure {
+            if let failure = meter.visibleFailure(for: CBManager.authorization) {
                 if failure == .missing && !meter.filter.isEmpty {
                     Text(cabinText("No matches. Try part of the device name or clear the filter and scan again.",
                                    "候補が見つかりません。機器名の一部を入力するか、絞り込みを消して探し直してください。",
@@ -153,9 +149,12 @@ struct LightMeterSettings: View {
                 } else {
                     Text(failure.explanation).font(.footnote)
                 }
-                if failure == .permission {
+                if failure.offersSettings {
                     Button(cabinText("Open iPad Settings", "iPadの設定を開く", "打开 iPad 设置", "開啟 iPad 設定")) {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                        guard phone.canConfigure, CBManager.authorization == .denied,
+                              meter.visibleFailure(for: .denied) == failure,
+                              let url = URL(string: UIApplication.openSettingsURLString) else { return }
+                        openURL(url)
                     }
                 }
             }

@@ -147,6 +147,71 @@ final class CompanionCallPauseTests: XCTestCase {
         }
     }
 
+    func testInitialPairingAndReconnectionExplainDifferentIdentityChecks() {
+        let first = PhoneConnectionGuide(registered: false)
+        let saved = PhoneConnectionGuide(registered: true)
+        for language in CabinLanguage.allCases {
+            let compare = language.select("Compare all five", "5組のコードをすべて照合", "核对全部五组代码", "比對兩部裝置上的全部五組代碼")
+            let stored = language.select("saved pairing", "保存した登録情報", "已保存的配对信息", "已儲存的配對資訊")
+            let firstOnly = language.select("only during initial pairing", "初回登録時だけ", "仅首次配对时", "只有首次配對時")
+            XCTAssertTrue(first.setup(in: language).contains(compare))
+            XCTAssertFalse(first.setup(in: language).contains(stored))
+            XCTAssertTrue(saved.setup(in: language).contains(stored))
+            XCTAssertTrue(saved.setup(in: language).contains(firstOnly))
+            XCTAssertFalse(saved.setup(in: language).contains(compare))
+        }
+    }
+
+    func testRequiredPhoneAdviceWaitsForManualReleaseEvenAfterTheCardIsHidden() throws {
+        let saved = PhoneConnectionGuide(registered: true)
+        let removed = PhoneConnectionGuide(registered: false)
+        var pause = CompanionCallPause()
+        pause.request()
+        let scope = try XCTUnwrap(pause.scope)
+        pause.receive(reply(scope, true), requested: scope, at: start)
+        pause.receive(reply(scope, false), requested: scope, at: start.advanced(by: .seconds(1)))
+        XCTAssertEqual(pause.status, .checking)
+        pause.withdraw()
+        let hold = try XCTUnwrap(pause.manual)
+        pause.hide(hold)
+        pause.receive(reply(scope, false), requested: scope, at: start.advanced(by: .seconds(20)))
+        XCTAssertNil(pause.card)
+        XCTAssertNil(saved.restriction(required: false, verified: false, pause: pause, callInProgress: true))
+        XCTAssertNil(saved.restriction(required: true, verified: true, pause: pause, callInProgress: true))
+        for language in CabinLanguage.allCases {
+            let calls = language.select("all calls have ended", "すべての通話が終わ", "所有通话", "所有通話")
+            let manual = language.select("Manually release", "手動で解除", "手动解除", "手動解除")
+            let reconnect = language.select("reconnect your iPhone", "再接続", "重新连接 iPhone", "重新連接 iPhone")
+            let register = language.select("pair an iPhone", "iPhoneを登録", "配对 iPhone", "配對 iPhone")
+            let message = try XCTUnwrap(saved.restriction(required: true, verified: false, pause: pause,
+                                                           callInProgress: true, in: language))
+            let check = try XCTUnwrap(message.range(of: calls))
+            let release = try XCTUnwrap(message.range(of: manual))
+            let restore = try XCTUnwrap(message.range(of: reconnect))
+            XCTAssertLessThanOrEqual(check.upperBound, release.lowerBound)
+            XCTAssertLessThanOrEqual(release.upperBound, restore.lowerBound)
+            let unpaired = try XCTUnwrap(removed.restriction(required: true, verified: false, pause: pause,
+                                                              callInProgress: true, in: language))
+            XCTAssertTrue(unpaired.contains(manual))
+            XCTAssertTrue(unpaired.contains(register))
+            XCTAssertFalse(unpaired.contains(reconnect))
+
+            var released = pause
+            released.resume(hold)
+            let local = try XCTUnwrap(saved.restriction(required: true, verified: false, pause: released,
+                                                        callInProgress: true, in: language))
+            XCTAssertTrue(local.contains(calls))
+            XCTAssertFalse(local.contains(manual))
+            let idle = try XCTUnwrap(saved.restriction(required: true, verified: false, pause: released,
+                                                       callInProgress: false, in: language))
+            XCTAssertTrue(idle.contains(reconnect))
+            XCTAssertFalse(idle.contains(calls))
+            XCTAssertFalse(idle.contains(manual))
+        }
+        XCTAssertEqual(pause.manual, hold)
+        XCTAssertTrue(pause.blocking)
+    }
+
     func testFullRecoveryNoteAndActivityFitTogetherWithoutLosingTheirSeparatePermissions() throws {
         let pauseID = UUID(), noteID = UUID()
         let date = Date(timeIntervalSinceReferenceDate: 800_000)
@@ -186,6 +251,28 @@ final class CompanionCallPauseTests: XCTestCase {
     }
 
     #if os(iOS)
+    @MainActor func testDisconnectionNoticeAgreesWithPhoneSettingsAndOnlyAppearsForRequiredAccess() throws {
+        for required in [false, true] {
+            let source = RegistrationFixture()
+            source.record?.preferences.requiresPhone = required
+            let (bus, phone) = source.make()
+            var notices = [String]()
+            bus.notify = { notices.append($0) }
+            XCTAssertTrue(phone.connectionGuide.registered)
+            phone.radio.stopped()
+            if required {
+                let message = try XCTUnwrap(phone.requiredPhoneMessage)
+                XCTAssertEqual(notices, [message])
+            } else {
+                XCTAssertNil(phone.requiredPhoneMessage)
+                XCTAssertTrue(notices.isEmpty)
+            }
+            XCTAssertEqual(phone.archive.preferences.requiresPhone, required)
+            XCTAssertFalse(bus.trustedDevicePresent)
+            XCTAssertFalse(phone.radio.running)
+        }
+    }
+
     @MainActor func testSavedTrustAndNotePermissionCannotEnableObservationWithoutLiveApproval() {
         let source = RegistrationFixture()
         let (bus, phone) = source.make()

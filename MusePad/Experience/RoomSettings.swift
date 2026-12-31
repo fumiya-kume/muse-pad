@@ -1,4 +1,5 @@
 #if os(iOS)
+import CoreBluetooth
 import SwiftUI
 import UIKit
 
@@ -1333,6 +1334,7 @@ struct PairingSteps: View {
         }
         .onAppear {
             room.showPairingPage(page, session: room.accessSession)
+            bus.pairingAccess.refreshBluetoothDetail(in: bus, authorization: CBManager.authorization)
             pageVisible = true
         }
         .navigationTitle(cabinText("Pair Muse", "Museと接続", "配对 Muse", "配對 Muse"))
@@ -1592,6 +1594,11 @@ struct PairingSteps: View {
             catch is CancellationError { return }
             catch {
                 guard starting == decision, step == .bluetooth else { return }
+                // A previous refusal cannot explain a failure that occurred
+                // before the new attempt reached the Bluetooth manager.
+                if bus.pairingAccess.showingBluetoothDetail(in: bus) {
+                    bus.pairingAccess.display(.message(nil), in: bus)
+                }
                 self.error = bus.link.pairingDetail ?? cabinText("Pairing stopped. Check Bluetooth and retry.",
                                                                  "接続を停止しました。Bluetoothを確認してやり直してください。",
                                                                  "配对已停止。请检查蓝牙并重试。", "配對已停止。請檢查藍牙並重試。")

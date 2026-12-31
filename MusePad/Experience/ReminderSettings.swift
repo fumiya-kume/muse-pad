@@ -204,10 +204,18 @@ struct ReminderSettings: View {
                 .accessibilityValue(hour)
                 .accessibilityIdentifier("reminders.hour")
             } footer: {
-                Text(cabinText("Tap the reminder to reach Versions and updates. It does not check for a new version or install software. Your chosen hour stays saved when reminders are off.",
-                               "通知をタップすると「バージョンと更新」に進めます。通知だけで確認やインストールは始まりません。オフにしても時刻は保存されます。",
-                               "轻点提醒前往“版本和更新”。提醒不会自动检查或安装更新。关闭提醒后仍保留所选时间。",
-                               "點一下提醒前往「版本與更新」。提醒不會自動檢查或安裝更新。關閉提醒後仍保留所選時間。"))
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(cabinText("If tapping the reminder doesn’t open Versions and updates, choose “Tap to wake” if shown, then open Settings → Versions and updates in MusePad. Verify your identity if asked.",
+                                   "通知から「バージョンと更新」が開かないときは、休止中なら「タップして起こす」を押し、MusePadの「設定」→「バージョンと更新」に進んでください。本人確認を求められたら画面の案内に従ってください。",
+                                   "如果轻点提醒后没有打开“版本和更新”，请先在休息界面选择“轻点唤醒”（如有），再前往 MusePad 的“设置”→“版本和更新”。如有提示，请验证身份。",
+                                   "如果點一下提醒後沒有開啟「版本與更新」，請先在休息畫面選擇「點一下喚醒」（若有），再前往 MusePad 的「設定」→「版本與更新」。如有提示，請驗證身分。"))
+                    Text(cabinText("Reminders do not check for or install updates. Your chosen hour stays saved when reminders are off.",
+                                   "通知だけで更新の確認やインストールは始まりません。通知をオフにしても時刻は保存されます。",
+                                   "提醒不会自动检查或安装更新。关闭提醒后仍保留所选时间。",
+                                   "提醒不會自動檢查或安裝更新。關閉提醒後仍保留所選時間。"))
+                }
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .navigationDestination(isPresented: $showingHours) {

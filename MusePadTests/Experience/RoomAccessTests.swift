@@ -1,4 +1,5 @@
 #if os(iOS)
+import Combine
 import SwiftUI
 import XCTest
 @testable import MusePad
@@ -6,8 +7,8 @@ import XCTest
 final class RoomAccessTests: XCTestCase {
     /// Exercise the real room, sheet and decision lifecycle without mounting
     /// an account, spawning foreground services or prompting for permissions.
-    @MainActor private func makeRoom() -> RoomController {
-        let room = RoomController(installFeatures: { _, _ in })
+    @MainActor private func makeRoom(defaults: UserDefaults = .standard) -> RoomController {
+        let room = RoomController(defaults: defaults, installFeatures: { _, _ in })
         let bus = room.bus
         bus.link.owner = "local-fixture"
         bus.link.status = .ready
@@ -525,6 +526,122 @@ extension RoomAccessTests {
         XCTAssertTrue(bus.conditions.autoRest)
     }
 
+    @MainActor private func mountRestRoom(_ defaults: UserDefaults, owner: String? = nil,
+                                         access: LinkVaultAccess = .ready, removal: Bool = false) -> RoomController {
+        let room = RoomController(defaults: defaults, installFeatures: { _, _ in })
+        room.attachWindow(UUID())
+        room.bus.link.owner = owner
+        room.bus.link.status = owner == nil ? .unpaired : .ready
+        room.bus.link.vaultAccess = access
+        room.bus.link.removalTicket = removal ? UUID() : nil
+        room.foreground = true
+        room.sync()
+        return room
+    }
+
+    @MainActor func testOfflineManualRestSurvivesUnverifiedLaunchUntilAnExplicitWake() throws {
+        for access in [LinkVaultAccess.checking, .locked, .corrupt, .ready] {
+            let suite = "MusePadTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let first = mountRestRoom(defaults)
+            first.sleep(manual: true)
+            first.phaseChanged(.background, protectedData: false)
+            first.wake()
+            XCTAssertEqual(first.resting, .manual)
+
+            // Even a readable vault does not authorize a room during removal.
+            let restored = mountRestRoom(defaults, access: access, removal: access == .ready)
+            XCTAssertFalse(restored.registrationAvailable)
+            restored.bus.passcodeSet = true
+            restored.present(.settings)
+            let recovery = try XCTUnwrap(restored.unlockTarget)
+            XCTAssertEqual(recovery.destination, .registrationRecovery)
+            XCTAssertTrue(restored.acceptUnlock(recovery))
+            XCTAssertEqual(restored.destination(for: .unlock), .registrationRecovery)
+            XCTAssertNil(restored.memoAccess)
+            restored.bus.link.removalTicket = nil
+            restored.bus.link.vaultAccess = .ready
+            XCTAssertTrue(restored.ownerRestPending)
+            restored.sync()
+            XCTAssertFalse(restored.ownerRestPending)
+            XCTAssertNil(restored.overlay)
+            XCTAssertFalse(restored.unlocked)
+            XCTAssertFalse(restored.acceptUnlock(recovery))
+            XCTAssertEqual(restored.resting, .manual)
+            XCTAssertTrue(restored.bus.conditions.manualRest)
+
+            restored.bus.link.vaultAccess = .locked
+            restored.sync()
+            restored.wake()
+            XCTAssertEqual(restored.resting, .manual)
+            restored.bus.link.vaultAccess = .ready
+            restored.sync()
+            restored.wake()
+            XCTAssertEqual(restored.resting, .awake)
+            XCTAssertFalse(restored.bus.conditions.manualRest)
+            restored.phaseChanged(.background, protectedData: true)
+            let next = mountRestRoom(defaults)
+            XCTAssertEqual(next.resting, .awake)
+            next.phaseChanged(.background, protectedData: true)
+        }
+    }
+
+    @MainActor func testFirstRegistrationAndRemovalDoNotTransferManualRest() throws {
+        let suite = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let room = mountRestRoom(defaults)
+        defer { room.phaseChanged(.background, protectedData: true) }
+        room.sleep(manual: true)
+        // Enrollment can stop without ever establishing an account.
+        room.bus.link.status = .enrolling
+        room.sync()
+        room.bus.link.status = .unpaired
+        room.sync()
+        XCTAssertEqual(room.resting, .manual)
+
+        // The first verified account can be published in a single update.
+        // Even a synthetic owner named like the offline marker is separate.
+        var paired = room.bus.link
+        paired.status = .reconnecting
+        paired.owner = "unpaired"
+        room.bus.link = paired
+        XCTAssertTrue(room.ownerRestPending)
+        room.sync()
+        XCTAssertEqual(room.resting, .awake)
+        XCTAssertFalse(room.bus.conditions.manualRest)
+        room.sleep(manual: true)
+        room.bus.discardOwner()
+        room.bus.link = RoomLinkState()
+        room.sync()
+        XCTAssertFalse(room.registrationAvailable)
+        room.bus.link.vaultAccess = .ready
+        room.sync()
+        XCTAssertTrue(room.registrationAvailable)
+        XCTAssertEqual(room.resting, .awake)
+        XCTAssertFalse(room.bus.conditions.manualRest)
+    }
+
+    @MainActor func testColdLaunchDoesNotInheritRestAcrossOfflineAndPairedRooms() throws {
+        let changes: [(String?, String?)] = [(nil, "first"), ("first", nil), ("first", "second")]
+        for (from, to) in changes {
+            let suite = "MusePadTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let first = mountRestRoom(defaults, owner: from)
+            first.sleep(manual: true)
+            first.phaseChanged(.background, protectedData: true)
+            let other = mountRestRoom(defaults, owner: to)
+            XCTAssertEqual(other.resting, .awake)
+            XCTAssertFalse(other.bus.conditions.manualRest)
+            other.phaseChanged(.background, protectedData: true)
+            let again = mountRestRoom(defaults, owner: from)
+            XCTAssertEqual(again.resting, .awake)
+            again.phaseChanged(.background, protectedData: true)
+        }
+    }
+
     @MainActor func testManualRestRemountsOnlyOnTheVerifiedOriginalRoom() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -573,6 +690,77 @@ extension RoomAccessTests {
 
 #if os(iOS)
 extension RoomAccessTests {
+    @MainActor func testTimerEndsOnceWithoutAnsweringOrDismissingAQuestionOverRest() async throws {
+        for manual in [true, false] {
+            for pin in [true, false] {
+                for answer in [true, false] {
+                    let name = "MusePadTests." + UUID().uuidString
+                    let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+                    defer { defaults.removePersistentDomain(forName: name) }
+                    let room = makeRoom(defaults: defaults)
+                    defer { room.phaseChanged(.background, protectedData: true) }
+                    room.bus.passcodeSet = pin
+                    room.timer.start(at: .now)
+                    room.sleep(manual: manual)
+                    let initial = room.bus.conditions
+                    let (id, result) = try await request(room)
+                    let question = try XCTUnwrap(room.approval)
+                    let screen = room.accessSession
+                    let field = room.unlockTarget
+                    let reviewLimit = room.reviewTimer.deadline
+                    XCTAssertEqual(field != nil, pin)
+                    var reports = 0
+                    let observation = room.$expired.sink { if $0 { reports += 1 } }
+                    defer { observation.cancel() }
+
+                    // Move the timer end across the present without changing
+                    // either of the two clocks protecting this question.
+                    var elapsed = CabinTimer()
+                    elapsed.start(at: Date.now.addingTimeInterval(-600))
+                    room.timer = elapsed
+                    room.clockChanged()
+                    room.sync()
+                    XCTAssertTrue(room.expired)
+                    XCTAssertEqual(reports, 1)
+                    XCTAssertEqual(room.resting, manual ? .manual : .automatic)
+                    XCTAssertEqual(room.overlay, .consent)
+                    XCTAssertEqual(room.accessSession, screen)
+                    XCTAssertEqual(room.unlockTarget, field)
+                    XCTAssertEqual(room.approval?.id, id)
+                    XCTAssertEqual(room.approval?.limit, question.limit)
+                    XCTAssertEqual(room.approval?.deadline, question.deadline)
+                    XCTAssertEqual(room.reviewTimer.deadline, reviewLimit)
+                    XCTAssertTrue(room.bus.conditions.pendingDecision && room.bus.conditions.holdInput)
+                    XCTAssertFalse(room.unlocked)
+                    if answer {
+                        if let field { XCTAssertTrue(room.acceptUnlock(field)) }
+                        room.answerReview(true, id: id)
+                    } else {
+                        room.expireApproval(id: id, at: question.limit)
+                        if let field { XCTAssertFalse(room.acceptUnlock(field)) }
+                        room.answerReview(true, id: id)
+                    }
+                    let allowed = await result.value
+                    XCTAssertEqual(allowed, answer)
+                    room.sync()
+                    XCTAssertNil(room.approval)
+                    XCTAssertNil(room.overlay)
+                    XCTAssertFalse(room.unlocked)
+                    if !answer {
+                        XCTAssertEqual(room.bus.conditions, initial)
+                        XCTAssertTrue(room.restingCoverVisible)
+                        room.phaseChanged(.inactive, protectedData: true)
+                        room.phaseChanged(.active, protectedData: true)
+                        XCTAssertEqual(room.resting, manual ? .manual : .automatic)
+                    }
+                    XCTAssertTrue(room.expired)
+                    XCTAssertEqual(room.timer, elapsed)
+                    XCTAssertEqual(reports, 1)
+                }
+            }
+        }
+    }
+
     @MainActor func testNotesArrivingDuringSleepingConsentNeitherDismissNorExtendTheQuestion() async throws {
         for manual in [true, false] {
             for notesFirst in [true, false] {

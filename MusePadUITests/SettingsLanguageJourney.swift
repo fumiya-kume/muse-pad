@@ -15,7 +15,13 @@ fileprivate extension LocalizedSettingsForm {
         print("MusePad settings", labels.tag, "room.settings", "open")
         let open = app.buttons["room.settings"]
         let done = app.buttons["sheet.close"]
-        XCTAssertTrue(reachable(app.buttons["room.pair"], within: 15), labels.tag)
+        let opening = UnpairedRoomOpening(app, orientation: .portrait)
+        guard opening.check("settings " + labels.tag, ready: {
+            reachable(app.buttons["room.pair"], within: 15)
+        }) else {
+            XCTFail("Expected a tappable pairing invitation in " + labels.tag)
+            return
+        }
         XCTAssertTrue(reachable(open), labels.tag)
         XCTAssertEqual(open.label, labels.settings, labels.tag)
         open.tap()

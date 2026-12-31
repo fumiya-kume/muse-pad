@@ -67,15 +67,18 @@ import XCTest
         let close = app.buttons["widgets.close"]
         let memo = app.buttons["widgets.memo"]
         var pinned = false
-        guard stableTapTarget("unpaired room", observe: {
-            if pair.exists && pair.isHittable {
-                pinned = false
-                return pair.frame
+        let opening = UnpairedRoomOpening(app, orientation: .portrait)
+        guard opening.check("reminders", ready: {
+            stableTapTarget("unpaired room") {
+                if pair.exists && pair.isHittable {
+                    pinned = false
+                    return pair.frame
+                }
+                guard close.exists, close.isHittable, memo.exists, memo.isSelected,
+                      self.app.buttons["memo.edit"].exists else { return nil }
+                pinned = true
+                return close.frame
             }
-            guard close.exists, close.isHittable, memo.exists, memo.isSelected,
-                  self.app.buttons["memo.edit"].exists else { return nil }
-            pinned = true
-            return close.frame
         }) else { throw failure("Unpaired room") }
         if pinned { close.tap() }
         guard pair.waitForExistence(timeout: 5) else { throw failure("Pairing invitation") }

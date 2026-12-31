@@ -1,5 +1,77 @@
 import Foundation
 
+#if os(iOS)
+import CoreBluetooth
+
+/// Local guidance shared by the two apps. Reading authorization never
+/// starts a manager. Only an explicit search or connection may prompt.
+enum NearbyBluetoothIssue: Equatable {
+    enum Device: String { case iPad, iPhone }
+    case denied, restricted, undecided, off, unavailable
+
+    static func beforeUse(_ authorization: CBManagerAuthorization, mayRequest: Bool) -> Self? {
+        switch authorization {
+        case .allowedAlways: return nil
+        case .notDetermined: return mayRequest ? nil : .undecided
+        case .denied: return .denied
+        case .restricted: return .restricted
+        @unknown default: return .unavailable
+        }
+    }
+
+    /// An unauthorized manager alone is not evidence that the owner
+    /// denied access. The authorization can already have changed.
+    static func refusal(_ authorization: CBManagerAuthorization) -> Self {
+        beforeUse(authorization, mayRequest: false) ?? .unavailable
+    }
+
+    var offersSettings: Bool { self == .denied }
+
+    static var waitingForState: String {
+        cabinText("Waiting for Bluetooth status…", "Bluetoothの状態を確認中です…",
+                  "正在等待蓝牙状态…", "正在等候藍牙狀態…")
+    }
+
+    static var expired: String {
+        cabinText("The Bluetooth connection window expired. Start again on both devices.",
+                  "Bluetoothの接続受付時間が終了しました。両方の端末でもう一度開始してください。",
+                  "蓝牙连接已超时。请在两台设备上重新开始。", "藍牙連線已逾時。請在兩部裝置上重新開始。")
+    }
+
+    func explanation(on device: Device, in language: CabinLanguage = .current) -> String {
+        let name = device.rawValue
+        switch self {
+        case .denied:
+            return language.select(
+                "Bluetooth access was denied. Allow Bluetooth for this app in \(name) Settings, then try again.",
+                "Bluetoothの使用が許可されていません。\(name)の設定でこのアプリのBluetooth使用を許可し、もう一度お試しください。",
+                "未获准使用蓝牙。请在 \(name) 的“设置”中允许此应用使用蓝牙，然后重试。",
+                "未獲准使用藍牙。請在 \(name) 的「設定」中允許此 App 使用藍牙，然後再試。")
+        case .restricted:
+            return language.select(
+                "Bluetooth is restricted on this \(name). Try again after the restriction is lifted.",
+                "この\(name)ではBluetoothの使用が制限されています。制限が解除されてから、もう一度お試しください。",
+                "这台 \(name) 限制使用蓝牙。请在限制解除后重试。",
+                "這部 \(name) 限制使用藍牙。請在限制解除後再試。")
+        case .undecided:
+            return language.select(
+                "Bluetooth permission is pending. Start a new search or connection and respond to the request.",
+                "Bluetoothの使用許可は未選択です。検索や接続を開始し、確認画面で選んでください。",
+                "尚未选择是否允许使用蓝牙。请开始搜索或连接，并在提示中选择。",
+                "尚未選擇是否允許使用藍牙。請開始搜尋或連線，並在提示中選擇。")
+        case .off:
+            return language.select("Bluetooth is off. Turn it on and try again.",
+                                   "Bluetoothがオフです。オンにしてもう一度お試しください。",
+                                   "蓝牙已关闭。请打开蓝牙后重试。", "藍牙已關閉。請開啟藍牙後再試。")
+        case .unavailable:
+            return language.select("Bluetooth status is unavailable. Try again later.",
+                                   "Bluetoothの状態を確認できません。後でもう一度お試しください。",
+                                   "无法确认蓝牙状态。请稍后重试。", "無法確認藍牙狀態。請稍後再試。")
+        }
+    }
+}
+#endif
+
 /// The central writes one small part at a time, with ATT acknowledgements.
 /// Dynamic reads return an immutable response and support long-read offsets.
 enum NearbyWire {

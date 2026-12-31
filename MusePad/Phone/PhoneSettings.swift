@@ -289,10 +289,14 @@ struct PhoneSettings: View {
                     Text(radio.lastSeen ?? trust.lastProof, format: .dateTime.month().day().hour().minute().second())
                 }
             }
-            Text(cabinText("Use the separate MusePad iPhone helper. Open both apps in a private place, start on iPhone, then find the session here. Compare all five code groups on both devices. A device name or speaker connection proves nothing.",
-                           "別途インストールするiPhone版MusePadを使います。周囲に人がいない場所で両アプリを開き、iPhoneで開始してからここで検索します。両方に表示された5組のコードをすべて照合してください。端末名やスピーカー接続だけでは確認できません。",
-                      "请使用单独的 MusePad iPhone 助手。在私密场所打开两个应用，先在 iPhone 上启动，再在这里查找配对会话。请对照两台设备核对全部五组代码。设备名称或扬声器连接都不能证明身份。", "請使用獨立的 MusePad iPhone 助手。在私人場所開啟兩個 App，先在 iPhone 上啟動，再在這裡尋找配對工作階段。請比對兩部裝置上的全部五組代碼。裝置名稱或揚聲器連線都不能證明身分。"))
-                .font(.footnote).foregroundStyle(.secondary)
+            if let message = phone.requiredPhoneMessage {
+                Text(message)
+                    .font(.callout.bold())
+            }
+            if !phone.callInProgress {
+                Text(phone.connectionGuide.setup())
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if radio.running {
                 search
             } else {
@@ -307,18 +311,17 @@ struct PhoneSettings: View {
                 Toggle(cabinText("Reconnect automatically", "自動再接続", "自动重新连接", "自動重新連線"), isOn: Binding(
                     get: { preferences.autoConnect }, set: { phone.setAutoConnect($0) }))
                     .disabled(phone.callInProgress && !preferences.autoConnect)
+                Text(cabinText("Turning this off stops automatic searches. A manual search or a verified connection will continue.",
+                               "オフにすると自動検索が止まります。手動での検索と確認済みの接続は続きます。",
+                               "关闭后将停止自动搜索。手动搜索和已验证的连接将继续。",
+                               "關閉後會停止自動搜尋。手動搜尋和已驗證的連線會繼續。"))
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             Toggle(cabinText("Require iPhone to talk", "会話にはiPhoneが必要",
                       "对话时必须有 iPhone 在附近", "對話時必須有 iPhone 在附近"), isOn: Binding(
                 get: { preferences.requiresPhone }, set: { decision = $0 ? .require : .release }))
                 .disabled(phone.callInProgress || (!preferences.requiresPhone && !radio.verified))
                 .accessibilityIdentifier("phone.require")
-            if preferences.requiresPhone && !radio.verified {
-                Text(cabinText("Conversation is blocked. Reconnect or turn off this restriction here.",
-                               "会話を停止中です。再接続するか、ここで制限をオフにしてください。",
-                          "对话已暂停，请重新连接或在这里关闭此限制。", "對話已暫停，請重新連線或在此關閉這項限制。"))
-                    .font(.callout.bold())
-            }
             if trust != nil {
                 if phone.bus?.passcodeSet == true {
                     Toggle(cabinText("Allow iPhone to unlock Settings and owner checks", "iPhoneで設定のロック解除と本人確認を許可",
@@ -367,8 +370,10 @@ struct PhoneSettings: View {
                 .disabled(!phone.canConfigure)
             }
         }
-        Button(radio.live ? cabinText("Disconnect and stop reconnecting", "切断して自動再接続を停止", "断开连接并停止重连", "中斷連線並停止重新連線") :
-                   cabinText("Stop verification", "確認を中止", "停止验证", "停止驗證"), role: .destructive) { phone.disconnect() }
+        Button(role: .destructive) { phone.disconnect() } label: {
+            Text(PhoneConnectionGuide.stopTitle(live: radio.live, autoConnect: preferences.autoConnect))
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private var openSettings: some View {

@@ -44,8 +44,63 @@ final class MeterReservationTests: XCTestCase {
 }
 
 #if os(iOS)
+import CoreBluetooth
+
 /// No Bluetooth manager, physical accessory or system permission prompts.
 final class LightMeterTests: XCTestCase {
+    func testOnlySensorSearchCanAskForInitialBluetoothAccess() {
+        XCTAssertNil(MeterIssue.beforeUse(.notDetermined, searching: true))
+        XCTAssertEqual(MeterIssue.beforeUse(.notDetermined, searching: false), .bluetooth(.undecided))
+        for searching in [true, false] {
+            XCTAssertNil(MeterIssue.beforeUse(.allowedAlways, searching: searching))
+            XCTAssertEqual(MeterIssue.beforeUse(.denied, searching: searching), .bluetooth(.denied))
+            XCTAssertEqual(MeterIssue.beforeUse(.restricted, searching: searching), .bluetooth(.restricted))
+        }
+        XCTAssertFalse(MeterIssue.unsupported.offersSettings)
+        XCTAssertFalse(MeterIssue.expired.offersSettings)
+    }
+
+    @MainActor func testSensorRetryReplacesBluetoothGuidanceWithoutSavingOrReadingADevice() async throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        phone.enterSettings()
+        defer { phone.leaveSettings(); withExtendedLifetime(bus) {} }
+        let meter = phone.environment.meter
+        let sensor = phone.archive.lightSensor
+        let option = MeterOption(id: UUID(), advertised: "Lamp")
+        XCTAssertNil(meter.visibleFailure(for: .notDetermined))
+        XCTAssertNil(meter.visibleFailure(for: .allowedAlways))
+        XCTAssertEqual(meter.visibleFailure(for: .denied), .bluetooth(.denied))
+        XCTAssertEqual(meter.visibleFailure(for: .restricted), .bluetooth(.restricted))
+        phone.environment.source.measure = { _, _, _ in
+            XCTFail("A failed search may not initiate a reading")
+            throw MeterIssue.timeout
+        }
+        for issue in [NearbyBluetoothIssue.denied, .restricted, .off, .undecided, .unavailable] {
+            meter.discover = { _, _ in throw MeterIssue.bluetooth(issue) }
+            meter.scan(phone)
+            XCTAssertNil(meter.failure)
+            XCTAssertNil(meter.visibleFailure(for: .denied))
+            try await waitForMeter { !meter.scanning }
+            let failure = try XCTUnwrap(meter.failure)
+            XCTAssertEqual(failure, .bluetooth(issue))
+            XCTAssertEqual(failure.explanation, issue.explanation(on: .iPad))
+            XCTAssertEqual(failure.offersSettings, issue == .denied)
+            if [.denied, .restricted, .undecided].contains(issue) {
+                XCTAssertNil(meter.visibleFailure(for: .allowedAlways))
+                XCTAssertEqual(meter.visibleFailure(for: .notDetermined), .bluetooth(.undecided))
+            }
+            XCTAssertNil(meter.review)
+            XCTAssertTrue(meter.options.isEmpty)
+        }
+        meter.discover = { _, found in found(option) }
+        meter.scan(phone)
+        try await waitForMeter { !meter.scanning }
+        XCTAssertNil(meter.failure)
+        XCTAssertEqual(meter.options, [option])
+        XCTAssertEqual(phone.archive.lightSensor, sensor)
+    }
+
     @MainActor private func waitForMeter(_ check: @MainActor () -> Bool) async throws {
         let end = ContinuousClock.now.advanced(by: .seconds(2))
         while !check() && ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(5)) }
