@@ -98,8 +98,8 @@ struct PhoneNoteComposer: View {
                     .frame(minHeight: 44)
             }
             .accessibilityIdentifier("phone.note.photo")
-            .onChange(of: photo) { _, selected in
-                guard let selected else { return }
+            .onChange(of: photo, initial: false) {
+                guard let selected = photo else { return }
                 photo = nil
                 beacon.readImage(editor) { try await NoteImage.read(selected) }
             }

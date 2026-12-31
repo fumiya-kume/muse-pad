@@ -4,6 +4,7 @@ import CoreTransferable
 import Foundation
 import ImageIO
 import PhotosUI
+import SwiftUI
 import UniformTypeIdentifiers
 @preconcurrency import Vision
 
