@@ -544,7 +544,37 @@ extension LinkChatStorage {
 }
 
 #if os(iOS)
+import Combine
+
+/// A tap or a first-message review belongs to one uninterrupted visit.
+/// Observe the delivered values so even a call that ends before SwiftUI
+/// redraws the sheet retires the operation. Muse voice calls are separate.
+@MainActor final class ChatSettingsAccess {
+    private var observation: AnyCancellable?
+    private(set) var current = true
+
+    init(_ bus: RoomBus) {
+        let interrupted = bus.$conditions.map {
+            !$0.foreground || !$0.modal || !$0.authorized || $0.phoneBusy
+        }
+        observation = bus.$phoneBusy.merge(with: bus.$phoneCardVisible, interrupted)
+            .sink { [weak self] blocked in
+                if blocked { self?.current = false }
+            }
+    }
+}
+
 extension RoomBus {
+    var chatSelectionPaused: Bool { phoneBusy || conditions.phoneBusy || phoneCardVisible }
+
+    static func callRecoveryHelp(in language: CabinLanguage) -> String {
+        language.select(
+            "Wait for all calls to end. If audio stays paused, check your iPhone first, then manually release the pause in Settings → Phone.",
+            "すべての通話が終わるまでお待ちください。音声の一時停止が続く場合は、iPhoneで終話を確認してから「設定」→「スマートフォン」で手動で解除してください。",
+            "请等待所有通话结束。如果音频仍处于暂停状态，请先在 iPhone 上确认通话已结束，再到“设置”→“手机”中手动解除暂停。",
+            "請等待所有通話結束。若音訊仍處於暫停狀態，請先在 iPhone 上確認通話已結束，再到「設定」→「手機」中手動解除暫停。")
+    }
+
     /// A closed conversation gate doesn't reveal whether an iPhone is paired.
     /// Keep both choices conditional and defer setup while a call has priority.
     func chatPhoneHelp(firstMessage: Bool = false, in language: CabinLanguage = .current) -> String {
@@ -553,13 +583,7 @@ extension RoomBus {
                               "暂时无法发送首条消息。", "暫時無法傳送首則訊息。")
             : language.select("Sending is unavailable.", "メッセージを送信できません。",
                               "暂时无法发送消息。", "暫時無法傳送訊息。")
-        if phoneBusy || conditions.phoneBusy {
-            return reason + "\n" + language.select(
-                "Wait for all calls to end. If audio stays paused, check your iPhone first, then manually release the pause in Settings → Phone.",
-                "すべての通話が終わるまでお待ちください。音声の一時停止が続く場合は、iPhoneで終話を確認してから「設定」→「スマートフォン」で手動で解除してください。",
-                "请等待所有通话结束。如果音频仍处于暂停状态，请先在 iPhone 上确认通话已结束，再到“设置”→“手机”中手动解除暂停。",
-                "請等待所有通話結束。若音訊仍處於暫停狀態，請先在 iPhone 上確認通話已結束，再到「設定」→「手機」中手動解除暫停。")
-        }
+        if chatSelectionPaused { return reason + "\n" + Self.callRecoveryHelp(in: language) }
         return reason + "\n" + language.select(
             "Check “Require iPhone to talk” in Settings → Phone. If on and no iPhone is paired, start pairing in MusePad on iPhone, then tap “Find an iPhone” on iPad. If already paired, allow presence on iPhone. For a manual connection, tap “Reconnect” on iPad.",
             "「設定」→「スマートフォン」で「会話にはiPhoneが必要」を確認してください。オンで未登録の場合は、iPhone版MusePadで登録を始め、iPadで「iPhoneを探す」を選びます。登録済みの場合は、iPhoneで在席確認を許可してください。手動でつなぐにはiPadで「再接続」を選びます。",
@@ -660,7 +684,11 @@ extension MuseLink: LinkChatHost {}
     private var scope: String?
     private var generation = UUID()
     private var selectionRevision = UUID()
-    private var localReview: LinkChatStorage.Confirmation?
+    private struct LocalReview {
+        let confirmation: LinkChatStorage.Confirmation
+        let access: ChatSettingsAccess
+    }
+    private var localReview: LocalReview?
     private var sendingTraining: UUID?
     private var speechEpoch = UUID()
     private var busy = Set<String>()
@@ -779,7 +807,7 @@ extension MuseLink: LinkChatHost {}
         bus.onChange { [weak self] value in
             if !value.foreground || !value.modal || value.phoneBusy || !value.authorized {
                 self?.storage?.cancelReview()
-                if let review = self?.localReview { self?.cancel(review) }
+                if let review = self?.localReview { self?.cancel(review.confirmation) }
             }
             if !value.foreground || !value.presenceAllowed || value.phoneBusy || !value.ready {
                 self?.bus?.linkAudio.training?.invalidate()
@@ -878,7 +906,8 @@ extension MuseLink: LinkChatHost {}
     private func localStorage() throws -> LinkChatStorage {
         guard let storage, let scope, let bus, scope == owner?.scope,
               bus.link.vaultAccess == .ready, bus.conditions.foreground, bus.conditions.modal,
-              bus.conditions.authorized, !bus.phoneBusy, !bus.conditions.phoneBusy else { throw LinkFailure.locked }
+              bus.conditions.authorized else { throw LinkFailure.locked }
+        guard !bus.chatSelectionPaused else { throw LinkChatIssue.busy }
         return storage
     }
 
@@ -961,16 +990,18 @@ extension MuseLink: LinkChatHost {}
         let store = try access(local: true, choosing: false)
         guard let bus, let scope else { throw LinkChatIssue.unpaired }
         _ = try bus.chatPermission()
+        let visit = ChatSettingsAccess(bus)
+        let permission = bus.chatPermissionRevision
         let request = try store.beginCreation(name)
         let review = LinkChatStorage.Confirmation(request: request, greeting: greeting, select: select,
                                                   owner: scope, connection: generation, revision: selectionRevision,
-                                                  permission: bus.chatPermissionRevision)
-        localReview = review
+                                                  permission: permission)
+        localReview = LocalReview(confirmation: review, access: visit)
         return review
     }
 
     private func cancel(_ review: LinkChatStorage.Confirmation) {
-        guard localReview == review else { return }
+        guard localReview?.confirmation == review else { return }
         localReview = nil
         storage?.finish(review.request)
     }
@@ -978,12 +1009,15 @@ extension MuseLink: LinkChatHost {}
     private func approve(_ review: LinkChatStorage.Confirmation) async throws {
         guard review.owner == scope else { throw LinkChatIssue.changed }
         guard generation == review.connection else { throw LinkChatIssue.disconnected }
-        guard localReview == review, let storage else { throw LinkChatIssue.confirmation }
+        guard let pending = localReview, pending.confirmation == review, let storage else {
+            throw LinkChatIssue.confirmation
+        }
         localReview = nil
         defer { storage.finish(review.request) }
-        guard review.revision == selectionRevision, review.permission == bus?.chatPermissionRevision,
+        guard pending.access.current, review.revision == selectionRevision,
+              review.permission == bus?.chatPermissionRevision,
               review.greeting == greeting, storage.permits(review.request) else { throw LinkChatIssue.confirmation }
-        try await create(review.request.room.name, select: review.select, reviewed: review)
+        try await create(review.request.room.name, select: review.select, reviewed: pending)
     }
 
     private func stopSpeech() {
@@ -1020,7 +1054,7 @@ extension MuseLink: LinkChatHost {}
         }
     }
 
-    private func create(_ name: String, select: Bool, reviewed: LinkChatStorage.Confirmation? = nil) async throws {
+    private func create(_ name: String, select: Bool, reviewed: LocalReview? = nil) async throws {
         guard let bus, !bus.link.sending else { throw LinkFailure.busy }
         let permission = try bus.chatPermission()
         let storage = try access(local: reviewed != nil, choosing: false, reserved: reviewed != nil)
@@ -1029,9 +1063,9 @@ extension MuseLink: LinkChatHost {}
         let epoch = generation
         let revision = selectionRevision
         try await storage.create(name, select: select, greeting: greeting, client: api,
-                                 reserved: reviewed?.request, authorized: { [weak self, weak storage] in
+                                 reserved: reviewed?.confirmation.request, authorized: { [weak self, weak storage] in
             guard let self, let storage else { return false }
-            let local = reviewed == nil || (try? self.localStorage()) === storage
+            let local = reviewed == nil || (reviewed?.access.current == true && (try? self.localStorage()) === storage)
             return local && permission() && self.storage === storage && self.generation == epoch && self.selectionRevision == revision &&
                 self.owner?.registered === api.mux && self.owner?.scope == self.scope
         }, onUnconfirmed: {
@@ -1039,7 +1073,7 @@ extension MuseLink: LinkChatHost {}
             // Local creation already records its own settings review ID.
             if reviewed == nil { ChatCreationNotice.recordRemote(for: registration, in: bus) }
         }, confirm: { label, initial in
-            if let reviewed { return reviewed.greeting == initial && reviewed.request.room.name == label }
+            if let review = reviewed?.confirmation { return review.greeting == initial && review.request.room.name == label }
             return await bus.confirmChat?(label, initial) == true
         })
     }

@@ -225,6 +225,91 @@ final class LinkChatCommandTests: XCTestCase {
         XCTAssertEqual(subscriptions, sent)
     }
 
+    @MainActor func testHiddenTelephoneCallBlocksBothSettingsActionsWithoutReportingStorageFailure() async throws {
+        for direct in [true, false] {
+            let host = try ChatCommandHost()
+            defer { host.peer.mux.close() }
+            let room = host.room
+            room.update(RoomConditions(foreground: true, modal: true, authorized: true,
+                                       phoneBusy: !direct, linked: true, ready: true, owner: host.pairing))
+            room.phoneBusy = direct
+            XCTAssertTrue(room.chatAllowed)
+            XCTAssertFalse(room.phoneCardVisible)
+            let next = try XCTUnwrap(host.book.rooms.first)
+            let choose = try XCTUnwrap(room.switchDestination)
+            let review = try XCTUnwrap(room.reviewChat)
+            do {
+                try await choose(next)
+                XCTFail("A hidden telephone call must still block a change")
+            } catch {
+                XCTAssertEqual(LinkChatIssue.classify(error, state: room.link.chatStorage), .busy)
+            }
+            XCTAssertThrowsError(try review("Later", true)) { error in
+                XCTAssertEqual(LinkChatIssue.classify(error, state: room.link.chatStorage), .busy)
+            }
+            XCTAssertFalse(room.link.chatCreating)
+            XCTAssertEqual(try host.book.active(), .main)
+            XCTAssertTrue(host.peer.seen.isEmpty)
+        }
+    }
+
+    @MainActor func testBriefPhoneInterruptionCannotReviveAReviewedGreeting() async throws {
+        for direct in [true, false] {
+            let host = try ChatCommandHost()
+            defer { host.peer.mux.close() }
+            let room = host.room
+            let sheet = RoomConditions(foreground: true, modal: true, authorized: true,
+                                       linked: true, ready: true, owner: host.pairing)
+            room.update(sheet)
+            let review = try XCTUnwrap(room.reviewChat)
+            let approve = try XCTUnwrap(room.approveChat)
+            let earlier = try review("Earlier", true)
+            host.peer.handle = { _ in throw LinkFailure.refused }
+            if direct {
+                room.phoneBusy = true
+                room.phoneBusy = false
+            } else {
+                var busy = sheet
+                busy.phoneBusy = true
+                room.update(busy)
+                room.update(sheet)
+            }
+            do {
+                try await approve(earlier)
+                XCTFail("The old approval must not survive a phone call")
+            } catch {}
+            XCTAssertTrue(host.peer.seen.isEmpty)
+            XCTAssertEqual(try host.book.active(), .main)
+            XCTAssertFalse(room.link.chatCreating)
+            let replacement = try review("Earlier", true)
+            XCTAssertNotEqual(earlier.id, replacement.id)
+            room.cancelChat(replacement)
+        }
+    }
+
+    @MainActor func testLocalSelectionDuringMuseVoiceKeepsTheCurrentChatEvenWhileOffline() async throws {
+        let host = try ChatCommandHost()
+        defer { host.peer.mux.close() }
+        let room = host.room
+        let current = try XCTUnwrap(host.book.rooms.first)
+        let next = try XCTUnwrap(host.book.rooms.last)
+        room.link.activeChat = current.name
+        room.link.activeChatID = current.id
+        room.lineDestination = current.name
+        room.lines = [RoomLine(id: "caption", speaker: .muse, text: "Current conversation")]
+        room.link.status = .offline
+        room.update(RoomConditions(foreground: true, modal: true, preserveCall: true,
+                                   holdInput: true, pendingDecision: true, authorized: true,
+                                   linked: true, inCall: true, owner: host.pairing))
+        let choose = try XCTUnwrap(room.switchDestination)
+        try await choose(next)
+        XCTAssertEqual(room.link.activeChatID, current.id)
+        XCTAssertEqual(room.link.selectionID, next.id)
+        XCTAssertEqual(try host.book.active(), next)
+        XCTAssertEqual(room.priorLines(in: current.name).map(\.id), ["caption"])
+        XCTAssertTrue(host.peer.seen.isEmpty)
+    }
+
     @MainActor func testRemoteChoiceKeepsTheActiveCallAndOnlyLocalSettingsCanSwitchOffline() async throws {
         let host = try ChatCommandHost()
         defer { host.peer.mux.close() }
@@ -473,6 +558,50 @@ final class LinkChatCommandTests: XCTestCase {
             let list = try await host.run("chat.list")
             XCTAssertEqual(list["names"] as? [String], ["Main", "Zulu", "Alpha"])
             XCTAssertEqual(list["next"] as? String, original.name)
+        }
+    }
+
+    @MainActor func testPhoneRoundTripAfterGreetingApprovalRequiresFreshReviewBeforePosting() async throws {
+        for telephone in [true, false] {
+            let host = try ChatCommandHost()
+            defer { host.peer.mux.close() }
+            let room = host.room
+            room.update(RoomConditions(foreground: true, modal: true, authorized: true,
+                                       linked: true, ready: true, owner: host.pairing))
+            let review = try XCTUnwrap(room.reviewChat)
+            let approve = try XCTUnwrap(room.approveChat)
+            let first = try review("Later", true)
+            host.peer.handle = { [weak host] request in
+                guard let host else { return }
+                if request.kind == 2, request.path == "/chat/subscribe" {
+                    if telephone {
+                        host.room.phoneBusy = true
+                        host.room.phoneBusy = false
+                    } else {
+                        host.room.presenceAllowed = false
+                        host.room.presenceAllowed = true
+                    }
+                }
+                try host.handleChat(request)
+            }
+            do {
+                try await approve(first)
+                XCTFail("Reopening the gate must not release a queued first message")
+            } catch {
+                XCTAssertNotEqual(error as? LinkChatIssue, .unconfirmed)
+            }
+            XCTAssertEqual(host.peer.seen.filter { $0.kind == 2 }.map(\.path), ["/chat/subscribe"])
+            XCTAssertTrue(host.posts.isEmpty)
+            XCTAssertFalse(room.link.chatCreating)
+            XCTAssertEqual(try host.book.active(), .main)
+            XCTAssertTrue(room.chatAllowed)
+            XCTAssertFalse(room.phoneBusy)
+            host.peer.handle = { [weak host] request in try host?.handleChat(request) }
+            let second = try review("Later", true)
+            XCTAssertNotEqual(first.id, second.id)
+            try await approve(second)
+            XCTAssertEqual(host.posts.count, 1)
+            XCTAssertEqual(try host.book.active(), second.request.room)
         }
     }
 }

@@ -70,6 +70,34 @@ struct ChatCreationNotice: Equatable, Identifiable {
     }
 }
 
+/// Changing a saved destination is local. Only creating a chat needs
+/// conversation permission, a connection and a new first-message review.
+struct ChatSelectionAvailability {
+    let canSelect: Bool
+    let canReview: Bool
+    let callHelp: String?
+
+    @MainActor init(_ bus: RoomBus, working: Bool, in language: CabinLanguage = .current) {
+        let paused = bus.chatSelectionPaused
+        let available = !paused && !working && !bus.link.chatCreating && !bus.link.sending &&
+            bus.link.chatStorage == .ready && bus.conditions.foreground &&
+            bus.conditions.modal && bus.conditions.authorized
+        canSelect = available && bus.switchDestination != nil
+        canReview = available && bus.chatAllowed && bus.reviewChat != nil && bus.approveChat != nil &&
+            bus.link.status == .ready && !bus.link.greeting.isEmpty
+        if paused {
+            let reason = language.select(
+                "You can’t change the chat destination or create a chat during a phone call.",
+                "電話の通話中は、会話の保存先の変更や新しいチャットの作成ができません。",
+                "电话通话期间，无法更改对话目标或新建对话。",
+                "電話通話期間，無法變更對話目標或新增對話。")
+            callHelp = reason + "\n" + RoomBus.callRecoveryHelp(in: language)
+        } else {
+            callHelp = nil
+        }
+    }
+}
+
 struct ChatSelection: View {
     @EnvironmentObject var bus: RoomBus
     @State private var name = ""
@@ -88,14 +116,19 @@ struct ChatSelection: View {
     }
 
     var body: some View {
+        let access = ChatSelectionAvailability(bus, working: working)
         Form {
+            if let help = access.callHelp {
+                Text(verbatim: help).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("chat.destination.phoneCall")
+            }
             if bus.link.chatStorage == .ready {
-                destinations
-            } else {
+                destinations(access)
+            } else if access.callHelp == nil {
                 creationNotice
                 ChatRecovery()
             }
-            if let issue { Text(issue).foregroundStyle(.red) }
+            if let issue, access.callHelp == nil { Text(issue).foregroundStyle(.red) }
         }
         .navigationTitle(cabinText("Chat destination", "会話の保存先", "对话目标", "對話目標"))
         .alert(item: $confirm) { item in
@@ -114,6 +147,7 @@ struct ChatSelection: View {
         .onChange(of: bus.link.chatStorage) { _, _ in dismissReview() }
         .onChange(of: bus.link.status) { _, next in if next != .ready { dismissReview() } }
         .onChange(of: bus.chatPermissionRevision) { _, _ in dismissReview() }
+        .onChange(of: bus.chatSelectionPaused) { _, paused in if paused { cancel() } }
         .onDisappear { cancel() }
     }
 
@@ -141,7 +175,7 @@ struct ChatSelection: View {
         }
     }
 
-    @ViewBuilder private var destinations: some View {
+    @ViewBuilder private func destinations(_ access: ChatSelectionAvailability) -> some View {
         Section {
             if let current = bus.link.activeChat {
                 let admitted = LinkDestination(name: current, id: bus.link.activeChatID)
@@ -165,14 +199,15 @@ struct ChatSelection: View {
                         if selected { Image(systemName: "checkmark").fixedSize() }
                     }
                 }
-                .disabled(working || bus.link.chatCreating || bus.switchDestination == nil || bus.link.sending)
+                .disabled(!access.canSelect)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         } header: {
             Text(cabinText("Next conversation", "次の会話", "下次对话", "下次對話"))
         } footer: {
-            Text(cabinText("A call already in progress stays in its original chat.",
-                           "進行中の会話は元のチャットで続きます。", "正在进行的通话会留在原来的对话中。", "進行中的通話會留在原來的對話中。"))
+            Text(cabinText("A voice conversation with Muse stays in the chat where it started.",
+                           "進行中のMuseとの音声会話は元のチャットで続きます。",
+                           "正在与 Muse 进行的语音对话会留在原来的对话中。", "正在與 Muse 進行的語音對話會留在原來的對話中。"))
         }
         Section {
             TextField(cabinText("Chat name", "チャット名", "对话名称", "對話名稱"), text: $name)
@@ -187,14 +222,17 @@ struct ChatSelection: View {
                 do { confirm = try review(trimmed, choice) }
                 catch { issue = LinkChatIssue.classify(error, state: bus.link.chatStorage).explanation }
             }
-            .disabled(!valid || working || !bus.chatAllowed || bus.reviewChat == nil || bus.approveChat == nil || bus.link.chatCreating ||
-                      bus.link.status != .ready || bus.link.greeting.isEmpty || bus.link.sending)
+            .disabled(!valid || !access.canReview)
         } header: { Text(cabinText("New chat", "新しいチャット", "新对话", "新增對話")) }
         footer: {
-            if !bus.chatAllowed {
+            if access.callHelp != nil {
+                EmptyView()
+            } else if !bus.chatAllowed {
                 Text(bus.chatPhoneHelp(firstMessage: true))
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("chat.creation.phoneHelp")
+            } else if bus.link.status != .ready {
+                Text(LinkChatIssue.disconnected.explanation)
             } else if !trimmed.isEmpty && !valid {
                 Text(cabinText("Use a unique name of 1–32 characters, other than Main.",
                                "メイン以外で、重複しない1〜32文字の名前を入力してください。",
@@ -210,6 +248,7 @@ struct ChatSelection: View {
     private func perform(review: LinkChatStorage.Confirmation? = nil,
                          _ operation: @escaping @MainActor () async throws -> Void) {
         guard !working else { return }
+        let visit = ChatSettingsAccess(bus)
         let id = UUID()
         attempt = id
         working = true
@@ -217,6 +256,10 @@ struct ChatSelection: View {
         self.operation = Task { @MainActor in
             defer {
                 if attempt == id { working = false; self.operation = nil; attempt = nil }
+            }
+            guard visit.current, !Task.isCancelled, attempt == id else {
+                if let review { bus.cancelChat(review) }
+                return
             }
             do { try await operation() }
             catch {
@@ -226,7 +269,7 @@ struct ChatSelection: View {
                     ChatCreationNotice.record(error, for: review, in: bus)
                     return
                 }
-                guard !Task.isCancelled, attempt == id else { return }
+                guard visit.current, !Task.isCancelled, attempt == id else { return }
                 if let review {
                     guard bus.link.verifiedMediaOwner == review.owner else { return }
                     issue = ChatCreationNotice.immediateMessage(error, state: bus.link.chatStorage)
