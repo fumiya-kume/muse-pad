@@ -307,6 +307,55 @@ final class PhoneCandidateTests: XCTestCase {
     }
 
     @MainActor
+    func testEmptyOptionalSearchKeepsOneTimeIPadPickerAndHandoffInTheSameSettings() async throws {
+        enum Stage: CaseIterable { case picking, reviewing, handingOff, dismissing }
+        for stage in Stage.allCases {
+            let source = RegistrationFixture()
+            source.record?.preferences.selectedContacts = []
+            source.record?.preferences.reads.contacts = .ask
+            let (room, phone) = source.makePhoneRoom()
+            defer { withExtendedLifetime(room) {} }
+            showPhoneSettings(phone, in: room)
+            defer { phone.leaveSettings() }
+            let target = try XCTUnwrap(phone.archive.trust)
+            phone.choose(.once)
+            let picker = try XCTUnwrap(phone.choosing)
+            if stage == .picking { phone.radio.searchExpired(target) }
+            XCTAssertEqual(phone.choosing?.id, picker.id)
+            phone.picked(try XCTUnwrap(matches(1).first), selection: picker)
+            let question = try XCTUnwrap(phone.review)
+            let choice = try XCTUnwrap(question.choices.first)
+            XCTAssertNil(phone.companionOption(choice))
+            XCTAssertTrue(source.handoffs.isEmpty)
+            if stage == .dismissing {
+                room.overlay = nil
+                phone.radio.searchExpired(target)
+                XCTAssertNil(phone.review)
+                room.overlay = .settings
+                phone.enterSettings(in: room)
+                room.bus.activity = { XCTFail("The dismissed review survived reopening Settings") }
+                phone.answer(.dial(choice), id: question.id)
+                XCTAssertTrue(source.handoffs.isEmpty)
+                continue
+            }
+            if stage == .reviewing { phone.radio.searchExpired(target) }
+            XCTAssertEqual(phone.review?.id, question.id)
+            XCTAssertEqual(phone.review?.limit, question.limit)
+            phone.answer(.dial(choice), id: question.id)
+            if stage == .handingOff { phone.radio.searchExpired(target) }
+            XCTAssertNil(phone.review)
+            phone.answer(.dial(choice), id: question.id)
+            for _ in 0..<400 {
+                if phone.feedback != nil { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertEqual(source.handoffs.map(\.absoluteString), ["tel:+12025550100"], String(describing: stage))
+            XCTAssertEqual(source.record?.preferences.selectedContacts.isEmpty, true)
+            XCTAssertEqual(source.record?.preferences.reads.contacts, .ask)
+        }
+    }
+
+    @MainActor
     func testLateIPadApprovalDuringSettingsDismissalIsCancelledAtTheTap() throws {
         let source = RegistrationFixture()
         source.record?.owner = nil

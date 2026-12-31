@@ -313,6 +313,7 @@ private final class PhoneRoomLifetime {
         }
         radio.admit = { [weak self] proof in self?.admit(proof) == true }
         radio.stopped = { [weak self] in self?.lostPhone() }
+        radio.searchExpired = { [weak self] target in self?.searchExpired(target) }
         radio.pauseRequest = { [weak self] in self?.verifiedPauseRequest }
         radio.countRequest = { [weak self] request in
             guard let self, self.verifiedPauseRequest == request else { return nil }
@@ -988,6 +989,26 @@ extension MusePhone {
         publishAccess()
         updateGuide()
         return true
+    }
+
+    private func searchExpired(_ target: PhoneTrust) {
+        // A passcode can unlock the current sheet even when the owner
+        // also enabled iPhone verification. Check that same sheet below.
+        let localUnlock = settingsVisible && settingsSession != nil &&
+            bus?.passcodeSet == true && settingsRoom?.unlocked == true
+        guard let bus, usable, device.foreground(), archive.trust == target,
+              !archive.preferences.requiresPhone, !archive.preferences.allowOwnerAccess || localUnlock,
+              !radio.running, !radio.live, !bus.trustedDevicePresent, bus.chatAllowed,
+              !bus.conditions.manualRest, !bus.conditions.autoRest, !bus.conditions.phoneBusy,
+              !callInProgress, !localCallPriority, !calls.hasPendingReturns, !bus.phoneCardVisible,
+              pauseConnection == nil, dialSource == nil, dialJob == nil,
+              !settingsVisible || (canConfigure && (settingsSession == nil || dialSettingsSession != nil)) else {
+            lostPhone()
+            return
+        }
+        // Preserve the original tickets and deadlines. No proof was gained
+        // or lost and this attempt cannot grant any access.
+        scheduleReconnect()
     }
 
     private func lostPhone() {

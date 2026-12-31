@@ -512,6 +512,40 @@ final class PhoneRegistrationTests: XCTestCase {
         }
     }
 
+    @MainActor func testEmptyOptionalPhoneSearchKeepsOneReviewedNoteReadOnlyUntilDisconnection() async throws {
+        enum Stage: CaseIterable { case reviewing, resuming, queued }
+        for stage in Stage.allCases {
+            let source = RegistrationFixture()
+            source.record?.preferences.reads.notifications = .ask
+            source.record?.preferences.knownSources = ["unit"]
+            let (bus, phone) = source.make()
+            defer { withExtendedLifetime(bus) {} }
+            // Deliver the radio outcome directly, without starting a Bluetooth scan.
+            let target = try XCTUnwrap(phone.archive.trust)
+            let request = Task { @MainActor in try await phone.perform(.notifications(limit: 1)) }
+            defer { request.cancel() }
+            await waitFor { phone.review != nil }
+            let prompt = try XCTUnwrap(phone.review)
+            if stage == .reviewing { phone.radio.searchExpired(target) }
+            XCTAssertTrue(bus.phonePromptVisible)
+            XCTAssertEqual(phone.review?.id, prompt.id)
+            XCTAssertEqual(phone.review?.limit, prompt.limit)
+            phone.answer(.once, id: prompt.id)
+            if stage == .resuming { phone.radio.searchExpired(target) }
+            let reply = try await request.value
+            defer { reply.finish() }
+            if stage == .queued { phone.radio.searchExpired(target) }
+            XCTAssertTrue(reply.authorized && reply.isProtected, String(describing: stage))
+            XCTAssertEqual(reply.payload["count"] as? Int, 1)
+            XCTAssertEqual(source.record?.preferences.reads.notifications, .ask)
+            XCTAssertFalse(bus.phonePromptVisible || bus.trustedDevicePresent)
+            phone.radio.stopped()
+            XCTAssertFalse(reply.authorized)
+            phone.radio.searchExpired(target)
+            XCTAssertFalse(reply.authorized)
+        }
+    }
+
     @MainActor func testApprovedReadCannotSwitchHistoryWhileResumingOrWhileQueued() async throws {
         for queued in [false, true] {
             let source = RegistrationFixture()
@@ -1160,6 +1194,40 @@ final class PhoneRegistrationTests: XCTestCase {
         XCTAssertEqual(source.record?.preferences.spokenDecisions, false)
         XCTAssertEqual(source.saves, 2)
         XCTAssertEqual(source.speechRequests, 0)
+    }
+
+    @MainActor func testEmptySearchKeepsSpeechConfirmationOnlyWhileIndependentAndCurrent() throws {
+        enum Change: CaseIterable { case none, required, stopped, call, inactive, permission }
+        for change in Change.allCases {
+            let source = RegistrationFixture()
+            source.record?.preferences.spokenDecisions = false
+            source.record?.preferences.requiresPhone = change == .required
+            let (bus, phone) = source.make()
+            defer { withExtendedLifetime(bus) {} }
+            phone.enterSettings()
+            let target = try XCTUnwrap(phone.archive.trust)
+            let approval = try XCTUnwrap(phone.prepareSpokenDecisions())
+            switch change {
+            case .none, .required: break
+            case .stopped: phone.radio.stopped()
+            case .call:
+                // The system already reports a call, but its delegate is still queued.
+                source.current = [.init(id: UUID(), outgoing: false, connected: false, held: false, ended: false)]
+            case .inactive: source.foreground = false
+            case .permission: source.speechPermission = .denied
+            }
+            phone.radio.searchExpired(target)
+            XCTAssertEqual(source.record?.preferences.spokenDecisions, false)
+            XCTAssertEqual(bus.presenceAllowed, change != .required)
+            source.current = []
+            source.foreground = true
+            phone.setSpokenDecisions(true, confirming: approval)
+            source.speechPermission = .allowed
+            phone.setSpokenDecisions(true, confirming: approval)
+            XCTAssertEqual(source.record?.preferences.spokenDecisions, change == .none, String(describing: change))
+            XCTAssertNil(phone.speechApproval)
+            XCTAssertEqual(source.speechRequests, 0)
+        }
     }
 
     @MainActor func testInvalidatedSpeechSetupCannotUseAnOldConfirmation() async throws {
