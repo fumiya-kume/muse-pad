@@ -14,6 +14,55 @@ final class ReleaseServiceTests: XCTestCase {
         } catch {}
     }
 
+    @MainActor func testIncompletePagesShareFailureAcrossLookupAndHistoryWithoutPublishingPartialResults() async throws {
+        func metadata(_ tag: String) throws -> Data {
+            try JSONSerialization.data(withJSONObject: [[
+                "tag_name": tag, "published_at": "2026-01-01T12:00:00Z",
+                "html_url": ReleaseCatalog.page + "/tag/" + tag,
+                "draft": false, "prerelease": false, "body": "A change"
+            ] as [String: Any]])
+        }
+        let installed = try metadata("v1")
+        let newer = try metadata("v2")
+        let next = "<\(ReleaseCatalog.endpoint)&page=2>; rel=\"next\""
+        let bus = RoomBus()
+        var reads = 0
+        var instant = ContinuousClock.now
+        let service = RoomReleases(current: "1", instant: { instant }, load: {
+            reads += 1
+            var scan = ReleaseCatalog.Scan()
+            XCTAssertNil(try scan.include(installed, link: next))
+            let page = reads == 1 ? Data("[]".utf8) : newer
+            if reads == 2 { bus.update(RoomConditions(foreground: true, phoneBusy: true)) }
+            guard let all = try scan.include(page, link: nil) else { throw RoomFailure("Incomplete") }
+            return all
+        })
+        service.install(in: bus)
+        let update = try XCTUnwrap(bus.commands["muserooms.update"])
+        let history = try XCTUnwrap(bus.commands["muserooms.history"])
+        let foreground = RoomConditions(foreground: true)
+        bus.update(foreground)
+        await service.lookup()
+        XCTAssertEqual(service.state, .unavailable)
+        XCTAssertTrue(service.catalog.isEmpty)
+        XCTAssertNil(service.installedDate)
+        await expectFailure(update)
+        await expectFailure(history)
+        XCTAssertEqual(reads, 1)
+        instant = instant.advanced(by: .seconds(60))
+        await expectFailure(update)
+        XCTAssertEqual(service.state, .cancelled)
+        XCTAssertTrue(service.catalog.isEmpty)
+        bus.update(foreground)
+        let result = try await update.run([:])
+        XCTAssertEqual(result["available"] as? String, "2.0.0")
+        XCTAssertEqual(result["installing"] as? Bool, false)
+        let versions = try await history.run(["since": "1"])
+        let entries = try XCTUnwrap(versions["versions"] as? [[String: Any]])
+        XCTAssertEqual(entries.compactMap { $0["version"] as? String }, ["2.0.0"])
+        XCTAssertEqual(reads, 3)
+    }
+
     @MainActor func testCurrentOfflineUnpublishedAndAvailableShareOnlyCompletedResults() async throws {
         var time = Date(timeIntervalSinceReferenceDate: 800)
         var instant = ContinuousClock.now

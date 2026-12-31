@@ -90,6 +90,8 @@ enum RoomReminderAccess: Equatable {
         let id: String
         let receipt: UUID
         let delivered: Date
+        let session: UUID?
+        let visit: UUID?
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
     }
 
@@ -167,7 +169,7 @@ enum RoomReminderAccess: Equatable {
 
     /// Reconcile after the actual registration has been restored. An OS
     /// lock is not an owner switch and must not erase the saved preferences.
-    func synchronize(force: Bool = false) {
+    func synchronize(force: Bool = false, resumingExpiredTimer: Bool = false) {
         guard center != nil, let room else { return }
         // A tap received before launch can wait for the first foreground
         // window. An already running check cannot cross an interruption.
@@ -207,7 +209,10 @@ enum RoomReminderAccess: Equatable {
         if changed || force { rebuild(force: true) }
         if let tap, let center {
             self.tap = nil
-            guard canNavigate(in: room) else { return }
+            // Foreground sync runs immediately before an expired timer wakes
+            // automatic rest. Only its current tap may start the permission
+            // read here. The actual transition still requires an awake room.
+            guard canNavigate(in: room, resuming: resumingExpiredTimer ? tap : nil) else { return }
             let session = room.accessSession
             let visit = room.cardVisit
             routing = Task { @MainActor [weak self, weak room] in
@@ -461,19 +466,28 @@ enum RoomReminderAccess: Equatable {
     func receive(id: String, receipt: UUID, delivered: Date) {
         guard RoomReminder.identifiers.contains(id) else { return }
         retireTap()
-        tap = Tap(id: id, receipt: receipt, delivered: delivered)
+        if let room, room.resting == .automatic, room.protecting { return }
+        tap = Tap(id: id, receipt: receipt, delivered: delivered,
+                  session: room?.accessSession, visit: room?.cardVisit)
         synchronize()
     }
 
-    private func canNavigate(in room: RoomController) -> Bool {
-        active && !room.protecting && room.resting == .awake &&
-            room.currentConditions().allowsReleaseTransition(on: room.bus)
+    private func canNavigate(in room: RoomController, resuming tap: Tap? = nil) -> Bool {
+        guard active, !room.protecting, room.currentConditions().allowsReleaseTransition(on: room.bus) else { return false }
+        if room.resting == .awake { return true }
+        guard room.resting == .automatic, let tap, tap.session == room.accessSession,
+              tap.visit == room.cardVisit else { return false }
+        return destination(tap, in: room) == .timer
+    }
+
+    private func destination(_ action: Tap, in room: RoomController) -> RoomReminderKind? {
+        guard action.deadline >= .now else { return nil }
+        return RoomReminder.destination(id: action.id, receipt: action.receipt, delivered: action.delivered,
+                                        at: .now, choices: choices, end: room.timer.end)
     }
 
     private func route(_ action: Tap, in room: RoomController) {
-        guard action.deadline >= .now, canNavigate(in: room),
-              let kind = RoomReminder.destination(id: action.id, receipt: action.receipt, delivered: action.delivered,
-                                                  at: .now, choices: choices, end: room.timer.end) else { return }
+        guard canNavigate(in: room), let kind = destination(action, in: room) else { return }
         switch kind {
         case .timer: room.open(NativeCard.timer)
         case .release: room.present(.updates)

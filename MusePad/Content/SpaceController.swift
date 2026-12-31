@@ -143,7 +143,9 @@ extension MuseContent {
         func ext() throws -> String {
             switch self {
             case .link(let path): return try SpaceInput.suffix(path)
-            case .picker(let url): return url.pathExtension.lowercased()
+            case .picker(let url):
+                guard url.isFileURL else { throw SpaceInput.unsupported }
+                return url.pathExtension.lowercased()
             }
         }
     }
@@ -167,12 +169,15 @@ extension MuseContent {
 
     @discardableResult
     func receive(_ slot: RoomSlot, source: Source) async throws -> RoomAsset {
+        _ = try requireActive(remote: source.remote)
         let ext = try source.ext()
-        let limit = try SpaceInput.limit(for: ext, widget: false, action: slot.reaction != nil)
         if let name = slot.reaction {
             guard try SpaceInput.action(name) == name else { throw RoomFailure("Invalid action name") }
             try library.checkAction(name)
         }
+        // Decline unsupported formats before reserving the slot, accessing
+        // the selected file or requesting any bytes from the workspace.
+        let limit = try SpaceInput.limit(for: ext, widget: false, action: slot.reaction != nil)
         let token = try begin(slot: slot.key, remote: source.remote)
         defer { finish(token) }
         let data = try await read(source, token: token, limit: limit)
@@ -184,7 +189,6 @@ extension MuseContent {
             id = asset.id
             _ = try token.archive.stage(data, as: id)
         } else {
-            guard ext != "webm" else { throw SpaceInput.unsupported }
             id = UUID()
             let url = try token.archive.stage(data, as: id, movie: true)
             do { asset = try await RoomPictures.inspectVideo(url, bytes: data, id: id) }

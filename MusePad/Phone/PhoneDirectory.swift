@@ -6,7 +6,9 @@ struct PhoneDestination: Hashable, Sendable {
     let number: String
 
     init?(_ raw: String) {
-        guard let value = Self.lexicalNumber(raw) else { return nil }
+        // The country code after an international + cannot start with 0.
+        // Apply this after width normalization and keep domestic trunk zeros.
+        guard let value = Self.lexicalNumber(raw), !value.hasPrefix("+0") else { return nil }
         let digits = String(value.drop(while: { $0 == "+" }))
         guard (3...15).contains(digits.count),
               !Self.protectedNumber(digits) else { return nil }
@@ -14,6 +16,19 @@ struct PhoneDestination: Hashable, Sendable {
     }
 
     var url: URL? { URL(string: "tel:" + number) }
+
+    /// On a second device the region and carrier need not match. Do not
+    /// forward short codes, caller-ID service prefixes, or noncanonical text.
+    static func forCompanion(_ raw: String) -> PhoneDestination? {
+        guard let value = PhoneDestination(raw), value.number == raw,
+              !raw.hasPrefix("+0"), !raw.hasPrefix("184"), !raw.hasPrefix("186") else { return nil }
+        let digits = raw.drop(while: { $0 == "+" || $0 == "0" })
+        guard digits.count >= 7 else { return nil }
+        for prefix in ["011", "010", "001"] where raw.hasPrefix(prefix) {
+            guard raw.dropFirst(prefix.count).drop(while: { $0 == "0" }).count >= 7 else { return nil }
+        }
+        return value
+    }
 
     private static func lexicalNumber(_ raw: String) -> String? {
         // Check the original string before trimming any display spacing. A

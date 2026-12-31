@@ -696,19 +696,46 @@ private final class FixedReleaseRoute: NSObject, URLSessionTaskDelegate {
         settings.timeoutIntervalForResource = 20
         let session = URLSession(configuration: settings, delegate: FixedReleaseRoute(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        guard let url = URL(string: ReleaseCatalog.endpoint) else { throw RoomFailure("Invalid release channel") }
-        var request = URLRequest(url: url)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("MusePad", forHTTPHeaderField: "User-Agent")
-        let (stream, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              http.url == url, http.expectedContentLength <= 1_048_576 else { throw RoomFailure("Release service unavailable") }
-        var data = Data()
-        for try await byte in stream {
-            guard data.count < 1_048_576 else { throw RoomFailure("Oversized catalog") }
-            data.append(byte)
+        // One deadline for all pages. Expiration is a failed check eligible
+        // for backoff, distinct from the owner cancelling an active lookup.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+        return try await withThrowingTaskGroup(of: [PublishedBuild].self) { tasks in
+            defer { tasks.cancelAll() }
+            tasks.addTask {
+                try await Task.sleep(until: deadline, clock: .continuous)
+                throw URLError(.timedOut)
+            }
+            tasks.addTask {
+                var scan = ReleaseCatalog.Scan()
+                while let url = scan.url {
+                    try Task.checkCancellation()
+                    guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+                    var request = URLRequest(url: url)
+                    request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                    request.setValue("MusePad", forHTTPHeaderField: "User-Agent")
+                    let (stream, response) = try await session.bytes(for: request)
+                    guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.url == url,
+                          http.value(forHTTPHeaderField: "Content-Range") == nil,
+                          http.expectedContentLength <= Int64(scan.remaining) else {
+                        throw RoomFailure("Release service unavailable")
+                    }
+                    var data = Data()
+                    for try await byte in stream {
+                        guard data.count < scan.remaining else { throw RoomFailure("Oversized catalog") }
+                        if data.count.isMultiple(of: 4096) { try Task.checkCancellation() }
+                        data.append(byte)
+                    }
+                    try Task.checkCancellation()
+                    if let result = try scan.include(data, link: http.value(forHTTPHeaderField: "Link")) {
+                        guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+                        return result
+                    }
+                }
+                throw RoomFailure("Incomplete release catalog")
+            }
+            guard let result = try await tasks.next() else { throw RoomFailure("Release service unavailable") }
+            return result
         }
-        return try ReleaseCatalog.parse(data)
     }
 
     private func persist(_ value: Consent, allowed: @MainActor () -> Bool = { true }) throws {
@@ -1076,12 +1103,14 @@ struct VersionPage: View {
                                "このビルドでは更新のインストールやその時刻の予約はできません。配布元から署名済みアプリを導入するか、Xcodeでビルドしてください。公開版ページでは情報を確認できます。",
                           "此版本无法安装更新或安排更新时间。请通过分发方获取已签名的版本，或使用 Xcode 构建。发布页面仅提供信息。", "此版本無法安裝更新或排定更新時間。請透過發行者取得已簽署的版本，或使用 Xcode 建置。發佈頁面僅提供資訊。"))
             }
-            Section {
-                RoomReminderLink()
-            } footer: {
-                Text(cabinText("Choose an hour for a daily reminder to check for updates.",
-                               "毎日、選んだ時刻に更新の確認をお知らせできます。",
-                               "可选择每天提醒检查更新的时间。", "可選擇每天提醒檢查更新的時間。"))
+            if room.registrationAvailable {
+                Section {
+                    RoomReminderLink()
+                } footer: {
+                    Text(cabinText("Choose an hour for a daily reminder to check for updates.",
+                                   "毎日、選んだ時刻に更新の確認をお知らせできます。",
+                                   "可选择每天提醒检查更新的时间。", "可選擇每天提醒檢查更新的時間。"))
+                }
             }
             if bus.link.verifiedMediaOwner != nil {
                 Section {

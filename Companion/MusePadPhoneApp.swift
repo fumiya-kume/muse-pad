@@ -45,6 +45,7 @@ private struct HelperPanel: View {
                               "打开 iPad 上的 MusePad，前往“设置” → “手机”。请仅在私密场所通过蓝牙使用本助手。两台设备均须保持解锁，两个应用均须保持打开。停止后，要求此 iPhone 在附近的 Muse 对话可能会结束。", "開啟 iPad 上的 MusePad，前往「設定」 → 「手機」。請僅在私人場所透過藍牙使用本助手。兩部裝置都必須保持解鎖，兩個 App 都必須保持開啟。停止後，要求此 iPhone 在附近的 Muse 對話可能會結束。"))
                 }
 
+                if !beacon.dialStatus.isEmpty { Text(beacon.dialStatus) }
                 if let code = beacon.comparison {
                     Section {
                         Text(code).font(.title3.monospaced().bold()).textSelection(.disabled)
@@ -79,12 +80,17 @@ private struct HelperPanel: View {
                         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                     }.frame(minHeight: 44)
                 } footer: {
-                    Text(cabinText("Pairing allows the two devices to verify proximity. It does not share contacts, notifications, calls, audio or playback. It cannot verify who is holding the phone.",
-                                   "登録した端末同士が近くにあるかを確認します。連絡先、通知、通話、音声、再生情報は共有されません。端末を持つ人の本人確認はできません。",
-                              "配对后，两台设备可以确认彼此在附近。配对不会分享联系人、通知、通话、音频或播放内容，也无法确认谁拿着手机。", "配對後，兩部裝置可以確認彼此在附近。配對不會分享聯絡人、通知、通話、音訊或播放內容，也無法確認誰拿著手機。"))
+                    Text(cabinText(
+                        "Pairing verifies proximity. It cannot tell who is holding this phone. Pairing alone shares no contacts, notifications, calls, audio or playback. To choose a number on this iPhone, start in the iPad’s Phone settings and confirm on both screens.",
+                        "登録で確認するのは端末の近さです。持ち主の本人確認はできません。登録だけでは連絡先、通知、通話、音声、再生情報を共有しません。このiPhoneで番号を1件選ぶにはiPadの「スマートフォン」設定で開始し、両画面で確認します。",
+                        "配对可确认设备是否在附近，无法确认谁拿着手机。仅配对不会共享联系人、通知、通话、音频或播放信息。要在这台 iPhone 上选择一个号码，请在 iPad 的“手机”设置中发起并在两端确认。",
+                        "配對可確認裝置是否在附近，無法確認誰拿著手機。只配對不會分享聯絡人、通知、通話、音訊或播放資訊。若要在這部 iPhone 上選擇一個號碼，請在 iPad 的「手機」設定中發起並在兩端確認。"))
                 }
                 if beacon.live, let request = beacon.callConsent.scope {
                     CallActivityChoice(beacon: beacon, request: request)
+                    if beacon.callConsent.approved, let counts = beacon.callConsent.countScope {
+                        CallCountChoice(beacon: beacon, request: counts).id(counts)
+                    }
                 }
                 if beacon.live || beacon.canQueue {
                     Section {
@@ -149,12 +155,70 @@ private struct HelperPanel: View {
                     .overlay { Image(systemName: "lock.fill").font(.largeTitle).foregroundStyle(.white) }
             }
         }
+        .fullScreenCover(isPresented: Binding(get: {
+            beacon.dial.id != nil && phase == .active
+        }, set: { _ in })) {
+            if let id = beacon.dial.id {
+                PhoneDialConfirmation(beacon: beacon, request: id).id(id)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            beacon.resetDial()
+        }
         .onChange(of: phase, initial: true) { _, current in
             if current != .active { removing = false }
             beacon.change(current)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
             beacon.change(.background)
+        }
+    }
+}
+
+private struct CallCountChoice: View {
+    @ObservedObject var beacon: PhoneBeacon
+    let request: UUID
+
+    var body: some View {
+        Section {
+            if beacon.callConsent.countsApproved {
+                Label(cabinText("Sharing counts for this connection", "この接続中だけ件数を共有中",
+                                "仅此次连接共享数量", "只在本次連線分享數量"), systemImage: "number")
+                Button(cabinText("Stop sharing counts", "件数の共有を停止",
+                                 "停止共享数量", "停止分享數量"), role: .destructive) {
+                    beacon.stopCallCounts(request)
+                }
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("phone.counts.stop")
+            } else if beacon.callConsent.countsWithdrawn {
+                Text(cabinText("Counts are off.", "件数は共有していません。", "未共享数量。", "未分享數量。"))
+            } else {
+                Text(cabinText(
+                    "The paired iPad requests counts of incoming, connected, held and outgoing calls detected on this iPhone, including zero. Anyone nearby may see them on the iPad.",
+                    "登録したiPadが、このiPhoneで検知した着信中・通話中・保留中・発信中の件数を求めています。0件も伝えます。iPadの周囲の人にも表示が見えます。",
+                    "配对的 iPad 请求获取此 iPhone 检测到的来电、通话中、保留中和拨号中的数量，包括零。iPad 旁的人也可能看到。",
+                    "配對的 iPad 要求取得此 iPhone 偵測到的來電、通話中、保留中和撥號中的數量，包括零。iPad 旁的人也可能看見。"))
+                Button(cabinText("Share counts for this connection only", "この接続中だけ件数を共有",
+                                 "仅此次连接共享数量", "只在本次連線分享數量")) {
+                    beacon.allowCallCounts(request)
+                }
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("phone.counts.allow")
+                Button(cabinText("Don’t share counts", "件数を共有しない",
+                                 "不共享数量", "不分享數量")) {
+                    beacon.stopCallCounts(request)
+                }
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("phone.counts.decline")
+            }
+        } header: {
+            Text(cabinText("Call counts", "通話の件数", "通话数量", "通話數量"))
+        } footer: {
+            Text(cabinText(
+                "Counts are for temporary display only. They never control calls or audio. They contain no names, phone numbers, call IDs, times, audio or history. You can stop sharing counts separately on either device.",
+                "件数は一時表示専用で、通話や音声の操作には使いません。名前・電話番号・通話ID・時刻・音声・履歴は含みません。どちらの端末からでも、件数の共有だけを停止できます。",
+                "数量仅供临时显示，不控制通话或音频。不会共享姓名、电话号码、通话标识、时间、音频或历史记录。可在任一设备上单独停止共享数量。",
+                "數量僅供暫時顯示，不控制通話或音訊。不會分享姓名、電話號碼、通話識別碼、時間、音訊或歷史記錄。可在任一裝置上單獨停止分享數量。"))
         }
     }
 }
@@ -166,10 +230,10 @@ private struct CallActivityChoice: View {
     var body: some View {
         Section {
             Text(cabinText(
-                "This iPad asks to pause MusePad audio during calls. Share only whether this iPhone currently detects a call. Anyone near the iPad may see the pause. No caller details, call history or audio are sent. If a call interrupts an invitation, Muse is told why.",
-                "通話中にMusePadの音声を止めるため、登録したiPadが確認を求めています。このiPhoneで通話を検知したかどうかだけを共有します。iPadの周囲からも停止表示が見えます。相手の情報、履歴、音声は送りません。招待が中断された場合は、通話による中断とMuseに伝えます。",
-                "这台 iPad 请求在通话时暂停 MusePad 音频。仅分享此 iPhone 当前是否检测到通话。iPad 旁的人也能看到暂停提示。不会发送对方信息、通话记录或音频。如果通话打断了邀请，Muse 会收到中断原因。",
-                "這部 iPad 要求在通話時暫停 MusePad 音訊。只分享此 iPhone 目前有無偵測到通話。iPad 旁的人也能看見暫停提示。不會傳送對方資訊、通話記錄或音訊。若通話中斷邀請，Muse 會收到中斷原因。"))
+                "This permission shares only whether this iPhone detects a call so the paired iPad can pause MusePad audio. Anyone nearby may see the pause. Call counts require separate permission on both devices. No caller details, history or audio are sent. If a call interrupts an invitation, Muse is told why.",
+                "通話中にMusePadの音声を止めるため、この許可では通話の有無だけを登録したiPadに伝えます。iPadの周囲からも停止表示が見えます。件数の共有には両端末で別の許可が必要です。相手の情報、履歴、音声は送りません。招待が中断された場合は、通話による中断とMuseに伝えます。",
+                "此权限仅分享这台 iPhone 当前是否检测到通话，以便配对的 iPad 暂停 MusePad 音频。旁人也能看到暂停提示。共享数量需要在两端另行允许。不会发送对方信息、通话记录或音频。如果通话打断了邀请，Muse 会收到中断原因。",
+                "此權限只分享這部 iPhone 目前有無偵測到通話，讓配對的 iPad 暫停 MusePad 音訊。旁人也能看見暫停提示。分享數量需要在兩端另行允許。不會傳送對方資訊、通話記錄或音訊。若通話中斷邀請，Muse 會收到中斷原因。"))
             if beacon.callConsent.approved {
                 Label(cabinText("Sharing for this connection", "この接続中だけ共有中",
                                 "正在为本次连接共享", "正在為本次連線分享"), systemImage: "phone.fill")

@@ -97,16 +97,33 @@ struct LightMeterSettings: View {
             } else if meter.testing {
                 ProgressView(cabinText("Testing sensor…", "センサーを確認中…", "正在测试传感器…", "正在測試感測器…"))
             } else {
+                search
                 if meter.scanning {
                     ProgressView(cabinText("Searching nearby…", "周辺の機器を検索中…", "正在搜索附近设备…", "正在搜尋附近裝置…"))
                 } else {
-                    Button(cabinText("Find a light sensor", "照度センサーを探す", "查找光照传感器", "尋找照度感測器")) {
+                    Button(meter.options.isEmpty
+                           ? cabinText("Find a light sensor", "照度センサーを探す", "查找光照传感器", "尋找照度感測器")
+                           : cabinText("Search from the beginning", "最初から探し直す", "从头重新搜索", "從頭重新搜尋")) {
                         meter.scan(phone)
                     }
                     .disabled(!phone.canConfigure)
                     .accessibilityIdentifier("meter.find")
+                    if meter.hasMore {
+                        Text(cabinText("More than 32 matches. Search again by name or scan for the next group. Keep your sensor nearby.",
+                                       "候補が32台を超えました。センサーを近くに置き、機器名で絞り込んで探し直すか、次の候補を検索してください。",
+                                       "匹配的设备超过 32 台。请将传感器放在附近，按设备名称重新搜索或搜索下一组。",
+                                       "相符的裝置超過 32 部。請將感測器放在附近，依裝置名稱重新搜尋或搜尋下一組。"))
+                            .font(.footnote)
+                            .accessibilityIdentifier("meter.limit")
+                        Button(cabinText("Scan for the next group", "次の候補を検索", "搜索下一组", "搜尋下一組")) {
+                            meter.scan(phone, nextPage: true)
+                        }
+                        .disabled(!phone.canConfigure)
+                        .accessibilityIdentifier("meter.next")
+                    }
                 }
-                if !meter.options.isEmpty {
+                // Once full, a page can change until discovery ends.
+                if !meter.options.isEmpty && !(meter.scanning && meter.hasMore) {
                     Text(cabinText("Nearby devices are unverified. Choose only your light sensor to connect and test it.",
                                    "対応状況は未確認です。近くの機器からご自身の照度センサーだけを選んで接続し、測定してください。",
                                    "附近的设备尚未验证。请仅选择自己的光照传感器进行连接和测试。",
@@ -121,13 +138,21 @@ struct LightMeterSettings: View {
                     }
                 }
             }
-            if meter.scanning || meter.testing || !meter.options.isEmpty || meter.review != nil {
+            if meter.scanning || meter.testing || !meter.options.isEmpty || !meter.filter.isEmpty || meter.review != nil {
                 Button(cabinText("Close sensor test", "センサーの確認を終了", "关闭传感器测试", "結束感測器測試"),
                        role: .cancel) { meter.dismiss() }
                     .accessibilityIdentifier("meter.cancel")
             }
             if let failure = meter.failure {
-                Text(failure.explanation).font(.footnote)
+                if failure == .missing && !meter.filter.isEmpty {
+                    Text(cabinText("No matches. Try part of the device name or clear the filter and scan again.",
+                                   "候補が見つかりません。機器名の一部を入力するか、絞り込みを消して探し直してください。",
+                                   "没有匹配的设备。请输入部分设备名称或清空筛选条件后重新搜索。",
+                                   "找不到相符的裝置。請輸入部分裝置名稱或清除篩選條件，再重新搜尋。"))
+                        .font(.footnote)
+                } else {
+                    Text(failure.explanation).font(.footnote)
+                }
                 if failure == .permission {
                     Button(cabinText("Open iPad Settings", "iPadの設定を開く", "打开 iPad 设置", "開啟 iPad 設定")) {
                         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
@@ -144,6 +169,20 @@ struct LightMeterSettings: View {
         }
         .onChange(of: phone.callInProgress) { _, busy in if busy { meter.dismiss() } }
         .onChange(of: phone.sessionRevision) { _, _ in removing = nil }
+    }
+
+    private var search: some View {
+        let label = cabinText("Device name or last 6 ID characters (optional)", "機器名または識別子の末尾6文字（任意）",
+                              "设备名称或标识符最后 6 位（可选）", "裝置名稱或識別碼末 6 碼（選填）")
+        return TextField(label, text: Binding(get: { meter.filter }, set: { meter.setFilter($0, in: phone) }))
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .submitLabel(.search)
+            .onSubmit { meter.scan(phone) }
+            .disabled(!phone.canConfigure || meter.scanning)
+            .privacySensitive()
+            .accessibilityLabel(label)
+            .accessibilityIdentifier("meter.filter")
     }
 
     private var changeNotice: String {

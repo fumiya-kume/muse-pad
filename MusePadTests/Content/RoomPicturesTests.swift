@@ -405,6 +405,45 @@ final class RoomPicturesTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: archive.file(second.asset).path))
     }
 
+    /// Reuse the installed, decoded movie and picture to check both
+    /// backgrounds and both action variants in the same populated room.
+    @MainActor private func checkRejectedMovieReplacements(_ f: RoomFixture) async throws {
+        let archive = try XCTUnwrap(f.model.archive)
+        let before = f.model.library
+        let displayed = f.model.displayedScene
+        let copies = try before.assets.map { asset in
+            let url = archive.file(asset)
+            return (url, try Data(contentsOf: url))
+        }
+        let names = try FileManager.default.contentsOfDirectory(atPath: f.root.path).sorted()
+        let originalDownload = f.bus.download
+        defer { f.bus.download = originalDownload }
+
+        // A synthetic EBML header with a WebM document type. Changing the
+        // suffix must still take the bounded read and reject the container.
+        let header = Data([0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84]) +
+            Data("webm".utf8) + Data(repeating: 0, count: 16)
+        var downloaded = [String]()
+        f.bus.download = { path, limit in
+            downloaded.append(path)
+            XCTAssertEqual(limit, 24 * SpaceInput.mib)
+            return header
+        }
+        try await f.assertRejected(.background, ["path": "day.webm"])
+        try await f.assertRejected(.background, ["time": "night", "path": "night.WEBM"])
+        try await f.assertRejected(.add, ["name": "wave", "path": "motion.webm"])
+        try await f.assertRejected(.add, ["name": "wave-night", "path": "motion.webm"])
+        XCTAssertTrue(downloaded.isEmpty)
+        try await f.assertRejected(.background, ["path": "renamed.mp4"])
+        try await f.assertRejected(.add, ["name": "wave", "path": "renamed.mp4"])
+        XCTAssertEqual(downloaded, ["renamed.mp4", "renamed.mp4"])
+        XCTAssertNil(f.model.transfer)
+        XCTAssertEqual(f.model.displayedScene, displayed)
+        XCTAssertEqual(f.model.library, before)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: f.root.path).sorted(), names)
+        for (url, bytes) in copies { XCTAssertEqual(try Data(contentsOf: url), bytes) }
+    }
+
     @MainActor func testRegisteredSceneCommandsKeepTheOtherBackgroundAndActionVariant() async throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .autoupdatingCurrent
@@ -427,6 +466,7 @@ final class RoomPicturesTests: XCTestCase {
         let day = try XCTUnwrap(f.model.library.day)
         let actions = f.model.library.actions
         let nightAction = try XCTUnwrap(actions["wave-night"])
+        try await checkRejectedMovieReplacements(f)
         let daytime = try await f.command(.inventory)
         XCTAssertEqual(daytime["scene"] as? String, "video")
         XCTAssertEqual(daytime["now"] as? String, "day")

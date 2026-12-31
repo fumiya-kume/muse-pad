@@ -75,6 +75,7 @@ enum NativeCard {
     let protection: RoomProtection
     let releases: RoomReleases
     let reminders: RoomReminders
+    let shortcuts: RoomShortcutEntry?
     @Published private(set) var approval: ApprovalRequest?
     @Published var drafts = RoomDrafts()
     @Published var brightnessAllowed = false {
@@ -248,6 +249,7 @@ enum NativeCard {
     func attachWindow(_ id: UUID) {
         guard displayWindow == nil else {
             if displayWindow != id {
+                shortcuts?.retire()
                 closeOverlay()
                 bus.stopPairing()
                 sync()
@@ -338,6 +340,7 @@ enum NativeCard {
 
     init(display: (any BrightnessDisplay)? = nil, defaults: UserDefaults = .standard,
          notificationCenter: RoomReminderCenter? = nil,
+         shortcuts: RoomShortcutEntry? = nil,
          installFeatures: @MainActor (RoomBus, RoomReleases) -> Void = { bus, releases in
              DisplayCommands.install(in: bus)
              releases.install(in: bus)
@@ -347,6 +350,7 @@ enum NativeCard {
         releases = RoomReleases()
         self.defaults = defaults
         reminders = RoomReminders(defaults: defaults, center: notificationCenter)
+        self.shortcuts = shortcuts
         displayBrightness = RoomBrightness(screen: display ?? UIScreen.main)
         if let bytes = defaults.data(forKey: "room.timer"),
            let saved = try? JSONDecoder().decode(CabinTimer.self, from: bytes) {
@@ -506,6 +510,7 @@ enum NativeCard {
         bus.preparationsChanged = { [weak self] in self?.reminders.preparationsChanged() }
         installFeatures(bus, releases)
         reminders.connect(self)
+        shortcuts?.connect(self)
     }
 
     #if DEBUG
@@ -515,6 +520,7 @@ enum NativeCard {
         let local = RoomPreviewDefaults.isolated()
         defaults = local
         reminders = RoomReminders(defaults: local)
+        shortcuts = nil
         protection = RoomProtection(preview: ())
         releases = RoomReleases(current: "Preview", record: local.unusedRecord, preferences: local, load: { [] })
         displayBrightness = RoomBrightness(screen: RoomPreviewScreen())
@@ -620,6 +626,7 @@ enum NativeCard {
     }
 
     private func clearOwner() {
+        shortcuts?.retire()
         reminders.reset()
         // A replacement may go straight from one verified registration to
         // the next without a frame in which the room appears locked.
@@ -661,6 +668,9 @@ enum NativeCard {
     }
 
     func phaseChanged(_ phase: ScenePhase, protectedData: Bool) {
+        if !protectedData || phase == .background || (foreground && phase != .active) {
+            shortcuts?.retire()
+        }
         foreground = phase == .active && protectedData
         if !foreground {
             tourVisit = UUID()
@@ -686,7 +696,7 @@ enum NativeCard {
         protection.reload()
         bus.passcodeSet = protection.configured
         now = .now
-        sync()
+        sync(resumingExpiredTimer: resting == .automatic && timer.finished(at: now))
         scheduleExpiry()
         reminders.synchronize(force: true)
         handleIdle()
@@ -811,7 +821,18 @@ enum NativeCard {
         }
     }
 
-    func sync() {
+    /// The shortcut offers only navigation in an ordinary, awake room.
+    /// Never take over a brief interruption of an underlying rest period.
+    var acceptsShortcut: Bool {
+        foreground && displayWindow != nil && registrationAvailable && bus.conditions.foreground &&
+        bus.conditions.owner == bus.link.owner && bus.chatAllowed && !bus.noticePermissionPending &&
+        resting == .awake && temporaryWake == nil && !protecting && tour == .off &&
+        bus.phoneNoticeIDs.isEmpty && attention == nil && toast == nil && !showRestore &&
+        currentConditions().allowsReleaseTransition(on: bus)
+    }
+
+    func sync(resumingExpiredTimer: Bool = false) {
+        defer { shortcuts?.refresh() }
         if recoveringAtRest && registrationAvailable { closeOverlay() }
         restoreOwnerRest()
         if !bus.media.inCall { dismissedDuringCall.removeAll() }
@@ -857,7 +878,7 @@ enum NativeCard {
         reconcileReview()
         if let pending = preparingConversation, !pending.current(in: self) { cancelPreparedConversation() }
         bus.update(currentConditions())
-        reminders.synchronize()
+        reminders.synchronize(resumingExpiredTimer: resumingExpiredTimer)
         UIApplication.shared.isIdleTimerDisabled = foreground && registrationAvailable && (inConversation || bus.trainingVisible ||
             (bus.browserVisible && bus.browserPlaying && !bus.phoneBusy && !bus.phoneCardVisible) ||
             (keepAwake && overlay == nil && !bus.browserVisible))

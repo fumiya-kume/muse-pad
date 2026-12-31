@@ -133,6 +133,22 @@ extension ProtectedConsentTests {
             bus.phoneVoiceInput = input
             bus.media.phase = .listen
             bus.link.activeChat = "Main"
+            // This phone-only fixture has no media service. Close the
+            // simulated conversation only when the reviewed handoff asks.
+            var stops = 0
+            bus.endCall = { [weak bus] in
+                stops += 1
+                guard let bus, bus.media.inCall, bus.phoneVoiceInput === input,
+                      bus.link.activeChat == "Main", bus.link.activeChatID == nil else {
+                    XCTFail("Unexpected conversation at handoff in " + words.language.rawValue)
+                    return
+                }
+                XCTAssertTrue(source.handoffs.isEmpty, words.language.rawValue)
+                input.cancel()
+                bus.phoneVoiceInput = nil
+                bus.link.activeChat = nil
+                bus.media.phase = .idle
+            }
             defer { input.cancel() }
             let request = PhoneOperation.notifications(limit: 1)
             let read = Task { @MainActor in try await phone.perform(request) }
@@ -225,12 +241,18 @@ extension ProtectedConsentTests {
             phone.answer(.dial(match), id: first.id)
             XCTAssertEqual(phone.review?.id, target.id)
             XCTAssertTrue(source.handoffs.isEmpty)
+            XCTAssertEqual(stops, 0, words.language.rawValue)
+            let lookups = source.fetches
             let confirmed = try XCTUnwrap(target.spokenAnswer(yes, id: target.id, passcodeSet: bus.passcodeSet))
             phone.answer(confirmed, id: target.id)
             phone.answer(confirmed, id: target.id)
             do { _ = try await dial.value; XCTFail("A simulated system handoff cannot establish calling") }
             catch let error as RoomFailure { XCTAssertTrue(error.reason.hasPrefix("System handoff only.")) }
             XCTAssertEqual(source.handoffs.map(\.absoluteString), ["tel:+12025550100"])
+            XCTAssertGreaterThan(source.fetches, lookups, words.language.rawValue)
+            XCTAssertEqual(stops, 1, words.language.rawValue)
+            XCTAssertFalse(bus.media.inCall, words.language.rawValue)
+            XCTAssertNil(bus.link.activeChat, words.language.rawValue)
             XCTAssertEqual(source.record?.preferences.reads.contacts, .ask)
         }
     }

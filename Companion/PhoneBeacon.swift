@@ -5,11 +5,84 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// Outcomes outlive the queue. Waiting hints describe only the work still
+/// present on this phone, never a promise to retry a submitted note.
+enum PhoneNoteFeedback {
+    case activity, interrupted, outcome(String)
+    case receipts(confirmed: Int, unconfirmed: Int)
+
+    static func recovered(_ outbox: NoteOutbox) -> Self {
+        .receipts(confirmed: outbox.confirmed, unconfirmed: outbox.unconfirmed)
+    }
+
+    mutating func enqueued() {
+        // Retire the initial reconnect hint, preserving any warning about
+        // an earlier transfer even if the new note is subsequently deleted.
+        if case .interrupted = self { self = .activity }
+    }
+
+    func text(outbox: NoteOutbox, pending: NearbyNote?, live: Bool, at now: ContinuousClock.Instant,
+              language: CabinLanguage = .current) -> String {
+        let current = progress(outbox: outbox, pending: pending, live: live, at: now, language: language)
+        let result: String
+        switch self {
+        case .activity, .interrupted: return current
+        case .outcome(let message): result = message
+        case .receipts(let received, let missing):
+            if missing > 0 {
+                result = language.select(
+                    "\(received) received, \(missing) unconfirmed. Check the iPad before resending.",
+                    "受領済み\(received)件、受領未確認\(missing)件。再送前にiPadで確認してください。",
+                    "已接收 \(received) 条，未确认 \(missing) 条。重发前请先检查 iPad。",
+                    "已接收 \(received) 則，未確認 \(missing) 則。重傳前請先檢查 iPad。")
+            } else if received == 1 && current.isEmpty {
+                result = language.select("Received on the iPad.", "iPadが受領しました。", "iPad 已接收。", "iPad 已接收。")
+            } else {
+                result = language.select("\(received) received on the iPad.", "iPadが\(received)件受領しました。",
+                                         "iPad 已接收 \(received) 条。", "iPad 已接收 \(received) 則。")
+            }
+        }
+        guard !current.isEmpty else { return result }
+        return language.select("Current · \(current)\nEarlier · \(result)",
+                               "現在のメモ　\(current)\n先のメモ　\(result)",
+                               "当前备忘录　\(current)\n先前的备忘录　\(result)",
+                               "目前的備忘錄　\(current)\n先前的備忘錄　\(result)")
+    }
+
+    private func progress(outbox: NoteOutbox, pending: NearbyNote?, live: Bool, at now: ContinuousClock.Instant,
+                          language: CabinLanguage) -> String {
+        if live {
+            if pending != nil {
+                if outbox.notes.count > 1 {
+                    return language.select("Waiting for a receipt for the first note listed. The others are queued.",
+                                           "一覧の先頭のメモは受領を確認中です。残りは保留中です。",
+                                           "正在等待列表中第一条备忘录的回执，其余备忘录待发送。",
+                                           "正在等候列表中第一則備忘錄的回條，其餘備忘錄待傳送。")
+                }
+                return language.select("Waiting for a receipt…", "受領を確認中…", "正在等待回执…", "正在等候回條…")
+            }
+            guard !outbox.notes.isEmpty, outbox.waiting(at: now) || outbox.delivering(at: now) else { return "" }
+            return language.select("Queued for sending.", "送信を保留中です。", "待发送。", "待傳送。")
+        }
+        guard outbox.waiting(at: now) else { return "" }
+        if !outbox.notes.isEmpty {
+            return language.select("Waiting for this iPad to reconnect and confirm permission.",
+                                   "同じiPadへの再接続と受信許可の確認を待っています。",
+                                   "正在等待这台 iPad 重新连接并确认接收权限。", "正在等待這部 iPad 重新連線並確認接收權限。")
+        }
+        guard case .interrupted = self else { return "" }
+        return language.select("Connection interrupted. Reconnect this iPad within two minutes.",
+                               "接続が途切れました。2分以内に同じiPadへ再接続してください。",
+                               "连接已中断。请在两分钟内重新连接这台 iPad。", "連線已中斷。請在兩分鐘內重新連接這部 iPad。")
+    }
+}
+
 /// A foreground-only GATT peripheral. A visible, manually started session is
 /// required even after pairing. A central must prove its key on every poll.
 /// The peripheral manager delivers every delegate callback on its explicit
 /// main queue. The conformance checks that isolation at runtime.
-@MainActor final class PhoneBeacon: NSObject, ObservableObject, @preconcurrency CBPeripheralManagerDelegate {
+@MainActor final class PhoneBeacon: NSObject, ObservableObject, @preconcurrency CBPeripheralManagerDelegate,
+                                             @preconcurrency CXCallObserverDelegate {
     @Published private(set) var identity: NearbyIdentity?
     @Published private(set) var comparison: String?
     @Published private(set) var status = ""
@@ -18,7 +91,11 @@ import UIKit
     @Published private(set) var allowsNotes = false
     @Published private(set) var callConsent = CompanionCallConsent()
     private var observer: CXCallObserver?
-    private var sealedCallScope: UUID?
+    @Published private(set) var dial = CompanionDialInbox()
+    @Published private(set) var dialStatus = ""
+    private var dialObserver: CXCallObserver?
+    @Published private(set) var selectedKind: PhonePerson.Label?
+    private var dialTimer: Task<Void, Never>?
     @Published private(set) var sessionName = ""
     @Published private(set) var accepted = false
     @Published private(set) var storageLocked = false
@@ -29,7 +106,8 @@ import UIKit
     private var noteScope: UUID?
     private var queuedAt: Date?
     @Published private(set) var lastReceipt: UUID?
-    @Published private(set) var noteStatus = ""
+    @Published private var noteFeedback = PhoneNoteFeedback.activity
+    var noteStatus: String { noteFeedback.text(outbox: outbox, pending: pending, live: live, at: .now) }
     @Published private(set) var lastSeen: Date?
     @Published private(set) var deadline: Date?
     private let storage = NearbyStorage()
@@ -40,7 +118,7 @@ import UIKit
     private var centralID: UUID?
     private var session: NearbySession?
     private var inbox = NearbyWire.Inbox()
-    private var answer: Data?
+    private var answer: PhoneReadReply?
     private var lease = NearbyLease()
     private var lastSent: ContinuousClock.Instant?
     private var watch: Task<Void, Never>?
@@ -80,7 +158,7 @@ import UIKit
         accepted = identity != nil
         sessionName = "MP-" + String(UUID().uuidString.prefix(4))
         status = cabinText("Starting Bluetooth…", "Bluetoothを準備中…", "正在启动蓝牙…", "正在啟動藍牙…")
-        noteStatus = ""
+        noteFeedback = .activity
         requestedRadio = CBManager.authorization == .notDetermined
         permittedUntil = ContinuousClock.now.advanced(by: .seconds(120))
         deadline = Date.now.addingTimeInterval(120)
@@ -96,9 +174,9 @@ import UIKit
 
     func stop(_ reason: String? = nil) {
         discardInput()
+        resetDial()
         callConsent = CompanionCallConsent()
         observer = nil
-        sealedCallScope = nil
         watch?.cancel()
         watch = nil
         let radio = manager
@@ -123,8 +201,8 @@ import UIKit
         permittedUntil = nil
         deadline = nil
         if pending != nil {
-            noteStatus = cabinText("No receipt. Check the iPad before resending.", "受領を確認できません。再送前にiPadで確認してください。",
-                      "未收到回执，请在重新发送前检查 iPad。", "未收到回條，請在重新傳送前查看 iPad。")
+            noteFeedback = .outcome(cabinText("No receipt. Check the iPad before resending.", "受領を確認できません。再送前にiPadで確認してください。",
+                      "未收到回执，请在重新发送前检查 iPad。", "未收到回條，請在重新傳送前查看 iPad。"))
         }
         pending = nil
         queuedAt = nil
@@ -140,7 +218,7 @@ import UIKit
         stop()
         identity = nil
         lastSeen = nil
-        noteStatus = ""
+        noteFeedback = .activity
         do {
             try storage.erase()
             storageLocked = false
@@ -162,7 +240,7 @@ import UIKit
                   "正在等待 iPad 确认…", "正在等候 iPad 確認…")
     }
 
-    private var canReportCalls: Bool {
+    private var verifiedInForeground: Bool {
         running && foreground && live && accepted && withinWindow &&
             identity != nil && session?.identity == identity &&
             UIApplication.shared.applicationState == .active &&
@@ -170,7 +248,7 @@ import UIKit
     }
 
     func allowCallActivity(_ scope: UUID) {
-        guard canReportCalls, callConsent.scope == scope, !callConsent.approved, !callConsent.withdrawn else { return }
+        guard verifiedInForeground, callConsent.scope == scope, !callConsent.approved, !callConsent.withdrawn else { return }
         callConsent.allow(scope)
         observer = CXCallObserver()
     }
@@ -181,10 +259,21 @@ import UIKit
         observer = nil
         // A dynamic read (including a later offset of a long read) must
         // never complete an earlier sealed reply after permission is lost.
-        if sealedCallScope != nil {
-            answer = nil
-            sealedCallScope = nil
-        }
+        if answer?.includesActivity == true { answer = nil }
+    }
+
+    func allowCallCounts(_ request: UUID) {
+        guard verifiedInForeground, observer != nil, callConsent.approved,
+              callConsent.countScope == request, !callConsent.countsWithdrawn else { return }
+        callConsent.allowCounts(request)
+    }
+
+    func stopCallCounts(_ request: UUID) {
+        guard callConsent.countScope == request else { return }
+        callConsent.stopCounts(request)
+        // Keep the separately authorized activity observer. Never finish
+        // a read containing a count after that additional grant was revoked.
+        if answer?.includesCounts == true { answer = nil }
     }
 
     var canQueue: Bool { running && !live && outbox.waiting(at: .now) }
@@ -251,9 +340,7 @@ import UIKit
         if queue {
             guard outbox.queue(note, date: .now, at: .now) else { return }
             discardInput()
-            noteStatus = cabinText("Waiting for this iPad to reconnect and confirm permission.",
-                                   "同じiPadへの再接続と受信許可の確認を待っています。",
-                                   "正在等待这台 iPad 重新连接并确认接收权限。", "正在等待這部 iPad 重新連線並確認接收權限。")
+            noteFeedback.enqueued()
             return
         }
         guard lease.present(at: .now) else { return }
@@ -261,7 +348,7 @@ import UIKit
         discardInput()
         queuedAt = .now
         lastReceipt = nil
-        noteStatus = cabinText("Waiting for a receipt…", "受領を確認中…", "正在等待回执…", "正在等候回條…")
+        noteFeedback = .activity
     }
 
     func removeQueued(_ id: UUID) {
@@ -290,21 +377,19 @@ import UIKit
             _ = outbox.queue(item, date: created, at: .now)
         }
         if unfinished || (item != nil && outbox.notes.isEmpty) {
-            noteStatus = recoveryStopped
+            noteFeedback = .outcome(recoveryStopped)
             return
         }
-        noteStatus = cabinText("Connection interrupted. Reconnect this iPad within two minutes.",
-                               "接続が途切れました。2分以内に同じiPadへ再接続してください。",
-                               "连接已中断。请在两分钟内重新连接这台 iPad。", "連線已中斷。請在兩分鐘內重新連接這部 iPad。")
+        noteFeedback = outbox.notes.isEmpty ? .interrupted : .activity
     }
 
     func withdrawCard() {
         guard live, let lastReceipt, lease.present(at: .now) else { return }
         withdrawal = lastReceipt
         self.lastReceipt = nil
-        noteStatus = cabinText("Requested that the card be hidden. History can remain.",
+        noteFeedback = .outcome(cabinText("Requested that the card be hidden. History can remain.",
                               "カードの非表示を依頼しました。履歴は残ることがあります。",
-                  "已请求隐藏卡片。历史记录可能保留。", "已要求隱藏卡片。歷史記錄可能保留。")
+                  "已请求隐藏卡片。历史记录可能保留。", "已要求隱藏卡片。歷史記錄可能保留。"))
     }
 
     private var withinWindow: Bool {
@@ -319,7 +404,7 @@ import UIKit
         } else if !outbox.notes.isEmpty && !outbox.waiting(at: .now) && !outbox.delivering(at: .now) {
             if pending?.recovery != nil { pending = nil }
             outbox = NoteOutbox()
-            noteStatus = recoveryStopped
+            noteFeedback = .outcome(recoveryStopped)
         }
     }
 
@@ -368,19 +453,20 @@ import UIKit
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
         guard peripheral === manager, foreground, running, withinWindow,
-              UIApplication.shared.isProtectedDataAvailable, request.central.identifier == centralID,
-              request.characteristic.uuid == channel,
-              sealedCallScope == nil || (canReportCalls && callConsent.approved && sealedCallScope == callConsent.scope),
+              UIApplication.shared.isProtectedDataAvailable, request.characteristic.uuid == channel,
               let answer else {
             peripheral.respond(to: request, withResult: .readNotPermitted)
             return
         }
-        guard (0...answer.count).contains(request.offset) else {
-            peripheral.respond(to: request, withResult: .invalidOffset)
-            return
+        let scope = callConsent.approved && verifiedInForeground ? callConsent.scope : nil
+        let counts = scope != nil && callConsent.countsApproved ? callConsent.countScope : nil
+        let token = answer.respond(to: request.central.identifier, selected: centralID, offset: request.offset,
+                                   approvedScope: scope, approvedCountScope: counts,
+                                   validateDial: { self.validateDial($0) }) { status, value in
+            if let value { request.value = value }
+            peripheral.respond(to: request, withResult: status)
         }
-        request.value = Data(answer.dropFirst(request.offset))
-        peripheral.respond(to: request, withResult: .success)
+        if let token, dial.id == token, dial.state == .accepted { openDialer(token) }
     }
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
@@ -415,7 +501,7 @@ import UIKit
             let setup = NearbyHandshake(role: .phone, saved: identity)
             let proposed = try setup.accept(message)
             session = proposed
-            answer = setup.hello
+            answer = PhoneReadReply(bytes: setup.hello, frame: nil, dialID: nil)
             lastSent = now
             manager?.stopAdvertising()
             if identity == nil {
@@ -432,6 +518,8 @@ import UIKit
         guard let sent = lastSent else { throw NearbyWire.Problem.unexpected }
         try lease.prove(sent: sent, received: now)
         if live && !frame.accepted { throw NearbyWire.Problem.wrongPeer }
+        var dialReply: CompanionDialReply?
+        var selectedNumber: String?
         if frame.accepted && accepted {
             let wasLive = live
             if identity == nil {
@@ -444,11 +532,26 @@ import UIKit
             permittedUntil = nil
             deadline = nil
             status = cabinText("Verified iPad nearby", "登録したiPadを確認済み", "已确认 iPad 在附近", "已確認 iPad 在附近")
-            let requestedCalls = wasLive && canReportCalls ? frame.pauseScope : nil
+            let requestedCalls = wasLive && verifiedInForeground ? frame.pauseScope : nil
             if requestedCalls != callConsent.scope {
                 observer = nil
                 callConsent.update(requestedCalls)
             }
+            let requestedCounts = wasLive && verifiedInForeground ? frame.countScope : nil
+            if requestedCounts != callConsent.countScope { callConsent.updateCounts(requestedCounts) }
+            if verifiedInForeground {
+                dialReply = receiveDial(wasLive ? frame.dialRequest : nil, anchor: sent, at: now)
+                if wasLive, dial.picking == .permitted, let request = frame.dialRequest, request.step == .check {
+                    selectedNumber = dial.takeSelection(request.id, at: .now)
+                    if selectedNumber == nil {
+                        dial.cancel(request.id)
+                        finishDial()
+                        dialReply = .unavailable
+                    } else {
+                        dialReply = .selected
+                    }
+                }
+            } else { resetDial() }
             if wasLive { settleNote(frame, at: now) }
             let changed = allowsNotes && frame.noteScope != noteScope
             if !wasLive || changed || allowsNotes != frame.acceptsNotes {
@@ -461,29 +564,184 @@ import UIKit
                 pending = nil
                 queuedAt = nil
                 outbox = NoteOutbox()
-                noteStatus = permissionStopped
+                noteFeedback = .outcome(permissionStopped)
             }
             noteScope = allowsNotes ? frame.noteScope : nil
             if allowsNotes, pending == nil, !outbox.notes.isEmpty, withdrawal == nil {
                 let inTime = outbox.waiting(at: now) || outbox.delivering(at: now)
                 pending = outbox.next(scope: frame.noteScope, at: now)
-                if pending == nil { noteStatus = inTime ? permissionStopped : recoveryStopped }
+                if pending == nil { noteFeedback = .outcome(inTime ? permissionStopped : recoveryStopped) }
             }
         }
         // Sample only the current aggregate. No identifiers, timestamps,
         // addresses or history cross the wire, even during note recovery.
-        let activity = callConsent.activity { [self] in
-            guard canReportCalls, callConsent.scope == frame.pauseScope else { return nil }
-            return observer?.calls.contains(where: { !$0.hasEnded })
-        }
+        let sample = callConsent.observe(frame, verified: verifiedInForeground, calls: observer?.calls)
         let reply = NearbyFrame(accepted: accepted, note: mayDeliver && withdrawal == nil ? pending : nil,
                                 withdrawn: withdrawal, pauseScope: callConsent.withdrawn ? nil : callConsent.scope,
-                                callActivity: activity)
-        answer = try link.seal(reply)
-        sealedCallScope = activity == nil ? nil : callConsent.scope
+                                callActivity: sample.activity, dialReply: dialReply,
+                                pickerAvailable: dialReply == nil ? nil : true, selectedNumber: selectedNumber,
+                                callCounts: sample.counts)
+        answer = PhoneReadReply(bytes: try link.seal(reply), frame: reply, dialID: dial.id,
+                                countScope: frame.countScope)
         withdrawal = nil
         session = link
         lastSent = .now
+    }
+
+    private func receiveDial(_ request: CompanionDialRequest?, anchor: ContinuousClock.Instant,
+                             at now: ContinuousClock.Instant) -> CompanionDialReply {
+        let prior = dial.id
+        let response = dial.receive(request, anchor: anchor, at: now)
+        if let id = dial.id {
+            if prior == nil {
+                dialStatus = ""
+                dialTimer = Task { [weak self] in
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                        guard self?.validateDial(id) == true else { return }
+                    }
+                }
+            }
+            _ = validateDial(id)
+            return dial.state
+        }
+        if prior != nil { finishDial() }
+        return response
+    }
+
+    // This separate, strictly local observer exists only after the iPhone
+    // user requests a number. Sharing activity has its own independent grant.
+    private func beginDialObservation() {
+        let local = CXCallObserver()
+        dialObserver = local
+        local.setDelegate(self, queue: .main)
+    }
+
+    func startNumberPicker(_ id: UUID) {
+        guard dial.id == id, dial.picking == .offered, validateDial(id) else { return }
+        beginDialObservation()
+        dial.beginPicking(id, at: .now)
+        if dial.id == nil { finishDial() } else { _ = validateDial(id) }
+    }
+
+    func pickedNumber(_ result: PhoneNumberPicker.Result, for id: UUID) {
+        guard dial.id == id, dial.picking == .choosing, validateDial(id) else { return }
+        switch result {
+        case .cancelled: declineDial(id)
+        case .invalid: invalidNumber(id)
+        case .chosen(let raw, let kind):
+            dial.pick(id, number: raw, at: .now)
+            guard dial.picking == .preview else { invalidNumber(id); return }
+            selectedKind = kind
+            _ = validateDial(id)
+        }
+    }
+
+    private func invalidNumber(_ id: UUID) {
+        dial.cancel(id)
+        finishDial()
+        dialStatus = cabinText(
+            "This number cannot be shared. Emergency and short codes are blocked. Check the number and try again.",
+            "この番号は共有できません。緊急通報や短縮番号は扱えません。番号を確認してください。",
+            "无法共享此号码。紧急号码和短号码不可用。请检查号码。",
+            "無法分享此號碼。緊急號碼和短碼無法使用。請檢查號碼。")
+    }
+
+    func cancelPickerIfChanged(_ id: UUID) {
+        guard dial.id == id, dial.picking != nil else { return }
+        dial.cancel(id)
+        finishDial()
+    }
+
+    func shareNumber(_ number: String, for id: UUID) {
+        guard dial.id == id, dial.picking == .preview, dial.number == number, validateDial(id) else { return }
+        dial.share(id, number: number, at: .now)
+        if dial.id == nil { finishDial() }
+    }
+
+    func revealNumber(_ id: UUID) {
+        guard dial.id == id, dial.state == .waiting, dial.picking == nil, validateDial(id) else { return }
+        beginDialObservation()
+        dial.show(id, at: .now)
+        if dial.id == nil { finishDial() } else { _ = validateDial(id) }
+    }
+
+    func requestDialer(_ id: UUID, number: String) {
+        guard dial.id == id, dial.state == .reviewing, dial.number == number, validateDial(id) else { return }
+        dial.open(id, at: .now)
+        if dial.id == nil { finishDial() } else { _ = validateDial(id) }
+    }
+
+    func declineDial(_ id: UUID) {
+        guard dial.id == id else { return }
+        dial.cancel(id, declined: true)
+        finishDial()
+    }
+
+    func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        if dial.cancelForCallChange(from: callObserver, observing: dialObserver) { finishDial() }
+    }
+
+    private func validateDial(_ id: UUID) -> Bool {
+        guard dial.id == id else { return false }
+        let idle = dial.callsPermitDial(shared: observer?.calls.contains(where: { !$0.hasEnded }),
+                                        local: dialObserver?.calls.contains(where: { !$0.hasEnded }))
+        guard verifiedInForeground, manager?.state == .poweredOn, centralID != nil,
+              idle, dial.current(id, at: .now) else {
+            dial.cancel(id)
+            finishDial()
+            return false
+        }
+        if let number = dial.number {
+            guard let url = PhoneDestination.forCompanion(number)?.url, UIApplication.shared.canOpenURL(url) else {
+                dial.cancel(id)
+                finishDial()
+                return false
+            }
+        }
+        return true
+    }
+
+    private func openDialer(_ id: UUID) {
+        guard validateDial(id), let url = dial.consume(id, at: .now)?.url else {
+            finishDial()
+            return
+        }
+        finishDial()
+        dialStatus = cabinText("Asked iOS to open the dialer. No call is confirmed. Check before trying again.",
+                               "iOSに発信画面を依頼しました。発信したかは確認できません。再試行前に確認してください。",
+                               "已请求 iOS 打开拨号界面，无法确认是否已拨出。重试前请先检查。",
+                               "已要求 iOS 開啟撥號畫面，無法確認是否已撥出。再試前請先檢查。")
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+
+    private func finishDial() {
+        dialTimer?.cancel()
+        dialTimer = nil
+        dialObserver?.setDelegate(nil, queue: .main)
+        dialObserver = nil
+        selectedKind = nil
+        if answer?.requiresDial == true { answer = nil }
+        switch dial.state {
+        case .declined:
+            dialStatus = cabinText("Request cancelled on this iPhone.", "このiPhoneで依頼を取り消しました。",
+                                   "已在此 iPhone 上取消请求。", "已在這部 iPhone 上取消要求。")
+        case .expired:
+            dialStatus = cabinText("The request expired. The dialer was not opened.",
+                                   "確認期限が切れました。発信画面は開いていません。",
+                                   "请求已过期。未打开拨号界面。", "要求已過期。未開啟撥號畫面。")
+        default:
+            dialStatus = cabinText("The request ended. Check both devices before trying again.",
+                                   "確認を終了しました。再試行前に両方の端末を確認してください。",
+                                   "确认已结束。重试前请检查两台设备。", "確認已結束。再試前請檢查兩部裝置。")
+        }
+    }
+
+    func resetDial() {
+        if dial.id != nil { finishDial() }
+        dial = CompanionDialInbox()
+        if answer?.requiresDial == true { answer = nil }
+        dialStatus = ""
     }
 
     private var permissionStopped: String {
@@ -517,23 +775,133 @@ import UIKit
         case .waiting: return
         case .received(let receipt):
             lastReceipt = receipt
-            noteStatus = cabinText("Received on the iPad.", "iPadが受領しました。", "iPad 已接收。", "iPad 已接收。")
-        case .noReceipt: lastReceipt = nil
-        case .stopped: noteStatus = permissionStopped
-        case .expired: noteStatus = recoveryStopped
+            noteFeedback = recovering ? .recovered(outbox) : .receipts(confirmed: 1, unconfirmed: 0)
+        case .noReceipt:
+            lastReceipt = nil
+            noteFeedback = .recovered(outbox)
+        case .stopped: noteFeedback = .outcome(permissionStopped)
+        case .expired: noteFeedback = .outcome(recoveryStopped)
         }
         pending = nil
         queuedAt = nil
-        if recovering && outbox.unconfirmed > 0 {
-            let received = outbox.confirmed, missing = outbox.unconfirmed
-            noteStatus = cabinText(
-                "Received: \(received). Unconfirmed: \(missing). Check the iPad before resending.",
-                "受領済み\(received)件、受領未確認\(missing)件。再送前にiPadで確認してください。",
-                "已接收 \(received) 条，未确认 \(missing) 条。重发前请先检查 iPad。",
-                "已接收 \(received) 則，未確認 \(missing) 則。重傳前請先檢查 iPad。")
-        }
     }
 
     private var mayDeliver: Bool { live && allowsNotes }
+}
+
+/// The display only needs these four flags. The existing pause decision
+/// still depends solely on whether a call has not ended.
+protocol PhoneCallStatus {
+    var hasEnded: Bool { get }
+    var isOutgoing: Bool { get }
+    var hasConnected: Bool { get }
+    var isOnHold: Bool { get }
+}
+
+extension CXCall: PhoneCallStatus {}
+
+extension CompanionCallConsent {
+    @MainActor func observe<Call: PhoneCallStatus>(_ frame: NearbyFrame, verified: Bool,
+                                                   calls: @autoclosure () -> [Call]?)
+        -> (activity: Bool?, counts: CompanionCallCounts?) {
+        var detail: CompanionCallCounts?
+        let present = activity {
+            guard verified, frame.accepted, frame.pauseScope == scope, let list = calls() else { return nil }
+            if let request = frame.countScope, request == countScope {
+                var busy: Bool?
+                detail = counts {
+                    // Take one snapshot. Do not inspect extra properties of
+                    // an ended call or of any call without the second grant.
+                    var result = CompanionCallCounts()
+                    var found = false
+                    for call in list where !call.hasEnded {
+                        found = true
+                        result.observe(outgoing: call.isOutgoing, connected: call.hasConnected,
+                                       held: call.isOnHold, ended: false)
+                        if !result.sampled { break }
+                    }
+                    busy = found
+                    return result
+                }
+                if let busy { return busy }
+            }
+            return list.contains { !$0.hasEnded }
+        }
+        return (present, present == nil ? nil : detail)
+    }
+}
+
+extension CompanionDialInbox {
+    // Before the owner opts in, only an already permitted sample can
+    // block the offer. From selection onward require the local observer.
+    func callsPermitDial(shared: @autoclosure () -> Bool?, local: @autoclosure () -> Bool?) -> Bool {
+        if state == .waiting && (picking == nil || picking == .offered) { return shared() != true }
+        return local() == false
+    }
+
+    // A brief call can begin and end between samples. Only a callback
+    // from this request's observer retires its pending confirmation.
+    mutating func cancelForCallChange(from source: AnyObject, observing current: AnyObject?) -> Bool {
+        guard source === current, let id else { return false }
+        cancel(id)
+        return true
+    }
+}
+
+/// Bind the opaque bytes to their permissions for the lifetime of one
+/// Core Bluetooth read. Never retain the plaintext frame or the number.
+@MainActor final class PhoneReadReply {
+    private let bytes: Data
+    private let callScope: UUID?
+    private let countScope: UUID?
+    private var dialID: UUID?
+    private let includesNumber: Bool
+    private var permission: CompanionDialReply?
+    let includesActivity: Bool
+    let includesCounts: Bool
+    var requiresDial: Bool { permission != nil || includesNumber }
+
+    init(bytes: Data, frame: NearbyFrame?, dialID: UUID?, countScope: UUID? = nil) {
+        self.bytes = bytes
+        includesActivity = frame?.callActivity != nil
+        callScope = frame?.callActivity == nil ? nil : frame?.pauseScope
+        includesCounts = frame?.callCounts?.sampled == true
+        self.countScope = includesCounts ? countScope : nil
+        includesNumber = frame?.selectedNumber != nil
+        switch frame?.dialReply {
+        case .reveal, .open, .accepted: permission = frame?.dialReply
+        default: permission = nil
+        }
+        self.dialID = requiresDial ? dialID : nil
+    }
+
+    func respond(to peer: UUID, selected: UUID?, offset: Int, approvedScope: UUID?,
+                 approvedCountScope: UUID? = nil,
+                 validateDial: (UUID) -> Bool, send: (CBATTError.Code, Data?) -> Void) -> UUID? {
+        guard peer == selected, !includesActivity || (callScope != nil && callScope == approvedScope),
+              !includesCounts || (includesActivity && countScope != nil && countScope == approvedCountScope) else {
+            send(.readNotPermitted, nil)
+            return nil
+        }
+        guard (0...bytes.count).contains(offset) else {
+            send(.invalidOffset, nil)
+            return nil
+        }
+        if requiresDial {
+            guard let dialID, validateDial(dialID) else {
+                send(.readNotPermitted, nil)
+                return nil
+            }
+        }
+        // Recheck a selected number on every fragment. A launch request
+        // can leave here only once, after a successful read at offset zero.
+        let launch = offset == 0 && permission == .accepted ? dialID : nil
+        if offset == 0 {
+            permission = nil
+            if !includesNumber { dialID = nil }
+        }
+        send(.success, Data(bytes.dropFirst(offset)))
+        return launch
+    }
 }
 #endif

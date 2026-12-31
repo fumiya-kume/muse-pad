@@ -116,7 +116,10 @@ enum ReleaseCadence {
 enum ReleaseCatalog {
     static let repository = "fumiya-kume/muse-pad"
     static let page = "https://github.com/" + repository + "/releases"
-    static let endpoint = "https://api.github.com/repos/" + repository + "/releases?per_page=100"
+    private static let pageSize = 100
+    static let endpoint = "https://api.github.com/repos/" + repository + "/releases?per_page=\(pageSize)"
+    static let maximumBytes = 1_048_576
+    static let maximumPages = 8
 
     /// The publisher supplies a calendar date. Format that day for the
     /// viewer without applying a time zone offset or changing wire fields.
@@ -146,24 +149,112 @@ enum ReleaseCatalog {
         let body: String?
     }
 
+    /// Interpret only page numbers from the publisher's Link field. The
+    /// request URL is always constructed locally, including for numeric
+    /// repository aliases that can appear in pagination metadata.
+    private static func pagination(_ field: String?, number: Int) throws -> [String: Int] {
+        guard let field else { return [:] }
+        let invalid = RoomFailure("Invalid release pagination")
+        guard field.utf8.count <= 4096 else { throw invalid }
+        var pages = [String: Int]()
+        for part in field.split(separator: ",", omittingEmptySubsequences: false) {
+            let item = part.trimmingCharacters(in: .whitespaces)
+            guard item.first == "<", let end = item.firstIndex(of: ">"),
+                  let target = URLComponents(string: String(item[..<end].dropFirst())),
+                  target.scheme == "https", target.host == "api.github.com", target.port == nil,
+                  target.user == nil, target.password == nil, target.fragment == nil,
+                  let query = target.queryItems, query.count == 2,
+                  query.contains(URLQueryItem(name: "per_page", value: String(pageSize))),
+                  let raw = query.first(where: { $0.name == "page" })?.value,
+                  let index = Int(raw), String(index) == raw, (1...maximumPages).contains(index)
+            else { throw invalid }
+            let path = target.percentEncodedPath
+            let components = path.split(separator: "/", omittingEmptySubsequences: false)
+            let numeric = components.count == 4 && components[0].isEmpty && components[1] == "repositories" &&
+                !components[2].isEmpty && components[2].utf8.allSatisfy { (48...57).contains($0) } &&
+                components[3] == "releases"
+            guard path.lowercased() == "/repos/\(repository)/releases" || numeric else { throw invalid }
+            let parameter = item[item.index(after: end)...].filter { $0 != " " && $0 != "\t" }.lowercased()
+            guard let relation = ["first", "prev", "next", "last"].first(where: {
+                parameter == ";rel=\"\($0)\"" || parameter == ";rel=\($0)"
+            }), pages[relation] == nil else { throw invalid }
+            pages[relation] = index
+        }
+        guard pages["first"].map({ $0 == 1 }) != false,
+              pages["prev"].map({ $0 == number - 1 }) != false,
+              pages["next"].map({ $0 == number + 1 }) != false,
+              pages["last"].map({ $0 >= number }) != false else { throw invalid }
+        return pages
+    }
+
+    /// Nothing can consume a partial history. The page count and byte
+    /// budget cover the entire lookup, including drafts and prereleases.
+    struct Scan {
+        private var number = 1
+        private var last: Int?
+        private var promised = false
+        private var published = false
+        private var seen = Set<String>()
+        private var builds = [CabinVersion: PublishedBuild]()
+        private(set) var remaining = maximumBytes
+
+        var url: URL? {
+            guard (1...maximumPages).contains(number) else { return nil }
+            return URL(string: number == 1 ? endpoint : endpoint + "&page=\(number)")
+        }
+
+        mutating func include(_ bytes: Data, link: String?) throws -> [PublishedBuild]? {
+            let invalid = RoomFailure("Incomplete release catalog")
+            let current = number
+            number = 0 // A failure retires the whole scan.
+            guard (1...maximumPages).contains(current), bytes.count <= remaining else { throw invalid }
+            remaining -= bytes.count
+            let rows = try JSONDecoder().decode([Entry].self, from: bytes)
+            guard rows.count <= pageSize, !rows.isEmpty || !promised else { throw invalid }
+            let pages = try pagination(link, number: current)
+            if let reported = pages["last"] {
+                guard last == nil || last == reported else { throw invalid }
+                last = reported
+            }
+            let next = pages["next"] != nil
+            if let last {
+                guard current <= last, next == (current < last) else { throw invalid }
+            }
+            let time = ISO8601DateFormatter()
+            for row in rows {
+                // A shifted or repeated page cannot prove a complete read.
+                guard seen.insert(row.tag_name).inserted else { throw invalid }
+                guard !row.draft && !row.prerelease else { continue }
+                published = true
+                guard row.html_url == page + "/tag/" + row.tag_name else {
+                    if row.html_url.hasPrefix(page + "/") { throw invalid }
+                    continue
+                }
+                guard let value = CabinVersion(row.tag_name), let stamp = row.published_at,
+                      time.date(from: stamp) != nil else { throw invalid }
+                if builds[value] == nil {
+                    builds[value] = PublishedBuild(version: value, date: String(stamp.prefix(10)),
+                                                   notes: ReleaseNotes(row.body ?? ""))
+                }
+            }
+            // When there is no final-page indication, probe the fixed next
+            // page after a full response. An empty probe is legitimate only
+            // if the publisher did not advertise another page.
+            if next || (rows.count == pageSize && last == nil) {
+                guard !rows.isEmpty, current < maximumPages, remaining > 0 else { throw invalid }
+                number = current + 1
+                promised = next
+                return nil
+            }
+            guard !published || !builds.isEmpty else { throw invalid }
+            return builds.values.sorted { $0.version > $1.version }
+        }
+    }
+
     static func parse(_ bytes: Data) throws -> [PublishedBuild] {
-        guard bytes.count <= 1_048_576 else { throw RoomFailure("Release metadata too large") }
-        let entries = try JSONDecoder().decode([Entry].self, from: bytes)
-        let time = ISO8601DateFormatter()
-        var unique = Set<CabinVersion>()
-        var versions = [PublishedBuild]()
-        for row in entries where !row.draft && !row.prerelease {
-            guard let value = CabinVersion(row.tag_name),
-                  row.html_url == page + "/tag/" + row.tag_name,
-                  let stamp = row.published_at, time.date(from: stamp) != nil,
-                  unique.insert(value).inserted else { continue }
-            versions.append(PublishedBuild(version: value, date: String(stamp.prefix(10)),
-                                           notes: ReleaseNotes(row.body ?? "")))
-        }
-        if versions.isEmpty && entries.contains(where: { !$0.draft && !$0.prerelease }) {
-            throw RoomFailure("No recognized published versions")
-        }
-        return versions.sorted { $0.version > $1.version }
+        var scan = Scan()
+        guard let builds = try scan.include(bytes, link: nil) else { throw RoomFailure("Incomplete release catalog") }
+        return builds
     }
 
     static func history(_ versions: [PublishedBuild], exact: String?, since: String?) throws -> [PublishedBuild] {

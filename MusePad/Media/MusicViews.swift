@@ -52,12 +52,15 @@ struct MusicSettings: View {
                     if media.owner == nil { Text(cabinText("Pair Muse first.", "先にMuseを接続してください。",
                  "请先配对 Muse。", "請先配對 Muse。")) }
                 }
-                if let message = deck.accessProblem {
-                    Text(message).foregroundStyle(.secondary)
-                    if !deck.libraryPermitted, let url = URL(string: UIApplication.openSettingsURLString) {
-                        Button(cabinText("Open iPad Settings", "iPadの設定を開く",
-                 "打开 iPad 设置", "開啟 iPad 設定")) { openURL(url) }
-                    }
+                if let message = accessGuidance {
+                    Text(message)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                }
+                if deck.accessProblem != nil, !deck.libraryPermitted,
+                   let url = URL(string: UIApplication.openSettingsURLString) {
+                    Button(cabinText("Open iPad Settings", "iPadの設定を開く",
+                                    "打开 iPad 设置", "開啟 iPad 設定")) { openURL(url) }
                 }
             } header: {
                 Label(cabinText("Music on iPad", "iPadのミュージック",
@@ -96,6 +99,36 @@ struct MusicSettings: View {
             if !connected { cancelSelection() }
         }
         .onDisappear { deck.cancelConnection(); deck.cancelPreparation() }
+    }
+
+    // The last connection error can outlive a permission change in Settings.
+    // Reading the status never asks for access or opens the library.
+    private var accessGuidance: String? {
+        let reason: String
+        switch MPMediaLibrary.authorizationStatus() {
+        case .notDetermined: return nil
+        case .authorized: return media.choices.musicConnected ? deck.accessProblem : nil
+        case .denied:
+            reason = cabinText(
+                "Music access is off. To connect, allow Media & Apple Music for MusePad in iPad Settings.",
+                "ミュージックへのアクセスはオフです。接続するには、iPadの設定でMusePadに「メディアとApple Music」を許可してください。",
+                "音乐访问权限已关闭。如需连接，请在 iPad 设置中允许 MusePad 访问“媒体与 Apple Music”。",
+                "音樂取用權限已關閉。如需連接，請在 iPad 設定中允許 MusePad 取用「媒體與 Apple Music」。")
+        case .restricted:
+            reason = cabinText(
+                "This iPad restricts Music access. Check Screen Time or ask the administrator.",
+                "このiPadではミュージックへのアクセスが制限されています。スクリーンタイムの設定を確認するか、管理者にご相談ください。",
+                "此 iPad 限制了音乐访问。请检查“屏幕使用时间”设置或联系管理员。",
+                "此 iPad 限制了音樂取用權限。請檢查「螢幕使用時間」設定或聯絡管理員。")
+        @unknown default:
+            reason = cabinText("Music access is unavailable.", "ミュージックにアクセスできません。",
+                               "无法访问音乐。", "無法取用音樂。")
+        }
+        return reason + "\n" + cabinText(
+            "If available, play songs in Music and choose an output in Control Center. MusePad can’t show track details, control playback or adjust music volume separately.",
+            "ミュージックが使える場合は、そちらで再生し、コントロールセンターで出力先を選べます。MusePadでは曲情報の表示、再生操作、音楽だけの音量調整はできません。",
+            "如果可以使用“音乐”App，请在其中播放歌曲，并在控制中心选择输出设备。MusePad 无法显示歌曲信息、控制播放或单独调节音乐音量。",
+            "若可使用「音樂」App，請在其中播放歌曲，並在控制中心選擇輸出裝置。MusePad 無法顯示歌曲資訊、控制播放或單獨調整音樂音量。")
     }
 
     private var validSession: Bool {

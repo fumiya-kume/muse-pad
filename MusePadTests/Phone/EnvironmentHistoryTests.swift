@@ -156,6 +156,80 @@ final class EnvironmentHistoryTests: XCTestCase {
 }
 
 extension EnvironmentHistoryTests {
+    func testShortStartupClockAdvanceCannotEvictEitherLogAtTheDayBoundary() throws {
+        var original = EnvironmentHistory()
+        for index in 0..<144 {
+            let time = base.addingTimeInterval(Double(index * 600))
+            let entry = EnvironmentEntry(time: time, lightLux: 12.34, screen: 35, range: .away)
+            original.record(entry, now: time, stableClock: true, elapsed: 600)
+        }
+        let oldest = try XCTUnwrap(original.rows.first)
+        let boundary = base.addingTimeInterval(EnvironmentHistory.day)
+        XCTAssertEqual(original.rows.count, 144)
+
+        // The last sample was at 23h50. A restart with the clock eight
+        // minutes fast puts the first one-minute sample at 24h, although
+        // it is really only 23h52. Also cover a one-minute error where
+        // the incorrect entry is closer than the last correct sample.
+        for advance in [480.0, 60.0] {
+            var history = original
+            let wrong = EnvironmentEntry(time: boundary, lightLux: 99, screen: 88, range: .unknown)
+            history.record(wrong, now: boundary, stableClock: true, elapsed: 60)
+            XCTAssertFalse(history.rows.contains(oldest))
+            XCTAssertEqual(history.rows.last, wrong)
+            let bytes = try PropertyListEncoder().encode(history)
+            history = try PropertyListDecoder().decode(EnvironmentHistory.self, from: bytes)
+            let corrected = boundary.addingTimeInterval(-advance)
+            for nearby in [false, true] {
+                XCTAssertFalse(history.visible(at: boundary, proximity: nearby).contains(oldest))
+                XCTAssertEqual(history.visible(at: corrected, proximity: nearby), original.rows)
+                let log = history.result(at: corrected, logging: true, proximity: nearby, zone: utc)
+                XCTAssertEqual(log["count"] as? Int, 144)
+                let csv = try XCTUnwrap(log["csv"] as? String)
+                XCTAssertTrue(csv.contains(nearby ? "02-13 21:05,away," : "02-13 21:05,12.34,35"))
+                XCTAssertFalse(csv.contains(nearby ? "unknown" : ",99,88"))
+                XCTAssertEqual(Set(history.result(at: corrected, logging: false, proximity: nearby).keys), ["logging"])
+            }
+            var removed = history
+            removed.removeIlluminance()
+            let retained = removed.visible(at: corrected, proximity: false)
+            XCTAssertEqual(retained.count, 144)
+            XCTAssertTrue(retained.allSatisfy { $0.lightLux == nil && $0.screenPercent == 35 && $0.proximity == .away })
+
+            // A stable observation on the corrected clock must keep the
+            // original rows even if it is too soon to append another one.
+            history.record(.init(time: corrected, screen: 40, range: .away), now: corrected,
+                           stableClock: true, elapsed: 60)
+            XCTAssertEqual(history.rows, original.rows)
+            for nearby in [false, true] {
+                let expired = history.visible(at: boundary, proximity: nearby)
+                XCTAssertEqual(expired, Array(original.rows.dropFirst()))
+                XCTAssertFalse(expired.contains(wrong))
+            }
+        }
+    }
+
+    func testObservedExpiryNeedsNoClockRecoveryEvenWhenTheReadEndsAtTheBoundary() throws {
+        for elapsed in [600.0, 599.5] {
+            var history = EnvironmentHistory()
+            let oldest = EnvironmentEntry(time: base, lightLux: 0, screen: 0, range: .away)
+            history.record(oldest, now: base)
+            let boundary = base.addingTimeInterval(EnvironmentHistory.day)
+            let previous = boundary.addingTimeInterval(-600)
+            history.record(.init(time: previous, screen: 30, range: .unknown), now: previous)
+            let measured = previous.addingTimeInterval(elapsed)
+            history.record(.init(time: measured, screen: 40, range: .unknown), now: boundary,
+                           stableClock: true, elapsed: elapsed)
+            let saved = try JSONEncoder().encode(history)
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+            XCTAssertNil(fields["prior"])
+            XCTAssertEqual(history.rows.count, 2)
+            for nearby in [false, true] {
+                XCTAssertFalse(history.visible(at: previous, proximity: nearby).contains(oldest))
+            }
+        }
+    }
+
     func testLargeStartupDateErrorCannotEvictTheExistingWindowOrBlockCorrectedMeasurements() throws {
         for direction in [-1.0, 1.0] {
             var history = EnvironmentHistory()

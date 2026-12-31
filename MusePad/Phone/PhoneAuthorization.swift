@@ -136,7 +136,16 @@ struct PhoneReview: Identifiable {
 }
 
 enum PhoneAnswer: Equatable {
-    case once, ongoing, dial(PhoneChoice), declined, timeout, cancelled
+    case once, ongoing, dial(PhoneChoice), declined, timeout, cancelled, companion, unconfirmed
+
+    init(receipt: CompanionDialOffer.Receipt) {
+        switch receipt {
+        case .received: self = .companion
+        case .declined: self = .declined
+        case .expired: self = .timeout
+        case .unknown: self = .unconfirmed
+        }
+    }
 }
 
 /// Remember only the final destination shown on a remote dial card. Name
@@ -153,7 +162,10 @@ struct PhoneDialRefusals {
 
     mutating func record(_ answer: PhoneAnswer, for review: PhoneReview,
                          at now: ContinuousClock.Instant = .now) {
-        guard answer == .declined || answer == .timeout, case .call? = review.operation,
+        // A lost receipt can mean iOS already opened the dialer. Suppress
+        // another remote prompt for that exact number just as for a refusal.
+        guard answer == .declined || answer == .timeout || answer == .unconfirmed || answer == .companion,
+              case .call? = review.operation,
               review.choices.count == 1, let choice = review.choices.first else { return }
         let numbers = PhoneDestination.keys(choice.destination.number)
         entries.removeAll { $0.until <= now || !$0.numbers.isDisjoint(with: numbers) }
@@ -175,7 +187,7 @@ extension PhonePermissions {
         case .declined, .timeout: self[scope] = .blocked
         case .ongoing:
             if self[scope] == .ask { self[scope] = .ongoing }
-        case .once, .cancelled, .dial: break
+        case .once, .cancelled, .dial, .companion, .unconfirmed: break
         }
     }
 }

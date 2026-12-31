@@ -98,15 +98,35 @@ struct NearbyFrame: Codable, Equatable {
     // its explicitly approved response may carry the current activity bit.
     var pauseScope: UUID?
     var callActivity: Bool?
+    var dialRequest: CompanionDialRequest?
+    var dialReply: CompanionDialReply?
+    var pickerAvailable: Bool?
+    var selectedNumber: String?
+    // The single response is bound to its poll. Only the iPad sends the
+    // separate count request ID. A legacy peer can ignore it safely.
+    var countScope: UUID?
+    var callCounts: CompanionCallCounts?
 
     enum CodingKeys: String, CodingKey {
         case accepted = "a", acceptsNotes = "b", note = "n", receipt = "r", withdrawn = "w", noteScope = "s"
-        case pauseScope = "p", callActivity = "c"
+        case pauseScope = "p", callActivity = "c", dialRequest = "d", dialReply = "h"
+        case pickerAvailable = "k", selectedNumber = "u", countScope = "q", callCounts = "g"
     }
 
     func valid(fromTablet: Bool) -> Bool {
+        if let dialRequest, !accepted || !fromTablet || !dialRequest.valid { return false }
+        if dialReply != nil && (!accepted || fromTablet) { return false }
+        if pickerAvailable != nil && (pickerAvailable != true || dialReply == nil) { return false }
+        if dialReply == .selected {
+            guard pickerAvailable == true, let selectedNumber,
+                  PhoneDestination.forCompanion(selectedNumber) != nil else { return false }
+        } else if selectedNumber != nil { return false }
         if pauseScope != nil && !accepted { return false }
         if callActivity != nil && (fromTablet || pauseScope == nil) { return false }
+        if let countScope, !fromTablet || pauseScope == nil || countScope == pauseScope { return false }
+        if let callCounts {
+            guard let callActivity, callCounts.matches(activity: callActivity) else { return false }
+        }
         if noteScope != nil && (!fromTablet || !acceptsNotes) { return false }
         if !accepted && (acceptsNotes || note != nil || receipt != nil || withdrawn != nil) { return false }
         if fromTablet { return note == nil && withdrawn == nil }

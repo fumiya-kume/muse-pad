@@ -164,6 +164,9 @@ struct PhoneRingCard: View {
                         Text(cabinText("Use the calling app for controls. Hiding this card leaves the call unchanged.",
                                        "操作は通話アプリで行ってください。カードを隠しても通話には影響しません。",
                                   "请在通话应用中操作。隐藏此卡片不会影响通话。", "請在通話 App 中操作。隱藏此卡片不會影響通話。"))
+                        if event.event.connected && !event.event.held {
+                            PhoneCallNoteComposer(phone: phone, call: event.id)
+                        }
                         Button { phone.dismissCall(event.id) } label: {
                             Label(cabinText("Hide this card", "このカードを隠す", "隐藏此卡片", "隱藏此卡片"), systemImage: "eye.slash")
                                 .frame(maxWidth: .infinity, minHeight: 44)
@@ -218,8 +221,23 @@ struct PhoneDecisionPanel: View {
                         requestTimer
                     }
                 }
-                if !question.local, let status = phone.voiceEvent { voiceHint(status) }
-                if question.locked {
+                if !question.local, phone.dialJob == nil, let status = phone.voiceEvent { voiceHint(status) }
+                if let job = phone.dialJob, job.source.review == question.id {
+                    if job.offer.awaitingReceipt {
+                        ProgressView(cabinText("Waiting for iPhone confirmation…", "iPhoneからの確認待ち…",
+                                               "正在等待 iPhone 确认…", "正在等候 iPhone 確認…"))
+                        Text(cabinText(
+                            "The final step can no longer be cancelled here. Check the iPhone. Do not repeat the request.",
+                            "最終操作はこの画面から取り消せません。依頼を繰り返さず、iPhoneを確認してください。",
+                            "无法在此处取消最后一步。请检查 iPhone，不要重复请求。",
+                            "無法在此處取消最後一步。請檢查 iPhone，請勿重複要求。"))
+                            .accessibilityIdentifier("phone.companion.receipt")
+                    } else if job.offer.picksNumber {
+                        CompanionSelectionPanel(phone: phone, job: job)
+                    } else {
+                        CompanionDialWaiting()
+                    }
+                } else if question.locked {
                     Text(cabinText("Verify access before reviewing private details. This does not approve the request.",
                                    "個人情報の表示には本人確認が必要です。本人確認だけでは依頼を許可しません。",
                               "请先验证身份再查看私人信息。验证不会批准此请求。", "請先驗證身分再查看私人資訊。驗證不會核准此要求。"))
@@ -243,23 +261,25 @@ struct PhoneDecisionPanel: View {
         // Refusal must remain reachable without scrolling past long privacy
         // notices, candidate lists or large text in the available 40 seconds.
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            Button(role: .cancel) { phone.answer(.declined, id: question.id) } label: {
-                Text(question.local ? cabinText("Cancel", "キャンセル", "取消", "取消") : cabinText("Decline", "拒否", "拒绝", "拒絕"))
-                    .frame(maxWidth: .infinity, minHeight: 44)
+            if phone.dialJob?.offer.awaitingReceipt != true {
+                Button(role: .cancel) { phone.answer(.declined, id: question.id) } label: {
+                    Text(question.local ? cabinText("Cancel", "キャンセル", "取消", "取消") : cabinText("Decline", "拒否", "拒绝", "拒絕"))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityIdentifier("phone.cancel")
+                .disabled(phone.verificationPending)
+                .padding(.horizontal, 22)
+                .padding(.vertical, 8)
+                .background(.regularMaterial)
             }
-            .buttonStyle(.bordered)
-            .keyboardShortcut(.cancelAction)
-            .accessibilityIdentifier("phone.cancel")
-            .disabled(phone.verificationPending)
-            .padding(.horizontal, 22)
-            .padding(.vertical, 8)
-            .background(.regularMaterial)
         }
         .privacySensitive()
     }
 
     private var requestTitle: some View {
-        Label(heading, systemImage: question.choices.isEmpty ? "hand.raised.fill" : "phone.arrow.up.right")
+        Label(heading, systemImage: question.operation?.readScope == nil ? "phone.arrow.up.right" : "hand.raised.fill")
             .font(.title3.bold()).fixedSize(horizontal: false, vertical: true)
     }
 
@@ -427,7 +447,7 @@ struct PhoneDecisionPanel: View {
         if let choice {
             if phone.available(choice) {
                 Button { phone.answer(.dial(choice), id: question.id) } label: {
-                    Label(cabinText("Open system dialer", "システムの発信画面を開く", "打开系统拨号界面", "開啟系統撥號畫面"), systemImage: "phone")
+                    Label(cabinText("Open dialer on iPad", "iPadで発信画面を開く", "在 iPad 上打开拨号界面", "在 iPad 上開啟撥號畫面"), systemImage: "phone")
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
@@ -436,8 +456,11 @@ struct PhoneDecisionPanel: View {
             } else if phone.archive.preferences.systemDialing == false {
                 Text(cabinText("System handoff is off in Phone settings.", "「スマートフォン」設定で発信の引き継ぎがオフになっています。",
                                "已在“手机”设置中关闭系统拨号。", "已在「手機」設定中關閉系統撥號。")).font(.callout)
-            } else {
+            } else if phone.companionOption(choice) == nil {
                 Text(phone.handoffUnavailable).font(.callout)
+            }
+            if let source = phone.companionOption(choice), source.review == question.id {
+                CompanionDialButton(phone: phone, source: source, choice: choice)
             }
         }
         Text(cabinText("For emergencies use your phone’s emergency controls directly.",

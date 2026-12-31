@@ -52,6 +52,130 @@ final class LightMeterTests: XCTestCase {
         guard check() else { throw MeterIssue.timeout }
     }
 
+    @MainActor func testCrowdedScanCanFindTheThirtyThirdDeviceWithoutTestingOrRegisteringOthers() async throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        phone.enterSettings()
+        defer { phone.leaveSettings(); withExtendedLifetime(bus) {} }
+        let meter = phone.environment.meter
+        let devices = try (1...67).map { index in
+            let suffix = String(format: "%012X", UInt32(index))
+            let id = try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-" + suffix))
+            return MeterOption(id: id, advertised: index == 33 ? "Desk Light" : nil)
+        }
+        let target = devices[32]
+        var scans = 0
+        var reads = [UUID]()
+        meter.discover = { [weak meter] permitted, found in
+            scans += 1
+            XCTAssertTrue(permitted())
+            let order = scans.isMultiple(of: 2) ? Array(devices.reversed()) : devices
+            for device in order {
+                found(device)
+                found(device)
+                XCTAssertLessThanOrEqual(meter?.options.count ?? 33, 32)
+            }
+        }
+        phone.environment.source.meterAllowed = { true }
+        phone.environment.source.measure = { id, _, permitted in
+            reads.append(id)
+            return MeterReading(amount: try XCTUnwrap(Illuminance(lux: 21.03)), valid: permitted, close: {})
+        }
+
+        meter.scan(phone)
+        try await waitForMeter { !meter.scanning }
+        XCTAssertEqual(meter.options, Array(devices.prefix(32)))
+        XCTAssertTrue(meter.hasMore)
+        meter.test(target, in: phone)
+        XCTAssertFalse(meter.testing)
+
+        // No filter is needed for unnamed devices. A fresh scan can
+        // report the devices in any order and still advance by one page.
+        meter.scan(phone, nextPage: true)
+        try await waitForMeter { !meter.scanning }
+        XCTAssertEqual(meter.options, Array(devices[32..<64]))
+        XCTAssertTrue(meter.hasMore)
+        meter.scan(phone, nextPage: true)
+        try await waitForMeter { !meter.scanning }
+        XCTAssertEqual(meter.options, Array(devices.suffix(3)))
+        XCTAssertFalse(meter.hasMore)
+        meter.scan(phone, nextPage: true)
+        XCTAssertFalse(meter.scanning)
+        XCTAssertEqual(scans, 3)
+
+        // Narrowing the search clears the previous list. A delayed tap
+        // on a device from that list cannot start a connection.
+        meter.setFilter("  desk  ", in: phone)
+        XCTAssertTrue(meter.options.isEmpty)
+        meter.test(devices[66], in: phone)
+        XCTAssertFalse(meter.testing)
+        meter.scan(phone)
+        try await waitForMeter { !meter.scanning }
+        XCTAssertEqual(meter.options, [target])
+        XCTAssertFalse(meter.hasMore)
+        XCTAssertEqual(scans, 4)
+        XCTAssertTrue(reads.isEmpty)
+        XCTAssertNil(source.record?.lightSensor)
+        meter.test(target, in: phone)
+        try await waitForMeter { meter.review != nil }
+        XCTAssertEqual(reads, [target.id])
+        XCTAssertTrue(meter.options.isEmpty)
+        XCTAssertTrue(meter.filter.isEmpty)
+        XCTAssertNil(source.record?.lightSensor)
+        let review = try XCTUnwrap(meter.review)
+        XCTAssertEqual(review.option, target)
+        meter.use(review.id, in: phone)
+        XCTAssertEqual(source.record?.lightSensor, target.id)
+        XCTAssertNil(meter.review)
+    }
+
+    @MainActor func testMeterSearchUsesOnlyThisVisitAndRetiresOldDiscoveries() async throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        defer { withExtendedLifetime(bus) {} }
+        let meter = phone.environment.meter
+        let id = try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000ABCDEF"))
+        let target = MeterOption(id: id, advertised: nil)
+        let otherID = try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000012"))
+        let other = MeterOption(id: otherID, advertised: "Desk")
+        var stale: (@MainActor (MeterOption) -> Void)?
+        var scans = 0
+        meter.discover = { _, found in
+            scans += 1
+            if scans == 1 {
+                stale = found
+                found(other)
+            } else {
+                stale?(target)
+                found(other)
+            }
+        }
+        meter.setFilter("Desk", in: phone)
+        XCTAssertTrue(meter.filter.isEmpty)
+        phone.enterSettings()
+        meter.setFilter("Desk", in: phone)
+        meter.scan(phone)
+        try await waitForMeter { !meter.scanning }
+        XCTAssertEqual(meter.options, [other])
+        meter.setFilter("abcdef", in: phone)
+        meter.scan(phone)
+        try await waitForMeter { !meter.scanning }
+        XCTAssertTrue(meter.options.isEmpty)
+        XCTAssertEqual(meter.failure, .missing)
+        meter.discover = { _, found in found(target) }
+        meter.scan(phone)
+        try await waitForMeter { !meter.scanning }
+        XCTAssertEqual(meter.options, [target])
+        phone.leaveSettings()
+        stale?(target)
+        XCTAssertTrue(meter.filter.isEmpty)
+        XCTAssertTrue(meter.options.isEmpty)
+        XCTAssertFalse(meter.hasMore)
+        XCTAssertNil(meter.review)
+        XCTAssertNil(source.record?.lightSensor)
+        XCTAssertTrue(bus.lines.isEmpty)
+    }
+
     @MainActor func testOnlyExplicitSelectionAfterALiveTestCanChangeTheSource() async throws {
         let source = RegistrationFixture()
         source.record?.trust = nil

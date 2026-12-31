@@ -6,10 +6,14 @@ import Foundation
 @MainActor final class LinkChatReplay {
     private struct Chat {
         var retired = Set<LinkTurn.Reference>()
+        var consulted = Set<LinkTurn.Reference>()
         var requiresProof = false
     }
     private var chats = [UUID?: Chat]()
     private var untracked = false
+    private var interruptedMain = false
+    private var consultedSides = Set<LinkTurn.Reference>()
+    private var incompleteSides = false
     private var remainingCount: Int
     private var remainingBytes: Int
 
@@ -18,27 +22,83 @@ import Foundation
         remainingBytes = max(0, min(4_194_304, byteLimit))
     }
 
-    func turn(_ room: LinkDestination, receipt: LinkReceipt) -> LinkTurn {
-        let history = chats[room.id]
-        return LinkTurn(room: room, receipt: receipt, retired: history?.retired ?? [],
-                        requiresProof: history?.requiresProof ?? untracked)
+    func consultationFilter(for room: LinkDestination) -> LinkConsultationFilter {
+        LinkConsultationFilter(same: chats[room.id]?.consulted ?? [],
+                               sides: room.id == nil ? consultedSides : [],
+                               incompleteSides: room.id == nil && incompleteSides)
     }
 
-    fileprivate func remember(_ turn: LinkTurn, from offset: Int) {
-        let key = turn.room.id
-        guard !(chats[key]?.requiresProof ?? untracked) else { return }
-        for reference in turn.used.dropFirst(offset) {
-            if chats[key]?.retired.contains(reference) == true { continue }
-            let size = reference.byteCount
-            guard remainingCount > 0, remainingBytes >= size else {
-                requireProof(for: key)
-                return
-            }
-            chats[key, default: Chat()].retired.insert(reference)
+    func turn(_ room: LinkDestination, receipt: LinkReceipt) -> LinkTurn {
+        let history = chats[room.id]
+        let requireProof = room.id == nil ? interruptedMain : (history?.requiresProof ?? untracked)
+        return LinkTurn(room: room, receipt: receipt, retired: history?.retired ?? [],
+                        requiresProof: requireProof, consultations: consultationFilter(for: room))
+    }
+
+    /// A later subscription must not treat an unattributed private reply
+    /// from an interrupted request as the answer to an ordinary message.
+    fileprivate func incompleteConsultation(_ destination: LinkDestination) {
+        guard let id = destination.id else { interruptedMain = true; return }
+        if chats[id] == nil {
+            guard remainingCount > 0 else { untracked = true; return }
             remainingCount -= 1
-            remainingBytes -= size
+            chats[id] = Chat()
         }
-        if turn.trackingIncomplete { requireProof(for: key) }
+        requireProof(for: id)
+    }
+
+    /// The reply can be shown to the owner even if retaining its opaque
+    /// IDs would exceed the replay budget. Do not trust implicit replies
+    /// in that chat if we can no longer suppress its repeated rows.
+    fileprivate func completedConsultation(_ destination: LinkDestination) {
+        if destination.id == nil, chats[nil]?.requiresProof ?? untracked { interruptedMain = true }
+    }
+
+    private func reserve(_ reference: LinkTurn.Reference) -> Bool {
+        let size = reference.byteCount
+        guard remainingCount > 0, remainingBytes >= size else { return false }
+        remainingCount -= 1
+        remainingBytes -= size
+        return true
+    }
+
+    /// Keep bindings learned on a later subscription in the same bounded
+    /// owner history. They indicate another route, not retired Main rows.
+    func rememberAliases(_ filter: LinkConsultationFilter, after offset: inout Int) {
+        if filter.incompleteSides { incompleteSides = true }
+        guard offset < filter.learned.count else { return }
+        defer { offset = filter.learned.count }
+        for reference in filter.learned.dropFirst(offset) where !consultedSides.contains(reference) {
+            guard reserve(reference) else { incompleteSides = true; return }
+            consultedSides.insert(reference)
+        }
+    }
+
+    fileprivate func remember(_ turn: LinkTurn, from offset: Int, consultation: Bool) {
+        let key = turn.room.id
+        // A previous interruption can require ancestry in this chat. We
+        // still need to identify this consultation on a later Main stream.
+        guard consultation || !(chats[key]?.requiresProof ?? untracked) else { return }
+        for reference in turn.used.dropFirst(offset) {
+            if chats[key]?.retired.contains(reference) != true {
+                guard reserve(reference) else {
+                    if consultation && key != nil { incompleteSides = true }
+                    requireProof(for: key)
+                    return
+                }
+                chats[key, default: Chat()].retired.insert(reference)
+            }
+            // These indexes contain only references charged to the same
+            // bounded history above. They never include message bodies.
+            if consultation {
+                chats[key]?.consulted.insert(reference)
+                if key != nil { consultedSides.insert(reference) }
+            }
+        }
+        if turn.trackingIncomplete {
+            if consultation && key != nil { incompleteSides = true }
+            requireProof(for: key)
+        }
     }
 
     // Never turn a forgotten ID into a new answer. Once a chat has an
@@ -47,6 +107,79 @@ import Foundation
     private func requireProof(for key: UUID?) {
         if chats[key] == nil { untracked = true }
         else { chats[key]?.requiresProof = true }
+    }
+}
+
+/// The request is single-use even if a service reconnects while the
+/// owner is deciding what to do about an unconfirmed delivery.
+enum LinkConsultationOutcome: Equatable {
+    case notSent
+    case unconfirmed
+    case accepted(String?)
+}
+
+@MainActor final class LinkConsultation {
+    let owner: String
+    let destination: LinkDestination
+    private let text: String
+    private let visible: @MainActor () -> Bool
+    private(set) var outcome = LinkConsultationOutcome.notSent
+    private var used = false
+    private var revoked = false
+
+    init(owner: String, destination: LinkDestination, text: String,
+         visible: @escaping @MainActor () -> Bool) {
+        self.owner = owner
+        self.destination = destination
+        self.text = text
+        self.visible = visible
+    }
+
+    func cancel() { revoked = true }
+    var permitted: Bool {
+        if !revoked && !visible() { revoked = true }
+        return !revoked && !Task.isCancelled
+    }
+
+    /// There is no attachment, spoken output, automatic retry, room transcript
+    /// or notification. Only opaque replay identifiers join the shared filter.
+    func deliver(using client: LinkChatClient, replay: LinkChatReplay,
+                 authorized: @escaping @MainActor () -> Bool) async {
+        guard !used else { return }
+        used = true
+        let allowed = { [weak self] in
+            guard let self, self.permitted, authorized() else { return false }
+            return true
+        }
+        guard !owner.isEmpty, destination.valid, allowed() else { return }
+        let admission = LinkMultiplexer.Admission { [weak self] in
+            try LinkMultiplexer.Admission.atHandoff { current in
+                guard let self, current(), allowed() else { throw LinkFailure.refused }
+                self.outcome = .unconfirmed
+            }
+        }
+        let post = LinkPost(destination: destination, text: text)
+        do {
+            let (receipt, source) = try await client.post(post, creating: false, authorized: allowed,
+                                                          admission: admission)
+            outcome = .accepted(nil)
+            guard let source else { replay.incompleteConsultation(destination); return }
+            defer { source.stream.cancel() }
+            guard allowed() else { throw CancellationError() }
+            let start = replay.turn(destination, receipt: receipt)
+            let result = try await client.replies(start, stream: source, replay: replay, consultation: true) { _ in
+                guard allowed() else { throw CancellationError() }
+            }
+            guard allowed() else { throw CancellationError() }
+            let reply = result.rows.filter(\.final).map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n")
+            if reply.isEmpty { replay.incompleteConsultation(destination) }
+            else {
+                replay.completedConsultation(destination)
+                outcome = .accepted(reply)
+            }
+        } catch {
+            if admission.started { replay.incompleteConsultation(destination) }
+        }
     }
 }
 
@@ -176,6 +309,7 @@ private struct LinkGreetingSaveFailure: Error {}
 @MainActor struct LinkChatClient {
     let mux: LinkMultiplexer
     let node: String
+    var history: LinkChatReplay? = nil
 
     struct Subscription {
         let stream: LinkStream
@@ -278,14 +412,16 @@ private struct LinkGreetingSaveFailure: Error {}
     }
 
     func replies(_ initial: LinkTurn, stream: Subscription, replay: LinkChatReplay? = nil,
-                 changed: (LinkTurn) throws -> Void) async throws -> LinkTurn {
+                 consultation: Bool = false, changed: (LinkTurn) throws -> Void) async throws -> LinkTurn {
         var current = initial
         var remembered = 0
+        var learned = 0
         var lines = LinkLines()
         let deadline = Date().addingTimeInterval(120)
         var next: Data? = stream.initial
         defer {
-            replay?.remember(current, from: remembered)
+            replay?.rememberAliases(current.consultations, after: &learned)
+            replay?.remember(current, from: remembered, consultation: consultation)
             stream.stream.cancel()
         }
         while true {
@@ -296,7 +432,8 @@ private struct LinkGreetingSaveFailure: Error {}
                 if let event = LinkChatEvent(line) { try current.receive(event) }
             }
             if !decoded.isEmpty {
-                replay?.remember(current, from: remembered)
+                replay?.rememberAliases(current.consultations, after: &learned)
+                replay?.remember(current, from: remembered, consultation: consultation)
                 remembered = current.used.count
                 try changed(current)
             }
@@ -586,6 +723,9 @@ extension MuseLink: LinkChatHost {}
             guard let self else { throw LinkFailure.closed }
             try await self.send(text: text)
         }
+        bus.sendConsultation = { [weak self] request in
+            await self?.consult(request)
+        }
         bus.sendWakeText = { [weak self] text, allowed in
             guard let self else { throw LinkFailure.closed }
             try await self.send(text: text, uploadAllowed: { allowed() })
@@ -736,7 +876,7 @@ extension MuseLink: LinkChatHost {}
     func client() throws -> LinkChatClient {
         guard scope != nil, owner?.scope == scope, let mux = owner?.registered,
               let node = owner?.authority?.entry.account?.node else { throw LinkFailure.closed }
-        return LinkChatClient(mux: mux, node: node)
+        return LinkChatClient(mux: mux, node: node, history: replay)
     }
 
     private func trainingTarget() throws -> LinkTrainingTarget {
@@ -931,6 +1071,41 @@ extension MuseLink: LinkChatHost {}
                   self.bus?.link.activeChat == nil else { return false }
             return (try? self.destination()) == recipient
         }, progress: progress)
+    }
+
+    /// The owner may choose a saved destination other than the room's
+    /// current chat. Validate its full identity without changing selection.
+    private func consult(_ request: LinkConsultation) async {
+        guard request.permitted, let bus, let scope, scope == request.owner,
+              !bus.link.sending, let permission = try? bus.chatPermission(),
+              let api = try? client(), let book = validatedBook(for: scope),
+              bus.link.chatDestinations == book.all, book.all.contains(request.destination),
+              let selection = bus.link.verifiedChatSelection else { return }
+        let epoch = generation
+        let revision = selectionRevision
+        let destinations = book.all
+        let chatGeneration = bus.link.chatGeneration
+        let allowed = { [weak self, weak bus] in
+            guard let self, let bus, permission(), self.generation == epoch, self.selectionRevision == revision,
+                  self.owner?.registered === api.mux, self.owner?.scope == scope, self.scope == scope,
+                  bus.link.verifiedMediaOwner == scope, bus.link.status == .ready,
+                  bus.link.chatGeneration == chatGeneration, bus.link.verifiedChatSelection == selection,
+                  bus.link.chatDestinations == destinations, bus.link.activeChat == nil, !bus.link.chatCreating,
+                  !bus.phoneBusy, !bus.phoneCardVisible, !bus.phonePromptVisible, !bus.browserVisible,
+                  !bus.trainingVisible, !bus.media.inCall, !bus.media.noteRecording, !bus.media.capturing,
+                  bus.media.invitation == nil else { return false }
+            let state = bus.conditions
+            return state.owner == scope && state.authorized && state.modal && state.foreground && state.ready &&
+                !state.phoneBusy && !state.inCall && !state.pendingDecision && !state.manualRest && !state.autoRest
+        }
+        let key = request.destination.thread ?? "Main"
+        guard allowed(), busy.insert(key).inserted else { return }
+        defer {
+            if generation == epoch { busy.remove(key); bus.link.sending = false }
+        }
+        stopSpeech()
+        bus.link.sending = true
+        await request.deliver(using: api, replay: replay, authorized: allowed)
     }
 
     private func presentation() throws -> LinkChatPresentation {

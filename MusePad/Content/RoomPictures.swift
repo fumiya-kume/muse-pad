@@ -190,8 +190,9 @@ enum RoomPictures {
     static func inspectVideo(_ url: URL, bytes: Data, id: UUID) async throws -> RoomAsset {
         try SpaceInput.checkSize(bytes, max: 24 * SpaceInput.mib)
         // Only ISO media containers, never playlist or remote reference assets.
-        guard url.isFileURL, bytes.count >= 16, bytes.dropFirst(4).prefix(4).elementsEqual("ftyp".utf8)
-        else { throw SpaceInput.unsupported }
+        guard url.isFileURL else { throw SpaceInput.unsupported }
+        guard bytes.count >= 16, bytes.dropFirst(4).prefix(4).elementsEqual("ftyp".utf8)
+        else { throw SpaceInput.unsupportedMovie }
         do {
             let asset = movie(url)
             let (duration, playable) = try await asset.load(.duration, .isPlayable)

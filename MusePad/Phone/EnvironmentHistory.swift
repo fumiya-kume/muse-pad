@@ -140,9 +140,19 @@ struct EnvironmentHistory: Codable, Equatable, Sendable {
 
     private func recovery(at date: Date, measured: Bool = false) -> Int? {
         var distance = min(Self.day, rows.last.map { abs(date.timeIntervalSince($0.time)) } ?? Self.day)
+        // A short correction can leave the suspect sample closer than
+        // the last real one. When both windows share the last reading at
+        // or before the corrected time, prefer its intact prefix.
+        let anchor = rows.last.flatMap { latest in
+            latest.time > date ? rows.last(where: { $0.time <= date }) : nil
+        }
         var best: Int?
         for (index, window) in windows.enumerated() {
             guard measured || window.requiresMeasurement != true, let last = window.rows.last else { continue }
+            if let anchor, anchor == last, let first = rows.first,
+               window.rows.contains(where: { $0.time < first.time && date < $0.expiry }) {
+                return index
+            }
             let gap = abs(date.timeIntervalSince(last.time))
             if gap < distance {
                 distance = gap
@@ -211,10 +221,15 @@ struct EnvironmentHistory: Codable, Equatable, Sendable {
                 rows = []
             } else if gap < 580 {
                 return
-            } else if stableClock, gap - elapsed > 580 {
-                // A shorter clock error can still push the oldest rows
-                // beyond the wall-clock limit before their actual expiry.
-                preserveCurrentWindow()
+            } else if stableClock {
+                // Even a jump smaller than a sample interval can cross
+                // an entry's 24-hour expiry. Keep the same
+                // bounded recovery window if wall time alone would evict
+                // a reading. It stays hidden until the clock is corrected.
+                let observed = last.time.addingTimeInterval(elapsed + now.timeIntervalSince(entry.time))
+                if gap - elapsed > 580 || rows.contains(where: { observed < $0.expiry && $0.expiry <= now }) {
+                    preserveCurrentWindow()
+                }
             }
         }
         ageWindows(by: remaining)

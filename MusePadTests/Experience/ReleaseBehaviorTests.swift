@@ -2,6 +2,120 @@ import Foundation
 import XCTest
 @testable import MusePad
 
+/// Synthetic metadata only. No session or network request is created.
+final class ReleasePaginationTests: XCTestCase {
+    private func catalog(_ numbers: ClosedRange<Int>, draft: Bool = false,
+                         date: String = "2026-03-12T12:00:00Z") throws -> Data {
+        let rows: [[String: Any]] = numbers.map { number in
+            ["tag_name": "v\(number)", "published_at": date,
+             "draft": draft, "prerelease": false,
+             "html_url": ReleaseCatalog.page + "/tag/v\(number)", "body": "Change \(number)"]
+        }
+        return try JSONSerialization.data(withJSONObject: rows)
+    }
+
+    private func relation(_ name: String, _ page: Int) -> String {
+        "<\(ReleaseCatalog.endpoint)&page=\(page)>; rel=\"\(name)\""
+    }
+
+    func testNoResultUntilAllPagesAreMergedAndSortedNumerically() throws {
+        var scan = ReleaseCatalog.Scan()
+        XCTAssertEqual(scan.url?.absoluteString, ReleaseCatalog.endpoint)
+        let numberRoute = "<https://api.github.com/repositories/123/releases?page=2&per_page=100>; rel=next"
+        let first = try catalog(2...101)
+        XCTAssertNil(try scan.include(first, link: numberRoute + ", " + relation("last", 3)))
+        XCTAssertEqual(scan.remaining, ReleaseCatalog.maximumBytes - first.count)
+        XCTAssertEqual(scan.url?.absoluteString, ReleaseCatalog.endpoint + "&page=2")
+        XCTAssertNil(try scan.include(catalog(1...1), link: relation("prev", 1) + ", " + relation("next", 3)))
+        XCTAssertEqual(scan.url?.absoluteString, ReleaseCatalog.endpoint + "&page=3")
+        let all = try XCTUnwrap(scan.include(catalog(102...102), link: relation("first", 1) + ", " + relation("prev", 2)))
+        XCTAssertNil(scan.url)
+        XCTAssertEqual(all.count, 102)
+        let report = ReleaseReport(current: "101", catalog: all)
+        XCTAssertEqual(report.status, .newer)
+        XCTAssertEqual(report.available?.id, "102.0.0")
+        XCTAssertEqual(try ReleaseCatalog.history(all, exact: "v1", since: nil).map(\.id), ["1.0.0"])
+        XCTAssertEqual(try ReleaseCatalog.history(all, exact: nil, since: "101").map(\.id), ["102.0.0"])
+        XCTAssertThrowsError(try scan.include(first, link: nil))
+    }
+
+    func testFullPagesCountUnpublishedEntriesAndRequireEvidenceOfCompletion() throws {
+        let full = try catalog(1...100, draft: true)
+        XCTAssertThrowsError(try ReleaseCatalog.parse(full))
+        var scan = ReleaseCatalog.Scan()
+        XCTAssertNil(try scan.include(full, link: nil))
+        let all = try XCTUnwrap(scan.include(catalog(101...101), link: nil))
+        XCTAssertEqual(all.map(\.id), ["101.0.0"])
+        var exact = ReleaseCatalog.Scan()
+        XCTAssertNil(try exact.include(catalog(1...100), link: nil))
+        XCTAssertEqual(try exact.include(Data("[]".utf8), link: nil)?.count, 100)
+        var final = ReleaseCatalog.Scan()
+        XCTAssertNil(try final.include(full, link: relation("next", 2) + ", " + relation("last", 2)))
+        XCTAssertEqual(try final.include(catalog(101...200), link: relation("prev", 1))?.count, 100)
+        XCTAssertNil(final.url)
+    }
+
+    func testAmbiguousOrForeignLinksRetireTheLookupWithoutFollowingAddresses() throws {
+        let first = try catalog(1...1)
+        let next = relation("next", 2)
+        for field in ["", "bad", relation("next", 3), relation("next", 1),
+                      relation("last", 3), next + ", " + next,
+                      next + ", " + relation("last", 1),
+                      next + ", " + relation("last", ReleaseCatalog.maximumPages + 1),
+                      next.replacingOccurrences(of: "api.github.com", with: "example.invalid"),
+                      next.replacingOccurrences(of: "https://", with: "http://"),
+                      next.replacingOccurrences(of: "/repos/", with: "/other/"),
+                      next.replacingOccurrences(of: "per_page=100", with: "per_page=50"),
+                      next.replacingOccurrences(of: "&page=2", with: "&page=2&page=3")] {
+            var scan = ReleaseCatalog.Scan()
+            XCTAssertThrowsError(try scan.include(first, link: field), field)
+            XCTAssertNil(scan.url)
+            XCTAssertThrowsError(try scan.include(first, link: nil))
+        }
+    }
+
+    func testMissingShiftedOrDamagedPagesNeverConfirmTheInstalledVersion() throws {
+        let first = try catalog(1...1)
+        let next = relation("next", 2) + ", " + relation("last", 2)
+        let later = try catalog(2...2)
+        let invalid = try catalog(2...2, date: "unknown")
+        let oversized = try catalog(2...102)
+        for bad in [Data("[]".utf8), Data("[".utf8), first, invalid, oversized] {
+            var scan = ReleaseCatalog.Scan()
+            XCTAssertNil(try scan.include(first, link: next))
+            XCTAssertThrowsError(try scan.include(bad, link: nil))
+            XCTAssertNil(scan.url)
+        }
+        var shifted = ReleaseCatalog.Scan()
+        XCTAssertNil(try shifted.include(first, link: next))
+        XCTAssertThrowsError(try shifted.include(later, link: relation("next", 3) + ", " + relation("last", 3)))
+        var incomplete = ReleaseCatalog.Scan()
+        XCTAssertNil(try incomplete.include(first, link: relation("next", 2) + ", " + relation("last", 3)))
+        XCTAssertThrowsError(try incomplete.include(later, link: nil))
+    }
+
+    func testPagesShareOneByteBudgetAndCannotContinueIndefinitely() throws {
+        var full = try catalog(1...1)
+        let last = try catalog(2...2)
+        full.append(Data(repeating: 32, count: 1_048_576 - full.count - last.count))
+        var exact = ReleaseCatalog.Scan()
+        XCTAssertNil(try exact.include(full, link: relation("next", 2)))
+        XCTAssertEqual(exact.remaining, last.count)
+        var overflow = exact
+        XCTAssertThrowsError(try overflow.include(last + Data([32]), link: nil))
+        XCTAssertNil(overflow.url)
+        XCTAssertEqual(try exact.include(last, link: nil)?.count, 2)
+        XCTAssertEqual(exact.remaining, 0)
+        var limited = ReleaseCatalog.Scan()
+        for number in 1..<ReleaseCatalog.maximumPages {
+            XCTAssertNil(try limited.include(catalog(number...number), link: relation("next", number + 1)))
+        }
+        let cap = ReleaseCatalog.maximumPages
+        XCTAssertThrowsError(try limited.include(catalog(cap...cap), link: relation("next", cap + 1)))
+        XCTAssertNil(limited.url)
+    }
+}
+
 final class ReleaseBehaviorTests: XCTestCase {
     func testCatalogAcceptsPublishedSameProductOnlyAndSortsNumerically() throws {
         func entry(_ version: String, draft: Bool = false, beta: Bool = false,

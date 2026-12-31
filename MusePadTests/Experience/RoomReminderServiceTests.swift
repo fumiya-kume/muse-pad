@@ -571,6 +571,102 @@ final class RoomReminderServiceTests: XCTestCase {
         }
     }
 
+    @MainActor private func backgroundTimer(_ center: Center, defaults: UserDefaults, manual: Bool = false)
+        async throws -> (RoomController, RoomReminder, RoomReminder, Date) {
+        let room = fixture(center, defaults: defaults)
+        let service = room.reminders
+        service.set(.timer, enabled: true)
+        await waitFor { service.choices[.timer] != nil && service.asking == nil }
+        service.set(.release, enabled: true)
+        await waitFor { center.scheduled.values.contains { $0.kind == .release } }
+        let daily = try XCTUnwrap(center.scheduled.values.first { $0.kind == .release })
+        room.closeOverlay()
+        room.sleep(manual: manual)
+        room.phaseChanged(.background, protectedData: true)
+
+        // Recreate the elapsed interval without waiting for a real timer.
+        // Only foreground restoration may process the expiry and wake the room.
+        let start = Date.now.addingTimeInterval(-600)
+        room.timer.start(at: start)
+        let end = try XCTUnwrap(room.timer.end)
+        let plan = RoomReminder.plan(service.choices, end: end, preparations: [], now: start)
+        let timer = try XCTUnwrap(plan.first { $0.kind == .timer })
+        XCTAssertFalse(room.expired)
+        XCTAssertEqual(room.resting, manual ? .manual : .automatic)
+        return (room, timer, daily, end)
+    }
+
+    @MainActor func testExpiredTimerTapOpensTheSameCardOnEitherSideOfForegroundRestoration() async throws {
+        for tapFirst in [true, false] {
+            let name = "MusePadTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let center = Center()
+            let (room, timer, _, end) = try await backgroundTimer(center, defaults: defaults)
+            defer { room.phaseChanged(.background, protectedData: true) }
+            let original = room.timer
+            if !tapFirst { room.phaseChanged(.active, protectedData: true) }
+            room.reminders.receive(id: timer.id, receipt: timer.receipt, delivered: end)
+            XCTAssertNil(room.bus.selectedWidget)
+            if tapFirst {
+                XCTAssertEqual(room.resting, .automatic)
+                room.phaseChanged(.active, protectedData: true)
+            }
+            await waitFor { room.bus.selectedWidget == NativeCard.timer }
+            XCTAssertEqual(room.resting, .awake)
+            XCTAssertTrue(room.expired)
+            XCTAssertEqual(room.timer, original)
+            XCTAssertNil(room.overlay)
+            XCTAssertEqual(room.releases.state, .initial)
+            XCTAssertEqual(center.requests, 0)
+        }
+    }
+
+    @MainActor func testTimerWakeCannotCarryABlockedOrSupersededTapIntoTheRoom() async throws {
+        enum Block: CaseIterable { case manual, locked, busy, stale, daily, denied, call, card, cancelled }
+        for block in Block.allCases {
+            let name = "MusePadTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let center = Center()
+            let (room, timer, daily, end) = try await backgroundTimer(center, defaults: defaults, manual: block == .manual)
+            defer { center.finishReads(); room.phaseChanged(.background, protectedData: true) }
+            center.holdAccess = true
+            let receipt = block == .stale ? UUID() : timer.receipt
+            if block == .busy { room.bus.phoneBusy = true }
+            room.reminders.receive(id: timer.id, receipt: receipt, delivered: end)
+            if block == .busy { room.bus.phoneBusy = false }
+            if block == .daily { room.reminders.receive(id: daily.id, receipt: daily.receipt, delivered: .now) }
+            if block == .locked { room.phaseChanged(.background, protectedData: false) }
+            room.phaseChanged(.active, protectedData: true)
+            if block == .manual {
+                XCTAssertEqual(room.resting, .manual)
+                room.wake()
+            }
+            // Foreground restoration always checks the schedule. Only a valid
+            // timer tap can have an additional permission read in flight.
+            let inFlight = [Block.denied, .call, .card, .cancelled].contains(block)
+            await waitFor { center.pendingReads.count == (inFlight ? 2 : 1) }
+            switch block {
+            case .denied: center.status = .denied
+            case .call:
+                room.bus.phoneBusy = true
+                room.bus.phoneBusy = false
+            case .card: room.open(NativeCard.today)
+            case .cancelled: room.timer.cancel()
+            default: break
+            }
+            let reads = Set(center.pendingReads.keys)
+            center.finishReads()
+            await waitFor { reads.isSubset(of: center.completedReads) }
+            room.sync()
+            XCTAssertEqual(room.bus.selectedWidget, block == .card ? NativeCard.today : nil)
+            XCTAssertNil(room.overlay)
+            XCTAssertEqual(room.releases.state, .initial)
+            XCTAssertEqual(center.requests, 0)
+        }
+    }
+
     @MainActor func testDelayedNotificationCannotReplaceANewerCardOrOutlastACall() async throws {
         let name = "MusePadTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))

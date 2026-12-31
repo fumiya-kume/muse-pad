@@ -86,10 +86,12 @@ private enum PhoneAction: Identifiable {
 }
 
 struct PhoneSettings: View {
+    @EnvironmentObject private var room: RoomController
     @ObservedObject var phone: MusePhone
     @ObservedObject var radio: PhoneRadio
     @Environment(\.openURL) private var openURL
     @State private var number = ""
+    @State private var consulting = false
     @State private var decision: PhoneAction?
     private var preferences: PhonePreferences { phone.archive.preferences }
     private var trust: PhoneTrust? { phone.archive.trust }
@@ -97,7 +99,9 @@ struct PhoneSettings: View {
 
     var body: some View {
         Group {
-            if !phone.registrationAvailable || !phone.settingsVisible {
+            if consulting {
+                PhoneConsultationScreen(phone: phone) { consulting = false }
+            } else if !phone.registrationAvailable || !phone.settingsVisible {
                 Text(cabinText("Phone data is unavailable until this iPad is unlocked and registration is verified. Reopen Phone settings after verification.",
                                "iPadのロック解除と登録情報の確認が終わるまで、電話データを表示できません。確認後に「スマートフォン」設定を開き直してください。",
                           "请先解锁这台 iPad 并验证注册信息，才能查看手机数据。验证后请重新打开“手机”设置。", "請先解鎖這部 iPad 並驗證註冊資訊，才能查看手機資料。驗證後請重新開啟「手機」設定。"))
@@ -119,6 +123,19 @@ struct PhoneSettings: View {
                         recovery.disabled(phone.callInProgress)
                     } else {
                         dialer.disabled(!phone.canConfigure)
+                        Section {
+                            Button { consulting = true } label: {
+                                Label(cabinText("Call notes", "通話メモ", "通话备忘", "通話備忘"),
+                                      systemImage: "lock.bubble")
+                            }
+                            .disabled(!phone.canReadConsultation)
+                            .accessibilityIdentifier("phone.consultation.open")
+                        } footer: {
+                            Text(cabinText("After all calls end, verify your identity to review a note or ask Muse by text.",
+                                "すべての通話を終えた後、本人確認してメモを見直したり、文字でMuseに相談したりできます。",
+                                "所有通话结束后，验证身份即可查看备忘或通过文字咨询 Muse。",
+                                "所有通話結束後，驗證身分即可查看備忘或以文字諮詢 Muse。"))
+                        }
                         if trust != nil || phone.companionPause.blocking {
                             CompanionCallSettings(phone: phone, radio: radio)
                         }
@@ -138,7 +155,7 @@ struct PhoneSettings: View {
         }
         .privacySensitive()
         .accessibilityIdentifier("phone.settings")
-        .onAppear { phone.enterSettings() }
+        .onAppear { phone.enterSettings(in: room) }
         .onDisappear { if phone.choosing == nil { phone.leaveSettings() } }
         .onChange(of: phone.sessionRevision) { _, _ in
             number = ""
@@ -149,6 +166,7 @@ struct PhoneSettings: View {
         }
         .onChange(of: phone.callInProgress) { _, busy in
             if busy {
+                consulting = false
                 number = ""
                 decision = nil
             }
@@ -207,18 +225,34 @@ struct PhoneSettings: View {
                                  set: { phone.setSystemDialing($0) }))
                 .accessibilityIdentifier("phone.systemDialing")
             Text(cabinText(
-                "Contacts and saved call activity come only from this iPad. Turn handoff off if you need a particular phone or carrier. iPadOS chooses the route.",
-                "連絡先と保存される通話履歴の取得元はこのiPadだけです。発信経路はiPadOSが選びます。特定の電話機や回線が必要なら引き継ぎをオフにしてください。",
-                "联系人和保存的通话记录仅来自这台 iPad。iPadOS 会选择拨号线路。如需指定手机或运营商，请关闭转接。",
-                "聯絡人和儲存的通話記錄僅來自這部 iPad。iPadOS 會選擇撥號線路。如需指定手機或電信業者，請關閉轉接。"))
+                "Searchable contacts and saved call activity come only from this iPad. You can also select a connected, compatible iPhone on screen for each number. Keep both apps open and confirm on each device within the same 40 seconds. The system chooses the calling app and line.",
+                "検索対象の連絡先と保存する通話履歴の取得元はこのiPadだけです。対応する登録済みiPhoneに接続中は、番号ごとに画面でそのiPhoneを選べます。両方のアプリを開き、最初の40秒以内に両端末で確認してください。通話アプリと回線はシステムが選びます。",
+                "可搜索的联系人和保存的通话记录仅来自这台 iPad。连接兼容的配对 iPhone 后，可为每个号码在屏幕上选择该 iPhone。保持两端应用打开，在最初的 40 秒内完成两端确认。通话应用和线路由系统选择。",
+                "可搜尋的聯絡人和儲存的通話記錄僅來自這部 iPad。連上相容的配對 iPhone 後，可為每個號碼在畫面上選擇該 iPhone。保持兩端 App 開啟，在最初的 40 秒內完成兩端確認。通話 App 和線路由系統選擇。"))
                 .font(.footnote).foregroundStyle(.secondary)
             Button {
                 phone.choose(.once)
             } label: {
-                Label(cabinText("Choose a contact just once", "今回だけ連絡先を選択", "仅本次选择联系人", "僅本次選擇聯絡人"), systemImage: "person.crop.circle")
+                Label(cabinText("Choose an iPad contact just once", "今回だけiPadの連絡先を選択", "仅本次选择 iPad 联系人", "僅本次選擇 iPad 聯絡人"), systemImage: "person.crop.circle")
                     .frame(minHeight: 44)
             }
             .accessibilityIdentifier("phone.picker")
+            if let connection = phone.numberPickerConnection, let label = trust?.identity.label {
+                Text(cabinText(
+                    "The paired iPhone can share one number for this call. People near this iPad can see it. A sent number cannot be recalled. MusePad does not save it or share it with Muse.",
+                    "登録したiPhoneで今回使う番号を1件選べます。このiPadの周囲からも番号が見えます。送信済みの番号は回収できません。MusePadには保存せず、Museにも共有しません。",
+                    "可在配对的 iPhone 上选择一个号码用于本次拨号。这台 iPad 旁的人也能看到。发送后无法收回。MusePad 不会保存或分享给 Muse。",
+                    "可在配對的 iPhone 上選擇一個號碼用於本次撥號。這部 iPad 旁的人也能看到。傳送後無法收回。MusePad 不會儲存或分享給 Muse。"))
+                    .font(.footnote).foregroundStyle(.secondary)
+                LabeledContent(cabinText("Pair ID", "登録ID", "配对 ID", "配對 ID"), value: label)
+                Button { phone.beginPhoneSelection(connection: connection) } label: {
+                    Label(cabinText("Choose one number on iPhone", "iPhoneの連絡先で番号を1件選ぶ",
+                                    "在 iPhone 上选择一个号码", "在 iPhone 上選擇一個號碼"),
+                          systemImage: "iphone")
+                        .frame(minHeight: 44)
+                }
+                .accessibilityIdentifier("phone.picker.companion")
+            }
             TextField(cabinText("Phone number", "電話番号", "电话号码", "電話號碼"), text: $number)
                 .keyboardType(.phonePad)
                 .textContentType(.telephoneNumber)

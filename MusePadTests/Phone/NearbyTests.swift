@@ -30,6 +30,49 @@ final class NearbyTests: XCTestCase {
         XCTAssertFalse(lease.present(at: start))
     }
 
+    func testCurrentPhoneStateRetiresProofBeforeBluetoothCallbacks() throws {
+        enum Loss: CaseIterable { case inactive, authorization, power, connection, replyDeadline }
+        let start = ContinuousClock.now
+        let sent = start.advanced(by: .milliseconds(500))
+        let before = sent.advanced(by: .milliseconds(4999))
+        let deadline = sent.advanced(by: NearbyWire.responseLimit)
+        for loss in Loss.allCases {
+            var lease = NearbyLease()
+            try lease.prove(sent: start, received: start)
+            XCTAssertTrue(lease.verifyPhone(active: true, authorized: true, powered: true, connected: true,
+                                            awaitingReplySince: sent, at: before))
+            XCTAssertTrue(lease.present(at: deadline))
+            let valid = lease.verifyPhone(active: loss != .inactive, authorized: loss != .authorization,
+                                          powered: loss != .power, connected: loss != .connection,
+                                          awaitingReplySince: sent, at: loss == .replyDeadline ? deadline : before)
+            XCTAssertFalse(valid, String(describing: loss))
+            XCTAssertNil(lease.confirmed)
+            // Restoring the radio cannot bring the previous proof back.
+            XCTAssertFalse(lease.verifyPhone(active: true, authorized: true, powered: true, connected: true,
+                                             awaitingReplySince: nil, at: deadline))
+        }
+    }
+
+    func testCurrentProofDoesNotRequireASignalMeasurement() throws {
+        let start = ContinuousClock.now
+        var lease = NearbyLease()
+        try lease.prove(sent: start, received: start)
+        var preferences = PhonePreferences()
+        preferences.requiresPhone = true
+        preferences.allowOwnerAccess = true
+        XCTAssertEqual(PhoneRange.measure([], previous: nil), .unknown)
+        let live = lease.verifyPhone(active: true, authorized: true, powered: true, connected: true,
+                                     awaitingReplySince: nil, at: start.advanced(by: .seconds(6)))
+        let admitted = PhoneAdmission(preferences: preferences, pinned: true, liveProof: live, passcode: true)
+        XCTAssertTrue(admitted.conversationAllowed && admitted.ownerVerified)
+        XCTAssertFalse(lease.verifyPhone(active: true, authorized: true, powered: true, connected: true,
+                                         awaitingReplySince: nil, at: start.advanced(by: NearbyWire.lease)))
+        preferences.requiresPhone = false
+        let independent = PhoneAdmission(preferences: preferences, pinned: true, liveProof: false, passcode: true)
+        XCTAssertTrue(independent.conversationAllowed)
+        XCTAssertFalse(independent.ownerVerified)
+    }
+
     func testHelperNotesAreBoundedAndDirectional() {
         let note = NearbyNote(id: UUID(), text: "お知らせ", source: "test.source")
         XCTAssertTrue(note.valid)

@@ -182,6 +182,7 @@ struct LinkSupplementRows {
     }
 
     private let destination: LinkDestination
+    private(set) var consultations: LinkConsultationFilter
     private let startMS: Double
     private var references = [String: Reference]()
     private var referenceBytes = 0
@@ -191,14 +192,20 @@ struct LinkSupplementRows {
     private var savedLength = 0
     private var bytes = 0
 
-    init(_ call: LinkAdmission) {
+    init(_ call: LinkAdmission, consultations: LinkConsultationFilter = .init()) {
         destination = call.destination
+        self.consultations = consultations
         startMS = (call.start.timeIntervalSince1970 * 1000).rounded(.down)
     }
 
     private mutating func admits(_ event: LinkChatEvent, id: String) throws -> Bool {
         let matches = event.matches(destination)
         guard matches || destination.id == nil else { return false }
+        let fromSide = try consultations.fromSide(event, id: id)
+        guard !consultations.previous(event, id: id) else { return false }
+        // Supplemental rows have no owner receipt with which to prove
+        // ancestry when the retained side-chat history is incomplete.
+        if consultations.incompleteSides && !event.explicitlyRouted { return false }
         if references[id] == nil {
             let size = id.utf8.count
             guard references.count < 32_768, referenceBytes + size <= 1_048_576 else {
@@ -209,11 +216,11 @@ struct LinkSupplementRows {
         }
         // An unaddressed alias after a side-chat packet cannot establish
         // Main ownership. An explicit Main row can still use the same ID.
-        if !matches {
+        if !matches || fromSide {
             references[id]?.foreign = true
             return false
         }
-        return references[id]?.foreign != true || event.threaded == false || event.session?.isEmpty == false
+        return references[id]?.foreign != true || event.explicitlyRouted
     }
 
     private mutating func archiveOldestFinal() throws {
@@ -270,6 +277,10 @@ struct LinkSupplementRows {
     }
 
     mutating func receive(_ event: LinkChatEvent) throws -> LinkVoiceEvent? {
+        if event.name == "task.status" || event.name == "agent.status" {
+            _ = try consultations.fromSide(event, id: event.message.map(LinkCaption.canonical))
+            return nil
+        }
         guard event.assistant, let message = event.message else { return nil }
         let id = LinkCaption.canonical(message)
         guard !id.isEmpty, try admits(event, id: id) else { return nil }
@@ -338,7 +349,10 @@ struct LinkSupplementRows {
     static func follow(_ client: LinkChatClient, call: LinkAdmission,
                        wait: () async throws -> Void = { try await Task.sleep(for: .seconds(3)) },
                        emit: @escaping (LinkVoiceEvent) -> Void) async {
-        var rows = LinkSupplementRows(call)
+        let filter = client.history?.consultationFilter(for: call.destination) ?? .init()
+        var rows = LinkSupplementRows(call, consultations: filter)
+        var learned = 0
+        defer { client.history?.rememberAliases(rows.consultations, after: &learned) }
         for attempt in 0...5 {
             guard !Task.isCancelled, !client.mux.closed else { return }
             if attempt > 0 {
@@ -353,9 +367,11 @@ struct LinkSupplementRows {
                 var bytes: Data? = source.initial
                 while !Task.isCancelled {
                     for line in try lines.read(bytes ?? Data(), final: bytes == nil) {
-                        guard let event = LinkChatEvent(line), let update = try rows.receive(event) else { continue }
+                        guard let event = LinkChatEvent(line) else { continue }
+                        let update = try rows.receive(event)
+                        client.history?.rememberAliases(rows.consultations, after: &learned)
                         guard !Task.isCancelled else { return }
-                        emit(update)
+                        if let update { emit(update) }
                     }
                     if bytes == nil { break }
                     bytes = try await source.stream.data()
