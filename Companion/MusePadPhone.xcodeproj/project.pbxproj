@@ -12,9 +12,15 @@
         680A00000000000000000006 = {isa = PBXBuildFile; fileRef = 680B00000000000000000006; };
         680A00000000000000000007 = {isa = PBXBuildFile; fileRef = 680B00000000000000000007; };
         680A00000000000000000008 = {isa = PBXBuildFile; fileRef = 680B00000000000000000008; };
+        680A00000000000000000017 = {isa = PBXBuildFile; fileRef = 680B00000000000000000017; };
+        680A00000000000000000016 = {isa = PBXBuildFile; fileRef = 680B00000000000000000016; };
+        680A00000000000000000015 = {isa = PBXBuildFile; fileRef = 680B00000000000000000015; };
 
         680B00000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusePadPhoneApp.swift; sourceTree = "<group>"; };
         680B00000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneBeacon.swift; sourceTree = "<group>"; };
+        680B00000000000000000017 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MusePad/Phone/CompanionNoteInput.swift"; sourceTree = "<group>"; };
+        680B00000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteImage.swift; sourceTree = "<group>"; };
+        680B00000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneNoteComposer.swift; sourceTree = "<group>"; };
         680B00000000000000000003 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MusePad/Phone/NearbyProtocol.swift"; sourceTree = "<group>"; };
         680B00000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MusePad/Phone/NearbyStorage.swift"; sourceTree = "<group>"; };
         680B00000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../MusePad/Integration/Language.swift"; sourceTree = "<group>"; };
@@ -37,6 +43,9 @@
             isa = PBXGroup;
             children = (
                 680B00000000000000000001, 680B00000000000000000002,
+                680B00000000000000000017,
+                680B00000000000000000016,
+                680B00000000000000000015,
                 680B00000000000000000003, 680B00000000000000000004,
                 680B00000000000000000005, 680B00000000000000000006,
                 680B00000000000000000007, 680B00000000000000000008,
@@ -68,6 +77,9 @@
             files = (
                 680A00000000000000000001, 680A00000000000000000002, 680A00000000000000000003,
                 680A00000000000000000004, 680A00000000000000000005,
+                680A00000000000000000017,
+                680A00000000000000000016,
+                680A00000000000000000015,
             );
             runOnlyForDeploymentPostprocessing = 0;
         };

@@ -20,6 +20,8 @@ import UIKit
     @Published private(set) var storageLocked = false
     @Published private(set) var pending: NearbyNote?
     @Published private(set) var outbox = NoteOutbox()
+    @Published private(set) var input = CompanionNoteInput()
+    private var imageRead: Task<Void, Never>?
     private var noteScope: UUID?
     private var queuedAt: Date?
     @Published private(set) var lastReceipt: UUID?
@@ -89,6 +91,7 @@ import UIKit
     }
 
     func stop(_ reason: String? = nil) {
+        discardInput()
         watch?.cancel()
         watch = nil
         let radio = manager
@@ -158,28 +161,75 @@ import UIKit
         return live && allowsNotes && pending == nil && withdrawal == nil && outbox.notes.isEmpty
     }
 
-    func draft(_ text: String) -> NearbyNote? {
-        guard let identifier = Bundle.main.bundleIdentifier else { return nil }
-        let message = NearbyNote(id: UUID(), text: text.trimmingCharacters(in: .whitespacesAndNewlines), source: identifier)
-        if canQueue { return outbox.candidate(message, date: .now, at: .now) }
-        return message.valid ? message : nil
+    // Also gate delayed PhotosPicker, PasteButton and keyboard callbacks.
+    // A short interruption gives the queue its own fresh editor.
+    func canEdit(_ editor: UUID) -> Bool {
+        editor == input.id && running && foreground && withinWindow &&
+            UIApplication.shared.applicationState == .active &&
+            UIApplication.shared.isProtectedDataAvailable && CBManager.authorization == .allowedAlways &&
+            identity != nil && (canQueue || (live && allowsNotes))
     }
 
-    func send(_ text: String) -> Bool {
-        guard foreground, maySend, let note = draft(text) else { return false }
-        if canQueue {
-            guard outbox.queue(note, date: .now, at: .now) else { return false }
+    func edit(_ editor: UUID, _ change: (inout CompanionNoteInput) -> Void) {
+        guard canEdit(editor) else { return }
+        change(&input)
+    }
+
+    func readImage(_ editor: UUID, load: @escaping () async throws -> [String]) {
+        guard canEdit(editor), let ticket = input.beginPhoto() else { return }
+        imageRead = Task { [weak self] in
+            let result: Result<[String], CompanionNoteInput.Problem>
+            do {
+                try Task.checkCancellation()
+                result = .success(try await load())
+            } catch {
+                result = .failure(error as? CompanionNoteInput.Problem ?? .unreadableImage)
+            }
+            guard !Task.isCancelled, let self, self.canEdit(editor), self.input.reading == ticket else { return }
+            self.imageRead = nil
+            self.input.finishPhoto(result, ticket: ticket)
+        }
+    }
+
+    func cancelImage(_ editor: UUID) {
+        guard input.id == editor else { return }
+        imageRead?.cancel()
+        imageRead = nil
+        input.cancelPhoto()
+    }
+
+    func clearDraft(_ editor: UUID) {
+        guard canEdit(editor), input.editing else { return }
+        discardInput()
+    }
+
+    private func discardInput() {
+        imageRead?.cancel()
+        imageRead = nil
+        input = CompanionNoteInput()
+    }
+
+    var draft: NearbyNote? {
+        guard let source = Bundle.main.bundleIdentifier else { return nil }
+        return input.candidate(source: source, queue: canQueue ? outbox : nil, date: .now, at: .now)
+    }
+
+    func send(_ editor: UUID, queue: Bool) {
+        guard canEdit(editor), maySend, queue == canQueue, let note = draft else { return }
+        if queue {
+            guard outbox.queue(note, date: .now, at: .now) else { return }
+            discardInput()
             noteStatus = cabinText("Waiting for this iPad to reconnect and confirm permission.",
                                    "同じiPadへの再接続と受信許可の確認を待っています。",
                                    "正在等待这台 iPad 重新连接并确认接收权限。", "正在等待這部 iPad 重新連線並確認接收權限。")
-            return true
+            return
         }
-        guard lease.present(at: .now) else { return false }
+        guard lease.present(at: .now) else { return }
         pending = note
+        discardInput()
         queuedAt = .now
         lastReceipt = nil
         noteStatus = cabinText("Waiting for a receipt…", "受領を確認中…", "正在等待回执…", "正在等候回條…")
-        return true
     }
 
     func removeQueued(_ id: UUID) {
@@ -361,8 +411,13 @@ import UIKit
             deadline = nil
             status = cabinText("Verified iPad nearby", "登録したiPadを確認済み", "已确认 iPad 在附近", "已確認 iPad 在附近")
             if wasLive { settleNote(frame, at: now) }
+            let changed = allowsNotes && frame.noteScope != noteScope
+            if !wasLive || changed || allowsNotes != frame.acceptsNotes {
+                discardInput()
+                withdrawal = nil
+                lastReceipt = nil
+            }
             allowsNotes = frame.acceptsNotes
-            let changed = noteScope != nil && frame.noteScope != noteScope
             if wasLive && (changed || !allowsNotes) && (pending != nil || !outbox.notes.isEmpty) {
                 pending = nil
                 queuedAt = nil
