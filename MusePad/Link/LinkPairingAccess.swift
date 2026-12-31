@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import CryptoKit
+import CoreBluetooth
 
 /// An approval belongs to one presentation of the setup screen. Restarting
 /// after a Bluetooth permission prompt must use a new radio and VM callback.
@@ -30,9 +31,42 @@ import CryptoKit
     private var visible: () -> Bool = { false }
     private var active: Attempt?
     private var permission: (attempt: Attempt, deadline: Date)?
+    private var bluetoothDetail: String?
     var onStop: (UUID, String?) -> Void = { _, _ in }
     var waitingPermission: Bool { permission != nil }
     var permissionDeadline: Date? { permission?.deadline }
+
+    /// Keep the source of the displayed message separate from the lifetime
+    /// of a radio or approval. Only a Bluetooth refusal starts this tracking.
+    func display(_ detail: LinkPairingDetail, in bus: RoomBus, language: CabinLanguage = .current) {
+        switch detail {
+        case .message(let message):
+            bluetoothDetail = nil
+            bus.link.pairingDetail = message
+        case .bluetooth(let authorization):
+            let message = LinkBluetoothHelp.afterRefusal(authorization, in: language)
+            guard bluetoothDetail != message || bus.link.pairingDetail != message else { return }
+            bluetoothDetail = message
+            bus.link.pairingDetail = message
+        }
+    }
+
+    func showingBluetoothDetail(in bus: RoomBus) -> Bool {
+        bluetoothDetail != nil && bluetoothDetail == bus.link.pairingDetail
+    }
+
+    /// Re-read only after restoring an unpaired installation. A later
+    /// diagnostic, even while the same screen is open, takes precedence.
+    func refreshBluetoothDetail(in bus: RoomBus, authorization: @autoclosure () -> CBManagerAuthorization,
+                                language: CabinLanguage = .current) {
+        guard showingBluetoothDetail(in: bus), bus.link.registrationVerified,
+              bus.link.status == .unpaired, bus.link.tokenSuffix != nil else {
+            bluetoothDetail = nil
+            return
+        }
+        guard active == nil, permission == nil else { return }
+        display(.bluetooth(authorization()), in: bus, language: language)
+    }
 
     func present(_ id: UUID, visible: @escaping () -> Bool) {
         guard page != id else { return }
@@ -89,6 +123,7 @@ import CryptoKit
         revision = UUID()
         guard allowed(bus, status: .unpaired, contents: approval.contents) else { throw LinkFailure.refused }
         let next = Attempt(binding: binding, contents: approval.contents)
+        bluetoothDetail = nil
         active = next
         return next.id
     }
