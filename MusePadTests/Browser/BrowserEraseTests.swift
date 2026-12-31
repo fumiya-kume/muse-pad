@@ -1,5 +1,7 @@
 #if os(iOS)
 import Foundation
+import SwiftUI
+import UIKit
 import XCTest
 @testable import MusePad
 
@@ -238,6 +240,70 @@ final class BrowserEraseTests: XCTestCase {
         XCTAssertNil(try area.read().active)
         XCTAssertEqual(try area.read().retired, [previous])
         XCTAssertNotEqual(try area.stores().select(owner: nil), previous)
+    }
+
+    @MainActor func testUnpairedSettingsCanReviewAndCancelWithoutChangingTheLocalProfile() throws {
+        let area = try Area()
+        defer { area.finish() }
+        let (bus, browser) = area.app()
+        let profile = try browser.stores.select(owner: nil)
+        let saved = try Data(contentsOf: area.primary)
+        let session = UUID()
+        var settings = RoomConditions(foreground: true, modal: true, authorized: true)
+        bus.update(settings)
+        XCTAssertNil(browser.reviewSiteClear(session: session))
+        bus.link.vaultAccess = .ready
+        XCTAssertEqual(bus.link.status, .unpaired)
+        XCTAssertNil(bus.link.owner)
+        XCTAssertNil(bus.link.tokenSuffix)
+        XCTAssertFalse(bus.passcodeSet)
+        let first = try XCTUnwrap(browser.reviewSiteClear(session: session))
+        XCTAssertNil(first.owner)
+        XCTAssertEqual(first.session, session)
+        XCTAssertTrue(browser.cancelSiteClear(first))
+        XCTAssertFalse(browser.cancelSiteClear(first))
+        let next = try XCTUnwrap(browser.reviewSiteClear(session: session))
+        XCTAssertNotEqual(next.id, first.id)
+        XCTAssertFalse(browser.cancelSiteClear(first))
+        XCTAssertTrue(browser.cancelSiteClear(next))
+
+        let interrupted = try XCTUnwrap(browser.reviewSiteClear(session: session))
+        settings.foreground = false
+        bus.update(settings)
+        XCTAssertFalse(browser.cancelSiteClear(interrupted))
+        XCTAssertNil(browser.reviewSiteClear(session: session))
+        settings.foreground = true
+        settings.authorized = false
+        bus.update(settings)
+        XCTAssertNil(browser.reviewSiteClear(session: session))
+        XCTAssertEqual(try area.read().active?.id, profile)
+        XCTAssertEqual(try Data(contentsOf: area.primary), saved)
+        XCTAssertTrue(area.attempted.isEmpty)
+        XCTAssertNil(browser.web)
+    }
+
+    @MainActor func testSiteClearPromptNamesBothChoicesAndWrapsAtLargeTypeInFourLanguages() {
+        for language in CabinLanguage.allCases {
+            let prompt = BrowserSiteClearPrompt(language: language, cancel: { XCTFail("Unexpected cancellation") },
+                                                erase: { XCTFail("Unexpected approval") })
+            XCTAssertEqual(prompt.question, language.select("Clear saved website data?", "保存したサイトデータを消去しますか？",
+                                                            "要清除保存的网站数据吗？", "要清除已儲存的網站資料嗎？"))
+            XCTAssertEqual(prompt.cancelTitle, language.select("Cancel", "キャンセル", "取消", "取消"))
+            XCTAssertEqual(prompt.eraseTitle, language.select("Clear and sign out", "消去してログアウト",
+                                                              "清除并退出登录", "清除並登出"))
+            XCTAssertTrue(prompt.warning.contains(language.select("signed out", "ログアウト", "退出", "登出")))
+            XCTAssertTrue(prompt.warning.contains(language.select("Widget permissions are unchanged",
+                                                                  "ウィジェットの権限は変わりません",
+                                                                  "小组件权限不会更改", "小工具權限不會變更")))
+            let host = UIHostingController(rootView: prompt.environment(\.dynamicTypeSize, .accessibility5))
+            host.safeAreaRegions = []
+            let narrow = host.sizeThatFits(in: CGSize(width: 220, height: 10_000))
+            let wide = host.sizeThatFits(in: CGSize(width: 480, height: 10_000))
+            XCTAssertGreaterThan(narrow.width, 0)
+            XCTAssertLessThanOrEqual(narrow.width, 220.5)
+            XCTAssertGreaterThan(narrow.height, wide.height)
+            XCTAssertGreaterThan(wide.height, 88)
+        }
     }
 
     @MainActor func testOwnerSiteClearRequiresCurrentReviewAndResumesAfterInterruptedSave() throws {

@@ -169,31 +169,59 @@ fileprivate extension LocalizedSettingsForm {
             return
         }
         let context = labels.tag + " " + name
-        print("MusePad settings", context, "review")
+        print("MusePad settings", context, "review", review.frame, "back", back.exists && back.isHittable)
         review.tap()
-        let question = app.staticTexts["browser.siteClearQuestion"]
+        let questions = app.staticTexts.matching(identifier: "browser.siteClearQuestion")
+        let question = questions.firstMatch
+        let warning = app.staticTexts["browser.siteClearWarning"]
+        let outcome = app.staticTexts["browser.siteClearResult"]
         let cancel = app.buttons.matching(identifier: "browser.cancelSiteClear")
         let erase = app.buttons.matching(identifier: "browser.confirmSiteClear")
+        func reportReviewState() {
+            // Report only known controls, roles and geometry. A result before
+            // any approval means the review request was unavailable.
+            print("MusePad site review", context, "back", back.exists, back.exists && back.isHittable,
+                  "request", review.exists, review.exists && review.isHittable,
+                  "unavailable", outcome.exists, "navigation bars", app.navigationBars.count)
+            for id in [name, "browser.open", "browser.siteClearResult", "browser.siteClearQuestion",
+                       "browser.siteClearWarning", "browser.cancelSiteClear", "browser.confirmSiteClear"] {
+                let matches = app.descendants(matching: .any).matching(identifier: id)
+                let element = matches.firstMatch
+                guard element.exists, let state = try? element.snapshot() else {
+                    print("MusePad site control", id, "absent")
+                    continue
+                }
+                print("MusePad site control", id, "count", matches.count, "kind", state.elementType.rawValue,
+                      "enabled", state.isEnabled, "hit", element.isHittable, "frame", state.frame)
+            }
+        }
         // Only this review's named Cancel action may be tapped. Check both
         // choices and the exact translated question while the form is inert.
-        guard question.waitForExistence(timeout: 6), question.label == labels.question else {
+        guard question.waitForExistence(timeout: 6), questions.count == 1, question.label == labels.question else {
             print("MusePad site review", context, "question exists", question.exists,
                   "cancel count", cancel.count, "erase count", erase.count)
+            reportReviewState()
             XCTFail("Expected the website data question in " + context)
             return
         }
         guard stableTapTarget(context, within: 8, observe: {
-            guard question.exists, !question.frame.isEmpty, !review.exists || !review.isHittable,
+            guard question.exists, let heading = try? question.snapshot(),
+                  heading.label == labels.question, !heading.frame.isEmpty,
+                  warning.exists, let notice = try? warning.snapshot(), !notice.label.isEmpty,
+                  !notice.frame.isEmpty, heading.frame.maxY <= notice.frame.minY,
+                  !review.exists || !review.isHittable, !back.exists || !back.isHittable,
                   cancel.count == 1, erase.count == 1,
                   let keep = try? cancel.firstMatch.snapshot(), let clear = try? erase.firstMatch.snapshot(),
                   keep.label == labels.cancel, clear.label == labels.erase,
                   keep.isEnabled, clear.isEnabled, cancel.firstMatch.isHittable, erase.firstMatch.isHittable,
                   keep.frame.height >= 44, clear.frame.height >= 44,
+                  notice.frame.maxY <= keep.frame.minY, keep.frame.maxY <= clear.frame.minY,
                   !keep.frame.intersects(clear.frame) else { return nil }
             return keep.frame
         }) else {
             print("MusePad site review", context, "question", question.exists,
                   "cancel count", cancel.count, "erase count", erase.count)
+            reportReviewState()
             for (query, id, title) in [(cancel, "browser.cancelSiteClear", labels.cancel),
                                        (erase, "browser.confirmSiteClear", labels.erase)] {
                 if query.firstMatch.exists, let control = try? query.firstMatch.snapshot() {
@@ -208,6 +236,8 @@ fileprivate extension LocalizedSettingsForm {
         cancel.firstMatch.tap()
         verifyReturn(context, from: question, to: review, title: labels.review,
                      header: (back, labels.settings, name))
+        XCTAssertFalse(warning.exists, context)
+        XCTAssertFalse(outcome.exists, context)
         XCTAssertEqual(cancel.count, 0, context)
         XCTAssertEqual(erase.count, 0, context)
     }
