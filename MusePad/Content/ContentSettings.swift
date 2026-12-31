@@ -38,7 +38,7 @@ struct ContentSettings: View {
     }
 
     private var types: [UTType] {
-        let films = ["mp4", "m4v", "3gp"].compactMap { UTType(filenameExtension: $0) }
+        let films = SpaceInput.movieFormats.compactMap { UTType(filenameExtension: $0) }
         return destination == 2 ? films : [.png, .jpeg, .webP] + films
     }
 
@@ -96,6 +96,13 @@ struct ContentSettings: View {
                         "  \(asset.pixels?.width ?? 0) × \(asset.pixels?.height ?? 0)"
                 } catch {
                     guard model.epoch == epoch else { return }
+                    if (error as? RoomFailure)?.reason == SpaceInput.unsupportedMovie.reason {
+                        status = cabinText("Unsupported movie format. Export a new H.264 MP4 and try again.",
+                                           "対応していない動画形式です。H.264のMP4に書き出し直してお試しください。",
+                                           "不支持此视频格式。请重新导出为 H.264 编码的 MP4 后重试。",
+                                           "不支援此影片格式。請重新輸出為 H.264 編碼的 MP4 後再試。")
+                        return
+                    }
                     status = cabinText("Couldn’t import. Check the size, shape, file type and free space. Movies need visible movement.",
                                        "読み込めませんでした。容量・比率・形式と空き領域を確認してください。動画には動きが必要です。",
                                        "无法导入。请检查大小、比例、文件类型和可用空间。视频需要有清晰可见的动作。", "無法匯入。請檢查大小、比例、檔案類型和可用空間。影片需要有清晰可見的動作。")
@@ -202,6 +209,9 @@ struct ContentSettings: View {
                                "H.264のMP4・M4V・3GPは24 MiB、3,200万画素、15分まで。音声は再生しません。比率2:1か3:1の素材をこのiPadにコピーします。",
                                "支持 H.264 编码的 MP4、M4V 或 3GP，最大 24 MiB、3200 万像素，最长 15 分钟。视频静音播放。MusePad 会私密保存 2:1 或 3:1 全景图的副本。",
                                "支援 H.264 編碼的 MP4、M4V 或 3GP，最大 24 MiB、3200 萬像素，最長 15 分鐘。影片靜音播放。MusePad 會私密儲存 2:1 或 3:1 全景圖的副本。"))
+                Text(SpaceInput.movieAdvice(in: .current))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("content.movie.exportAdvice")
             }
         }
     }

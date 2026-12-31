@@ -3,9 +3,21 @@ import Foundation
 enum SpaceInput {
     static let mib = 1_048_576
     static let imageFormats = ["png", "jpg", "jpeg", "webp"]
-    static let movieFormats = ["mp4", "m4v", "3gp", "webm"]
+    static let movieFormats = ["mp4", "m4v", "3gp"]
     static let unsupported = RoomFailure("Unsupported file format")
     static let tooLarge = RoomFailure("File too large")
+
+    // The paired channel receives one fixed, path-free explanation. The
+    // import screen uses the same instructions in the owner's language.
+    static let unsupportedMovie = RoomFailure("Unsupported movie format. " + movieAdvice(in: .english))
+
+    static func movieAdvice(in language: CabinLanguage) -> String {
+        language.select(
+            "MusePad cannot import WebM. In the original app, export an H.264 MP4, then import the new file. Renaming a file does not convert it.",
+            "MusePadではWebMを読み込めません。動画を作成したアプリでH.264のMP4として書き出し直し、新しいファイルを読み込んでください。ファイル名や拡張子を変えるだけでは変換できません。",
+            "MusePad 无法导入 WebM。请在制作视频的应用中将视频重新导出为 H.264 编码的 MP4，再导入新文件。仅更改文件名或扩展名无法转换格式。",
+            "MusePad 無法匯入 WebM。請在製作影片的 App 中將影片重新輸出為 H.264 編碼的 MP4，再匯入新檔案。只更改檔名或副檔名無法轉換格式。")
+    }
 
     static func name(_ value: Any?) throws -> String {
         let word = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -81,6 +93,8 @@ enum SpaceInput {
         if widget {
             if ext == "zip" { return 4 * mib }
             if ["htm", "html"].contains(ext) { return 2 * mib }
+        } else if ext == "webm" {
+            throw unsupportedMovie
         } else if movieFormats.contains(ext) { return 24 * mib }
         throw unsupported
     }
