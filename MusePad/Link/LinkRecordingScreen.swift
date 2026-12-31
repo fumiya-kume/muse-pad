@@ -165,11 +165,7 @@ enum LinkRecordingGuidance: Equatable {
     func message(in language: CabinLanguage = .current) -> String {
         switch self {
         case .phone:
-            return language.select(
-                "File selection is paused. Open Settings → Phone. If an iPhone is required, allow presence on the registered iPhone and reconnect it on this iPad.",
-                "会話が停止中のためファイルを選べません。「設定」→「スマートフォン」を開いてください。iPhoneが必要な場合は、登録したiPhoneで在席確認を許可し、このiPadで再接続してください。",
-                "对话已暂停，暂时无法选择文件。请打开“设置”→“手机”。如果需要 iPhone，请在已配对的 iPhone 上允许确认在附近，然后在这台 iPad 上重新连接。",
-                "對話已暫停，暫時無法選擇檔案。請開啟「設定」→「手機」。如果需要 iPhone，請在已配對的 iPhone 上允許確認在附近，然後在這部 iPad 上重新連線。")
+            return LinkTransferPhoneHelp.message(in: language)
         case .reconnect:
             return language.select(
                 "File selection needs a connection to Muse. Go back to Settings and choose Reconnect.",
@@ -183,10 +179,10 @@ enum LinkRecordingGuidance: Equatable {
                 "选择录音前，请检查“设置”→“对话目标”。", "選擇錄音前，請檢查「設定」→「對話目標」。")
         case .interrupted:
             return language.select(
-                "File selection was interrupted. Nothing from this selection was sent. Check Settings → Chat destination, then verify your identity and choose the files again.",
-                "ファイルの選択が中断されました。今回の選択分は送信していません。「設定」→「会話の保存先」を確認し、本人確認をしてファイルを選び直してください。",
-                "文件选择已中断。本次所选文件均未发送。请检查“设置”→“对话目标”，验证身份后重新选择文件。",
-                "檔案選擇已中斷。本次所選檔案均未傳送。請檢查「設定」→「對話目標」，驗證身分後重新選擇檔案。")
+                "The new selection was interrupted. Nothing from this selection was sent. To share a new recording, check Settings → Chat destination, then verify your identity and select only the new files.",
+                "新しいファイルの選択が中断されました。今回の選択分は送信していません。新たに提出する場合は「設定」→「会話の保存先」を確認し、本人確認のうえ新しいファイルだけを選んでください。",
+                "新文件的选择已中断。本次所选文件均未发送。如需提交新的录音，请检查“设置”→“对话目标”，验证身份后仅选择新文件。",
+                "新檔案的選擇已中斷。本次所選檔案均未傳送。若要提交新的錄音，請檢查「設定」→「對話目標」，驗證身分後只選擇新檔案。")
         }
     }
 }
@@ -247,17 +243,19 @@ struct LinkRecordingPasscodeHelp: View {
 
     @MainActor static func needed(in room: RoomController) -> Bool {
         let bus = room.bus
+        // A receipt, including a complete one, stands on its own. Dismissing
+        // it is never a prerequisite for starting a separate, verified choice.
         return !bus.passcodeSet && !room.verifiedOwner && LinkRecordingGuidance.visible(in: room) &&
             bus.chatAllowed && bus.link.status == .ready &&
-            bus.link.chatStorage == .ready && bus.recordingNotice?.needsReview != true
+            bus.link.chatStorage == .ready && bus.recordingNotice == nil
     }
 
     var steps: String {
         language.select(
-            "Go back to Settings. Under System, choose Set a passcode and save a 4–8 digit code. Close Settings, then reopen and unlock it. Once Muse reconnects, go to Send a file › Share an approved call recording. Choose the files again and review the chat before sending.",
-            "設定に戻り、「システム」の「パスコードを設定」で4〜8桁の数字を保存します。設定を閉じ、もう一度開いてロックを解除します。Museに再接続したら「ファイルを送る」›「許可済みの通話記録を提出」でファイルを選び直し、送信前に会話先を確認してください。",
-            "返回“设置”，在“系统”中选择“设置密码”，保存 4 至 8 位数字密码。关闭设置，再重新打开并解锁。Muse 重新连接后，前往“发送文件”›“分享已获许可的通话录音”，重新选择文件，发送前核对目标对话。",
-            "返回「設定」，在「系統」中選擇「設定密碼」，儲存 4 至 8 位數字密碼。關閉設定，再重新開啟並解鎖。Muse 重新連線後，前往「傳送檔案」›「分享已獲許可的通話錄音」，重新選擇檔案，並在傳送前核對對話。")
+            "Go back to Settings. Under System, choose Set a passcode and save a 4–8 digit code. Close Settings, then reopen and unlock it. Once Muse reconnects, go to Send a file › Share an approved call recording. For a new submission, select the files and check the chat before sending.",
+            "設定に戻り、「システム」の「パスコードを設定」で4〜8桁の数字を保存します。設定を閉じ、もう一度開いてロックを解除します。Museに再接続したら「ファイルを送る」›「許可済みの通話記録を提出」を開きます。新たに提出する場合はファイルを選び、送信前に会話先を確認してください。",
+            "返回“设置”，在“系统”中选择“设置密码”，保存 4 至 8 位数字密码。关闭设置，再重新打开并解锁。Muse 重新连接后，前往“发送文件”›“分享已获许可的通话录音”。如需提交新的录音，请选择文件，发送前核对目标对话。",
+            "返回「設定」，在「系統」中選擇「設定密碼」，儲存 4 至 8 位數字密碼。關閉設定，再重新開啟並解鎖。Muse 重新連線後，前往「傳送檔案」›「分享已獲許可的通話錄音」。若要提交新的錄音，請選擇檔案，並在傳送前核對對話。")
     }
 
     var body: some View {

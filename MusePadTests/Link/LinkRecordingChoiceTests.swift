@@ -330,6 +330,77 @@ final class LinkRecordingChoiceTests: XCTestCase {
         }
     }
 
+    @MainActor func testBothFileScreensExplainPhoneRegistrationAndCallPriorityAfterForgettingARequiredPhone() throws {
+        let room = makeRoom()
+        defer { room.overlay = nil }
+        let bus = room.bus
+        var archive = PhoneArchive(owner: bus.link.owner)
+        archive.preferences.requiresPhone = true
+        let tablet = NearbyHandshake(role: .tablet, saved: nil)
+        let companion = NearbyHandshake(role: .phone, saved: nil)
+        archive.trust = try PhoneTrust(identity: tablet.accept(companion.hello).identity,
+                                       routingHint: UUID(), lastProof: .now)
+        @MainActor func publish(verified: Bool, busy: Bool = false) {
+            PhonePriority.apply(archive, liveProof: verified, busy: busy, to: bus)
+            bus.update(room.currentConditions())
+        }
+        publish(verified: true)
+        XCTAssertNil(LinkTransferPhoneHelp.current(in: bus))
+        XCTAssertNil(LinkRecordingGuidance.current(in: room))
+        let (choice, access) = try request(room)
+        defer { choice.cancel() }
+
+        for remove in [false, true] {
+            if remove { archive.forgetPhone() }
+            publish(verified: false)
+            XCTAssertEqual(archive.trust == nil, remove)
+            XCTAssertTrue(archive.preferences.requiresPhone)
+            XCTAssertFalse(bus.chatAllowed)
+            XCTAssertFalse(access.permits())
+            XCTAssertThrowsError(try request(room))
+            XCTAssertFalse(LinkRecordingPasscodeHelp.needed(in: room))
+            let guide = try XCTUnwrap(LinkRecordingGuidance.current(in: room, interrupted: choice.visit))
+            XCTAssertEqual(guide, .phone)
+            for language in CabinLanguage.allCases {
+                let text = try XCTUnwrap(LinkTransferPhoneHelp.current(in: bus, language: language))
+                XCTAssertEqual(text, guide.message(in: language))
+                let required = language.select("Require iPhone to talk", "会話にはiPhoneが必要",
+                                               "对话时必须有 iPhone 在附近", "對話時必須有 iPhone 在附近")
+                let find = language.select("Find an iPhone", "iPhoneを探す", "查找 iPhone", "尋找 iPhone")
+                let reconnect = language.select("Reconnect", "再接続", "重新连接", "重新連線")
+                let calls = language.select("all calls have ended", "すべての通話が終わった", "所有通话均已结束", "所有通話均已結束")
+                let resume = language.select("manually resuming audio", "手動で解除", "手动恢复音频", "手動恢復音訊")
+                let unpaired = language.select("no iPhone is paired", "未登録の場合", "尚未配对", "尚未配對")
+                let paired = language.select("If already paired", "登録済みの場合", "如果已配对", "如果已配對")
+                var tail = text[...]
+                for part in [calls, resume, required, unpaired, find, paired, reconnect] {
+                    let match = try XCTUnwrap(tail.range(of: part))
+                    tail = tail[match.upperBound...]
+                }
+                XCTAssertFalse(text.contains("recording-test"))
+            }
+        }
+        publish(verified: false, busy: true)
+        XCTAssertTrue(bus.phoneBusy)
+        for language in CabinLanguage.allCases {
+            let pause = try XCTUnwrap(LinkTransferPhoneHelp.current(in: bus, language: language))
+            XCTAssertTrue(pause.contains(language.select("all calls have ended", "すべての通話が終わった",
+                                                         "所有通话均已结束", "所有通話均已結束")))
+            XCTAssertFalse(pause.contains(language.select("Find an iPhone", "iPhoneを探す", "查找 iPhone", "尋找 iPhone")))
+            XCTAssertFalse(pause.contains(language.select("Reconnect", "再接続", "重新连接", "重新連線")))
+        }
+        XCTAssertNil(LinkRecordingGuidance.current(in: room))
+        XCTAssertFalse(LinkRecordingPasscodeHelp.needed(in: room))
+        XCTAssertThrowsError(try request(room))
+        archive.preferences.requiresPhone = false
+        publish(verified: false)
+        XCTAssertTrue(bus.chatAllowed)
+        XCTAssertNil(LinkTransferPhoneHelp.current(in: bus))
+        XCTAssertNil(LinkRecordingGuidance.current(in: room))
+        XCTAssertFalse(access.permits())
+        XCTAssertNil(bus.recordingNotice)
+    }
+
     func testRecordingGuidanceNamesTheRealRoutesWithoutAnOldFileOrChatInFourLanguages() {
         for language in CabinLanguage.allCases {
             let phone = LinkRecordingGuidance.phone.message(in: language)
