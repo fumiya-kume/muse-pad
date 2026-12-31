@@ -6,28 +6,31 @@ struct QuickSettings: View {
     private var book: QuickBook { media.choices.shortcuts }
     var body: some View {
         Form {
-            MediaSaveNotice(media: media)
-            if media.damaged {
-                Section {
-                    Button(cabinText("Keep shortcuts off after recovery", "設定の復旧後もショートカットを停止する",
-                                     "设置恢复后仍停用快捷操作", "設定恢復後仍停用快捷操作"), role: .destructive) {
-                        media.revoke([.shortcuts])
+            Group {
+                MediaSaveNotice(media: media)
+                if media.damaged {
+                    Section {
+                        Button(cabinText("Keep shortcuts off after recovery", "設定の復旧後もショートカットを停止する",
+                                         "设置恢复后仍停用快捷操作", "設定恢復後仍停用快捷操作"), role: .destructive) {
+                            media.revoke([.shortcuts])
+                        }
                     }
+                } else {
+                    settings
                 }
-            } else {
-                settings
             }
+            .disabled(media.owner == nil)
         }
-        .disabled(media.owner == nil)
-        .navigationTitle(cabinText("Voice shortcuts", "音声ショートカット",
-                 "语音快捷操作", "語音快捷操作"))
     }
 
     @ViewBuilder private var settings: some View {
             Section {
-                Toggle(cabinText("Voice shortcuts", "音声ショートカット",
-                 "语音快捷操作", "語音快捷操作"),
-                       isOn: Binding(get: { book.enabled }, set: { value in media.edit { $0.shortcuts.enabled = value } }))
+                let title = RoomSettings.AccessPage.shortcuts.title
+                Toggle(title, isOn: Binding(get: { book.enabled }, set: { value in
+                    media.edit { $0.shortcuts.enabled = value }
+                }))
+                .accessibilityLabel(Text(verbatim: title))
+                .accessibilityIdentifier("shortcuts.master")
                 if media.owner == nil { Text(cabinText("Pair Muse to set up shortcuts.", "Museを接続すると設定できます。",
                  "请先配对 Muse，再设置快捷操作。", "請先配對 Muse，再設定快捷操作。")) }
             } footer: {

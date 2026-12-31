@@ -103,12 +103,89 @@ struct LinkRecordingNotice: Equatable {
     }
 }
 
+/// Start observing the connection at the original tap, before either the
+/// conversion question or device-owner verification. A restored connection
+/// cannot turn an answer to the old question into permission to open Files.
+@MainActor final class LinkRecordingChoice {
+    let owner: String
+    private let access: LinkTransferAccess
+    private let session: UUID
+    private let protection: UUID
+    private weak var room: RoomController?
+    private var used = false
+
+    init(in room: RoomController, observing access: LinkTransferAccess) throws {
+        guard let owner = room.bus.link.verifiedMediaOwner else {
+            access.invalidate()
+            throw LinkFailure.refused
+        }
+        self.owner = owner
+        self.room = room
+        self.access = access
+        session = room.accessSession
+        protection = room.protection.revision
+        guard current else { cancel(); throw LinkFailure.refused }
+    }
+
+    private var current: Bool {
+        guard let room, !Task.isCancelled, room.accessSession == session,
+              room.protection.revision == protection, room.foreground, room.settingsAllowed,
+              room.bus.link.verifiedMediaOwner == owner, room.bus.chatAllowed,
+              !room.bus.link.sending, room.bus.recordingNotice?.finished != false else { return false }
+        return access.permits()
+    }
+
+    func verify() async -> LinkTransferAccess? {
+        guard !used else { return nil }
+        used = true
+        guard current, await room?.bus.authorizeOwner?() == true, current else {
+            cancel()
+            return nil
+        }
+        return access
+    }
+
+    func cancel() {
+        used = true
+        access.invalidate()
+    }
+}
+
+/// This route is advice only. A settings change never starts an import.
+struct LinkRecordingPasscodeHelp: View {
+    var language: CabinLanguage = .current
+
+    @MainActor static func needed(in room: RoomController) -> Bool {
+        !room.bus.passcodeSet && !room.verifiedOwner && room.bus.link.verifiedMediaOwner != nil
+    }
+
+    var steps: String {
+        language.select(
+            "Go back to Settings. Under System, choose Set a passcode and save a 4–8 digit code. Close Settings, then reopen and unlock it. Once Muse reconnects, go to Send a file › Share an approved call recording. Choose the files again and review the chat before sending.",
+            "設定に戻り、「システム」の「パスコードを設定」で4〜8桁の数字を保存します。設定を閉じ、もう一度開いてロックを解除します。Museに再接続したら「ファイルを送る」›「許可済みの通話記録を提出」でファイルを選び直し、送信前に会話先を確認してください。",
+            "返回“设置”，在“系统”中选择“设置密码”，保存 4 至 8 位数字密码。关闭设置，再重新打开并解锁。Muse 重新连接后，前往“发送文件”›“分享已获许可的通话录音”，重新选择文件，发送前核对目标对话。",
+            "返回「設定」，在「系統」中選擇「設定密碼」，儲存 4 至 8 位數字密碼。關閉設定，再重新開啟並解鎖。Muse 重新連線後，前往「傳送檔案」›「分享已獲許可的通話錄音」，重新選擇檔案，並在傳送前核對對話。")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(language.select("If iPad verification interrupts the connection", "iPadの本人確認で接続が切れる場合",
+                                 "如果 iPad 身份验证导致连接中断", "如果 iPad 身分驗證造成連線中斷"))
+                .font(.headline).accessibilityAddTraits(.isHeader)
+            Text(verbatim: steps).font(.callout)
+                .accessibilityIdentifier("recording.passcodeHelp")
+        }
+        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 @MainActor struct LinkRecordingScreen: View {
     @ObservedObject var bus: RoomBus
     let link: MuseLink
     @EnvironmentObject private var room: RoomController
     @State private var choosing = false
     @State private var confirmConversion = false
+    @State private var conversionChoice: LinkRecordingChoice?
     @State private var converting = false
     @State private var progress: Int?
     @State private var sourceName: String?
@@ -179,11 +256,19 @@ struct LinkRecordingNotice: Equatable {
         .navigationTitle(cabinText("Call recording", "通話記録の提出", "提交通话录音", "提交通話錄音"))
         .privacySensitive()
         .alert(cabinText("Convert a recording on this iPad?", "このiPadで通話記録を変換しますか？",
-                         "在此 iPad 上转换录音？", "要在這部 iPad 上轉換錄音嗎？"), isPresented: $confirmConversion) {
+                         "在此 iPad 上转换录音？", "要在這部 iPad 上轉換錄音嗎？"),
+               isPresented: $confirmConversion, presenting: conversionChoice) { choice in
             Button(cabinText("I have permission. Choose file", "許可を得たファイルを選ぶ",
-                             "我已获许可，选择文件", "我已獲許可，選擇檔案")) { choose(convert: true) }
-            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {}
-        } message: {
+                             "我已获许可，选择文件", "我已獲許可，選擇檔案")) {
+                guard choice === conversionChoice else { return }
+                conversionChoice = nil
+                choose(choice, convert: true)
+            }
+            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {
+                choice.cancel()
+                if choice === conversionChoice { conversionChoice = nil }
+            }
+        } message: { _ in
             Text(cabinText(
                 "Only choose audio both parties have agreed you may use. MusePad will convert the file to mono Ogg Opus in memory and split it into parts. You can review or discard them before sending.",
                 "双方から使用の許可を得た音声だけを選んでください。端末のメモリ内でモノラルのOgg Opusに変換・分割します。送信前に内容を確認し、破棄することもできます。",
@@ -196,6 +281,9 @@ struct LinkRecordingNotice: Equatable {
             guard let urls = try? result.get(), !urls.isEmpty, selectionVisible, owner != nil,
                   access.permits() else { clear(); return }
             load(urls, access: access, convert: converting)
+        } onCancellation: { [id = attempt, access = selectionAccess] in
+            guard id == attempt, let access, access === selectionAccess, operation == nil else { return }
+            clear()
         }
     }
 
@@ -208,8 +296,8 @@ struct LinkRecordingNotice: Equatable {
             .onChange(of: bus.link.verifiedMediaOwner) { _, current in
                 if let owner, owner != current { clear() }
             }
-            .onChange(of: bus.conditions.foreground) { _, active in if !active && owner != nil { clear() } }
-            .onChange(of: bus.conditions.authorized) { _, active in if !active && owner != nil { clear() } }
+            .onChange(of: bus.conditions.foreground) { _, active in if !active { clear() } }
+            .onChange(of: bus.conditions.authorized) { _, active in if !active { clear() } }
             .onChange(of: bus.chatPermissionRevision) { _, _ in clear() }
             .onChange(of: bus.link.status) { _, state in if state != .ready { clear() } }
             .onChange(of: bus.link.selectionID) { _, _ in clear() }
@@ -253,13 +341,16 @@ struct LinkRecordingNotice: Equatable {
     }
 
     @ViewBuilder private var editing: some View {
+        if owner == nil, LinkRecordingPasscodeHelp.needed(in: room) {
+            Section { LinkRecordingPasscodeHelp() }
+        }
         Section {
             Button(cabinText("Verify and convert an M4A or WAV", "本人確認してM4A・WAVを変換",
-                             "验证身份并转换 M4A 或 WAV", "驗證身分並轉換 M4A 或 WAV")) { confirmConversion = true }
+                             "验证身份并转换 M4A 或 WAV", "驗證身分並轉換 M4A 或 WAV")) { requestSelection(convert: true) }
                 .disabled(!bus.chatAllowed || !room.settingsAllowed || bus.link.status != .ready)
                 .accessibilityIdentifier("recording.convert")
             Button(cabinText("Verify and choose Ogg Opus files", "本人確認してOgg Opusを選ぶ",
-                             "验证身份并选择 Ogg Opus 文件", "驗證身分並選擇 Ogg Opus 檔案")) { choose(convert: false) }
+                             "验证身份并选择 Ogg Opus 文件", "驗證身分並選擇 Ogg Opus 檔案")) { requestSelection(convert: false) }
                 .disabled(!bus.chatAllowed || !room.settingsAllowed || bus.link.status != .ready)
                 .accessibilityIdentifier("recording.ogg")
             fileSharingNotice
@@ -340,28 +431,39 @@ struct LinkRecordingNotice: Equatable {
         }
     }
 
-    private func choose(convert: Bool) {
+    private func requestSelection(convert: Bool) {
+        guard operation == nil, !choosing, review == nil, conversionChoice == nil else { return }
+        do {
+            let chat = try link.chats.destination()
+            let access = try link.transferAccess(.chat(chat, ""), in: room)
+            let choice = try LinkRecordingChoice(in: room, observing: access)
+            if convert {
+                conversionChoice = choice
+                confirmConversion = true
+            } else {
+                choose(choice, convert: false)
+            }
+        } catch {
+            status = cabinText("Check the connection and chat.", "接続と会話先を確認してください。", "请检查连接和目标对话。", "請檢查連線和目標對話。")
+        }
+    }
+
+    private func choose(_ choice: LinkRecordingChoice, convert: Bool) {
         clear()
         let id = attempt
-        let binding = bus.link.verifiedMediaOwner
         operation = Task { @MainActor in
             defer { if attempt == id { operation = nil } }
-            guard let binding, await bus.authorizeOwner?() == true,
-                  !Task.isCancelled, attempt == id, bus.link.verifiedMediaOwner == binding,
-                  bus.chatAllowed, room.foreground, room.settingsAllowed else {
-                if attempt == id { status = cabinText("Verify your identity first.", "先に本人確認を完了してください。", "请先验证身份。", "請先驗證身分。") }
+            guard let access = await choice.verify(), !Task.isCancelled, attempt == id, access.permits() else {
+                choice.cancel()
+                if attempt == id {
+                    status = cabinText("Verification did not finish. Check the connection and start again.",
+                                       "本人確認を完了できませんでした。接続を確認し、もう一度やり直してください。",
+                                       "身份验证未完成。请检查连接并重试。", "身分驗證未完成。請檢查連線並重試。")
+                }
                 return
             }
-            do {
-                let chat = try link.chats.destination()
-                // Keep one non-renewable authorization from the picker through
-                // the last packet. An interrupted selection cannot be rebound.
-                selectionAccess = try link.transferAccess(.chat(chat, ""), in: room)
-            } catch {
-                status = cabinText("Check the connection and chat.", "接続と会話先を確認してください。", "请检查连接和目标对话。", "請檢查連線和目標對話。")
-                return
-            }
-            owner = binding
+            selectionAccess = access
+            owner = choice.owner
             converting = convert
             choosing = true
         }
@@ -480,6 +582,8 @@ struct LinkRecordingNotice: Equatable {
         sourceName = nil
         converting = false
         confirmConversion = false
+        conversionChoice?.cancel()
+        conversionChoice = nil
         parts = []
         owner = nil
         permitted = false

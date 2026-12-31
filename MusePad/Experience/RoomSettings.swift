@@ -58,12 +58,14 @@ struct RoomSheet: View {
                         }.accessibilityLabel(cabinText("End conversation", "会話を終了", "结束对话", "結束對話"))
                     }
                 }
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(destination == .settings ? cabinText("Done", "完了", "完成", "完成") : cabinText("Cancel", "キャンセル", "取消", "取消")) {
-                        room.dismissReview(screen)
+                if destination != .memo {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(destination == .settings ? cabinText("Done", "完了", "完成", "完成") : cabinText("Cancel", "キャンセル", "取消", "取消")) {
+                            room.dismissReview(screen)
+                        }
+                        .accessibilityIdentifier("sheet.close")
+                        .keyboardShortcut(.cancelAction)
                     }
-                    .accessibilityIdentifier("sheet.close")
-                    .keyboardShortcut(.cancelAction)
                 }
             }
         }
@@ -86,13 +88,34 @@ struct RoomSheet: View {
 }
 
 struct RoomSettings: View {
+    static var pageTitle: String { cabinText("Settings", "設定", "设置", "設定") }
+
     @EnvironmentObject var room: RoomController
     @EnvironmentObject var bus: RoomBus
     @Environment(\.openURL) private var openURL
     @State private var verificationFailed = false
     @State private var pairingPage: UUID?
+    @State private var accessPage: AccessPage?
     @State private var showingReleases = false
     @State private var showingReminders = false
+
+    enum AccessPage: Hashable {
+        case shortcuts, browser
+
+        var title: String {
+            switch self {
+            case .shortcuts: return cabinText("Voice shortcuts", "音声ショートカット", "语音快捷操作", "語音快捷操作")
+            case .browser: return cabinText("Shared browser", "共有ブラウザ", "共享浏览器", "共享瀏覽器")
+            }
+        }
+
+        @MainActor func destination(in bus: RoomBus) -> (() -> AnyView)? {
+            switch self {
+            case .shortcuts: return bus.shortcutSettings
+            case .browser: return bus.browserSettings
+            }
+        }
+    }
 
     private var pairingDestination: Binding<UUID?> {
         let shown = pairingPage
@@ -166,10 +189,12 @@ struct RoomSettings: View {
                         }
                     }
                     setting(cabinText("Conversation", "会話", "对话", "對話"), "waveform", bus.mediaSettings)
-                    setting(cabinText("Voice shortcuts", "音声操作", "语音快捷操作", "語音快捷操作"), "mic", bus.shortcutSettings)
+                    accessLink(.shortcuts, symbol: "mic")
+                        .accessibilityIdentifier("settings.shortcuts")
                     setting(cabinText("Music", "ミュージック", "音乐", "音樂"), "music.note", bus.musicSettings)
                     setting(cabinText("Phone", "スマートフォン", "手机", "手機"), "iphone", bus.phoneSettings)
-                    setting(cabinText("Shared browser", "共有ブラウザ", "共享浏览器", "共享瀏覽器"), "safari", bus.browserSettings)
+                    accessLink(.browser, symbol: "safari")
+                        .accessibilityIdentifier("settings.browser")
                     Toggle(cabinText("Lock microphone", "マイクをロック", "锁定麦克风", "鎖定麥克風"), isOn: $room.muted)
                         .accessibilityIdentifier("settings.mute")
                 } header: {
@@ -182,8 +207,8 @@ struct RoomSettings: View {
                     RoomLightPicker()
                     setting(cabinText("Backdrops and widgets", "背景とウィジェット",
                             "背景和小组件", "背景與小工具"), "photo.on.rectangle", bus.contentSettings)
-                    Toggle(cabinText("Allow Muse and shortcuts to adjust brightness", "Museと音声操作による明るさの変更を許可",
-                            "允许 Muse 和快捷操作调整亮度", "允許 Muse 與快捷操作調整亮度"),
+                    Toggle(cabinText("Allow Muse and voice shortcuts to adjust brightness", "Museと音声ショートカットによる明るさの変更を許可",
+                            "允许 Muse 和语音快捷操作调整亮度", "允許 Muse 與語音快捷操作調整亮度"),
                            isOn: Binding(get: { room.brightnessAllowed }, set: { value in
                         if !value {
                             room.brightnessAllowed = false
@@ -291,18 +316,50 @@ struct RoomSettings: View {
         .navigationDestination(item: pairingDestination) { page in PairingSteps(page: page) }
         // Keep the destination outside the lazy settings row, including when
         // enlarged text causes the form to reuse cells during navigation.
+        .navigationDestination(item: $accessPage) { page in
+            if let content = page.destination(in: bus) {
+                // One title for the row and its destination. Navigation stays
+                // outside the form's disabled or temporarily hidden controls.
+                content()
+                    .navigationTitle(Text(verbatim: page.title))
+                    .navigationBarTitleDisplayMode(.inline)
+            }
+        }
         .navigationDestination(isPresented: $showingReleases) {
             VersionPage(releases: room.releases, inSettings: true)
         }
         .navigationDestination(isPresented: $showingReminders) {
             ReminderSettings(reminders: room.reminders)
         }
-        .navigationTitle(cabinText("Settings", "設定", "设置", "設定"))
+        .navigationTitle(Self.pageTitle)
+    }
+
+    @ViewBuilder private func accessLink(_ page: AccessPage, symbol: String) -> some View {
+        if page.destination(in: bus) != nil {
+            Button { accessPage = page } label: {
+                HStack {
+                    Label(page.title, systemImage: symbol)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.forward").font(.footnote.bold()).foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(verbatim: page.title))
+        }
     }
 
     @ViewBuilder private func setting(_ label: String, _ symbol: String, _ page: (() -> AnyView)?) -> some View {
         if let page {
-            NavigationLink { page().navigationTitle(label) } label: { Label(label, systemImage: symbol) }
+            NavigationLink { page().navigationTitle(label) } label: {
+                Label(label, systemImage: symbol)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -507,7 +564,7 @@ private var registrationTiming: String {
     private func available(_ bus: RoomBus) -> Bool {
         bus.conditions.foreground && bus.conditions.modal && bus.conditions.authorized &&
             bus.link.vaultAccess == .ready && bus.link.owner == nil && bus.link.status == .unpaired &&
-            bus.link.tokenSuffix != nil && bus.startPairing != nil
+            bus.link.tokenSuffix != nil && bus.startPairing != nil && !bus.pairingAccess.waitingPermission
     }
 
     func request(in bus: RoomBus) -> Bool {
@@ -588,6 +645,101 @@ enum PairingStep: Equatable {
     }
 }
 
+/// Local reminders can be enabled even when the room has no memo or media.
+/// Show this before pairing even if no erasure alert is needed.
+struct PairingReminderNotice: View {
+    var language: CabinLanguage = .current
+
+    var message: String {
+        language.select(
+            "When this iPad saves your Muse registration, any running timer continues. MusePad turns off local reminders and cancels pending alerts, including “Timer finished”. Choose reminders again in MusePad under Settings → Local reminders.",
+            "このiPadにMuseの登録を保存しても、実行中のタイマーは続きます。「タイマー終了」などの通知はすべてオフになり、通知の予約も解除されます。登録後にMusePadの「設定」→「このiPadの通知」で選び直してください。",
+            "这台 iPad 保存 Muse 注册信息时，运行中的计时器会继续倒计时。MusePad 会关闭已选的本机提醒，并取消已安排的提醒，包括计时结束提醒。注册后，请在 MusePad 的“设置”→“本机提醒”中重新选择。",
+            "這部 iPad 儲存 Muse 註冊資訊時，執行中的計時器會繼續倒數。MusePad 會關閉已選的本機提醒，並取消已排定的提醒，包括計時結束提醒。註冊後，請在 MusePad 的「設定」→「本機提醒」中重新選擇。")
+    }
+
+    var body: some View {
+        Text(message)
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("setup.reminderNotice")
+    }
+}
+
+/// A tap belongs to the sheet and attempt that were visible together.
+/// The same Settings sheet can present several different pairing pages.
+@MainActor struct PairingPageAction {
+    private let session: UUID
+    private let revision: UUID
+    private let decision: UUID?
+    private let step: PairingStep
+    private let status: LinkStatus
+    private let owner: String?
+
+    init(_ step: PairingStep, in room: RoomController, review: PairingReview) {
+        self.step = step
+        session = room.accessSession
+        revision = room.bus.pairingAccess.revision
+        decision = review.id
+        status = room.bus.link.status
+        owner = room.bus.link.owner
+    }
+
+    func current(_ selected: PairingStep, in room: RoomController, review: PairingReview) -> Bool {
+        step == selected && (step == .token || step == .bluetooth) &&
+            step.accepts(step, in: room, session: session) && room.resting == .awake &&
+            !room.deciding && !room.bus.browserVisible && room.bus.link.owner == owner &&
+            room.bus.link.status == status && room.bus.pairingAccess.revision == revision && review.id == decision
+    }
+
+    func returnToRoom(from selected: PairingStep, in room: RoomController, review: PairingReview,
+                      discardDraft: () -> Void) {
+        guard current(selected, in: room, review: review) else { return }
+        review.cancel()
+        discardDraft()
+        // Dismissing this session synchronously retires both the active radio
+        // and any hold for the system prompt, before the sheet animates away.
+        room.dismissReview(.sheet(session))
+    }
+}
+
+struct PairingOfflineOption: View {
+    let stopping: Bool
+    var language: CabinLanguage = .current
+    let action: () -> Void
+
+    var explanation: String {
+        language.select("Open Widgets in the room to use Memo or Timer offline without Bluetooth. Your token stays saved on this iPad.",
+                        "Bluetoothを許可しなくても、部屋の「ウィジェット」でメモやタイマーをオフラインで使えます。保存済みのトークンはこのiPadに残ります。",
+                        "无需允许使用蓝牙。回到房间，打开“小组件”即可离线使用备忘和计时器。令牌会保留在这台 iPad 上。",
+                        "無須允許使用藍牙。回到房間，開啟「小工具」即可離線使用備忘和計時器。權杖會保留在這部 iPad 上。")
+    }
+
+    var title: String {
+        stopping ? language.select("Stop pairing and return to the room", "ペアリングを停止して部屋に戻る",
+                                   "停止配对并返回房间", "停止配對並返回房間")
+                 : language.select("Use the room without pairing", "接続せずに部屋を使う",
+                                   "暂不配对，直接使用房间", "暫不配對，直接使用房間")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(explanation)
+                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("setup.offlineHelp")
+            Button(action: action) {
+                Text(title)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("setup.defer")
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
 /// SwiftUI's disappearance callback can follow the animation. Revoke at
 /// UIKit's transition start as well, including a sheet drag or edge swipe.
 /// A canceled gesture may show the page again, but requires a fresh start.
@@ -595,6 +747,7 @@ enum PairingStep: Equatable {
     let room: RoomController
     let page: UUID
     let session: UUID
+    var visibility: (Bool) -> Void = { _ in }
 
     final class Observer: UIViewController {
         var entered: () -> Void = {}
@@ -624,12 +777,156 @@ enum PairingStep: Equatable {
 
     func observer() -> Observer {
         let observer = Observer()
-        observer.entered = { [weak room, page, session] in room?.showPairingPage(page, session: session) }
-        observer.leaving = { [weak room, page] in room?.leavePairingPage(page) }
+        observer.entered = { [weak room, page, session, visibility] in
+            room?.showPairingPage(page, session: session)
+            visibility(true)
+        }
+        observer.leaving = { [weak room, page, visibility] in
+            room?.leavePairingPage(page)
+            visibility(false)
+        }
         return observer
     }
 
     func updateUIViewController(_ observer: Observer, context: Context) {}
+}
+
+struct PairingTokenLinks: View {
+    var language: CabinLanguage = .current
+    @Environment(\.dynamicTypeSize) private var typography
+    @Environment(\.horizontalSizeClass) private var widthClass
+
+    private var hint: String {
+        language.select("Opens a web page.", "ウェブページが開きます。", "打开网页。", "開啟網頁。")
+    }
+
+    var terms: Page {
+        Page(title: language.select("Review SDK terms", "SDK利用規約を確認", "查看 SDK 条款", "檢視 SDK 條款"),
+             destination: URL(string: "https://gadgets.muse.ai/sdk-terms")!, identifier: "setup.sdkTerms", hint: hint)
+    }
+
+    var token: Page {
+        Page(title: language.select("Get your personal SDK token", "自分のSDKトークンを取得",
+                                    "获取个人 SDK 令牌", "取得個人 SDK 權杖"),
+             destination: URL(string: "https://gadgets.muse.ai/settings/sdk-tokens")!, identifier: "setup.getToken", hint: hint)
+    }
+
+    var body: some View {
+        let layout = typography.isAccessibilitySize || widthClass == .compact
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 22))
+        layout {
+            terms
+            token
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    struct Page: UIViewRepresentable {
+        let title: String
+        let destination: URL
+        let identifier: String
+        let hint: String
+        @ScaledMetric(relativeTo: .body) var pointSize: CGFloat = 17
+
+        func makeUIView(context: Context) -> Control { Control(frame: .zero) }
+
+        func updateUIView(_ control: Control, context: Context) {
+            let open = context.environment.openURL
+            control.configure(self, pointSize: pointSize, enabled: context.environment.isEnabled) { open($0) }
+        }
+
+        func sizeThatFits(_ proposal: ProposedViewSize, uiView: Control, context: Context) -> CGSize? {
+            uiView.fitting(width: proposal.width)
+        }
+
+        static func dismantleUIView(_ control: Control, coordinator: ()) { control.retire() }
+    }
+
+    // Each destination owns one native accessibility element. A separate
+    // SwiftUI activation on a Link can also expose its backing button.
+    final class Control: UIControl {
+        private let caption = UILabel()
+        private var openPage: (() -> Void)?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isAccessibilityElement = true
+            caption.isAccessibilityElement = false
+            caption.isUserInteractionEnabled = false
+            caption.numberOfLines = 0
+            caption.textColor = tintColor
+            addSubview(caption)
+            addTarget(self, action: #selector(activatePage), for: .touchUpInside)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func configure(_ page: Page, pointSize: CGFloat, enabled: Bool, open: @escaping (URL) -> Void) {
+            let destination = page.destination
+            openPage = { open(destination) }
+            isEnabled = enabled
+            accessibilityTraits = enabled ? .link : [.link, .notEnabled]
+            accessibilityLabel = page.title
+            accessibilityIdentifier = page.identifier
+            accessibilityHint = page.hint
+            if caption.text != page.title || caption.font.pointSize != pointSize {
+                caption.text = page.title
+                caption.font = .systemFont(ofSize: pointSize)
+                invalidateIntrinsicContentSize()
+            }
+        }
+
+        func fitting(width: CGFloat?) -> CGSize {
+            let available = width.flatMap { $0.isFinite ? $0 : nil } ?? caption.intrinsicContentSize.width
+            let size = CGSize(width: max(44, available), height: CGFloat.greatestFiniteMagnitude)
+            return CGSize(width: size.width, height: max(44, ceil(caption.sizeThatFits(size).height)))
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            caption.frame = bounds
+        }
+
+        override func tintColorDidChange() {
+            super.tintColorDidChange()
+            caption.textColor = tintColor
+        }
+
+        override var isHighlighted: Bool {
+            didSet { caption.alpha = isHighlighted ? 0.55 : 1 }
+        }
+
+        override var canBecomeFocused: Bool { isEnabled }
+
+        override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            let activate = isFocused && presses.contains { press in
+                if press.type == .select { return true }
+                guard let key = press.key, key.modifierFlags.intersection([.control, .alternate, .command]).isEmpty else {
+                    return false
+                }
+                return key.keyCode == .keyboardReturnOrEnter || key.keyCode == .keyboardSpacebar
+            }
+            if activate { sendActions(for: .touchUpInside) }
+            else { super.pressesEnded(presses, with: event) }
+        }
+
+        @objc private func activatePage() {
+            guard isEnabled else { return }
+            openPage?()
+        }
+
+        override func accessibilityActivate() -> Bool {
+            guard isEnabled, openPage != nil else { return false }
+            sendActions(for: .touchUpInside)
+            return true
+        }
+
+        func retire() {
+            openPage = nil
+            isEnabled = false
+        }
+    }
 }
 
 struct PairingTokenStatus: View {
@@ -924,7 +1221,9 @@ struct PairingSteps: View {
     @State private var replacing = false
     @State private var tokenReview: LinkRegistrationReview?
     @State private var review = PairingReview()
-    @State private var confirmingPairing = false
+    @State private var pageVisible = false
+    @State private var starting: UUID?
+    @State private var confirmingPairing: UUID?
     private var saved: Bool { bus.link.tokenSuffix != nil }
 
     /// A tall validation message must scroll with the form when pinning it
@@ -953,6 +1252,8 @@ struct PairingSteps: View {
 
     private func entryPage(inline: Bool) -> some View {
         ScrollViewReader { scroll in
+            let stopped = step == .bluetooth && bus.link.status == .unpaired &&
+                starting == nil && error == nil ? bus.link.pairingDetail : nil
             setupForm(inline: inline, scroll: scroll)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if !inline, step == .token, let error { correction(error, scroll: scroll) }
@@ -968,6 +1269,15 @@ struct PairingSteps: View {
                     await Task.yield()
                     guard !Task.isCancelled, error == message else { return }
                     scroll.scrollTo("setup.error", anchor: .center)
+                }
+                .task(id: stopped) {
+                    // At larger text sizes Start may be several screens below
+                    // the refusal message and the option to use the room.
+                    guard let stopped else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled, pageVisible, step == .bluetooth, error == nil,
+                          bus.link.status == .unpaired, bus.link.pairingDetail == stopped else { return }
+                    scroll.scrollTo("setup.pairingDetail", anchor: .top)
                 }
         }
     }
@@ -1015,48 +1325,58 @@ struct PairingSteps: View {
         }
         .listSectionSpacing(.compact)
         .background {
-            PairingTransition(room: room, page: page, session: room.accessSession)
-                .frame(width: 0, height: 0).allowsHitTesting(false)
+            PairingTransition(room: room, page: page, session: room.accessSession) { visible in
+                pageVisible = visible
+                if !visible { cancelPairingReview() }
+            }
+            .frame(width: 0, height: 0).allowsHitTesting(false)
         }
-        .onAppear { room.showPairingPage(page, session: room.accessSession) }
+        .onAppear {
+            room.showPairingPage(page, session: room.accessSession)
+            pageVisible = true
+        }
         .navigationTitle(cabinText("Pair Muse", "Museと接続", "配对 Muse", "配對 Muse"))
-        .alert(cabinText("Replace your token?", "トークンを差し替えますか？", "要替换令牌吗？", "要更換權杖嗎？"), isPresented: $replacing) {
-            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) { cancelTokenReview() }
+        .alert(cabinText("Replace your token?", "トークンを差し替えますか？", "要替换令牌吗？", "要更換權杖嗎？"),
+               isPresented: $replacing, presenting: tokenReview) { choice in
+            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {
+                if tokenReview == choice { cancelTokenReview() }
+            }
             Button(cabinText("Replace", "差し替える", "替换", "更換"), role: .destructive) {
-                if let choice = tokenReview { save(choice, approved: true) }
+                guard pageVisible, step == .token, tokenReview == choice else { return }
+                save(choice, approved: true)
             }.accessibilityIdentifier("setup.confirmReplacement")
-        } message: {
-            Text(tokenReview?.effect.erasesData == false
+        } message: { choice in
+            Text(!choice.effect.erasesData
                  ? cabinText("This replaces only the saved token. Your offline memo and backdrops stay on this iPad until it saves a new Muse registration.",
                              "保存したトークンだけを差し替えます。このiPadに新しいMuseの登録を保存するまで、オフラインのメモと背景は残ります。",
                              "这只会替换已保存的令牌。在这台 iPad 保存新的 Muse 注册信息之前，离线备忘和背景会保留。", "這只會更換已儲存的權杖。在這部 iPad 儲存新的 Muse 註冊資訊之前，離線備忘和背景會保留。")
                  : eraseWarning)
         }
         .alert(cabinText("Erase offline room data on registration?", "登録時にオフラインの部屋のデータを消去しますか？", "注册时抹掉离线房间数据吗？", "註冊時要清除離線房間資料嗎？"),
-               isPresented: $confirmingPairing) {
-            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) { review.cancel() }
+               isPresented: pairingAlert, presenting: confirmingPairing) { decision in
+            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {
+                if review.id == decision { review.cancel() }
+            }
             Button(cabinText("Pair and erase on registration", "登録時の消去を許可して開始", "配对并在注册时抹掉数据", "配對並在註冊時清除資料"), role: .destructive) {
-                beginPairing(eraseApproved: true)
+                beginPairing(decision, eraseApproved: true)
             }.accessibilityIdentifier("setup.confirmPairing")
-        } message: {
+        } message: { _ in
             Text(review.warning)
         }
         .onChange(of: bus.conditions.foreground) { _, active in
-            if !active { review.cancel(); confirmingPairing = false; cancelTokenReview() }
+            if !active { cancelPairingReview(); cancelTokenReview() }
         }
         .onChange(of: phase) { _, next in
             guard next == .background else { return }
-            review.cancel()
+            cancelPairingReview()
             draft = PairingTokenDraft()
             waiting = false
             error = nil
-            confirmingPairing = false
             cancelTokenReview()
         }
         .onChange(of: step) { _, current in
             guard current != selection else { return }
-            review.cancel()
-            confirmingPairing = false
+            cancelPairingReview()
             cancelTokenReview()
             draft = PairingTokenDraft()
             waiting = false
@@ -1064,7 +1384,8 @@ struct PairingSteps: View {
             selection = current
         }
         .onDisappear {
-            review.cancel()
+            pageVisible = false
+            cancelPairingReview()
             draft = PairingTokenDraft()
             waiting = false
             cancelTokenReview()
@@ -1079,17 +1400,6 @@ struct PairingSteps: View {
         case .controls: return cabinText("Choose your controls", "操作方法を選ぶ", "选择控制方式", "選擇控制方式")
         case .complete: return cabinText("Your room is ready", "部屋の準備ができました", "房间已准备就绪", "房間已準備就緒")
         }
-    }
-
-    @ViewBuilder private var tokenLinks: some View {
-        Link(cabinText("Review SDK terms", "SDK利用規約を確認", "查看 SDK 条款", "檢視 SDK 條款"),
-             destination: URL(string: "https://gadgets.muse.ai/sdk-terms")!)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(minHeight: 44)
-        Link(cabinText("Get your personal SDK token", "自分のSDKトークンを取得", "获取个人 SDK 令牌", "取得個人 SDK 權杖"),
-             destination: URL(string: "https://gadgets.muse.ai/settings/sdk-tokens")!)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(minHeight: 44)
     }
 
     private var secureToken: some View {
@@ -1130,6 +1440,7 @@ struct PairingSteps: View {
     }
 
     @ViewBuilder private var token: some View {
+        let shown = PairingPageAction(.token, in: room, review: review)
         if bus.link.status == .damaged {
             Section {
                 Label(cabinText("This pairing is no longer valid. Save your token and pair this iPad again.",
@@ -1144,12 +1455,7 @@ struct PairingSteps: View {
                            "別のスマートフォンでMuseにサインインします。両方の端末をインターネットに接続してください。設定中はBluetoothでこのiPadを見つけます。",
                            "请在另一部手机上登录 Muse。两台设备都需要联网。设置时，手机通过蓝牙查找这台 iPad。", "請在另一部手機上登入 Muse。兩部裝置都需要連上網際網路。設定時，手機透過藍牙尋找這部 iPad。"))
                 .fixedSize(horizontal: false, vertical: true)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 22) { tokenLinks }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 8) { tokenLinks }
-            }
-            .buttonStyle(.borderless)
-            .accessibilityElement(children: .contain)
+            PairingTokenLinks()
         }
         Section {
             if saved {
@@ -1166,14 +1472,16 @@ struct PairingSteps: View {
         }
         Section {
             Button(cabinText("Continue", "続ける", "继续", "繼續")) {
-                guard !waiting, draft.canContinue(in: bus.link) else { return }
+                guard pageVisible, shown.current(step, in: room, review: review),
+                      !waiting, draft.canContinue(in: bus.link) else { return }
                 error = nil
                 selection = PairingStep.token.continued(in: bus.link)
             }
             .disabled(waiting || !draft.canContinue(in: bus.link))
             .accessibilityIdentifier("setup.continue")
             Button(room.local ? cabinText("Use the room without pairing", "接続せずに部屋を使う", "暂不配对，直接使用房间", "暫不配對，直接使用房間") :
-                   cabinText("Return to the room", "部屋に戻る", "返回房间", "返回房間")) { room.closeOverlay() }
+                   cabinText("Return to the room", "部屋に戻る", "返回房间", "返回房間")) { returnToRoom(shown) }
+                .disabled(!pageVisible)
                 .accessibilityIdentifier("setup.defer")
         }
     }
@@ -1250,14 +1558,40 @@ struct PairingSteps: View {
         }
     }
 
-    private func beginPairing(eraseApproved: Bool) {
-        guard let decision = review.id, step == .bluetooth else { return }
-        waiting = true
+    private var pairingAlert: Binding<Bool> {
+        let decision = confirmingPairing
+        return Binding(get: { confirmingPairing != nil }, set: { visible in
+            if !visible, confirmingPairing == decision { confirmingPairing = nil }
+        })
+    }
+
+    private func cancelPairingReview() {
+        review.cancel()
+        confirmingPairing = nil
+        starting = nil
+    }
+
+    private func returnToRoom(_ shown: PairingPageAction) {
+        guard pageVisible else { return }
+        shown.returnToRoom(from: step, in: room, review: review) {
+            starting = nil
+            confirmingPairing = nil
+            cancelTokenReview()
+            draft = PairingTokenDraft()
+            waiting = false
+        }
+    }
+
+    private func beginPairing(_ decision: UUID, eraseApproved: Bool) {
+        guard pageVisible, step == .bluetooth, starting == nil, review.id == decision else { return }
+        starting = decision
         Task {
-            defer { waiting = false }
+            defer { if starting == decision { starting = nil } }
+            guard starting == decision, pageVisible, step == .bluetooth else { return }
             do { try await review.confirm(decision, in: bus, eraseApproved: eraseApproved) }
             catch is CancellationError { return }
             catch {
+                guard starting == decision, step == .bluetooth else { return }
                 self.error = bus.link.pairingDetail ?? cabinText("Pairing stopped. Check Bluetooth and retry.",
                                                                  "接続を停止しました。Bluetoothを確認してやり直してください。",
                                                                  "配对已停止。请检查蓝牙并重试。", "配對已停止。請檢查藍牙並重試。")
@@ -1266,6 +1600,17 @@ struct PairingSteps: View {
     }
 
     @ViewBuilder private var bluetooth: some View {
+        let shown = PairingPageAction(.bluetooth, in: room, review: review)
+        let pending = starting != nil || bus.pairingAccess.waitingPermission
+        Section {
+            if let detail = bus.link.pairingDetail {
+                Text(detail).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("setup.pairingDetail")
+                    .id("setup.pairingDetail")
+            }
+            PairingOfflineOption(stopping: pending || bus.link.status == .enrolling) { returnToRoom(shown) }
+                .disabled(!pageVisible)
+        }
         Section {
             Text(cabinText("In Muse on your phone, open Settings → Devices. In developer options, allow community devices. Pair in a private place.",
                            "スマートフォンのMuseで「設定」→「デバイス」を開き、開発者向けオプションでコミュニティデバイスを許可します。周囲に人がいない場所で接続してください。",
@@ -1274,7 +1619,6 @@ struct PairingSteps: View {
             Text(cabinText("Start below, then add the matching name in Muse and finish on the phone.",
                            "下のボタンで開始し、Museで同じ名前を追加して、スマートフォンで設定を完了します。",
                            "请在下方开始配对，然后在 Muse 中添加同名设备并在手机上完成操作。", "請在下方開始配對，然後在 Muse 中加入同名裝置並在手機上完成操作。"))
-            if let detail = bus.link.pairingDetail { Text(detail) }
             if let end = bus.link.pairingEnds, bus.link.status == .enrolling, end > Date.now {
                 LabeledContent(cabinText("Time remaining", "残り時間", "剩余时间", "剩餘時間")) {
                     Text(timerInterval: Date.now...max(Date.now, end), countsDown: true, showsHours: false)
@@ -1282,7 +1626,7 @@ struct PairingSteps: View {
                         .accessibilityIdentifier("setup.timeRemaining")
                 }
             }
-            if let notice = step.startNotice(in: bus.link, waiting: waiting) {
+            if let notice = step.startNotice(in: bus.link, waiting: pending) {
                 VStack(alignment: .leading, spacing: 8) {
                     Label(cabinText("Before you start", "開始前にご確認ください", "开始前", "開始前"), systemImage: "info.circle")
                         .font(.headline)
@@ -1293,27 +1637,37 @@ struct PairingSteps: View {
                         .accessibilityIdentifier("setup.beforePairing")
                 }
                 .accessibilityElement(children: .contain)
+                PairingReminderNotice()
                 Button(cabinText("Start pairing", "ペアリングを開始", "开始配对", "開始配對")) {
+                    guard pageVisible, shown.current(step, in: room, review: review),
+                          starting == nil, review.id == nil, !bus.pairingAccess.waitingPermission else { return }
                     error = nil
-                    guard review.request(in: bus) else {
+                    guard review.request(in: bus), let decision = review.id else {
                         error = cabinText("Check the saved token and try again.", "保存済みトークンを確認してもう一度お試しください。",
                                 "请检查已保存的令牌并重试。", "請檢查已儲存的權杖並重試。")
                         return
                     }
-                    if review.needsConfirmation { confirmingPairing = true }
-                    else { beginPairing(eraseApproved: false) }
+                    if review.needsConfirmation { confirmingPairing = decision }
+                    else { beginPairing(decision, eraseApproved: false) }
                 }
-                .disabled(bus.startPairing == nil)
+                .disabled(!pageVisible || bus.startPairing == nil)
                 .accessibilityIdentifier("setup.startPairing")
             } else {
                 Button(cabinText("Stop pairing", "ペアリングを停止", "停止配对", "停止配對"), role: .destructive) {
-                    review.cancel()
-                    waiting = false
+                    guard pageVisible, shown.current(step, in: room, review: review) else { return }
+                    cancelPairingReview()
                     bus.stopPairing()
                 }
+                .accessibilityIdentifier("setup.stopPairing")
             }
-            Button(cabinText("Edit token", "トークンを編集",
-                    "编辑令牌", "編輯權杖")) { review.cancel(); bus.stopPairing(); selection = .token; error = nil }
+            Button(cabinText("Edit token", "トークンを編集", "编辑令牌", "編輯權杖")) {
+                guard pageVisible, shown.current(step, in: room, review: review) else { return }
+                cancelPairingReview()
+                bus.stopPairing()
+                selection = .token
+                error = nil
+            }
+            .accessibilityIdentifier("setup.editToken")
         }
     }
 

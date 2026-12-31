@@ -1176,7 +1176,7 @@ struct VersionPage: View {
             if inSettings {
                 // Keep a named button available even when the sheet's own
                 // controls consume the toolbar or the list has been scrolled.
-                let title = cabinText("Back to Settings", "設定に戻る", "返回设置", "返回設定")
+                let title = RoomSettings.pageTitle
                 Button { dismiss() } label: {
                     Label(title, systemImage: "chevron.backward")
                         .font(.headline)
@@ -1190,6 +1190,7 @@ struct VersionPage: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(Color.accentColor)
                 .accessibilityLabel(title)
+                .accessibilityHint(cabinText("Returns to the settings list.", "設定の一覧に戻ります。", "返回设置列表。", "返回設定列表。"))
                 .accessibilityIdentifier("releases.return")
                 .background(.regularMaterial)
             }

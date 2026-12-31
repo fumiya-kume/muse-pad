@@ -433,6 +433,59 @@ final class RoomReminderServiceTests: XCTestCase {
         XCTAssertTrue(center.removed.isSubset(of: RoomReminder.identifiers))
     }
 
+    @MainActor func testFirstRegistrationKeepsTheOfflineTimerButRequiresNewReminderChoices() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        let room = fixture(center, defaults: defaults)
+        defer { room.phaseChanged(.background, protectedData: true) }
+        room.timer.choose(12)
+        room.timer.start(at: .now)
+        let timer = room.timer
+        let end = try XCTUnwrap(timer.end)
+        let reminders = room.reminders
+        reminders.set(.timer, enabled: true)
+        await waitFor { center.scheduled.count == 1 && reminders.asking == nil }
+        reminders.set(.release, enabled: true)
+        await waitFor { center.scheduled.count == 2 && reminders.asking == nil }
+        let choices = reminders.choices
+        let pending = center.scheduled
+        let original = try XCTUnwrap(pending.values.first { $0.kind == .timer })
+        XCTAssertEqual(original.trigger, .once(end))
+
+        // Discovery and a cancellation before the registration write keep the local owner.
+        room.bus.link.tokenSuffix = "••••"
+        for status in [LinkStatus.enrolling, .unpaired, .enrolling] {
+            room.bus.link.status = status
+            room.sync()
+            XCTAssertEqual(room.timer, timer)
+            XCTAssertEqual(reminders.choices, choices)
+            XCTAssertEqual(center.scheduled, pending)
+        }
+
+        // MuseLink publishes the first verified owner and status together, before reconnecting.
+        var registered = room.bus.link
+        registered.owner = UUID().uuidString
+        registered.status = .reconnecting
+        room.bus.link = registered
+        XCTAssertTrue(center.scheduled.isEmpty)
+        room.sync()
+        XCTAssertEqual(room.timer, timer)
+        XCTAssertFalse(reminders.choices.enabled)
+        XCTAssertEqual(center.foreign, ["other.feature"])
+
+        // Explicitly opting back in schedules the original deadline with a fresh receipt.
+        reminders.set(.timer, enabled: true)
+        await waitFor { center.scheduled[original.id] != nil }
+        let renewed = try XCTUnwrap(center.scheduled[original.id])
+        XCTAssertEqual(renewed.trigger, .once(end))
+        XCTAssertNotEqual(renewed.receipt, original.receipt)
+        XCTAssertNil(reminders.choices[.release])
+        XCTAssertEqual(center.scheduled.count, 1)
+        XCTAssertEqual(center.requests, 0)
+    }
+
     @MainActor func testPermissionWithdrawalAndOwnerSwitchRetireRequestsAndSelections() async throws {
         let name = "MusePadTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))

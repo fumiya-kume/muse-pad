@@ -494,9 +494,11 @@ final class RoomJourney: XCTestCase {
     private func checkMemo(_ expected: String, after stage: String,
                            file: StaticString = #filePath, line: UInt = #line) -> Bool {
         let memo = app.staticTexts["memo.text"]
+        let edit = app.buttons["memo.edit"]
         guard eventually(8, {
             guard !self.app.buttons["memo.save"].exists, !self.app.buttons["sheet.close"].exists,
-                  memo.exists, let state = try? memo.snapshot() else { return false }
+                  let state = try? memo.snapshot(), let action = try? edit.snapshot(),
+                  action.label == (expected == self.emptyMemo ? "メモを書く" : "編集") else { return false }
             return state.label == expected && !state.frame.isEmpty && self.app.frame.contains(state.frame)
         }) else {
             describeMemoControls()
@@ -520,6 +522,61 @@ final class RoomJourney: XCTestCase {
         }) else {
             describeMemoControls()
             XCTFail("Expected an empty memo editor after " + stage, file: file, line: line)
+            return false
+        }
+        return true
+    }
+
+    private func typeMemoOnce(in field: XCUIElement) -> Bool {
+        let inputs = app.textViews.matching(identifier: "memo.input")
+        let keyboard = app.keyboards.firstMatch
+        let save = app.buttons["memo.save"]
+        guard inputs.count == 1, field.isHittable else {
+            XCTFail("Expected one editable memo before focusing the keyboard")
+            return false
+        }
+        field.tap()
+        // A tap can still be moving the sheet when the input becomes editable.
+        // With a hardware keyboard the editor itself is the visible target.
+        guard stableTapTarget("memo keyboard", observe: {
+            guard self.foregroundAndOriented, inputs.count == 1,
+                  let input = try? field.snapshot(), input.isEnabled, !input.frame.isEmpty,
+                  input.value == nil || (input.value as? String) == "",
+                  let button = try? save.snapshot(), button.isEnabled, !button.frame.isEmpty,
+                  !self.app.alerts.firstMatch.exists, field.isHittable else { return nil }
+            guard keyboard.exists else { return input.frame }
+            guard let keys = try? keyboard.snapshot(), !keys.frame.isEmpty,
+                  !keys.frame.intersects(button.frame) else { return nil }
+            return keys.frame
+        }) else {
+            XCTFail("The empty memo editor and keyboard did not settle before typing")
+            return false
+        }
+        // Submit the complete numeric note through the keyboard exactly once.
+        field.typeText(sampleMemo)
+        return checkWrittenDraft(field, reopened: false)
+    }
+
+    private func checkWrittenDraft(_ field: XCUIElement, reopened: Bool) -> Bool {
+        let count = app.staticTexts["memo.count"]
+        let clear = app.buttons["memo.clear"]
+        guard stableTapTarget(reopened ? "reopened memo" : "typed memo", observe: {
+            guard let input = try? field.snapshot(), input.isEnabled,
+                  (input.value as? String) == self.sampleMemo else { return nil }
+            // The keyboard may move this Form row offscreen. On reopening
+            // both the counter and Clear must be present before any removal.
+            if reopened || count.exists {
+                guard let counter = try? count.snapshot(),
+                      counter.label == "\(self.sampleMemo.count) / 200" else { return nil }
+            }
+            if reopened {
+                guard self.app.textViews.matching(identifier: "memo.input").count == 1,
+                      clear.exists, clear.isEnabled else { return nil }
+            }
+            return input.frame
+        }) else {
+            XCTFail(reopened ? "The reopened editor must contain the exact memo written by this test"
+                             : "Finish typing the entire test memo before saving")
             return false
         }
         return true
@@ -672,12 +729,7 @@ final class RoomJourney: XCTestCase {
         tap("memo.edit")
         let field = app.textViews["memo.input"]
         XCTAssertTrue(reveal(field, forTap: true), "Find memo editor")
-        guard checkEmptyDraft(field, after: "opening the editor") else { return }
-        field.tap()
-        // A numeric test note avoids kana conversion, capitalization and suggestions.
-        field.typeText(sampleMemo)
-        XCTAssertTrue(eventually(5) { (field.value as? String) == self.sampleMemo },
-                      "Finish typing the entire test memo before saving")
+        guard checkEmptyDraft(field, after: "opening the editor"), typeMemoOnce(in: field) else { return }
         tap("memo.save")
         guard checkMemo(sampleMemo, after: "Save") else { return }
         app.terminate()
@@ -690,14 +742,7 @@ final class RoomJourney: XCTestCase {
         XCTAssertTrue(reveal(reopened, forTap: true), "Reopen saved memo")
         let clear = app.buttons["memo.clear"]
         let count = app.staticTexts["memo.count"]
-        guard eventually(5, {
-            (reopened.value as? String) == self.sampleMemo && count.exists &&
-                count.label == "\(self.sampleMemo.count) / 200"
-        }) else {
-            describeMemoControls()
-            XCTFail("The reopened editor must contain the exact memo written by this test")
-            return
-        }
+        guard checkWrittenDraft(reopened, reopened: true) else { return }
         XCTAssertTrue(reveal(clear, forTap: true, fullTarget: true), "Reach Clear memo")
         guard tapFormControl("memo.clear", clearOf: [count, reopened, app.buttons["memo.save"]],
                              diagnose: describeMemoControls),

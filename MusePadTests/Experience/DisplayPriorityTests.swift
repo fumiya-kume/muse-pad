@@ -189,6 +189,51 @@ final class DisplayPriorityTests: XCTestCase {
         return room
     }
 
+    @MainActor func testTourKeepsTheSameMemoPageAcrossSaveClearAndWrapWithoutChangingOrdinaryPinning() async throws {
+        let room = RoomController(installFeatures: { _, _ in })
+        defer { room.phaseChanged(.background, protectedData: true) }
+        room.foreground = true
+        let bus = room.bus
+        bus.link.vaultAccess = .ready
+        bus.saveMemo = { [weak room] text in room?.bus.memo = text }
+        let order = [NativeCard.today, NativeCard.timer, NativeCard.memo]
+        room.startTour()
+        XCTAssertEqual(room.nextCards, order)
+        RoomCardPosition(room).turn(.previous, in: room)
+        for note in ["海辺の予定", "", "明日の持ち物"] {
+            XCTAssertEqual(bus.selectedWidget, NativeCard.memo)
+            room.present(.memo)
+            let access = try XCTUnwrap(room.memoAccess)
+            try await room.saveMemo(note, for: access)
+            room.scheduleChanged()
+            XCTAssertEqual(bus.memo, note)
+            XCTAssertEqual(room.tour, .widgets)
+            XCTAssertEqual(room.nextCards, order)
+            XCTAssertEqual(room.chosen, NativeCard.memo)
+            XCTAssertEqual(bus.selectedWidget, room.chosen)
+            let dots = CardIndicator.entries(room)
+            XCTAssertEqual(dots.map(\.selected), [false, false, true])
+            XCTAssertEqual(CardIndicator.position(dots, in: .japanese), "3枚中3枚目、標準")
+            XCTAssertEqual(CardIndicator.position(dots, in: .english), "3 of 3, Short")
+            XCTAssertEqual(CardIndicator.position(dots, in: .simplified), "第 3 个，共 3 个，矮卡片")
+            XCTAssertEqual(CardIndicator.position(dots, in: .traditional), "第 3 個，共 3 個，矮卡片")
+            RoomCardPosition(room).turn(.next, in: room)
+            XCTAssertEqual(bus.selectedWidget, NativeCard.today)
+            room.swipe(.previous)
+        }
+        room.closeCard()
+        XCTAssertEqual(room.nextCards.first, NativeCard.memo)
+        room.startTour()
+        XCTAssertEqual(room.nextCards, order)
+        XCTAssertEqual(room.chosen, NativeCard.today)
+        room.closeCard()
+        room.resumeSchedule()
+        XCTAssertEqual(bus.selectedWidget, NativeCard.memo)
+        XCTAssertEqual(bus.memo, "明日の持ち物")
+        bus.player = { AnyView(EmptyView()) }
+        XCTAssertEqual(Array(room.nextCards.prefix(2)), [NativeCard.player, NativeCard.memo])
+    }
+
     @MainActor func testClearingAnAutomaticallyOpenedMemoShowsItsEmptyCardUntilTheIdleDeadline() async throws {
         for scheduled in [false, true] {
             let room = restoredMemoRoom()

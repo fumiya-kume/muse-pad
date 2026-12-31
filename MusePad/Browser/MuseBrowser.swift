@@ -477,8 +477,11 @@ struct BrowserSiteClear: Equatable {
         return review
     }
 
-    func cancelSiteClear(_ review: BrowserSiteClear) {
-        if siteClear == review { siteClear = nil }
+    @discardableResult
+    func cancelSiteClear(_ review: BrowserSiteClear) -> Bool {
+        guard siteClear == review else { return false }
+        siteClear = nil
+        return true
     }
 
     func forgetSites(_ review: BrowserSiteClear, session: UUID) throws {
