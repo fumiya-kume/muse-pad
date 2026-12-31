@@ -192,8 +192,9 @@ struct ChatSelection: View {
         } header: { Text(cabinText("New chat", "新しいチャット", "新对话", "新增對話")) }
         footer: {
             if !bus.chatAllowed {
-                Text(cabinText("Reconnect the required phone before sending a first message.",
-                               "最初のメッセージを送るには、指定したスマートフォンを再接続してください。", "发送首条消息前，请重新连接所需的手机。", "傳送首則訊息前，請重新連接所需的手機。"))
+                Text(bus.chatPhoneHelp(firstMessage: true))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("chat.creation.phoneHelp")
             } else if !trimmed.isEmpty && !valid {
                 Text(cabinText("Use a unique name of 1–32 characters, other than Main.",
                                "メイン以外で、重複しない1〜32文字の名前を入力してください。",
