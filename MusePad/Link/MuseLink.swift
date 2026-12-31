@@ -137,14 +137,10 @@ import CoreBluetooth
                 watchNetwork()
                 restore()
                 if let bus, bus.pairingAccess.waitingPermission {
+                    let revision = bus.pairingAccess.revision
                     do { try startPairing(nil) }
                     catch {
-                        bus.pairingAccess.cancel()
-                        bus.link.pairingDetail = CBManager.authorization == .denied || CBManager.authorization == .restricted
-                            ? cabinText("Allow Bluetooth for MusePad in Settings, then start again.",
-                                        "設定でMusePadのBluetooth使用を許可し、もう一度開始してください。",
-                                   "请在“设置”中允许 MusePad 使用蓝牙，然后重新开始。", "請在「設定」中允許 MusePad 使用藍牙，然後重新開始。")
-                            : LinkPairingAccess.stopped
+                        Self.permissionResumeFailed(in: bus, revision: revision, authorization: CBManager.authorization)
                     }
                 }
             } else {
@@ -165,6 +161,26 @@ import CoreBluetooth
             }
         }
         if active { avatar?.update(state) }
+    }
+
+    /// A failure before admission can leave the permission hold intact.
+    /// Resume can also have consumed it. Never stop a newer attempt or
+    /// replace a registration recovery message with a Bluetooth explanation.
+    static func permissionResumeFailed(in bus: RoomBus, revision: UUID, authorization: CBManagerAuthorization) {
+        let gate = bus.pairingAccess
+        guard gate.revision == revision else { return }
+        guard bus.link.registrationVerified, bus.link.status == .unpaired else {
+            if gate.waitingPermission {
+                gate.cancel(bus.link.pairingDetail ?? cabinText(
+                    "Pairing stopped because the registration changed.",
+                    "登録の状態が変わったため、ペアリングを中止しました。",
+                    "注册状态已更改，配对已停止。", "註冊狀態已變更，配對已停止。"))
+            }
+            return
+        }
+        let message = LinkBluetoothHelp.refusal(authorization) ?? LinkPairingAccess.stopped
+        gate.cancel(message)
+        bus.link.pairingDetail = message
     }
 
     private func watchNetwork() {

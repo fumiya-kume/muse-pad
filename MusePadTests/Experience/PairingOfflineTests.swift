@@ -1,0 +1,240 @@
+#if os(iOS)
+import CoreBluetooth
+import SwiftUI
+import UIKit
+import XCTest
+@testable import MusePad
+
+/// Only the production review and access gate are installed. No Bluetooth
+/// manager, permission request, registration storage or network is involved.
+@MainActor private final class OfflinePairingRoom {
+    let room: RoomController
+    let review = PairingReview()
+    let binding = LinkPairingAccess.Binding(identity: LinkIdentity(), sdk: UUID().uuidString)
+    let suite: String
+    let defaults: UserDefaults
+    var bus: RoomBus { room.bus }
+    var gate: LinkPairingAccess { bus.pairingAccess }
+    var started = [UUID]()
+    var stopped = [UUID]()
+    var draftsDiscarded = 0
+    var page = UUID()
+
+    init(_ route: RoomOverlay = .setup) throws {
+        let name = "OfflinePairingRoom." + UUID().uuidString
+        let values = try XCTUnwrap(UserDefaults(suiteName: name))
+        suite = name
+        defaults = values
+        room = RoomController(defaults: values, installFeatures: { _, _ in })
+        room.foreground = true
+        bus.passcodeSet = false
+        bus.link.vaultAccess = .ready
+        bus.link.tokenSuffix = "••••"
+        bus.memo = "散歩の予定"
+        bus.offlineContents = { .memo }
+        room.timer.choose(11)
+        room.timer.start(at: .now)
+        bus.saveToken = { _, _, _ in XCTFail("Returning must not rewrite a token") }
+        bus.unpair = { _, _ in XCTFail("Returning must not remove a registration") }
+        bus.startPairing = { [weak self] approval in
+            guard let self else { throw CancellationError() }
+            let id = try self.gate.start(approval, binding: self.binding, bus: self.bus)
+            self.started.append(id)
+            self.bus.link.status = .enrolling
+        }
+        gate.onStop = { [weak self] id, _ in
+            guard let self else { return }
+            self.stopped.append(id)
+            self.gate.ended(id)
+            if self.bus.link.status == .enrolling { self.bus.link.status = .unpaired }
+        }
+        room.present(route)
+        room.showPairingPage(page, session: room.accessSession)
+    }
+
+    func close() {
+        room.phaseChanged(.background, protectedData: true)
+        room.timer.cancel()
+        defaults.removePersistentDomain(forName: suite)
+    }
+
+    func shown(_ step: PairingStep = .bluetooth) -> PairingPageAction {
+        PairingPageAction(step, in: room, review: review)
+    }
+
+    func leave(_ action: PairingPageAction, from step: PairingStep = .bluetooth) {
+        action.returnToRoom(from: step, in: room, review: review) { self.draftsDiscarded += 1 }
+    }
+
+    func start() async throws -> UUID {
+        XCTAssertTrue(review.request(in: bus))
+        XCTAssertTrue(review.needsConfirmation)
+        let decision = try XCTUnwrap(review.id)
+        try await review.confirm(decision, in: bus, eraseApproved: true)
+        return try XCTUnwrap(started.last)
+    }
+
+    func holdForPrompt() {
+        room.phaseChanged(.inactive, protectedData: true)
+        gate.interrupt(permissionUntil: Date().addingTimeInterval(120))
+        room.foreground = true
+        room.sync()
+        XCTAssertTrue(gate.waitingPermission)
+    }
+}
+
+final class PairingOfflineTests: XCTestCase {
+    @MainActor func testOfflineExitCancelsPendingConsentWithoutStartingOrChangingLocalData() async throws {
+        for route in [RoomOverlay.setup, .settings] {
+            let example = try OfflinePairingRoom(route)
+            defer { example.close() }
+            let timer = example.room.timer
+            XCTAssertTrue(example.review.request(in: example.bus))
+            let pending = try XCTUnwrap(example.review.id)
+            let button = example.shown()
+            example.leave(button)
+            example.leave(button)
+            XCTAssertEqual(example.draftsDiscarded, 1)
+            XCTAssertNil(example.room.overlay)
+            do {
+                try await example.review.confirm(pending, in: example.bus, eraseApproved: true)
+                XCTFail("An old consent must not start pairing after leaving")
+            } catch is CancellationError {}
+            XCTAssertTrue(example.started.isEmpty)
+            XCTAssertEqual(example.bus.link.tokenSuffix, "••••")
+            XCTAssertEqual(example.bus.memo, "散歩の予定")
+            XCTAssertEqual(example.room.timer, timer)
+            example.room.open(NativeCard.memo)
+            XCTAssertEqual(example.bus.selectedWidget, NativeCard.memo)
+            example.room.open(NativeCard.timer)
+            XCTAssertEqual(example.bus.selectedWidget, NativeCard.timer)
+        }
+    }
+
+    @MainActor func testReturningDuringDiscoveryOrPermissionHoldRejectsLatePermissionAndAdmission() async throws {
+        for holding in [false, true] {
+            let example = try OfflinePairingRoom()
+            defer { example.close() }
+            let timer = example.room.timer
+            let active = try await example.start()
+            if holding {
+                example.holdForPrompt()
+                XCTAssertFalse(example.review.request(in: example.bus))
+            }
+            example.leave(example.shown())
+            XCTAssertNil(example.room.overlay)
+            XCTAssertTrue(example.stopped.contains(active))
+            XCTAssertFalse(example.gate.waitingPermission)
+            XCTAssertThrowsError(try example.gate.resume(binding: example.binding, bus: example.bus, permitted: true))
+            XCTAssertThrowsError(try example.gate.commit(active, binding: example.binding, bus: example.bus) {
+                XCTFail("Admission cannot follow exit")
+            })
+            XCTAssertEqual(example.bus.memo, "散歩の予定")
+            XCTAssertEqual(example.bus.link.tokenSuffix, "••••")
+            XCTAssertEqual(example.room.timer, timer)
+            XCTAssertEqual(example.bus.link.status, .unpaired)
+        }
+    }
+
+    @MainActor func testPermissionFailuresRetireOnlyTheirOwnHoldAndAllowAnExplicitRetry() async throws {
+        for authorization in [CBManagerAuthorization.restricted, .denied] {
+            for consumed in [false, true] {
+                let example = try OfflinePairingRoom(.settings)
+                defer { example.close() }
+                let old = try await example.start()
+                let oldButton = example.shown()
+                example.holdForPrompt()
+                let revision = example.gate.revision
+                if consumed {
+                    XCTAssertThrowsError(try example.gate.resume(binding: example.binding, bus: example.bus, permitted: false))
+                }
+                MuseLink.permissionResumeFailed(in: example.bus, revision: revision, authorization: authorization)
+                XCTAssertFalse(example.gate.waitingPermission)
+                XCTAssertEqual(example.bus.link.pairingDetail, LinkBluetoothHelp.refusal(authorization))
+                XCTAssertEqual(example.started, [old])
+                XCTAssertEqual(example.bus.memo, "散歩の予定")
+                let priorPage = example.shown()
+                example.room.leavePairingPage(example.page)
+                example.page = UUID()
+                example.room.showPairingPage(example.page, session: example.room.accessSession)
+                example.leave(priorPage)
+                XCTAssertEqual(example.room.overlay, .settings)
+                let next = try await example.start()
+                XCTAssertNotEqual(next, old)
+                example.bus.link.pairingDetail = "Retry"
+                example.leave(oldButton)
+                MuseLink.permissionResumeFailed(in: example.bus, revision: revision, authorization: authorization)
+                XCTAssertEqual(example.bus.link.pairingDetail, "Retry")
+                XCTAssertEqual(example.draftsDiscarded, 0)
+                XCTAssertFalse(example.stopped.contains(next))
+                XCTAssertEqual(example.bus.link.status, .enrolling)
+                var admitted = false
+                try example.gate.commit(next, binding: example.binding, bus: example.bus) { admitted = true }
+                XCTAssertTrue(admitted)
+            }
+        }
+    }
+
+    @MainActor func testAChangedRegistrationRetiresItsOldPromptAndKeepsTheCurrentMessage() async throws {
+        let example = try OfflinePairingRoom(.settings)
+        defer { example.close() }
+        _ = try await example.start()
+        example.holdForPrompt()
+        let revision = example.gate.revision
+        example.bus.link.owner = "existing"
+        example.bus.link.status = .reconnecting
+        example.bus.link.pairingDetail = "Current registration"
+        let current = example.bus.link
+        MuseLink.permissionResumeFailed(in: example.bus, revision: revision, authorization: .denied)
+        XCTAssertFalse(example.gate.waitingPermission)
+        XCTAssertEqual(example.bus.link, current)
+        XCTAssertThrowsError(try example.gate.resume(binding: example.binding, bus: example.bus, permitted: true))
+        XCTAssertEqual(example.started.count, 1)
+    }
+
+    @MainActor func testLinkedRegistrationKeepsItsOwnerWhenLeavingTokenManagement() throws {
+        let example = try OfflinePairingRoom(.settings)
+        defer { example.close() }
+        let unpaired = example.shown()
+        example.bus.link.owner = "existing"
+        example.bus.link.status = .reconnecting
+        example.room.sync()
+        let before = example.bus.link
+        XCTAssertEqual(PairingStep.bluetooth.resolved(in: before), .controls("existing"))
+        example.leave(unpaired)
+        XCTAssertEqual(example.room.overlay, .settings)
+        example.leave(example.shown(.token), from: .token)
+        XCTAssertNil(example.room.overlay)
+        XCTAssertEqual(example.bus.link, before)
+        XCTAssertTrue(example.started.isEmpty)
+        XCTAssertEqual(example.bus.memo, "散歩の予定")
+    }
+
+    @MainActor func testRefusalAndRestrictionHaveSeparateGuidanceAndLargeOfflineActionsInFourLanguages() throws {
+        for language in CabinLanguage.allCases {
+            let denied = try XCTUnwrap(LinkBluetoothHelp.refusal(.denied, in: language))
+            let restricted = try XCTUnwrap(LinkBluetoothHelp.refusal(.restricted, in: language))
+            let settings = language.select("Settings", "設定", "设置", "設定")
+            XCTAssertTrue(denied.contains(settings))
+            XCTAssertFalse(restricted.contains(settings))
+            XCTAssertTrue(restricted.contains(language.select("restricts", "制限", "限制", "限制")))
+            XCTAssertNil(LinkBluetoothHelp.refusal(.notDetermined, in: language))
+            XCTAssertNil(LinkBluetoothHelp.refusal(.allowedAlways, in: language))
+            for active in [false, true] {
+                let option = PairingOfflineOption(stopping: active, language: language) {
+                    XCTFail("Laying out the form must not activate its controls")
+                }
+                XCTAssertTrue(option.explanation.contains(language.select("Memo", "メモ", "备忘", "備忘")))
+                XCTAssertTrue(option.explanation.contains(language.select("Timer", "タイマー", "计时器", "計時器")))
+                XCTAssertTrue(option.explanation.contains(language.select("token", "トークン", "令牌", "權杖")))
+                XCTAssertEqual(option.title.contains(language.select("Stop", "停止", "停止", "停止")), active)
+                let host = UIHostingController(rootView: option.environment(\.dynamicTypeSize, .accessibility5))
+                host.safeAreaRegions = []
+                let size = host.sizeThatFits(in: CGSize(width: 220, height: 6000))
+                XCTAssertLessThanOrEqual(size.width, 220.5)
+                XCTAssertGreaterThan(size.height, 44)
+            }
+        }
+    }
+}
+#endif
