@@ -95,6 +95,7 @@ enum MeasurementLink: Equatable {
     var mayReceive: () -> Bool = { false }
     var noteScope: () -> UUID? = { nil }
     var pauseRequest: () -> UUID? = { nil }
+    var countRequest: (UUID) -> UUID? = { _ in nil }
     var pauseReply: (NearbyFrame, UUID) -> Void = { _, _ in }
     var nextDial: () -> CompanionDialRequest? = { nil }
     var dialProgress: (UUID, CompanionDialReply?) -> Void = { _, _ in }
@@ -127,6 +128,9 @@ enum MeasurementLink: Equatable {
     private var receipt: UUID?
     private var requestedScope: UUID?
     private var requestedPause: UUID?
+    // One authenticated reply per poll. Never attribute a reply already
+    // in flight to a count permission granted after its request was sent.
+    private(set) var requestedCounts: UUID?
     private var requestedDial: (id: UUID, step: CompanionDialRequest.Step)?
     private var pickerSession: UUID?
     private var noteInterval = NotePollInterval()
@@ -301,6 +305,7 @@ enum MeasurementLink: Equatable {
         receipt = nil
         requestedScope = nil
         requestedPause = nil
+        requestedCounts = nil
         requestedDial = nil
         pickerSession = nil
         supportsPicker = false
@@ -508,6 +513,7 @@ enum MeasurementLink: Equatable {
                     pauseReply(frame, requestedPause)
                     guard valid else { return }
                 }
+                requestedCounts = nil
                 let supported = requestedDial == nil ? frame.dialReply == .supported : frame.dialReply != nil
                 if supportsDial != supported { supportsDial = supported }
                 let picker = supported && frame.pickerAvailable == true
@@ -550,12 +556,14 @@ enum MeasurementLink: Equatable {
         let enabled = live && mayReceive()
         requestedScope = enabled ? noteScope() : nil
         requestedPause = live ? pauseRequest() : nil
+        requestedCounts = requestedPause.flatMap(countRequest)
         let dial = live && supportsDial ? nextDial() : nil
         if dial?.id != pickerSession { pickerSession = nil }
         if dial?.step == .pick { pickerSession = dial?.id }
         requestedDial = dial.map { ($0.id, $0.step) }
         let request = NearbyFrame(accepted: accepted, acceptsNotes: enabled, receipt: receipt,
-                                  noteScope: requestedScope, pauseScope: requestedPause, dialRequest: dial)
+                                  noteScope: requestedScope, pauseScope: requestedPause, dialRequest: dial,
+                                  countScope: requestedCounts)
         let bytes = try link.seal(request)
         session = link
         receipt = nil

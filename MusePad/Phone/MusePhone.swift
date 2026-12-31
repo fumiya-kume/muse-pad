@@ -307,9 +307,10 @@ private final class PhoneRoomLifetime {
         }
         radio.admit = { [weak self] proof in self?.admit(proof) == true }
         radio.stopped = { [weak self] in self?.lostPhone() }
-        radio.pauseRequest = { [weak self] in
-            guard let self, let id = self.pauseConnection, self.companionConnection == id else { return nil }
-            return self.companionPause.scope
+        radio.pauseRequest = { [weak self] in self?.verifiedPauseRequest }
+        radio.countRequest = { [weak self] request in
+            guard let self, self.verifiedPauseRequest == request else { return nil }
+            return self.companionPause.countScope
         }
         radio.pauseReply = { [weak self] frame, request in
             self?.receiveCallActivity(frame, requested: request)
@@ -1050,6 +1051,43 @@ extension MusePhone {
         return companionPause.card
     }
 
+    private var verifiedPauseRequest: UUID? {
+        guard let connection = pauseConnection, pauseOwner == registration,
+              companionConnection == connection else { return nil }
+        return companionPause.scope
+    }
+
+    // A local observation takes precedence, including a just-arrived call
+    // whose delegate callback has not reached the card yet. Neither source
+    // can identify which calls the other device sees.
+    private var localCallPriority: Bool {
+        calls.busy || ending != nil || awaitingCallCheck || device.calls.current.contains { !$0.ended }
+    }
+
+    func companionCounts(for card: UUID) -> CompanionCountPresentation? {
+        guard companionPause.countScope != nil else { return nil }
+        return CompanionCountPresentation(companionPause, card: card, verified: verifiedPauseRequest != nil,
+                                          localPriority: localCallPriority, at: .now)
+    }
+
+    var companionCountSettingsSession: UUID? {
+        guard companionPause.canRequestCounts, let session = dialSettingsSession,
+              verifiedPauseRequest != nil, !localCallPriority else { return nil }
+        return session
+    }
+
+    func requestCompanionCounts(_ request: UUID, settings: UUID) {
+        guard companionCountSettingsSession == settings, companionPause.scope == request else { return }
+        companionPause.requestCounts()
+    }
+
+    func stopCompanionCounts(_ request: UUID) {
+        guard canReduceAccess, companionPause.countScope == request else { return }
+        let card = companionPause.card
+        companionPause.stopCounts(request)
+        if companionPause.card != card { publishCall() }
+    }
+
     func requestCompanionPause(connection: UUID) {
         guard canConfigure, companionConnection == connection, companionPause.scope == nil else { return }
         pauseOwner = registration
@@ -1072,12 +1110,12 @@ extension MusePhone {
     }
 
     private func receiveCallActivity(_ frame: NearbyFrame, requested: UUID) {
-        guard let connection = pauseConnection, companionConnection == connection,
-              companionPause.scope == requested, pauseOwner == registration else { return }
+        guard verifiedPauseRequest == requested else { return }
         var next = companionPause
-        next.receive(frame, requested: requested, at: .now)
+        next.receive(frame, requested: requested, requestedCounts: radio.requestedCounts, at: .now)
         guard next != companionPause else { return }
         let previouslyBlocking = companionPause.blocking
+        let changedCard = companionPause.card != next.card || companionPause.status != next.status
         companionPause = next
         if next.scope == nil {
             pauseConnection = nil
@@ -1090,7 +1128,9 @@ extension MusePhone {
             resumePermission = nil
             reconnect?.cancel()
         }
-        publishCall()
+        // The view observes counts directly. A fresh sample alone must
+        // never change audio priority, start a consultation or end a call.
+        if changedCard || previouslyBlocking != next.blocking { publishCall() }
     }
 
     func hideCompanionCard(_ id: UUID) {

@@ -1,3 +1,42 @@
+import Foundation
+
+/// Display only. Build every row from the same current observation. No
+/// remote call, caller, start time or history is inferred from a count.
+struct CompanionCountPresentation: Equatable {
+    enum Kind: String { case incoming, connected, held, outgoing }
+
+    struct Row: Equatable, Identifiable {
+        let id: Kind
+        let count: Int
+
+        func title(in language: CabinLanguage) -> String {
+            let label: String
+            switch id {
+            case .incoming: label = language.select("Incoming", "着信中", "来电", "來電")
+            case .connected: label = language.select("Connected", "通話中", "通话中", "通話中")
+            case .held: label = language.select("On hold", "保留中", "保留中", "保留中")
+            case .outgoing: label = language.select("Dialing", "発信中", "拨号中", "撥號中")
+            }
+            let number = String(count)
+            return label + " · " + language.select(number, number + "件", number + " 通", number + " 通")
+        }
+    }
+
+    let rows: [Row]
+
+    init?(_ state: CompanionCallPause, card: UUID, verified: Bool, localPriority: Bool,
+          at now: ContinuousClock.Instant) {
+        guard verified, !localPriority, state.card(at: now) == card, state.countStatus == .sharing,
+              let counts = state.currentCounts(at: now), counts.total > 0 else { return nil }
+        rows = [
+            Row(id: .incoming, count: counts.incoming),
+            Row(id: .connected, count: counts.connected),
+            Row(id: .held, count: counts.held),
+            Row(id: .outgoing, count: counts.outgoing)
+        ].filter { $0.count > 0 }
+    }
+}
+
 #if os(iOS)
 import SwiftUI
 
@@ -63,10 +102,10 @@ struct CompanionCallSettings: View {
                 .accessibilityIdentifier("phone.companion.stop")
             } else if radio.verified, let connection = phone.companionConnection {
                 Text(cabinText(
-                    "The iPhone shares only whether it detects a call. Anyone in the room may see the pause. No caller details or audio are shared and the status is not saved. If a call interrupts an invitation, Muse is told why.",
-                    "iPhoneから受け取るのは通話を検知したかどうかだけです。停止表示は周囲からも見えます。相手の情報や音声は共有せず、状況は保存しません。招待が中断された場合は、通話による中断とMuseに伝えます。",
-                    "iPhone 仅共享是否检测到通话。房间内的人都能看到暂停提示。不会共享对方信息或音频，也不会保存通话状态。如果通话打断了邀请，Muse 会收到中断原因。",
-                    "iPhone 只分享有無偵測到通話。房間裡的人都能看見暫停提示。不會分享對方資訊或音訊，也不會儲存通話狀態。若通話中斷邀請，Muse 會收到中斷原因。"))
+                    "This permission shares only whether the iPhone detects a call. Call counts need separate approval. Anyone in the room may see the pause. No caller details or audio are shared and the status is not saved. If a call interrupts an invitation, Muse is told why.",
+                    "この許可でiPhoneから受け取るのは通話の有無だけです。件数の共有には別の許可が必要です。停止表示は周囲からも見えます。相手の情報や音声は共有せず、状況は保存しません。招待が中断された場合は、通話による中断とMuseに伝えます。",
+                    "此权限仅共享 iPhone 是否检测到通话。共享通话数量需要另行允许。房间内的人都能看到暂停提示。不会共享对方信息或音频，也不会保存通话状态。如果通话打断了邀请，Muse 会收到中断原因。",
+                    "此權限只分享 iPhone 有無偵測到通話。分享通話數量需另行允許。房間裡的人都能看見暫停提示。不會分享對方資訊或音訊，也不會儲存通話狀態。若通話中斷邀請，Muse 會收到中斷原因。"))
                 Button(cabinText("Allow for this connection only", "この接続中だけ許可",
                                  "仅允许本次连接", "只允許本次連線")) {
                     phone.requestCompanionPause(connection: connection)
@@ -88,6 +127,86 @@ struct CompanionCallSettings: View {
                 "每次连接都须在两端允许，并保持应用打开、设备解锁。短暂通话或全屏来电可能无法检测到。若暂停期间共享中断，请检查 iPhone 后手动解除暂停。",
                 "每次連線都須在兩端允許，並保持 App 開啟、裝置解鎖。短暫通話或全螢幕來電可能無法偵測。若暫停期間分享中斷，請檢查 iPhone 後手動解除暫停。"))
         }
+        if let scope = phone.companionPause.scope,
+           [CompanionCallPause.Status.listening, .observed, .checking].contains(phone.companionPause.status) {
+            CompanionCountSettings(phone: phone, scope: scope)
+        }
+    }
+}
+
+private extension CompanionCallPause.CountStatus {
+    var caption: String {
+        switch self {
+        case .off:
+            return cabinText("Off. Sharing call activity only.", "オフ。通話の有無だけを共有しています。",
+                             "已关闭。仅共享是否有通话。", "已關閉。只分享是否有通話。")
+        case .requesting:
+            return cabinText("Checking whether the iPhone supports counts…", "iPhoneが件数の共有に対応しているか確認中…",
+                             "正在检查 iPhone 是否支持共享通话数量…", "正在檢查 iPhone 是否支援分享通話數量…")
+        case .waiting:
+            return cabinText("Allow or decline call counts in MusePad on your iPhone.",
+                             "iPhoneのMusePadで件数の共有を許可するか拒否してください。",
+                             "请在 iPhone 的 MusePad 中允许或拒绝共享通话数量。",
+                             "請在 iPhone 的 MusePad 中允許或拒絕分享通話數量。")
+        case .sharing:
+            return cabinText("Counts enabled for this connection.", "この接続中だけ件数を表示できます。",
+                             "本次连接已启用通话数量。", "本次連線已啟用通話數量。")
+        case .unsupported:
+            return cabinText("Counts unavailable. Check the MusePad version on both devices. Call activity is still shared.",
+                             "件数を確認できません。両端末のMusePadのバージョンを確認してください。通話の有無の共有は続きます。",
+                             "无法获取数量。请检查两端的 MusePad 版本。仍会共享是否有通话。",
+                             "無法取得數量。請檢查兩端的 MusePad 版本。仍會分享是否有通話。")
+        case .stopped:
+            return cabinText("Counts stopped. Sharing call activity only.", "件数の共有を停止しました。通話の有無だけを共有しています。",
+                             "已停止共享数量。仅共享是否有通话。", "已停止分享數量。只分享是否有通話。")
+        }
+    }
+}
+
+private struct CompanionCountSettings: View {
+    @ObservedObject var phone: MusePhone
+    let scope: UUID
+
+    var body: some View {
+        Section {
+            let current = phone.companionPause
+            Text(current.countStatus.caption)
+                .font(.headline)
+                .accessibilityIdentifier("phone.counts.status")
+            if let request = current.countScope {
+                Button(cabinText("Stop sharing counts", "件数の共有を停止", "停止共享数量", "停止分享數量"),
+                       role: .destructive) {
+                    phone.stopCompanionCounts(request)
+                }
+                .frame(minHeight: 44)
+                .disabled(!phone.canReduceAccess)
+                .accessibilityIdentifier("phone.counts.stop")
+            } else if let session = phone.companionCountSettingsSession {
+                Text(cabinText(
+                    "Anyone near this iPad may see how many iPhone calls are incoming, dialing, connected or on hold. No names, numbers or times are shared. Counts are never saved or sent to Muse.",
+                    "iPhoneの着信中・発信中・通話中・保留中の件数を表示します。周囲からも見えます。氏名・番号・時刻は共有しません。件数は保存せず、Museにも送りません。",
+                    "此 iPad 周围的人都能看到 iPhone 上的来电、拨号中、通话中和保留中的数量。不会共享姓名、号码或时间，也不会保存数量或发送给 Muse。",
+                    "此 iPad 周圍的人都能看見 iPhone 上的來電、撥號中、通話中和保留中的數量。不會分享姓名、號碼或時間，也不會儲存數量或傳送給 Muse。"))
+                Button(cabinText("Request counts for this connection", "この接続で件数を要求",
+                                 "请求在本次连接中共享数量", "要求在本次連線中分享數量")) {
+                    phone.requestCompanionCounts(scope, settings: session)
+                }
+                .frame(minHeight: 44)
+                .accessibilityIdentifier("phone.counts.request")
+            } else {
+                Text(cabinText("Wait for calls to end and the connection to be verified.",
+                               "すべての通話が終わり、接続を確認できるまでお待ちください。",
+                               "请等待所有通话结束并完成连接验证。", "請等候所有通話結束並完成連線驗證。"))
+            }
+        } header: {
+            Text(cabinText("iPhone call counts", "iPhoneの通話件数", "iPhone 通话数量", "iPhone 通話數量"))
+        } footer: {
+            Text(cabinText(
+                "Approve on both devices for each connection. A new incoming call can bring back a hidden card. iPad calls take priority. Counts only affect the display.",
+                "接続ごとに両端末で許可してください。新しい着信で、隠したカードを再表示することがあります。iPadの通話を優先し、件数は表示だけに使います。",
+                "每次连接都须在两端允许。新来电可让隐藏的卡片再次显示。优先显示 iPad 通话。数量仅用于显示。",
+                "每次連線都須在兩端允許。新來電可讓隱藏的卡片再次顯示。優先顯示 iPad 通話。數量僅用於顯示。"))
+        }
     }
 }
 
@@ -102,6 +221,18 @@ struct CompanionPauseCard: View {
             VStack(spacing: 18) {
                 Image(systemName: "iphone").font(.largeTitle).accessibilityHidden(true)
                 Text(phone.companionPause.status.caption).font(.title2.bold())
+                if let counts = phone.companionCounts(for: id) {
+                    VStack(spacing: 10) {
+                        ForEach(counts.rows) { row in
+                            Text(row.title(in: .current))
+                                .font(.headline.monospacedDigit())
+                                .frame(maxWidth: .infinity)
+                                .padding(12)
+                                .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 16))
+                                .accessibilityIdentifier("phone.counts." + row.id.rawValue)
+                        }
+                    }
+                }
                 if phone.companionPause.manual != nil {
                     if phone.bus?.passcodeSet == false {
                         ResumeCompanionAudio(phone: phone, id: id, onCard: true)

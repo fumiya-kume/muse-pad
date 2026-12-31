@@ -262,6 +262,20 @@ enum PhoneNoteFeedback {
         if answer?.includesActivity == true { answer = nil }
     }
 
+    func allowCallCounts(_ request: UUID) {
+        guard verifiedInForeground, observer != nil, callConsent.approved,
+              callConsent.countScope == request, !callConsent.countsWithdrawn else { return }
+        callConsent.allowCounts(request)
+    }
+
+    func stopCallCounts(_ request: UUID) {
+        guard callConsent.countScope == request else { return }
+        callConsent.stopCounts(request)
+        // Keep the separately authorized activity observer. Never finish
+        // a read containing a count after that additional grant was revoked.
+        if answer?.includesCounts == true { answer = nil }
+    }
+
     var canQueue: Bool { running && !live && outbox.waiting(at: .now) }
     var maySend: Bool {
         if canQueue { return outbox.notes.count < 40 }
@@ -445,8 +459,10 @@ enum PhoneNoteFeedback {
             return
         }
         let scope = callConsent.approved && verifiedInForeground ? callConsent.scope : nil
+        let counts = scope != nil && callConsent.countsApproved ? callConsent.countScope : nil
         let token = answer.respond(to: request.central.identifier, selected: centralID, offset: request.offset,
-                                   approvedScope: scope, validateDial: { self.validateDial($0) }) { status, value in
+                                   approvedScope: scope, approvedCountScope: counts,
+                                   validateDial: { self.validateDial($0) }) { status, value in
             if let value { request.value = value }
             peripheral.respond(to: request, withResult: status)
         }
@@ -521,6 +537,8 @@ enum PhoneNoteFeedback {
                 observer = nil
                 callConsent.update(requestedCalls)
             }
+            let requestedCounts = wasLive && verifiedInForeground ? frame.countScope : nil
+            if requestedCounts != callConsent.countScope { callConsent.updateCounts(requestedCounts) }
             if verifiedInForeground {
                 dialReply = receiveDial(wasLive ? frame.dialRequest : nil, anchor: sent, at: now)
                 if wasLive, dial.picking == .permitted, let request = frame.dialRequest, request.step == .check {
@@ -557,15 +575,14 @@ enum PhoneNoteFeedback {
         }
         // Sample only the current aggregate. No identifiers, timestamps,
         // addresses or history cross the wire, even during note recovery.
-        let activity = callConsent.activity { [self] in
-            guard verifiedInForeground, callConsent.scope == frame.pauseScope else { return nil }
-            return observer?.calls.contains(where: { !$0.hasEnded })
-        }
+        let sample = callConsent.observe(frame, verified: verifiedInForeground, calls: observer?.calls)
         let reply = NearbyFrame(accepted: accepted, note: mayDeliver && withdrawal == nil ? pending : nil,
                                 withdrawn: withdrawal, pauseScope: callConsent.withdrawn ? nil : callConsent.scope,
-                                callActivity: activity, dialReply: dialReply,
-                                pickerAvailable: dialReply == nil ? nil : true, selectedNumber: selectedNumber)
-        answer = PhoneReadReply(bytes: try link.seal(reply), frame: reply, dialID: dial.id)
+                                callActivity: sample.activity, dialReply: dialReply,
+                                pickerAvailable: dialReply == nil ? nil : true, selectedNumber: selectedNumber,
+                                callCounts: sample.counts)
+        answer = PhoneReadReply(bytes: try link.seal(reply), frame: reply, dialID: dial.id,
+                                countScope: frame.countScope)
         withdrawal = nil
         session = link
         lastSent = .now
@@ -762,6 +779,48 @@ enum PhoneNoteFeedback {
     private var mayDeliver: Bool { live && allowsNotes }
 }
 
+/// The display only needs these four flags. The existing pause decision
+/// still depends solely on whether a call has not ended.
+protocol PhoneCallStatus {
+    var hasEnded: Bool { get }
+    var isOutgoing: Bool { get }
+    var hasConnected: Bool { get }
+    var isOnHold: Bool { get }
+}
+
+extension CXCall: PhoneCallStatus {}
+
+extension CompanionCallConsent {
+    @MainActor func observe<Call: PhoneCallStatus>(_ frame: NearbyFrame, verified: Bool,
+                                                   calls: @autoclosure () -> [Call]?)
+        -> (activity: Bool?, counts: CompanionCallCounts?) {
+        var detail: CompanionCallCounts?
+        let present = activity {
+            guard verified, frame.accepted, frame.pauseScope == scope, let list = calls() else { return nil }
+            if let request = frame.countScope, request == countScope {
+                var busy: Bool?
+                detail = counts {
+                    // Take one snapshot. Do not inspect extra properties of
+                    // an ended call or of any call without the second grant.
+                    var result = CompanionCallCounts()
+                    var found = false
+                    for call in list where !call.hasEnded {
+                        found = true
+                        result.observe(outgoing: call.isOutgoing, connected: call.hasConnected,
+                                       held: call.isOnHold, ended: false)
+                        if !result.sampled { break }
+                    }
+                    busy = found
+                    return result
+                }
+                if let busy { return busy }
+            }
+            return list.contains { !$0.hasEnded }
+        }
+        return (present, present == nil ? nil : detail)
+    }
+}
+
 extension CompanionDialInbox {
     // Before the owner opts in, only an already permitted sample can
     // block the offer. From selection onward require the local observer.
@@ -784,16 +843,20 @@ extension CompanionDialInbox {
 @MainActor final class PhoneReadReply {
     private let bytes: Data
     private let callScope: UUID?
+    private let countScope: UUID?
     private var dialID: UUID?
     private let includesNumber: Bool
     private var permission: CompanionDialReply?
     let includesActivity: Bool
+    let includesCounts: Bool
     var requiresDial: Bool { permission != nil || includesNumber }
 
-    init(bytes: Data, frame: NearbyFrame?, dialID: UUID?) {
+    init(bytes: Data, frame: NearbyFrame?, dialID: UUID?, countScope: UUID? = nil) {
         self.bytes = bytes
         includesActivity = frame?.callActivity != nil
         callScope = frame?.callActivity == nil ? nil : frame?.pauseScope
+        includesCounts = frame?.callCounts?.sampled == true
+        self.countScope = includesCounts ? countScope : nil
         includesNumber = frame?.selectedNumber != nil
         switch frame?.dialReply {
         case .reveal, .open, .accepted: permission = frame?.dialReply
@@ -803,8 +866,10 @@ extension CompanionDialInbox {
     }
 
     func respond(to peer: UUID, selected: UUID?, offset: Int, approvedScope: UUID?,
+                 approvedCountScope: UUID? = nil,
                  validateDial: (UUID) -> Bool, send: (CBATTError.Code, Data?) -> Void) -> UUID? {
-        guard peer == selected, !includesActivity || (callScope != nil && callScope == approvedScope) else {
+        guard peer == selected, !includesActivity || (callScope != nil && callScope == approvedScope),
+              !includesCounts || (includesActivity && countScope != nil && countScope == approvedCountScope) else {
             send(.readNotPermitted, nil)
             return nil
         }

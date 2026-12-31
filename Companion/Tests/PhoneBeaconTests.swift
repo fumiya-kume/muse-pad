@@ -230,14 +230,106 @@ final class PhoneBeaconTests: XCTestCase {
     private let peer = UUID()
     private let bytes = Data([7, 12, 19, 33])
 
+    private struct ObservedCall: PhoneCallStatus {
+        var hasEnded = false
+        var extra: (outgoing: Bool, connected: Bool, held: Bool)?
+
+        private var flags: (outgoing: Bool, connected: Bool, held: Bool) {
+            guard let extra else {
+                XCTFail("An ended call or activity-only permission cannot expose call states.")
+                return (false, false, false)
+            }
+            return extra
+        }
+        var isOutgoing: Bool { flags.outgoing }
+        var hasConnected: Bool { flags.connected }
+        var isOnHold: Bool { flags.held }
+    }
+
+    @MainActor func testOnlyTheCurrentAdditionalGrantCanInspectCallStates() {
+        func unexpected() -> [ObservedCall]? {
+            XCTFail("The call observer must not be queried.")
+            return nil
+        }
+        var consent = CompanionCallConsent()
+        let scope = UUID(), request = UUID()
+        var poll = NearbyFrame(accepted: true, pauseScope: scope)
+        consent.update(scope)
+        XCTAssertNil(consent.observe(poll, verified: true, calls: unexpected()).activity)
+        consent.allow(scope)
+        let activityOnly = [ObservedCall()]
+        let legacy = consent.observe(poll, verified: true, calls: activityOnly)
+        XCTAssertEqual(legacy.activity, true)
+        XCTAssertNil(legacy.counts)
+        poll.countScope = request
+        consent.updateCounts(request)
+        XCTAssertEqual(consent.observe(poll, verified: true, calls: activityOnly).counts, .waiting)
+        consent.stopCounts(request)
+        consent.allowCounts(request)
+        let declined = consent.observe(poll, verified: true, calls: activityOnly)
+        XCTAssertEqual(declined.counts, .declined)
+        XCTAssertEqual(declined.activity, true)
+        let replacement = UUID()
+        consent.updateCounts(replacement)
+        consent.allowCounts(replacement)
+        XCTAssertNil(consent.observe(poll, verified: true, calls: activityOnly).counts)
+        poll.countScope = replacement
+        XCTAssertNil(consent.observe(poll, verified: false, calls: unexpected()).counts)
+        poll.pauseScope = UUID()
+        XCTAssertNil(consent.observe(poll, verified: true, calls: unexpected()).activity)
+        poll.pauseScope = scope
+        consent.stop(scope)
+        XCTAssertNil(consent.observe(poll, verified: true, calls: unexpected()).counts)
+    }
+
+    @MainActor func testOnlyFreshAnonymousCountsAccompanyActivityIncludingIdle() throws {
+        var consent = CompanionCallConsent()
+        let scope = UUID(), request = UUID()
+        let poll = NearbyFrame(accepted: true, pauseScope: scope, countScope: request)
+        consent.update(scope)
+        consent.allow(scope)
+        consent.updateCounts(request)
+        consent.allowCounts(request)
+        let incoming = ObservedCall(extra: (false, false, false))
+        let connected = ObservedCall(extra: (true, true, false))
+        let held = ObservedCall(extra: (false, true, true))
+        let dialing = ObservedCall(extra: (true, false, false))
+        let ended = ObservedCall(hasEnded: true)
+        var reads = 0
+        func simultaneous() -> [ObservedCall] {
+            reads += 1
+            return [connected, incoming, ended, held, dialing]
+        }
+        let report = consent.observe(poll, verified: true, calls: simultaneous())
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(report.activity, true)
+        let counts = try XCTUnwrap(report.counts)
+        XCTAssertEqual([counts.incoming, counts.connected, counts.held, counts.outgoing], [1, 1, 1, 1])
+        let idle = consent.observe(poll, verified: true, calls: [ended])
+        XCTAssertEqual(idle.activity, false)
+        XCTAssertEqual(idle.counts, CompanionCallCounts())
+        let absent: [ObservedCall]? = nil
+        let missing = consent.observe(poll, verified: true, calls: absent)
+        XCTAssertNil(missing.activity)
+        XCTAssertNil(missing.counts)
+        let excess = Array(repeating: incoming, count: 100) + [ObservedCall()]
+        let overflow = consent.observe(poll, verified: true, calls: excess)
+        XCTAssertEqual(overflow.activity, true)
+        XCTAssertNil(overflow.counts)
+        consent.stopCounts(request)
+        let after = consent.observe(poll, verified: true, calls: [ObservedCall()])
+        XCTAssertEqual(after.activity, true)
+        XCTAssertEqual(after.counts, .declined)
+    }
+
     @MainActor private func read(_ answer: PhoneReadReply, from source: UUID? = nil, offset: Int = 0,
-                                 scope: UUID? = nil, validate: (UUID) -> Bool = { _ in
+                                 scope: UUID? = nil, countScope: UUID? = nil, validate: (UUID) -> Bool = { _ in
                                      XCTFail("Unexpected number validation.")
                                      return false
                                  }) -> (status: CBATTError.Code?, value: Data?, launch: UUID?) {
         var responses = [(CBATTError.Code, Data?)]()
         let launch = answer.respond(to: source ?? peer, selected: peer, offset: offset, approvedScope: scope,
-                                    validateDial: validate) { responses.append(($0, $1)) }
+                                    approvedCountScope: countScope, validateDial: validate) { responses.append(($0, $1)) }
         XCTAssertEqual(responses.count, 1)
         return (responses.first?.0, responses.first?.1, launch)
     }
@@ -265,6 +357,50 @@ final class PhoneBeaconTests: XCTestCase {
         XCTAssertFalse(offer.includesActivity)
         XCTAssertEqual(read(offer).value, bytes)
         XCTAssertEqual(read(offer, offset: bytes.count).value, Data())
+    }
+
+    @MainActor func testCountsIncludingZeroRequireBothPermissionsForEveryFragment() {
+        let scope = UUID(), request = UUID()
+        for active in [false, true] {
+            var counts = CompanionCallCounts()
+            if active { counts.observe(outgoing: false, connected: false, held: false, ended: false) }
+            let frame = NearbyFrame(accepted: true, pauseScope: scope, callActivity: active, callCounts: counts)
+            let reply = PhoneReadReply(bytes: bytes, frame: frame, dialID: nil, countScope: request)
+            XCTAssertTrue(reply.includesCounts)
+            XCTAssertEqual(read(reply, scope: scope, countScope: request).value, bytes)
+            XCTAssertEqual(read(reply, offset: 2, scope: scope, countScope: request).value, Data([19, 33]))
+            for offset in [0, 1, bytes.count] {
+                let withdrawn = read(reply, offset: offset, scope: scope)
+                XCTAssertEqual(withdrawn.status, .readNotPermitted)
+                XCTAssertNil(withdrawn.value)
+                XCTAssertNil(read(reply, offset: offset, countScope: request).value)
+                XCTAssertNil(read(reply, offset: offset, scope: UUID(), countScope: request).value)
+                XCTAssertNil(read(reply, offset: offset, scope: scope, countScope: UUID()).value)
+                XCTAssertNil(read(reply, from: UUID(), offset: offset, scope: scope, countScope: request).value)
+            }
+            let unbound = PhoneReadReply(bytes: bytes, frame: frame, dialID: nil)
+            XCTAssertNil(read(unbound, scope: scope, countScope: request).value)
+        }
+    }
+
+    @MainActor func testCountConsentMessagesNeedOnlyActivityWhileRevokedSamplesCannotTriggerDial() {
+        let scope = UUID(), request = UUID()
+        for decision in [CompanionCallCounts.waiting, .declined] {
+            let frame = NearbyFrame(accepted: true, pauseScope: scope, callActivity: true, callCounts: decision)
+            let reply = PhoneReadReply(bytes: bytes, frame: frame, dialID: nil, countScope: request)
+            XCTAssertFalse(reply.includesCounts)
+            XCTAssertEqual(read(reply, scope: scope).value, bytes)
+            XCTAssertNil(read(reply, countScope: request).value)
+        }
+        let token = UUID()
+        let frame = NearbyFrame(accepted: true, pauseScope: scope, callActivity: false,
+                                dialReply: .accepted, callCounts: CompanionCallCounts())
+        let combined = PhoneReadReply(bytes: bytes, frame: frame, dialID: token, countScope: request)
+        let denied = read(combined, scope: scope)
+        XCTAssertEqual(denied.status, .readNotPermitted)
+        XCTAssertNil(denied.value)
+        XCTAssertNil(denied.launch)
+        XCTAssertTrue(combined.requiresDial)
     }
 
     @MainActor func testSelectedNumberIsProtectedAfterTheFirstRead() {

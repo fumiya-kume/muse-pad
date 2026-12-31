@@ -48,9 +48,9 @@ import json
 with open("build-artifacts/phone-summary.json") as report:
     summary = json.load(report)
 total = summary["totalTestCount"]
-# Four image, three picker and eleven phone-session cases (including six note cases).
-if total < 18 or summary["skippedTests"] or summary["passedTests"] != total:
-    raise SystemExit(f"Expected at least 18 successful iPhone tests with no skips, found {total} tests.")
+# Four image, three picker and fifteen phone-session cases (six note and four call count cases).
+if total < 22 or summary["skippedTests"] or summary["passedTests"] != total:
+    raise SystemExit(f"Expected at least 22 successful iPhone tests with no skips, found {total} tests.")
 print(f"All {total} iPhone tests passed.")
 PY
 echo "iPhone simulator verification finished after ${SECONDS}s"
