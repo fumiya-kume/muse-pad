@@ -675,6 +675,51 @@ final class RoomReminderServiceTests: XCTestCase {
         }
     }
 
+    @MainActor func testReportedTimerExpiryDoesNotWakeTheRoomAgainForADailyReminder() async throws {
+        for phase in [TapPhase.beforeInactive, .afterInactiveAndActive] {
+            let name = "MusePadTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let center = Center()
+            let (room, timer, daily, end) = try await backgroundTimer(center, defaults: defaults)
+            defer { center.finishReads(); room.phaseChanged(.background, protectedData: true) }
+
+            // First discovery of the elapsed timer still brings up its feedback.
+            let original = room.timer
+            room.phaseChanged(.active, protectedData: true)
+            XCTAssertTrue(room.expired)
+            XCTAssertEqual(room.resting, .awake)
+            room.sleep(manual: false)
+            room.phaseChanged(.inactive, protectedData: true)
+            room.phaseChanged(.background, protectedData: true)
+            XCTAssertEqual(room.resting, .automatic)
+
+            // Returning with the same deadline cannot make this a new expiry.
+            center.holdAccess = true
+            phase.restore(room) {
+                room.reminders.receive(id: daily.id, receipt: daily.receipt, delivered: .now)
+            }
+            await waitFor { !center.pendingReads.isEmpty }
+            let reads = Set(center.pendingReads.keys)
+            center.finishReads()
+            await waitFor { reads.isSubset(of: center.completedReads) }
+            XCTAssertEqual(room.resting, .automatic)
+            XCTAssertTrue(room.expired)
+            XCTAssertEqual(room.timer, original)
+            XCTAssertNil(room.overlay)
+
+            // An explicit valid timer tap can still open the timer from that rest.
+            room.reminders.receive(id: timer.id, receipt: timer.receipt, delivered: end)
+            await waitFor { room.bus.selectedWidget == NativeCard.timer }
+            XCTAssertEqual(room.resting, .awake)
+            XCTAssertEqual(room.timer, original)
+            XCTAssertNil(room.overlay)
+            XCTAssertEqual(room.releases.state, .initial)
+            XCTAssertFalse(room.bus.media.capturing || room.inConversation)
+            XCTAssertEqual(center.requests, 0)
+        }
+    }
+
     /// Start on an actual card and register the request before leaving the room.
     /// Move the dates together only after both departure callbacks have finished.
     /// No clock elapses in the foreground and the original receipt stays in use.
@@ -772,20 +817,74 @@ final class RoomReminderServiceTests: XCTestCase {
     }
 
     @MainActor func testDailyTapSurvivesAutomaticCardReturnAndUsesNormalProtectionAcrossActivation() async throws {
-        for phase in TapPhase.allCases {
-            try await withBackgroundReminder(.release) { room, _, tap in
-                phase.restore(room, tap: tap)
-                room.bus.passcodeSet = true
-                await self.waitFor { room.overlay == .unlock }
-                let pin = try XCTUnwrap(room.unlockTarget)
-                XCTAssertEqual(pin.destination, .updates)
-                XCTAssertFalse(room.settingsAllowed)
-                XCTAssertTrue(room.acceptUnlock(pin))
-                XCTAssertEqual(room.destination(for: .unlock), .updates)
-                room.closeOverlay()
+        // Both departures start awake. Only the longer absence crosses the
+        // ten-minute sleep deadline before the fresh daily reminder is tapped.
+        for minutes in [5, 11] {
+            for phase in TapPhase.allCases {
+                try await withBackgroundReminder(.release, minutes: minutes) { room, _, tap in
+                    phase.restore(room, tap: tap)
+                    room.bus.passcodeSet = true
+                    await self.waitFor { room.overlay == .unlock }
+                    let pin = try XCTUnwrap(room.unlockTarget)
+                    XCTAssertEqual(room.resting, .awake)
+                    XCTAssertEqual(pin.destination, .updates)
+                    XCTAssertFalse(room.settingsAllowed)
+                    XCTAssertTrue(room.acceptUnlock(pin))
+                    XCTAssertEqual(room.destination(for: .unlock), .updates)
+                    room.closeOverlay()
+                    room.sync()
+                    XCTAssertNil(room.overlay)
+                    XCTAssertFalse(room.acceptUnlock(pin))
+                }
+            }
+        }
+    }
+
+    @MainActor func testDailyTapAfterSleepDeadlineCannotOverrideNewerDecisionsOrUseStaleAlerts() async throws {
+        enum Block: CaseIterable { case oldDelivery, oldReceipt, denied, call, lock, card }
+        for block in Block.allCases {
+            try await withBackgroundReminder(.release, minutes: 11) { room, center, tap in
+                center.holdAccess = true
+                let daily = try XCTUnwrap(center.scheduled.values.first { $0.kind == .release })
+                TapPhase.afterInactiveAndActive.restore(room) {
+                    switch block {
+                    case .oldDelivery:
+                        room.reminders.receive(id: daily.id, receipt: daily.receipt,
+                                               delivered: Date.now.addingTimeInterval(-3601))
+                    case .oldReceipt:
+                        room.reminders.receive(id: daily.id, receipt: UUID(), delivered: .now)
+                    default: tap()
+                    }
+                }
+                // The schedule always checks authorization. A valid tap also
+                // needs a read, which we hold until the interruption occurs.
+                let stale = block == .oldDelivery || block == .oldReceipt
+                await self.waitFor { center.pendingReads.count >= (stale ? 1 : 2) }
+                XCTAssertNil(room.overlay)
+                switch block {
+                case .denied: center.status = .denied
+                case .call:
+                    room.bus.phoneBusy = true
+                    room.bus.phoneBusy = false
+                case .lock: room.protectionLost()
+                case .card:
+                    room.wake()
+                    room.open(NativeCard.today)
+                case .oldDelivery, .oldReceipt: break
+                }
+                let visit = room.cardVisit
+                let reads = Set(center.pendingReads.keys)
+                center.finishReads()
+                await self.waitFor { reads.isSubset(of: center.completedReads) }
+                if block == .lock { room.phaseChanged(.active, protectedData: true) }
                 room.sync()
                 XCTAssertNil(room.overlay)
-                XCTAssertFalse(room.acceptUnlock(pin))
+                XCTAssertNil(room.unlockTarget)
+                XCTAssertEqual(room.resting, block == .card ? .awake : .automatic)
+                if block == .card {
+                    XCTAssertEqual(room.cardVisit, visit)
+                    XCTAssertEqual(room.bus.selectedWidget, NativeCard.today)
+                }
             }
         }
     }
