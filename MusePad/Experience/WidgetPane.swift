@@ -427,6 +427,52 @@ struct MemoEditorActions: View {
     }
 }
 
+/// Use the existing sheet for both decisions. The two native buttons have
+/// their own visible names, activation regions and accessibility identities.
+struct MemoDiscardPrompt: View {
+    var language = CabinLanguage.current
+    let keepEditing: () -> Void
+    let discard: () -> Void
+    @AccessibilityFocusState private var readingQuestion: Bool
+
+    var body: some View {
+        let question = language.select("Discard changes to this memo?", "メモの変更を破棄しますか？",
+                                       "要放弃对备忘的更改吗？", "要捨棄對備忘的更改嗎？")
+        let keep = language.select("Keep editing", "編集を続ける", "继续编辑", "繼續編輯")
+        let remove = language.select("Discard changes", "変更を破棄", "放弃更改", "捨棄更改")
+        VStack(spacing: 16) {
+            Text(verbatim: question)
+                .font(.title2.bold())
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("memo.discardQuestion")
+                .accessibilityFocused($readingQuestion)
+            Button(role: .cancel, action: keepEditing) { label(keep) }
+                .buttonStyle(.borderedProminent)
+                .accessibilityLabel(Text(verbatim: keep))
+                .accessibilityIdentifier("memo.keepEditing")
+                .keyboardShortcut(.cancelAction)
+            Button(role: .destructive, action: discard) { label(remove) }
+                .buttonStyle(.bordered)
+                .accessibilityLabel(Text(verbatim: remove))
+                .accessibilityIdentifier("memo.discard")
+        }
+        .multilineTextAlignment(.center)
+        .accessibilityElement(children: .contain)
+        .accessibilityAction(.escape, keepEditing)
+        .onAppear { readingQuestion = true }
+    }
+
+    private func label(_ title: String) -> some View {
+        Text(verbatim: title)
+            .font(.headline)
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
+    }
+}
+
 @MainActor
 struct MemoEditor: View {
     @EnvironmentObject var room: RoomController
@@ -486,29 +532,37 @@ struct MemoEditor: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            MemoEditorActions(cancel: cancel) {
-                Task { await edit.save(in: room) }
+            if let displayed = edit.discardQuestion {
+                // Remove the editor, Save and its keyboard shortcut while
+                // deciding. The draft stays in this sheet's editing session.
+                ScrollView {
+                    MemoDiscardPrompt(
+                        keepEditing: { edit.keepEditing(displayed, in: room) },
+                        discard: { edit.discard(displayed, in: room) }
+                    )
+                    .id(displayed.id)
+                    .frame(maxWidth: 480)
+                    .padding(20)
+                    .frame(maxWidth: .infinity)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            } else {
+                VStack(spacing: 0) {
+                    MemoEditorActions(cancel: cancel) {
+                        Task { await edit.save(in: room) }
+                    }
+                    form
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityAction(.escape, cancel)
             }
-            form
         }
         .disabled(!edit.isCurrent(in: room) || edit.saving)
-        .accessibilityElement(children: .contain)
-        .accessibilityAction(.escape, cancel)
         .interactiveDismissDisabled(edit.blocksDismissal)
         .onChange(of: room.memoAccess, initial: true) { _, _ in edit.reconcile(in: room) }
         .onChange(of: bus.link.owner) { _, _ in edit.reconcile(in: room) }
         .onDisappear { edit.reconcile(in: room) }
         .navigationTitle(cabinText("Memo", "メモ", "备忘", "備忘"))
-        .alert(cabinText("Discard changes to this memo?", "メモの変更を破棄しますか？",
-                         "要放弃对备忘的更改吗？", "要捨棄對備忘的更改嗎？"),
-               isPresented: $edit.confirmingDiscard, presenting: edit.access) { displayed in
-            Button(cabinText("Keep editing", "編集を続ける", "继续编辑", "繼續編輯"), role: .cancel) {}
-                .accessibilityIdentifier("memo.keepEditing")
-            Button(cabinText("Discard changes", "変更を破棄", "放弃更改", "捨棄更改"), role: .destructive) {
-                edit.discard(displayed, in: room)
-            }
-            .accessibilityIdentifier("memo.discard")
-        }
     }
 }
 #endif

@@ -75,9 +75,11 @@ import XCTest
         cancel.tap()
         try respondToDiscard(keep: true)
         try draft("")
+        try requireDismissedQuestion()
         cancel.tap()
         try respondToDiscard(keep: false)
         try memoCard(note)
+        try requireDismissedQuestion()
         try eraseOwnNote()
         restored = true
         try button("widgets.close", "閉じる").tap()
@@ -284,19 +286,50 @@ import XCTest
     }
 
     private func respondToDiscard(keep: Bool) throws {
-        let alert = app.alerts.firstMatch
-        let title = "メモの変更を破棄しますか？"
-        guard alert.waitForExistence(timeout: 8), alert.label == title || alert.staticTexts[title].exists
-        else { throw Problem.unexpected("Discard confirmation") }
-        // UIKit may drop custom identifiers when presenting SwiftUI alerts.
-        let edit = alert.buttons.matching(NSPredicate(format: "label == %@", "編集を続ける"))
-        let discard = alert.buttons.matching(NSPredicate(format: "label == %@", "変更を破棄"))
+        let title = app.staticTexts.matching(identifier: "memo.discardQuestion")
+        guard title.firstMatch.waitForExistence(timeout: 8) else { throw Problem.unexpected("Discard confirmation") }
+        let edit = app.buttons.matching(identifier: "memo.keepEditing")
+        let discard = app.buttons.matching(identifier: "memo.discard")
+        let editName = app.buttons.matching(NSPredicate(format: "label == %@", "編集を続ける"))
+        let discardName = app.buttons.matching(NSPredicate(format: "label == %@", "変更を破棄"))
+        var otherFrame: CGRect?
+        var stage = "controls"
         guard stableTapTarget("Memo confirmation", observe: {
-            guard edit.count == 1, discard.count == 1, edit.firstMatch.isHittable, discard.firstMatch.isHittable,
-                  !edit.firstMatch.frame.intersects(discard.firstMatch.frame) else { return nil }
-            return (keep ? edit : discard).firstMatch.frame
-        }) else { throw Problem.unexpected("Two distinct memo decisions") }
+            // Inspect both IDs and both spoken names independently. Never
+            // choose a destructive action by position or log a memo value.
+            let ids = (edit.count, discard.count)
+            let names = (editName.count, discardName.count)
+            stage = "button IDs \(ids), spoken names \(names)"
+            guard ids == (1, 1), names == (1, 1), title.count == 1,
+                  let heading = try? title.firstMatch.snapshot(),
+                  let first = try? edit.firstMatch.snapshot(),
+                  let second = try? discard.firstMatch.snapshot() else { return nil }
+            stage = "title and button labels"
+            guard heading.label == "メモの変更を破棄しますか？",
+                  first.label == "編集を続ける", second.label == "変更を破棄" else { return nil }
+            stage = "actions available without the editor"
+            guard first.isEnabled, second.isEnabled, edit.firstMatch.isHittable, discard.firstMatch.isHittable,
+                  !self.cancel.exists, !self.save.exists, !self.app.textViews["memo.input"].exists,
+                  !self.app.alerts.firstMatch.exists else { return nil }
+            stage = "question and action frames"
+            let window = self.app.frame
+            guard !heading.frame.isEmpty, window.contains(heading.frame),
+                  [first.frame, second.frame].allSatisfy({ $0.width >= 44 && $0.height >= 44 && window.contains($0) }),
+                  heading.frame.maxY < first.frame.minY, first.frame.maxY < second.frame.minY,
+                  !first.frame.intersects(second.frame) else { return nil }
+            let other = keep ? second.frame : first.frame
+            defer { otherFrame = other }
+            if let otherFrame, otherFrame != other { return nil }
+            return keep ? first.frame : second.frame
+        }) else { throw Problem.unexpected("Two distinct memo decisions, " + stage) }
         (keep ? edit : discard).firstMatch.tap()
+    }
+
+    private func requireDismissedQuestion() throws {
+        guard !app.staticTexts["memo.discardQuestion"].exists,
+              !app.buttons["memo.keepEditing"].exists, !app.buttons["memo.discard"].exists else {
+            throw Problem.unexpected("Memo question remained after the choice")
+        }
     }
 }
 #endif

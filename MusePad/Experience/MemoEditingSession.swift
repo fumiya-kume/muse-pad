@@ -11,8 +11,16 @@ final class MemoEditingSession: ObservableObject {
     @Published private(set) var text = ""
     @Published private(set) var saving = false
     @Published private(set) var failed = false
-    @Published var confirmingDiscard = false
 
+    // Each question belongs to one presentation, even if the user returns
+    // to the same text and asks to cancel again in the same editor.
+    struct DiscardQuestion: Equatable, Identifiable {
+        let id = UUID()
+        let access: MemoAccess
+    }
+    @Published private(set) var discardQuestion: DiscardQuestion?
+
+    var confirmingDiscard: Bool { discardQuestion != nil }
     var blocksDismissal: Bool { saving || text != original }
 
     func reconcile(in room: RoomController) {
@@ -37,7 +45,7 @@ final class MemoEditingSession: ObservableObject {
         access = nil
         original = ""
         text = ""
-        confirmingDiscard = false
+        discardQuestion = nil
         saving = false
         failed = false
     }
@@ -52,22 +60,39 @@ final class MemoEditingSession: ObservableObject {
 
     func replace(_ value: String, in room: RoomController) {
         guard acceptsInput(in: room) else { return }
+        // A keyboard can send the same text again as composition settles.
+        // Compare the exact input before clipping so an overlong edit still
+        // sends the 200-character correction back to the editor.
+        guard !text.utf8.elementsEqual(value.utf8) else { return }
         text = String(value.prefix(200))
-        failed = false
+        if failed { failed = false }
     }
 
     func cancel(in room: RoomController) {
         guard acceptsInput(in: room), let access else { return }
         if text != original {
-            confirmingDiscard = true
+            discardQuestion = DiscardQuestion(access: access)
         } else {
             room.dismissReview(.sheet(access.session))
         }
     }
 
-    func discard(_ displayed: MemoAccess, in room: RoomController) {
-        guard !saving, displayed == access, displayed == room.memoAccess else { return }
-        room.dismissReview(.sheet(displayed.session))
+    private func canAnswer(_ displayed: DiscardQuestion, in room: RoomController) -> Bool {
+        !saving && discardQuestion == displayed && access == displayed.access &&
+            room.memoAccess == displayed.access
+    }
+
+    func keepEditing(_ displayed: DiscardQuestion, in room: RoomController) {
+        guard canAnswer(displayed, in: room) else { return }
+        room.reviewInput(on: .sheet(displayed.access.session))
+        guard canAnswer(displayed, in: room) else { reconcile(in: room); return }
+        discardQuestion = nil
+    }
+
+    func discard(_ displayed: DiscardQuestion, in room: RoomController) {
+        guard canAnswer(displayed, in: room) else { return }
+        room.dismissReview(.sheet(displayed.access.session))
+        reconcile(in: room)
     }
 
     func save(in room: RoomController) async {
