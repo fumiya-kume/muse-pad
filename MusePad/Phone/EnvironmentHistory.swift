@@ -50,7 +50,7 @@ struct PhoneRange: Codable, Equatable, Sendable {
 
 struct EnvironmentEntry: Codable, Equatable, Sendable {
     let time: Date
-    let lightLux: Int?
+    private(set) var lightLux: Double?
     let screenPercent: Int?
     let proximity: PhoneRange?
     // If a corrected clock shows less time than we actually observed,
@@ -65,11 +65,18 @@ struct EnvironmentEntry: Codable, Equatable, Sendable {
         if duration > 0 { earlierExpiry = expiry.addingTimeInterval(-duration) }
     }
 
-    init(time: Date, lightLux: Int? = nil, screen: Int?, range: PhoneRange?) {
+    init(time: Date, lightLux: Double? = nil, screen: Int?, range: PhoneRange?) {
         self.time = time
-        self.lightLux = lightLux.flatMap { $0 >= 0 ? $0 : nil }
+        self.lightLux = lightLux.flatMap { Illuminance(lux: $0)?.lux }
         screenPercent = screen.flatMap { (0...100).contains($0) ? $0 : nil }
         proximity = range == .unavailable ? nil : range
+    }
+
+    fileprivate var withoutMeter: Self? {
+        guard screenPercent != nil || proximity != nil else { return nil }
+        var entry = self
+        entry.lightLux = nil
+        return entry
     }
 
     var lightResult: RoomCommand.Object {
@@ -120,6 +127,15 @@ struct EnvironmentHistory: Codable, Equatable, Sendable {
             prior = newValue.first
             additional = newValue.count > 1 ? Array(newValue.dropFirst()) : nil
         }
+    }
+
+    /// Replacing or forgetting the meter must also clear every protected
+    /// recovery window, while retaining unrelated screen and phone samples.
+    mutating func removeIlluminance() {
+        rows = rows.compactMap(\.withoutMeter)
+        var saved = windows
+        for i in saved.indices { saved[i].rows = saved[i].rows.compactMap(\.withoutMeter) }
+        windows = saved.filter { !$0.rows.isEmpty }
     }
 
     private func recovery(at date: Date, measured: Bool = false) -> Int? {
@@ -217,7 +233,7 @@ struct EnvironmentHistory: Codable, Equatable, Sendable {
     }
 
     func result(at now: Date, logging: Bool, proximity: Bool,
-                zone: TimeZone = .autoupdatingCurrent) -> RoomCommand.Object {
+                zone: TimeZone = .autoupdatingCurrent, includeIlluminance: Bool = true) -> RoomCommand.Object {
         guard logging else { return ["logging": false] }
         let header = proximity ? "time,owner,signal_dbm" : "time,light_lux,screen_percent"
         let formatter = DateFormatter()
@@ -231,8 +247,8 @@ struct EnvironmentHistory: Codable, Equatable, Sendable {
                 return [stamp, row.proximity?.owner.rawValue ?? "",
                         row.proximity?.signal.map(String.init) ?? ""].joined(separator: ",")
             }
-            return [stamp, row.lightLux.map(String.init) ?? "",
-                    row.screenPercent.map(String.init) ?? ""].joined(separator: ",")
+            let lux = includeIlluminance ? row.lightLux.flatMap { Illuminance(lux: $0)?.csv } : nil
+            return [stamp, lux ?? "", row.screenPercent.map(String.init) ?? ""].joined(separator: ",")
         }
         return ["logging": true, "count": lines.count, "csv": ([header] + lines).joined(separator: "\n")]
     }

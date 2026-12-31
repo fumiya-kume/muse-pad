@@ -1,4 +1,4 @@
-"NSBluetoothAlwaysUsageDescription" = "Let Muse find this iPad during setup and, if you choose, verify your nearby iPhone while MusePad is open.";
+"NSBluetoothAlwaysUsageDescription" = "Let Muse find this iPad during setup. With your permission, MusePad can check whether your iPhone is nearby, receive notes you send, pause audio when the iPhone reports a call, and read a light sensor you select.";
 "NSMicrophoneUsageDescription" = "Talk with Muse and use local voice controls. Speech from a live conversation goes to your paired Muse.";
 "NSSpeechRecognitionUsageDescription" = "Recognize phrases you enable on this iPad for hands-free control.";
 "NSAppleMusicUsageDescription" = "Find and play music you choose from your media library.";

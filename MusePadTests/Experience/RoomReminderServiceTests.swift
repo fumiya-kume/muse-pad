@@ -9,21 +9,47 @@ final class RoomReminderServiceTests: XCTestCase {
         var status = RoomReminderAccess.alerts
         var requests = 0
         var reads = 0
+        var holdAccess = false
+        var pendingReads = [Int: CheckedContinuation<Void, Never>]()
+        var completedReads = Set<Int>()
         var foreign = Set(["other.feature"])
         var scheduled = [String: RoomReminder]()
+        var delivered = Set(["other.feature"])
         var removed = Set<String>()
         var holdAdd = false
         var holdRequest = false
+        var failPermission = false
+        var requestDecision = RoomReminderAccess.alerts
         var fail = false
         var adding: CheckedContinuation<Void, Never>?
         var requesting: CheckedContinuation<Void, Never>?
 
         func connect(_ service: RoomReminders) {}
-        func access() async -> RoomReminderAccess { reads += 1; return status }
+        func access() async -> RoomReminderAccess {
+            reads += 1
+            let id = reads
+            if holdAccess {
+                // A late system callback still completes after the caller cancels.
+                await withCheckedContinuation { pendingReads[id] = $0 }
+                completedReads.insert(id)
+            }
+            return status
+        }
+
+        func finishRead(_ id: Int) {
+            pendingReads.removeValue(forKey: id)?.resume()
+        }
+
+        func finishReads() {
+            holdAccess = false
+            for id in Array(pendingReads.keys) { finishRead(id) }
+        }
+
         func request() async throws {
             requests += 1
             if holdRequest { await withCheckedContinuation { requesting = $0 } }
-            status = .alerts
+            if failPermission { throw RoomFailure("Permission request unavailable") }
+            status = requestDecision
         }
 
         func pending() async -> Set<String> { foreign.union(scheduled.keys) }
@@ -36,6 +62,7 @@ final class RoomReminderServiceTests: XCTestCase {
         func remove(_ ids: Set<String>) {
             removed.formUnion(ids)
             for id in ids { scheduled[id] = nil }
+            delivered.subtract(ids)
             foreign.subtract(ids)
         }
 
@@ -101,6 +128,277 @@ final class RoomReminderServiceTests: XCTestCase {
         XCTAssertEqual(room.overlay, .unlock)
         room.reminders.set(.timer, enabled: true)
         XCTAssertNil(room.reminders.asking)
+        XCTAssertEqual(center.requests, 1)
+    }
+
+    @MainActor func testHiddenCallKeepsChoicesReadOnlyUntilOwnerChangesThemAfterTheCall() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        let room = fixture(center, defaults: defaults)
+        defer { room.phaseChanged(.background) }
+        let service = room.reminders
+        XCTAssertTrue(service.chooseHour(8))
+        service.set(.release, enabled: true)
+        await waitFor { center.scheduled.count == 1 }
+        let original = try XCTUnwrap(center.scheduled.values.first)
+        let before = service.choices
+
+        room.bus.phoneBusy = true
+        room.bus.phoneCardVisible = true
+        room.sync()
+        XCTAssertNil(room.overlay)
+        room.bus.phoneCardVisible = false
+        room.sync()
+        room.present(.settings)
+        XCTAssertEqual(room.overlay, .settings)
+        XCTAssertFalse(service.editable)
+        XCTAssertFalse(service.readyForAction)
+        XCTAssertFalse(service.canSet(.release, enabled: false))
+        XCTAssertFalse(service.canSet(.timer, enabled: true))
+        service.set(.release, enabled: false)
+        service.set(.timer, enabled: true)
+        XCTAssertFalse(service.chooseHour(19))
+        XCTAssertFalse(service.chooseHour(8))
+        XCTAssertEqual(service.choices, before)
+        XCTAssertEqual(center.scheduled[original.id], original)
+        XCTAssertNil(service.asking)
+
+        room.bus.phoneBusy = false
+        room.sync()
+        XCTAssertTrue(service.readyForAction)
+        XCTAssertEqual(service.choices, before)
+        XCTAssertTrue(service.chooseHour(19))
+        await waitFor { center.scheduled[original.id]?.trigger == .daily(19) }
+        XCTAssertNotEqual(service.choices[.release], original.receipt)
+        XCTAssertTrue(service.canSet(.release, enabled: false))
+        service.set(.release, enabled: false)
+        XCTAssertTrue(center.scheduled.isEmpty)
+        XCTAssertEqual(center.foreign, ["other.feature"])
+        room.phaseChanged(.background)
+        let reopened = fixture(center, defaults: defaults)
+        defer { reopened.phaseChanged(.background) }
+        XCTAssertEqual(reopened.reminders.choices.hour, 19)
+        XCTAssertNil(reopened.reminders.choices[.release])
+        XCTAssertEqual(center.requests, 0)
+    }
+
+    @MainActor func testRetryRequiresAnUnlockedScreenAndNoInterruption() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        let room = fixture(center, defaults: defaults)
+        defer { room.phaseChanged(.background) }
+        let service = room.reminders
+        center.fail = true
+        service.set(.release, enabled: true)
+        await waitFor { service.problem }
+        let before = service.choices
+        center.fail = false
+        room.closeOverlay()
+        room.bus.passcodeSet = true
+        room.present(.updates)
+        XCTAssertEqual(room.overlay, .unlock)
+        center.removed.removeAll()
+        service.retry()
+        XCTAssertTrue(center.removed.isEmpty)
+        XCTAssertFalse(service.readyForAction)
+        XCTAssertFalse(service.chooseHour(22))
+        XCTAssertTrue(room.acceptUnlock(try XCTUnwrap(room.unlockTarget)))
+        room.bus.media.announcement = true
+        XCTAssertFalse(service.readyForAction)
+        service.retry()
+        XCTAssertFalse(service.chooseHour(22))
+        XCTAssertEqual(service.choices, before)
+        XCTAssertTrue(service.problem)
+        XCTAssertTrue(center.scheduled.isEmpty)
+        XCTAssertTrue(center.removed.isEmpty)
+
+        room.bus.media.announcement = false
+        XCTAssertTrue(service.readyForAction)
+        service.retry()
+        await waitFor { !service.problem && center.scheduled.count == 1 }
+        XCTAssertEqual(center.scheduled.values.first?.receipt, before[.release])
+        XCTAssertEqual(center.requests, 0)
+    }
+
+    @MainActor func testCallDuringPermissionPromptCannotAuthorizeReopenedSettings() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        center.status = .undecided
+        center.holdRequest = true
+        let room = fixture(center, defaults: defaults)
+        defer { room.phaseChanged(.background); center.finishRequest() }
+        let service = room.reminders
+        let prior = room.accessSession
+        room.timer.start(at: .now)
+        service.set(.timer, enabled: true)
+        await waitFor { center.requesting != nil }
+        XCTAssertFalse(service.readyForAction)
+        XCTAssertFalse(service.chooseHour(16))
+        room.bus.phoneBusy = true
+        XCTAssertNil(room.overlay)
+        room.bus.phoneBusy = false
+        room.present(.settings)
+        XCTAssertNotEqual(room.accessSession, prior)
+        center.finishRequest()
+        await waitFor { service.asking == nil }
+        XCTAssertTrue(center.scheduled.isEmpty)
+        XCTAssertFalse(service.choices.enabled)
+        XCTAssertTrue(service.canSet(.timer, enabled: true))
+        service.set(.timer, enabled: true)
+        await waitFor { center.scheduled.values.first?.kind == .timer }
+        XCTAssertEqual(center.requests, 1)
+    }
+
+    @MainActor func testOnlyExplicitPermissionRetryEnablesTheChosenReminderAfterAnError() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        center.status = .undecided
+        center.failPermission = true
+        let room = fixture(center, defaults: defaults, owner: "first")
+        defer { room.phaseChanged(.background) }
+        let service = room.reminders
+        room.bus.preparationTimes = { [$0.addingTimeInterval(600)] }
+        room.timer.start(at: .now)
+        XCTAssertTrue(service.chooseHour(18))
+        service.set(.release, enabled: true)
+        await waitFor { service.permissionRetry != nil && service.asking == nil }
+        let offer = try XCTUnwrap(service.permissionRetry)
+        XCTAssertEqual(offer.kind, .release)
+        XCTAssertEqual(service.access, .undecided)
+        XCTAssertFalse(service.choices.enabled)
+        XCTAssertFalse(service.problem)
+        XCTAssertTrue(center.scheduled.isEmpty)
+
+        // Neither the retry for already approved schedules nor a refresh
+        // is a new decision about system permission or a particular feature.
+        center.failPermission = false
+        service.retry()
+        let reads = center.reads
+        service.synchronize(force: true)
+        await waitFor { center.reads > reads }
+        XCTAssertEqual(center.requests, 1)
+        XCTAssertEqual(service.permissionRetry, offer)
+        XCTAssertFalse(service.choices.enabled)
+        service.retryPermission(offer)
+        service.retryPermission(offer)
+        await waitFor { center.scheduled.count == 1 }
+        XCTAssertEqual(center.requests, 2)
+        XCTAssertEqual(center.scheduled.values.first?.trigger, .daily(18))
+        XCTAssertNotNil(service.choices[.release])
+        XCTAssertNil(service.choices[.timer])
+        XCTAssertNil(service.choices[.preparation])
+        XCTAssertNil(service.permissionRetry)
+        XCTAssertFalse(service.problem)
+    }
+
+    @MainActor func testPermissionRetryCannotFollowAnotherChoiceCallOrReopenedSettings() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        center.status = .undecided
+        center.failPermission = true
+        let room = fixture(center, defaults: defaults)
+        defer { room.phaseChanged(.background) }
+        let service = room.reminders
+        service.set(.timer, enabled: true)
+        await waitFor { service.permissionRetry?.kind == .timer }
+        let timer = try XCTUnwrap(service.permissionRetry)
+        service.set(.release, enabled: true)
+        await waitFor { service.permissionRetry?.kind == .release }
+        let release = try XCTUnwrap(service.permissionRetry)
+        center.failPermission = false
+        service.retryPermission(timer)
+        XCTAssertNil(service.asking)
+        XCTAssertEqual(service.permissionRetry, release)
+
+        room.bus.phoneBusy = true
+        XCTAssertNil(room.overlay)
+        service.retryPermission(release)
+        room.bus.phoneBusy = false
+        room.bus.passcodeSet = true
+        room.present(.settings)
+        XCTAssertEqual(room.overlay, .unlock)
+        service.retryPermission(release)
+        XCTAssertTrue(room.acceptUnlock(try XCTUnwrap(room.unlockTarget)))
+        service.retryPermission(release)
+        XCTAssertNil(service.permissionRetry)
+        XCTAssertNil(service.asking)
+        XCTAssertFalse(service.choices.enabled)
+        XCTAssertEqual(center.requests, 2)
+        XCTAssertTrue(center.scheduled.isEmpty)
+    }
+
+    @MainActor func testPermissionDenialAndScheduleFailureDoNotOfferAPermissionRetry() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        center.status = .undecided
+        center.requestDecision = .denied
+        let room = fixture(center, defaults: defaults)
+        defer { room.phaseChanged(.background) }
+        let service = room.reminders
+        service.set(.timer, enabled: true)
+        await waitFor { service.access == .denied && service.asking == nil }
+        XCTAssertFalse(service.problem)
+        XCTAssertNil(service.permissionRetry)
+        XCTAssertFalse(service.canSet(.timer, enabled: true))
+        service.retry()
+        XCTAssertEqual(center.requests, 1)
+        XCTAssertFalse(service.choices.enabled)
+
+        center.status = .alerts
+        service.synchronize(force: true)
+        await waitFor { service.access == .alerts }
+        XCTAssertFalse(service.choices.enabled)
+        center.fail = true
+        service.set(.release, enabled: true)
+        await waitFor { service.problem }
+        let receipt = try XCTUnwrap(service.choices[.release])
+        XCTAssertNil(service.permissionRetry)
+        XCTAssertNil(service.choices[.timer])
+        XCTAssertTrue(center.scheduled.isEmpty)
+        center.fail = false
+        service.retry()
+        await waitFor { !service.problem && center.scheduled.count == 1 }
+        XCTAssertEqual(center.scheduled.values.first?.receipt, receipt)
+        XCTAssertEqual(center.requests, 1)
+    }
+
+    @MainActor func testSystemPermissionGrantedAlongsideAnErrorStillNeedsAnExplicitChoice() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        center.status = .undecided
+        center.holdRequest = true
+        center.failPermission = true
+        let room = fixture(center, defaults: defaults)
+        defer { room.phaseChanged(.background); center.finishRequest() }
+        let service = room.reminders
+        room.timer.start(at: .now)
+        service.set(.timer, enabled: true)
+        await waitFor { center.requesting != nil }
+        center.status = .alerts
+        center.finishRequest()
+        await waitFor { service.permissionRetry != nil && service.asking == nil }
+        let offer = try XCTUnwrap(service.permissionRetry)
+        XCTAssertEqual(service.access, .alerts)
+        XCTAssertFalse(service.choices.enabled)
+        XCTAssertTrue(center.scheduled.isEmpty)
+        service.retryPermission(offer)
+        await waitFor { center.scheduled.count == 1 }
+        XCTAssertEqual(center.scheduled.values.first?.kind, .timer)
+        XCTAssertNil(service.choices[.release])
         XCTAssertEqual(center.requests, 1)
     }
 
@@ -223,6 +521,402 @@ final class RoomReminderServiceTests: XCTestCase {
         XCTAssertFalse(room.settingsAllowed)
         XCTAssertFalse(room.inConversation)
         XCTAssertFalse(room.bus.media.capturing)
+    }
+
+    @MainActor func testLatestNotificationWinsWithEitherPermissionReadOrder() async throws {
+        for newestFirst in [true, false] {
+            let name = "MusePadTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let center = Center()
+            let room = fixture(center, defaults: defaults)
+            defer { center.finishReads(); room.phaseChanged(.background) }
+            let service = room.reminders
+            let start = Date.now.addingTimeInterval(-600)
+            room.timer.start(at: start)
+            let end = try XCTUnwrap(room.timer.end)
+            service.set(.timer, enabled: true)
+            await waitFor { service.choices[.timer] != nil && service.asking == nil }
+            service.set(.release, enabled: true)
+            await waitFor { center.scheduled.values.contains { $0.kind == .release } }
+            let release = try XCTUnwrap(center.scheduled.values.first { $0.kind == .release })
+            let plan = RoomReminder.plan(service.choices, end: end, preparations: [], now: start)
+            let timer = try XCTUnwrap(plan.first { $0.kind == .timer })
+            room.closeOverlay()
+            let original = room.timer
+            center.holdAccess = true
+            let first = center.reads + 1
+            service.receive(id: release.id, receipt: release.receipt, delivered: .now)
+            await waitFor { center.pendingReads[first] != nil }
+            let second = center.reads + 1
+            service.receive(id: timer.id, receipt: timer.receipt, delivered: end)
+            await waitFor { center.pendingReads[second] != nil }
+            let order = newestFirst ? [second, first] : [first, second]
+            for id in order {
+                center.finishRead(id)
+                await waitFor {
+                    center.completedReads.contains(id) &&
+                        (id != second || room.bus.selectedWidget == NativeCard.timer)
+                }
+                XCTAssertNil(room.overlay)
+                if center.completedReads.contains(second) {
+                    XCTAssertEqual(room.bus.selectedWidget, NativeCard.timer)
+                } else {
+                    XCTAssertNil(room.bus.selectedWidget)
+                }
+            }
+            XCTAssertEqual(room.timer, original)
+            XCTAssertEqual(room.releases.state, .initial)
+            XCTAssertEqual(center.requests, 0)
+        }
+    }
+
+    @MainActor func testDelayedNotificationCannotReplaceANewerCardOrOutlastACall() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        let room = fixture(center, defaults: defaults)
+        defer { center.finishReads(); room.phaseChanged(.background) }
+        let service = room.reminders
+        service.set(.release, enabled: true)
+        await waitFor { center.scheduled.count == 1 }
+        let release = try XCTUnwrap(center.scheduled.values.first)
+        room.closeOverlay()
+        center.holdAccess = true
+        enum Change: CaseIterable { case card, call, inactive }
+        for change in Change.allCases {
+            let session = room.accessSession
+            let id = center.reads + 1
+            service.receive(id: release.id, receipt: release.receipt, delivered: .now)
+            await waitFor { center.pendingReads[id] != nil }
+            switch change {
+            case .card:
+                room.open(NativeCard.today)
+                XCTAssertEqual(room.bus.selectedWidget, NativeCard.today)
+            case .call:
+                // No display update between the beginning and end of a call.
+                room.bus.phoneBusy = true
+                room.bus.phoneBusy = false
+            case .inactive:
+                room.foreground = false
+                room.sync()
+                room.foreground = true
+                room.sync()
+            }
+            XCTAssertEqual(room.accessSession, session)
+            center.finishRead(id)
+            await waitFor { center.completedReads.contains(id) }
+            XCTAssertNil(room.overlay)
+            XCTAssertEqual(room.bus.selectedWidget, NativeCard.today)
+            XCTAssertEqual(room.releases.state, .initial)
+        }
+    }
+
+    @MainActor func testFirstColdNotificationWaitsForRegistrationAndStillRequiresTheOwnersPIN() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        let first = fixture(center, defaults: defaults)
+        first.reminders.set(.release, enabled: true)
+        await waitFor { center.scheduled.count == 1 }
+        let release = try XCTUnwrap(center.scheduled.values.first)
+        first.phaseChanged(.background)
+
+        let room = RoomController(defaults: defaults, notificationCenter: center, installFeatures: { _, _ in })
+        defer { room.phaseChanged(.background) }
+        room.reminders.receive(id: release.id, receipt: release.receipt, delivered: .now)
+        room.attachWindow(UUID())
+        room.bus.link.vaultAccess = .checking
+        room.bus.link.status = .unpaired
+        room.bus.passcodeSet = true
+        room.foreground = true
+        room.sync()
+        XCTAssertNil(room.overlay)
+        XCTAssertNil(room.unlockTarget)
+        room.bus.link.vaultAccess = .ready
+        room.sync()
+        await waitFor { room.overlay == .unlock }
+        let unlock = try XCTUnwrap(room.unlockTarget)
+        XCTAssertEqual(unlock.destination, .updates)
+        XCTAssertFalse(room.settingsAllowed)
+        XCTAssertTrue(room.acceptUnlock(unlock))
+        XCTAssertEqual(room.destination(for: .unlock), .updates)
+        room.closeOverlay()
+        room.sync()
+        XCTAssertNil(room.overlay)
+        XCTAssertFalse(room.acceptUnlock(unlock))
+        XCTAssertEqual(room.releases.state, .initial)
+        XCTAssertEqual(center.requests, 0)
+    }
+
+    @MainActor func testColdRegistrationFailureWithdrawsOnlyRoomNotificationsAndRestoresOwnerChoices() async throws {
+        for access in [LinkVaultAccess.corrupt, .locked] {
+            let name = "MusePadTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let center = Center()
+            let original = fixture(center, defaults: defaults, owner: "first")
+            let date = Date.now.addingTimeInterval(3600)
+            original.bus.preparationTimes = { _ in [date] }
+            original.timer.start(at: .now)
+            original.reminders.chooseHour(16)
+            for (index, kind) in RoomReminderKind.allCases.enumerated() {
+                original.reminders.set(kind, enabled: true)
+                await waitFor { center.scheduled.count == index + 1 }
+            }
+            let prior = center.scheduled
+            let release = try XCTUnwrap(prior.values.first { $0.kind == .release })
+            let verified = original.bus.link
+            center.delivered.formUnion(prior.keys)
+            center.removed.removeAll()
+            original.phaseChanged(.background)
+
+            let room = RoomController(defaults: defaults, notificationCenter: center, installFeatures: { _, _ in })
+            defer { room.phaseChanged(.background) }
+            room.attachWindow(UUID())
+            room.bus.preparationTimes = { _ in [date] }
+            room.bus.passcodeSet = true
+            room.foreground = true
+            room.sync()
+            room.reminders.receive(id: release.id, receipt: release.receipt, delivered: .now)
+            XCTAssertEqual(room.bus.link.vaultAccess, .checking)
+            XCTAssertEqual(center.scheduled, prior)
+            XCTAssertTrue(center.removed.isEmpty)
+            XCTAssertTrue(center.delivered.isSuperset(of: prior.keys))
+
+            var blocked = RoomLinkState()
+            blocked.vaultAccess = access
+            blocked.status = .unavailable
+            room.bus.link = blocked
+            room.sync()
+            XCTAssertTrue(center.scheduled.isEmpty)
+            XCTAssertEqual(center.delivered, ["other.feature"])
+            XCTAssertEqual(center.foreign, ["other.feature"])
+            XCTAssertEqual(center.removed, RoomReminder.identifiers)
+            XCTAssertFalse(room.reminders.choices.enabled)
+            room.reminders.chooseHour(20)
+            room.reminders.receive(id: release.id, receipt: release.receipt, delivered: .now)
+
+            room.bus.link = verified
+            room.sync()
+            await waitFor { center.scheduled.count == prior.count }
+            XCTAssertNil(room.overlay)
+            XCTAssertEqual(room.reminders.choices.hour, 16)
+            XCTAssertEqual(center.requests, 0)
+            for item in prior.values {
+                let restored = try XCTUnwrap(center.scheduled[item.id])
+                XCTAssertEqual(restored.trigger, item.trigger)
+                XCTAssertEqual(restored.receipt, room.reminders.choices[item.kind])
+                XCTAssertNotEqual(restored.receipt, item.receipt)
+            }
+            let before = center.reads
+            room.reminders.receive(id: release.id, receipt: release.receipt, delivered: .now)
+            await waitFor { center.reads > before }
+            XCTAssertNil(room.overlay)
+            let renewed = try XCTUnwrap(center.scheduled[release.id])
+            room.reminders.receive(id: renewed.id, receipt: renewed.receipt, delivered: .now)
+            await waitFor { room.overlay == .unlock }
+            XCTAssertEqual(room.expectedOverlay, .updates)
+            XCTAssertFalse(room.settingsAllowed)
+        }
+    }
+
+    @MainActor private func relaunch(_ center: Center, suite: String) throws -> RoomController {
+        // Keep only the saved preferences and the simulated system's queue.
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        return RoomController(defaults: defaults, notificationCenter: center, installFeatures: { _, _ in })
+    }
+
+    @MainActor func testConfirmedRegistrationFailureRetiresOldTapsEvenAfterRelaunch() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        let original = fixture(center, defaults: defaults, owner: "first")
+        let verified = original.bus.link
+        let date = Date.now.addingTimeInterval(3600)
+        original.bus.preparationTimes = { _ in [date] }
+        original.timer.start(at: .now)
+        XCTAssertTrue(original.reminders.chooseHour(17))
+        for (index, kind) in RoomReminderKind.allCases.enumerated() {
+            original.reminders.set(kind, enabled: true)
+            await waitFor { center.scheduled.count == index + 1 }
+        }
+        let prior = center.scheduled
+        let release = try XCTUnwrap(prior.values.first { $0.kind == .release })
+        let timer = try XCTUnwrap(prior.values.first { $0.kind == .timer })
+        let end = try XCTUnwrap(original.timer.end)
+        center.delivered.formUnion(prior.keys)
+        original.phaseChanged(.background)
+
+        // Neither of these launches recovers. The second must leave the
+        // first withdrawal intact without losing or nesting its settings.
+        for failure in [LinkVaultAccess.locked, .corrupt] {
+            let interrupted = try relaunch(center, suite: name)
+            interrupted.attachWindow(UUID())
+            interrupted.foreground = true
+            interrupted.sync()
+            var blocked = RoomLinkState()
+            blocked.status = .unavailable
+            blocked.vaultAccess = failure
+            interrupted.bus.link = blocked
+            XCTAssertTrue(center.scheduled.isEmpty)
+            XCTAssertEqual(center.delivered, ["other.feature"])
+            XCTAssertFalse(interrupted.reminders.choices.enabled)
+            interrupted.phaseChanged(.background)
+        }
+
+        let restored = try relaunch(center, suite: name)
+        restored.reminders.receive(id: release.id, receipt: release.receipt, delivered: .now)
+        restored.attachWindow(UUID())
+        restored.bus.link = verified
+        restored.bus.preparationTimes = { _ in [date] }
+        restored.bus.passcodeSet = true
+        restored.foreground = true
+        restored.sync()
+        await waitFor { center.scheduled.count == prior.count }
+        XCTAssertNil(restored.overlay)
+        XCTAssertNil(restored.unlockTarget)
+        XCTAssertEqual(restored.reminders.choices.hour, 17)
+        for old in prior.values {
+            let current = try XCTUnwrap(center.scheduled[old.id])
+            XCTAssertEqual(current.trigger, old.trigger)
+            XCTAssertEqual(current.receipt, restored.reminders.choices[old.kind])
+            XCTAssertNotEqual(current.receipt, old.receipt)
+        }
+        // Compare the actual timer requests at their common expiry.
+        let currentTimer = try XCTUnwrap(center.scheduled[timer.id])
+        XCTAssertNil(RoomReminder.destination(id: timer.id, receipt: timer.receipt, delivered: end,
+                                              at: end, choices: restored.reminders.choices, end: restored.timer.end))
+        XCTAssertEqual(RoomReminder.destination(id: timer.id, receipt: currentTimer.receipt, delivered: end,
+                                                at: end, choices: restored.reminders.choices, end: restored.timer.end), .timer)
+        let reads = center.reads
+        restored.reminders.receive(id: release.id, receipt: release.receipt, delivered: .now)
+        await waitFor { center.reads > reads }
+        XCTAssertNil(restored.overlay)
+        let current = try XCTUnwrap(center.scheduled[release.id])
+        restored.phaseChanged(.background)
+
+        // A subsequent normal launch must accept the replacement receipt.
+        let normal = try relaunch(center, suite: name)
+        defer { normal.phaseChanged(.background) }
+        normal.reminders.receive(id: current.id, receipt: current.receipt, delivered: .now)
+        normal.attachWindow(UUID())
+        normal.bus.link = verified
+        normal.bus.preparationTimes = { _ in [date] }
+        normal.bus.passcodeSet = true
+        normal.foreground = true
+        normal.sync()
+        await waitFor { normal.overlay == .unlock }
+        XCTAssertEqual(normal.expectedOverlay, .updates)
+        XCTAssertFalse(normal.settingsAllowed)
+        XCTAssertEqual(normal.reminders.choices[.release], current.receipt)
+        XCTAssertEqual(normal.releases.state, .initial)
+        XCTAssertEqual(center.requests, 0)
+        XCTAssertEqual(center.foreign, ["other.feature"])
+    }
+
+    @MainActor func testRelaunchDuringCheckingPreservesAnActiveTapAndAnExplicitCancellation() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        let original = fixture(center, defaults: defaults)
+        original.timer.start(at: .now)
+        original.reminders.set(.timer, enabled: true)
+        await waitFor { center.scheduled.count == 1 }
+        original.reminders.set(.timer, enabled: false)
+        XCTAssertTrue(center.scheduled.isEmpty)
+        original.reminders.set(.release, enabled: true)
+        await waitFor { center.scheduled.values.first?.kind == .release }
+        let release = try XCTUnwrap(center.scheduled.values.first)
+        center.delivered.insert(release.id)
+        original.phaseChanged(.background)
+
+        let checking = try relaunch(center, suite: name)
+        checking.attachWindow(UUID())
+        checking.foreground = true
+        checking.sync()
+        XCTAssertEqual(checking.bus.link.vaultAccess, .checking)
+        checking.phaseChanged(.background)
+        XCTAssertTrue(center.delivered.contains(release.id))
+        XCTAssertEqual(center.scheduled[release.id], release)
+
+        let restored = try relaunch(center, suite: name)
+        defer { restored.phaseChanged(.background) }
+        restored.reminders.receive(id: release.id, receipt: release.receipt, delivered: .now)
+        restored.attachWindow(UUID())
+        restored.bus.link.vaultAccess = .ready
+        restored.bus.passcodeSet = false
+        restored.foreground = true
+        restored.sync()
+        await waitFor { restored.overlay == .updates }
+        XCTAssertEqual(restored.reminders.choices[.release], release.receipt)
+        XCTAssertNil(restored.reminders.choices[.timer])
+        XCTAssertEqual(center.scheduled, [release.id: release])
+        XCTAssertEqual(center.requests, 0)
+    }
+
+    @MainActor func testAlreadyBlockedColdLaunchCannotTransferOrReviveGrantsAfterReset() async throws {
+        for erase in [false, true] {
+            let name = "MusePadTests." + UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+            defer { defaults.removePersistentDomain(forName: name) }
+            let center = Center()
+            let original = fixture(center, defaults: defaults, owner: "first")
+            original.reminders.chooseHour(17)
+            original.reminders.set(.release, enabled: true)
+            await waitFor { center.scheduled.count == 1 }
+            let verified = original.bus.link
+            original.phaseChanged(.background)
+            let room = RoomController(defaults: defaults, notificationCenter: center, installFeatures: { _, _ in })
+            defer { room.phaseChanged(.background) }
+            room.bus.link.status = .unavailable
+            room.bus.link.vaultAccess = .corrupt
+            room.attachWindow(UUID())
+            room.foreground = true
+            room.sync()
+            XCTAssertTrue(center.scheduled.isEmpty)
+            if erase {
+                room.bus.discardOwner()
+            } else {
+                var replacement = verified
+                replacement.owner = "second"
+                room.bus.link = replacement
+                room.sync()
+                XCTAssertFalse(room.reminders.choices.enabled)
+            }
+            room.bus.link = verified
+            room.sync()
+            XCTAssertFalse(room.reminders.choices.enabled)
+            XCTAssertEqual(room.reminders.choices.hour, 3)
+            XCTAssertTrue(center.scheduled.isEmpty)
+            XCTAssertEqual(center.foreign, ["other.feature"])
+        }
+    }
+
+    @MainActor func testLateSystemAddCannotReinstateAReceiptAfterRegistrationRecovery() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        let room = fixture(center, defaults: defaults, owner: "first")
+        defer { room.phaseChanged(.background); center.finishAdd() }
+        center.holdAdd = true
+        room.reminders.set(.release, enabled: true)
+        await waitFor { center.adding != nil }
+        let receipt = try XCTUnwrap(room.reminders.choices[.release])
+        room.bus.link.vaultAccess = .locked
+        room.bus.link.vaultAccess = .ready
+        room.sync()
+        let renewed = try XCTUnwrap(room.reminders.choices[.release])
+        XCTAssertNotEqual(receipt, renewed)
+        center.finishAdd()
+        await waitFor { center.scheduled.values.first?.receipt == renewed }
+        XCTAssertEqual(center.scheduled.count, 1)
+        XCTAssertEqual(center.foreign, ["other.feature"])
     }
 
     @MainActor func testNativeRequestsOnlyCarryReceiptAndGenericText() throws {

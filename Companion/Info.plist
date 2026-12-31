@@ -21,6 +21,6 @@
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>Let a paired iPad check that this iPhone is nearby and receive notes you send while MusePad is open.</string>
+    <string>While MusePad is open, let a paired iPad verify this iPhone is nearby, receive notes you send and, with separate permission, pause audio during calls.</string>
 </dict>
 </plist>

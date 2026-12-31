@@ -93,6 +93,15 @@ enum RoomReminderAccess: Equatable {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
     }
 
+    // A permission request that threw is neither a denial nor a scheduled
+    // reminder. Only a fresh tap on this exact offer can try enabling it.
+    struct PermissionRetry: Equatable, Identifiable {
+        let id: UUID
+        let kind: RoomReminderKind
+        fileprivate let session: UUID
+    }
+
+    @Published private var failedPermission: PermissionRetry?
     @Published private(set) var choices = RoomReminderChoices()
     @Published private(set) var access = RoomReminderAccess.undecided
     @Published private(set) var asking: RoomReminderKind?
@@ -100,16 +109,20 @@ enum RoomReminderAccess: Equatable {
     private let center: RoomReminderCenter?
     private let defaults: UserDefaults
     private let key = "room.reminders"
+    private static let withdrawn = "withdrawn"
     private weak var room: RoomController?
     private var binding: Data?
     private var registration: String?
+    private var awaitingRecovery = false
     private var observer: AnyCancellable?
+    private var phoneObserver: AnyCancellable?
     private var askID = UUID()
     private var revision = UUID()
     private var desired = [RoomReminder]()
     private var installed = [String: RoomReminder]()
     private var worker: Task<Void, Never>?
     private var tap: Tap?
+    private var routing: Task<Void, Never>?
 
     init(defaults: UserDefaults, center: RoomReminderCenter? = nil) {
         self.defaults = defaults
@@ -120,42 +133,92 @@ enum RoomReminderAccess: Equatable {
         guard let center else { return }
         self.room = room
         center.connect(self)
+        // A call can arrive and end between two screen updates.
+        phoneObserver = room.bus.$phoneBusy.merge(with: room.bus.$phoneCardVisible)
+            .sink { [weak self] busy in if busy { self?.retireTap() } }
         // A replacement can be published between two SwiftUI frames.
         observer = room.bus.$link.sink { [weak self] incoming in
-            guard let self, self.binding != nil, incoming.registrationVerified,
-                  self.registration != incoming.owner else { return }
-            self.reset()
+            guard let self else { return }
+            if incoming.removalTicket != nil || incoming.vaultAccess == .corrupt || incoming.vaultAccess == .locked {
+                self.withdrawForRecovery()
+            } else if self.binding != nil, incoming.registrationVerified, self.registration != incoming.owner {
+                self.reset()
+            }
         }
+    }
+
+    /// System requests outlive the process. A failed cold restore has no
+    /// in-memory binding yet, but still owns the same notification slots.
+    /// Keep the saved settings opaque until the owner can be checked.
+    private func withdrawForRecovery() {
+        guard let room, room.foreground, room.displayWindow != nil else { return }
+        retireTap()
+        guard !awaitingRecovery else { return }
+        awaitingRecovery = true
+        // The next launch may be the first one able to read the registration.
+        // Replace the live record before cancelling notifications. Using one
+        // defaults value keeps the withdrawal and its settings together, even
+        // across repeated failures. A record already wrapped stays withdrawn.
+        if let saved = defaults.data(forKey: key) {
+            defaults.set([Self.withdrawn: saved], forKey: key)
+        }
+        suspend()
     }
 
     /// Reconcile after the actual registration has been restored. An OS
     /// lock is not an owner switch and must not erase the saved preferences.
     func synchronize(force: Bool = false) {
-        guard center != nil, let room, room.displayWindow != nil, room.foreground else { return }
+        guard center != nil, let room else { return }
+        // A tap received before launch can wait for the first foreground
+        // window. An already running check cannot cross an interruption.
+        if routing != nil && !canNavigate(in: room) { retireTap() }
+        guard room.displayWindow != nil, room.foreground else { return }
         guard room.registrationAvailable else {
-            if binding != nil { suspend() }
+            // Checking is a normal launch state. Do not cancel a working
+            // timer or a pending reminder while the vault is being read.
+            if room.bus.link.vaultAccess != .checking || room.bus.link.removalTicket != nil {
+                withdrawForRecovery()
+            }
             return
         }
         let owner = room.bus.link.owner
         let changed = binding == nil || registration != owner
         if changed {
             let digest = Data(SHA256.hash(data: Data((owner.map { "paired/" + $0 } ?? "local").utf8)))
-            if let bytes = defaults.data(forKey: key), let saved = try? JSONDecoder().decode(Saved.self, from: bytes),
-               saved.binding == digest, saved.choices.valid {
-                choices = saved.choices
-            } else {
-                reset()
-            }
+            let withdrawn = defaults.dictionary(forKey: key)?[Self.withdrawn] as? Data
+            let data = withdrawn ?? defaults.data(forKey: key)
+            let saved = data.flatMap { try? JSONDecoder().decode(Saved.self, from: $0) }
+            let restored = saved.flatMap { $0.binding == digest && $0.choices.valid ? $0.choices : nil }
+            if restored == nil { reset() }
             binding = digest
             registration = owner
+            if let restored, awaitingRecovery || withdrawn != nil {
+                // Retain the choices, but an old tap or delayed add must not
+                // acquire authority from a newly recovered registration.
+                var renewed = RoomReminderChoices()
+                renewed.chooseHour(restored.hour)
+                for kind in RoomReminderKind.allCases where restored[kind] != nil {
+                    renewed.set(kind, enabled: true)
+                }
+                save(renewed)
+            } else if let restored { choices = restored }
+            awaitingRecovery = false
         }
         if changed || force { rebuild(force: true) }
         if let tap, let center {
             self.tap = nil
+            guard canNavigate(in: room) else { return }
             let session = room.accessSession
-            Task { @MainActor [weak self, weak room] in
+            let visit = room.cardVisit
+            routing = Task { @MainActor [weak self, weak room] in
+                guard !Task.isCancelled else { return }
                 let current = await center.access()
-                guard let self, let room, current.permitted, room.accessSession == session else { return }
+                // A system read may complete after cancellation. Only the
+                // latest tap may finish, and only in the original card visit.
+                guard !Task.isCancelled, let self else { return }
+                self.routing = nil
+                guard let room, current.permitted, room.accessSession == session,
+                      room.cardVisit == visit else { return }
                 self.route(tap, in: room)
             }
         }
@@ -168,13 +231,14 @@ enum RoomReminderAccess: Equatable {
         cancelPrompt()
         desired.removeAll()
         installed.removeAll()
-        tap = nil
+        retireTap()
         choices = RoomReminderChoices()
         center?.remove(RoomReminder.identifiers)
     }
 
     func reset() {
         guard center != nil else { return }
+        awaitingRecovery = false
         suspend()
         defaults.removeObject(forKey: key)
         problem = false
@@ -197,28 +261,60 @@ enum RoomReminderAccess: Equatable {
             room.bus.link.owner == registration
     }
 
-    private var editable: Bool {
-        guard active, let room, let overlay = room.overlay, room.settingsAllowed, !room.deciding,
-              room.resting == .awake, !room.bus.phoneBusy, !room.bus.phoneCardVisible else { return false }
+    // The owner may reopen Settings after hiding a call card. Keep the
+    // schedule readable, but use the same live checks at display and commit.
+    var editable: Bool {
+        guard active, let room, let overlay = room.overlay, room.settingsAllowed,
+              room.resting == .awake, !room.bus.browserVisible,
+              room.currentConditions().allowsReleaseTransition(on: room.bus) else { return false }
         let route = room.destination(for: overlay)
         return route == .settings || route == .updates
     }
 
-    func chooseHour(_ hour: Int) {
-        guard editable, choices.hour != hour, (0...23).contains(hour) else { return }
+    var readyForAction: Bool { editable && asking == nil }
+
+    func canSet(_ kind: RoomReminderKind, enabled: Bool) -> Bool {
+        guard editable, (choices[kind] != nil) != enabled else { return false }
+        if !enabled { return true }
+        return asking == nil && access != .denied && (kind != .preparation || registration != nil)
+    }
+
+    var permissionRetry: PermissionRetry? {
+        guard let failedPermission, active, room?.accessSession == failedPermission.session,
+              access != .denied, choices[failedPermission.kind] == nil else { return nil }
+        return failedPermission
+    }
+
+    func retryPermission(_ offer: PermissionRetry) {
+        guard permissionRetry == offer else { return }
+        set(offer.kind, enabled: true)
+    }
+
+    func retry() {
+        guard readyForAction, problem else { return }
+        synchronize(force: true)
+    }
+
+    @discardableResult
+    func chooseHour(_ hour: Int) -> Bool {
+        guard readyForAction, (0...23).contains(hour) else { return false }
+        if choices.hour == hour { return true }
         var next = choices
         next.chooseHour(hour)
         save(next)
+        guard choices == next else { return false }
         rebuild()
+        return true
     }
 
     func cancelPrompt() {
         askID = UUID()
         if asking != nil { asking = nil }
+        if failedPermission != nil { failedPermission = nil }
     }
 
     func set(_ kind: RoomReminderKind, enabled: Bool) {
-        guard editable, let center, let room, (choices[kind] != nil) != enabled else { return }
+        guard canSet(kind, enabled: enabled), let center, let room else { return }
         if !enabled {
             cancelPrompt()
             var next = choices
@@ -228,22 +324,20 @@ enum RoomReminderAccess: Equatable {
             return
         }
 
-        guard asking == nil, kind != .preparation || registration != nil else { return }
         let session = room.accessSession
         let token = UUID()
         askID = token
+        failedPermission = nil
         asking = kind
         problem = false
         Task { @MainActor [weak self, weak room] in
             guard let self, let room else { return }
-            defer { if self.askID == token { self.cancelPrompt() } }
+            defer { if self.askID == token { self.asking = nil } }
             var access = await center.access()
             guard self.askID == token, room.accessSession == session, self.editable else { return }
+            var requestFailed = false
             if access == .undecided {
-                do { try await center.request() } catch {
-                    if self.askID == token { self.problem = true }
-                    return
-                }
+                do { try await center.request() } catch { requestFailed = true }
                 access = await center.access()
                 // The system dialog can briefly mark the scene inactive.
                 // A true departure ends the settings session immediately.
@@ -253,7 +347,14 @@ enum RoomReminderAccess: Equatable {
             }
             guard self.askID == token, room.accessSession == session, self.editable else { return }
             self.access = access
-            guard access.permitted else { self.revoked(); return }
+            if !access.permitted { self.revoked() }
+            guard access != .denied else { return }
+            // A late system grant after an error still needs an explicit
+            // decision for this feature. Polling cannot complete the action.
+            if requestFailed || !access.permitted {
+                self.failedPermission = PermissionRetry(id: token, kind: kind, session: session)
+                return
+            }
             var next = self.choices
             next.set(kind, enabled: true)
             self.save(next)
@@ -262,6 +363,8 @@ enum RoomReminderAccess: Equatable {
     }
 
     private func revoked() {
+        retireTap()
+        if access == .denied, failedPermission != nil { failedPermission = nil }
         problem = false
         if choices.enabled {
             var next = choices
@@ -349,15 +452,26 @@ enum RoomReminderAccess: Equatable {
         }
     }
 
+    private func retireTap() {
+        tap = nil
+        routing?.cancel()
+        routing = nil
+    }
+
     func receive(id: String, receipt: UUID, delivered: Date) {
         guard RoomReminder.identifiers.contains(id) else { return }
+        retireTap()
         tap = Tap(id: id, receipt: receipt, delivered: delivered)
         synchronize()
     }
 
+    private func canNavigate(in room: RoomController) -> Bool {
+        active && !room.protecting && room.resting == .awake &&
+            room.currentConditions().allowsReleaseTransition(on: room.bus)
+    }
+
     private func route(_ action: Tap, in room: RoomController) {
-        guard action.deadline >= .now, active, !room.protecting, room.resting == .awake,
-              room.currentConditions().allowsReleaseTransition(on: room.bus),
+        guard action.deadline >= .now, canNavigate(in: room),
               let kind = RoomReminder.destination(id: action.id, receipt: action.receipt, delivered: action.delivered,
                                                   at: .now, choices: choices, end: room.timer.end) else { return }
         switch kind {

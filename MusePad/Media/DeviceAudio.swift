@@ -73,6 +73,7 @@ private struct CapturedBlock {
         boundary.interruptReply(at: now, release: release)
     }
     private var mix = AudioMix()
+    private weak var music: LocalMusicPlayer?
     var ducking: Bool { mix.ducking }
     private(set) var installed = false
     private(set) var lastInput = 0.0
@@ -82,6 +83,7 @@ private struct CapturedBlock {
             mix.gain = min(1, max(0, newValue))
             player?.volume = mix.gain
             shortPlayer?.volume = mix.gain
+            music?.setLevel(mix.musicGain)
         }
     }
     var capturing: Bool { installed && engine?.isRunning == true }
@@ -129,6 +131,37 @@ private struct CapturedBlock {
         route.outputs.contains { $0.portType != .builtInReceiver && $0.portType != .builtInSpeaker }
     }
 
+    /// Music shares the existing conversation/standby session. Starting a
+    /// song must never remove the microphone or change a voice route.
+    func acquireMusic(_ source: LocalMusicPlayer) throws -> [AudioRoute.Port] {
+        if route.active == nil {
+            guard !installed, engine == nil, shortPlayer == nil else { throw RoomFailure("Audio route changed.") }
+            do { try configure(input: false, purpose: .music) }
+            catch {
+                releaseSession()
+                throw error
+            }
+        }
+        let ports = outputPorts
+        guard !ports.isEmpty, route.active?.outputs == ports else { throw RoomFailure("Audio route changed.") }
+        if music !== source {
+            let previous = music
+            music = source
+            previous?.pause(requireTouch: true)
+        }
+        source.setLevel(mix.musicGain)
+        return ports
+    }
+
+    func releaseMusic(_ source: LocalMusicPlayer) {
+        guard music === source else { return }
+        music = nil
+        if mix.purpose == .music {
+            route.set(nil)
+            releaseSession()
+        }
+    }
+
     private func configure(input: Bool, purpose: AudioMix.Purpose) throws {
         let privateOutput = Self.external(session.currentRoute)
         var options: AVAudioSession.CategoryOptions = [.mixWithOthers]
@@ -147,6 +180,14 @@ private struct CapturedBlock {
             #endif
         }
         if purpose.duckOthers { options.insert(.duckOthers) }
+        // Silence our own stream until the category transition has proved
+        // that a private output has not moved to the built-in speaker.
+        music?.setLevel(0)
+        var verified = false
+        defer {
+            // A failed startup must not strand a running song at zero gain.
+            if !verified { music?.pause(requireTouch: true) }
+        }
         try session.setCategory(input ? .playAndRecord : .playback, mode: .default, options: options)
         try session.setActive(true)
         mix.activate(purpose)
@@ -158,6 +199,11 @@ private struct CapturedBlock {
             throw RoomFailure("Audio route changed.")
         }
         route.set(active)
+        verified = true
+        if let music {
+            if music.intent.outputMatches(active.outputs) { music.setLevel(mix.musicGain) }
+            else { music.pause(requireTouch: true) }
+        }
     }
 
     /// The caller decides if it may keep a running input across a standby-to-call
@@ -338,6 +384,13 @@ private struct CapturedBlock {
         catch { stopEffect(); return 0 }
     }
     func stop() {
+        // Repeated voice teardown (including when the microphone is locked)
+        // must not repeatedly mute a standalone local playback session.
+        if let music, mix.purpose == .music, engine == nil, shortPlayer == nil,
+           let active = route.active, active == currentRoute(), music.intent.outputMatches(active.outputs) {
+            music.setLevel(mix.musicGain)
+            return
+        }
         lead.reset()
         spoken = SpokenPlayback()
         route.set(nil)
@@ -348,6 +401,16 @@ private struct CapturedBlock {
         engine = nil
         player = nil
         playbackFormat = nil
+        // Ending an announcement or conversation must release duckOthers
+        // even while a confirmed local track continues.
+        if let music {
+            do {
+                try configure(input: false, purpose: .music)
+                return
+            } catch {
+                music.pause(requireTouch: true)
+            }
+        }
         releaseSession()
     }
 

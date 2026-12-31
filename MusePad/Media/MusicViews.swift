@@ -10,6 +10,8 @@ struct MusicSettings: View {
     @State private var selection: MPMediaItemCollection?
     @State private var replacing = false
     @State private var scope = UUID()
+    @State private var session = UUID()
+    @State private var inApp = false
     @Environment(\.openURL) private var openURL
     var body: some View {
         Form {
@@ -32,10 +34,9 @@ struct MusicSettings: View {
                            isOn: Binding(get: { media.choices.controlMusic }, set: { value in media.edit { $0.controlMusic = value } }))
                     Button(cabinText("Choose tracks on this iPad", "このiPadの曲を選択",
                  "选择此 iPad 上的歌曲", "選擇此 iPad 上的歌曲")) {
-                        scope = media.generation
-                        picker = true
+                        choose(inApp: false)
                     }
-                    .disabled(!deck.libraryPermitted)
+                    .disabled(!deck.libraryPermitted || deck.preparingLocal)
                     Button(cabinText("Disconnect Music", "ミュージックの接続を解除",
                  "断开音乐连接", "中斷音樂連線"), role: .destructive) { deck.disconnect() }
                 } else {
@@ -53,7 +54,7 @@ struct MusicSettings: View {
                 }
                 if let message = deck.accessProblem {
                     Text(message).foregroundStyle(.secondary)
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                    if !deck.libraryPermitted, let url = URL(string: UIApplication.openSettingsURLString) {
                         Button(cabinText("Open iPad Settings", "iPadの設定を開く",
                  "打开 iPad 设置", "開啟 iPad 設定")) { openURL(url) }
                     }
@@ -63,39 +64,158 @@ struct MusicSettings: View {
                  "iPad 上的音乐", "iPad 上的音樂"), systemImage: "music.note")
             } footer: {
                 Text(cabinText("Connecting does not start music. MusePad can show the current song and a queue you choose here. It cannot inspect other apps’ queues or receive a phone’s Bluetooth audio. Disconnecting leaves Music playing.",
-                               "接続しても再生は始まりません。現在の曲と、ここで選択した曲順を表示できます。他のアプリの再生リストの取得やスマートフォンからのBluetooth受信はできません。接続を解除しても再生は続きます。",
-                 "连接不会开始播放。MusePad 可以显示当前歌曲和你在这里选择的队列，无法查看其他 App 的播放队列或接收手机的蓝牙音频。断开连接不会停止音乐。", "連接不會開始播放。MusePad 可以顯示目前的歌曲和你在這裡選擇的佇列，無法查看其他 App 的播放佇列或接收手機的藍牙音訊。中斷連線不會停止音樂。"))
+                               "接続しても再生は始まりません。現在の曲と、ここで選択した曲順を表示できます。他のアプリの再生リストの取得やスマートフォンからのBluetooth受信はできません。接続を解除してもミュージック側の再生は続きます。",
+                 "连接不会开始播放。MusePad 可以显示当前歌曲和你在这里选择的队列，无法查看其他 App 的播放队列或接收手机的蓝牙音频。断开连接不会停止“音乐”App 的播放。", "連接不會開始播放。MusePad 可以顯示目前的歌曲和你在這裡選擇的佇列，無法查看其他 App 的播放佇列或接收手機的藍牙音訊。中斷連線不會停止「音樂」App 的播放。"))
             }
+            if media.choices.musicConnected && !media.damaged { localSection }
+            SystemVolumeControls()
         }
         .navigationTitle(cabinText("Music", "ミュージック",
                  "音乐", "音樂"))
-        .sheet(isPresented: $picker, onDismiss: { replacing = selection != nil && media.generation == scope }) {
+        .sheet(isPresented: $picker, onDismiss: {
+            replacing = selection != nil && validSession
+            if !replacing { selection = nil }
+        }) {
             LibraryPicker { picked in
-                if media.generation == scope { selection = picked }
+                if validSession { selection = picked }
                 picker = false
             }
         }
-        .alert(cabinText("Replace the Music queue?", "再生リストを置き換えますか？",
-                 "替换音乐播放队列？", "要取代音樂播放佇列嗎？"),
-               isPresented: $replacing) {
-            Button(cabinText("Replace and play", "置き換えて再生",
-                 "替换并播放", "取代並播放")) {
-                if let selection { deck.replace(with: selection, owner: scope) }
-                selection = nil
+        .alert(confirmationTitle, isPresented: $replacing) {
+            Button(inApp ? cabinText("Play in MusePad", "MusePad内で再生", "在 MusePad 中播放", "在 MusePad 中播放")
+                         : cabinText("Replace and play", "置き換えて再生", "替换并播放", "取代並播放")) {
+                confirmSelection()
             }
-            Button(cabinText("Cancel", "キャンセル",
-                 "取消", "取消"), role: .cancel) { selection = nil }
+            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) { selection = nil }
         } message: {
-            Text(cabinText("Play the \(selection?.count ?? 0) selected songs in the Music app.",
-                           "選択した\(selection?.count ?? 0)曲をミュージックで再生します。",
-                 "在“音乐”App 中播放选中的 \(selection?.count ?? 0) 首歌曲。", "在「音樂」App 中播放所選的 \(selection?.count ?? 0) 首歌曲。"))
+            Text(confirmationMessage)
         }
-        .onChange(of: media.owner) { _, _ in selection = nil; replacing = false; picker = false }
+        .onChange(of: media.owner) { _, _ in cancelSelection() }
+        .onChange(of: room.accessSession) { _, _ in cancelSelection() }
         .onChange(of: media.choices.musicConnected) { _, connected in
-            if !connected { selection = nil; replacing = false; picker = false }
+            if !connected { cancelSelection() }
         }
-        .onDisappear { deck.cancelConnection() }
+        .onDisappear { deck.cancelConnection(); deck.cancelPreparation() }
     }
+
+    private var validSession: Bool {
+        room.accessSession == session && media.generation == scope && room.foreground &&
+            room.settingsAllowed && deck.authorized
+    }
+
+    private func choose(inApp: Bool) {
+        guard deck.authorized, room.settingsAllowed, !deck.preparingLocal else { return }
+        self.inApp = inApp
+        selection = nil
+        scope = media.generation
+        session = room.accessSession
+        picker = true
+    }
+
+    private func cancelSelection() {
+        selection = nil
+        replacing = false
+        picker = false
+        deck.cancelPreparation()
+    }
+
+    private func confirmSelection() {
+        defer { selection = nil }
+        guard let selection, validSession else { return }
+        if inApp {
+            let id = session
+            deck.chooseLocal(selection, owner: scope) { [weak room] in
+                guard let room, room.accessSession == id, room.foreground, room.settingsAllowed,
+                      let route = room.overlay else { return false }
+                return room.destination(for: route) == .settings
+            }
+        } else {
+            deck.replace(with: selection, owner: scope)
+        }
+    }
+
+    private var confirmationTitle: String {
+        inApp ? cabinText("Play these songs in MusePad?", "選んだ曲をMusePad内で再生しますか？",
+                          "在 MusePad 中播放这些歌曲？", "要在 MusePad 中播放這些歌曲嗎？")
+              : cabinText("Replace the Music queue?", "再生リストを置き換えますか？",
+                          "替换音乐播放队列？", "要取代音樂播放佇列嗎？")
+    }
+
+    private var confirmationMessage: String {
+        let count = selection?.count ?? 0
+        if inApp {
+            return cabinText("Play the \(count) selected songs using MusePad volume and the sharing and control permissions above. The Music queue stays unchanged.",
+                "選択した\(count)曲をMusePadの音量で再生します。上の情報共有・操作許可が適用されます。ミュージック側の再生リストは変わりません。",
+                "按 MusePad 音量播放选中的 \(count) 首歌曲，沿用上方的共享和控制权限。“音乐”的队列保持不变。",
+                "按 MusePad 音量播放所選的 \(count) 首歌曲，沿用上方的分享和控制權限。「音樂」的佇列保持不變。")
+        }
+        return cabinText("Play the \(count) selected songs in the Music app.",
+                         "選択した\(count)曲をミュージックで再生します。",
+                         "在“音乐”App 中播放选中的 \(count) 首歌曲。", "在「音樂」App 中播放所選的 \(count) 首歌曲。")
+    }
+
+    private var localSection: some View {
+        Section {
+            if deck.preparingLocal {
+                ProgressView(cabinText("Checking selected songs…", "選んだ曲を確認中…", "正在检查所选歌曲…", "正在檢查所選歌曲…"))
+                Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {
+                    deck.cancelPreparation()
+                }
+            } else {
+                Button(cabinText("Choose songs to play in MusePad", "MusePad内で再生する曲を選択",
+                                 "选择在 MusePad 中播放的歌曲", "選擇在 MusePad 中播放的歌曲")) {
+                    choose(inApp: true)
+                }
+                .disabled(!deck.libraryPermitted)
+                .accessibilityIdentifier("music.chooseLocal")
+            }
+            if deck.usesLocal {
+                Text(cabinText("Current player · MusePad", "現在の再生元・MusePad",
+                               "当前播放器 · MusePad", "目前的播放器 · MusePad"))
+                Button(cabinText("Stop in MusePad and show Music", "MusePad内の再生を終了し、ミュージックを表示",
+                                 "停止 MusePad 播放并显示“音乐”", "停止 MusePad 播放並顯示「音樂」")) {
+                    deck.showMusicApp(owner: media.generation)
+                }
+                .accessibilityIdentifier("music.returnToSystem")
+                Text(cabinText("When you return to Music, MusePad can see only the current song. Choose a list again to use numbered tracks.",
+                               "ミュージックに戻ると、MusePadで確認できるのは現在の曲のみです。曲番号を使うにはリストを選び直してください。",
+                               "切回“音乐”后，MusePad 只能看到当前歌曲。若要按编号选曲，请重新选择播放列表。",
+                               "切回「音樂」後，MusePad 只能看到目前的歌曲。若要按編號選曲，請重新選擇播放清單。"))
+                    .font(.footnote)
+            }
+        } header: {
+            Label(cabinText("Play in MusePad", "MusePad内で再生", "在 MusePad 中播放", "在 MusePad 中播放"),
+                  systemImage: "music.note.list")
+        } footer: {
+            Text(cabinText("Pause Music first. Choose only your own unprotected songs stored on this iPad. MusePad lowers them by about 20 dB during conversations. Leaving the app pauses playback. Disconnecting clears the selection. iPadOS controls other apps’ volume.",
+                "先にミュージックを一時停止してください。このiPadにある、ご自身の保護されていない曲が対象です。会話中だけ約20 dB音量を下げます。アプリを離れると一時停止し、接続解除で選曲を消去します。他のアプリの音量はiPadOSが調整します。",
+                "请先暂停“音乐”。仅选择保存在此 iPad 上、属于你且未受保护的歌曲。对话期间音量降低约 20 dB。离开 App 会暂停播放，断开连接会清空所选歌曲。其他 App 的音量由 iPadOS 控制。",
+                "請先暫停「音樂」。僅選擇儲存在此 iPad 上、屬於你且未受保護的歌曲。對話期間音量降低約 20 dB。離開 App 會暫停播放，中斷連線會清空所選歌曲。其他 App 的音量由 iPadOS 控制。"))
+        }
+    }
+}
+
+/// Expose Apple's own accessible control. There is no slider binding and
+/// no programmatic path from a Muse command to the system level.
+private struct SystemVolumeControls: View {
+    var body: some View {
+        Section {
+            OwnerVolumeView().frame(minHeight: 44)
+                .accessibilityIdentifier("music.systemVolume")
+        } header: {
+            Text(cabinText("iPad system volume", "iPadのシステム音量", "iPad 系统音量", "iPad 系統音量"))
+        } footer: {
+            Text(cabinText("Adjust it here or with the volume buttons. Muse and shortcuts can only adjust MusePad volume.",
+                "ここまたは音量ボタンで手動調整できます。Museとショートカットが調整できるのはMusePad内の音量だけです。",
+                "请在此处或使用音量按钮手动调整。Muse 和快捷操作只能调整 MusePad 音量。",
+                "請在此處或使用音量按鈕手動調整。Muse 和快捷操作只能調整 MusePad 音量。"))
+        }
+    }
+}
+
+private struct OwnerVolumeView: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView { MPVolumeView(frame: .zero) }
+    func updateUIView(_ view: MPVolumeView, context: Context) {}
 }
 
 private struct LibraryPicker: UIViewControllerRepresentable {
@@ -186,7 +306,7 @@ struct MusicCard: View {
                         queue(compact: true).transition(.opacity)
                     } else if !layout.compact {
                         HStack {
-                            Label(cabinText("iPad Music", "ミュージック",
+                            Label(deck.usesLocal ? "MusePad" : cabinText("iPad Music", "ミュージック",
                  "iPad 音乐", "iPad 音樂"), systemImage: "music.note")
                                 .lineLimit(1).foregroundStyle(.secondary)
                             Spacer()
@@ -224,13 +344,13 @@ struct MusicCard: View {
         .accessibilityIdentifier("player.toggleQueue")
     }
     private func playPause(size: CGFloat) -> some View {
-        Button { deck.touch(deck.playing ? "media.pause" : "media.play") } label: {
-            Image(systemName: deck.playing ? "pause.fill" : "play.fill")
+        Button { deck.touch(deck.offersPause ? "media.pause" : "media.play") } label: {
+            Image(systemName: deck.offersPause ? "pause.fill" : "play.fill")
                 .font(.title2.bold()).foregroundStyle(.black.opacity(0.82)).frame(width: size, height: size)
                 .background(.white, in: Circle())
                 .contentShape(Rectangle())
         }
-        .accessibilityLabel(deck.playing ? cabinText("Pause", "一時停止", "暂停", "暫停")
+        .accessibilityLabel(deck.offersPause ? cabinText("Pause", "一時停止", "暂停", "暫停")
                             : cabinText("Play", "再生", "播放", "播放"))
         .accessibilityIdentifier("player.playPause")
     }

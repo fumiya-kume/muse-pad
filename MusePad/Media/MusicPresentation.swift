@@ -18,6 +18,15 @@ struct MusicPresentation {
     private var pausedFocusExpired = false
     private var requestedPauseUntil = -Double.infinity
     private var visiblePlayback = false
+    private enum OwnerPause { case none, requested, observed }
+    private var ownerPause = OwnerPause.none
+
+    /// The animation grace period cannot authorize playback. Keep the
+    /// owner's pause until an explicit play or a real stop followed by
+    /// fresh, unambiguous playback outside the phone interruption.
+    func resumePermission(allowed: Bool, revision: UInt64) -> UInt64? {
+        allowed && ownerPause == .none ? revision : nil
+    }
 
     mutating func phone(active: Bool, at time: Double) {
         guard talking != active else { return }
@@ -30,6 +39,7 @@ struct MusicPresentation {
 
     mutating func pause(at time: Double) {
         // A player command can precede the Music app's status change.
+        ownerPause = .requested
         requestedPauseUntil = time + 2
         lastPlaying = -.infinity
         visiblePlayback = false
@@ -37,12 +47,14 @@ struct MusicPresentation {
     }
 
     mutating func play() {
+        ownerPause = .none
         requestedPauseUntil = -.infinity
         pausedAt = nil
         pausedFocusExpired = false
     }
 
-    mutating func update(song: UInt64?, playing: Bool, at time: Double) -> State {
+    mutating func update(song: UInt64?, playing: Bool, at time: Double, paused: Bool = false) -> State {
+        if paused && !playing && ownerPause == .requested { ownerPause = .observed }
         if !playing { requestedPauseUntil = -.infinity }
         var blocked = talking || time < requestedPauseUntil
         if let end = phoneEnded {
@@ -58,6 +70,7 @@ struct MusicPresentation {
         }
         let active = playing && song != nil && !blocked
         if active {
+            if ownerPause == .observed { ownerPause = .none }
             lastPlaying = time
             pausedAt = nil
             pausedFocusExpired = false

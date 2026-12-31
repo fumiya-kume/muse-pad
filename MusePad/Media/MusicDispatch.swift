@@ -24,7 +24,7 @@ struct MusicDispatch {
     private let selectedID: UInt64?
 
     init(request: MusicRequest, state: String, position: Double?, before: MusicTrack, selectedID: UInt64? = nil,
-         submit: (MusicRequest) -> Void) {
+         submit: (MusicRequest) throws -> Void) rethrows {
         self.request = request
         self.before = before
         self.selectedID = selectedID
@@ -41,7 +41,7 @@ struct MusicDispatch {
         case .item: changesItem = before.id != selectedID
         default: changesItem = false
         }
-        if outcome == .sent { submit(request) }
+        if outcome == .sent { try submit(request) }
     }
 
     func confirmed(_ observed: MusicTrack?) -> MusicTrack? {

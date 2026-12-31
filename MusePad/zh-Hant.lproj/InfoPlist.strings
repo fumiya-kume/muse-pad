@@ -1,4 +1,4 @@
-"NSBluetoothAlwaysUsageDescription" = "設定時允許手機上的 Muse 找到這部 iPad。你也可以允許 MusePad 在開啟時確認已配對的 iPhone 是否在附近。";
+"NSBluetoothAlwaysUsageDescription" = "設定時允許 Muse 找到這部 iPad。經你允許，MusePad 可確認 iPhone 是否在附近、接收你手動傳送的備忘錄、在 iPhone 回報通話時暫停音訊，以及讀取你選擇的照度感測器。";
 "NSMicrophoneUsageDescription" = "用於和 Muse 對話及在 iPad 上使用語音控制。即時對話的語音會傳送給已配對的 Muse。";
 "NSSpeechRecognitionUsageDescription" = "在這部 iPad 上辨識你啟用的詞句，讓你用語音操作。";
 "NSAppleMusicUsageDescription" = "尋找並播放你從音樂資料庫中選擇的音樂。";

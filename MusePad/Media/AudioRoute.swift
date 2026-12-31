@@ -88,10 +88,10 @@ struct AudioInputRecovery {
 /// speech gain independent of this session's request to duck other audio.
 struct AudioMix {
     enum Purpose {
-        case standby, recording, conversation, announcement, invitation, reply, cue, effect
+        case standby, recording, conversation, announcement, invitation, reply, cue, effect, music
         var duckOthers: Bool {
             switch self {
-            case .standby, .effect: return false
+            case .standby, .effect, .music: return false
             case .recording, .conversation, .announcement, .invitation, .reply, .cue: return true
             }
         }
@@ -100,6 +100,13 @@ struct AudioMix {
     private(set) var purpose: Purpose?
     var gain: Float = 1
     var ducking: Bool { purpose?.duckOthers == true }
+
+    /// A 0.1 linear factor gives 20 dB of attenuation at every nonzero
+    /// app volume. Always derive from the current gain, never a saved level.
+    var musicGain: Float {
+        guard gain.isFinite, purpose != .recording else { return 0 }
+        return min(1, max(0, gain)) * (ducking ? 0.1 : 1)
+    }
 
     struct ReleaseRetry: Equatable {
         let id = UUID()

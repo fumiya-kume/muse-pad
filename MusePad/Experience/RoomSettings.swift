@@ -92,6 +92,7 @@ struct RoomSettings: View {
     @State private var verificationFailed = false
     @State private var pairingPage: UUID?
     @State private var showingReleases = false
+    @State private var showingReminders = false
 
     private var pairingDestination: Binding<UUID?> {
         let shown = pairingPage
@@ -262,17 +263,24 @@ struct RoomSettings: View {
                 .accessibilityLabel(versions)
                 .accessibilityValue(room.releases.current)
                 .accessibilityIdentifier("settings.releases")
-                if room.registrationAvailable { RoomReminderLink() }
+                if room.registrationAvailable {
+                    RoomReminderLink(present: { showingReminders = true })
+                }
                 Button(cabinText("Open iPad Settings", "iPadの設定を開く", "打开 iPad 设置", "開啟 iPad 設定")) {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 }
-            } header: { Text(cabinText("System", "システム", "系统", "系統")) }
+            } header: {
+                Text(cabinText("System", "システム", "系统", "系統"))
+            }
         }
         .navigationDestination(item: pairingDestination) { page in PairingSteps(page: page) }
         // Keep the destination outside the lazy settings row, including when
         // enlarged text causes the form to reuse cells during navigation.
         .navigationDestination(isPresented: $showingReleases) {
             VersionPage(releases: room.releases, inSettings: true)
+        }
+        .navigationDestination(isPresented: $showingReminders) {
+            ReminderSettings(reminders: room.reminders)
         }
         .navigationTitle(cabinText("Settings", "設定", "设置", "設定"))
     }

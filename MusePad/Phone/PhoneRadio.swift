@@ -76,6 +76,8 @@ enum MeasurementLink: Equatable {
     var admit: (PhoneTrust) -> Bool = { _ in false }
     var mayReceive: () -> Bool = { false }
     var noteScope: () -> UUID? = { nil }
+    var pauseRequest: () -> UUID? = { nil }
+    var pauseReply: (NearbyFrame, UUID) -> Void = { _, _ in }
     var receive: (NearbyNote) -> Bool = { _ in false }
     var withdraw: (UUID) -> Void = { _ in }
     var stopped: () -> Void = {}
@@ -100,6 +102,7 @@ enum MeasurementLink: Equatable {
     private var nextPoll: Task<Void, Never>?
     private var receipt: UUID?
     private var requestedScope: UUID?
+    private var requestedPause: UUID?
     private var noteInterval = NotePollInterval()
     private var rangeSession = UUID()
     private var signal = PhoneSignalReads()
@@ -250,6 +253,7 @@ enum MeasurementLink: Equatable {
         sent = nil
         receipt = nil
         requestedScope = nil
+        requestedPause = nil
         noteInterval = NotePollInterval()
         permittedUntil = nil
         deadline = nil
@@ -436,6 +440,11 @@ enum MeasurementLink: Equatable {
                 live = true
                 lastSeen = proof.lastProof
                 guard admit(proof), valid else { throw NearbyWire.Problem.wrongPeer }
+                // Apply audio priority before the same response can display a note.
+                if let requestedPause, pauseRequest() == requestedPause {
+                    pauseReply(frame, requestedPause)
+                    guard valid else { return }
+                }
                 if let note = frame.note, mayReceive(), let requestedScope {
                     let outcome = NoteReceipt.review(note, requested: requestedScope, current: noteScope(), receive: receive)
                     guard valid else { return }
@@ -445,6 +454,10 @@ enum MeasurementLink: Equatable {
                     }
                 }
                 if let id = frame.withdrawn { withdraw(id) }
+                if let requestedPause {
+                    wait = CompanionCallPause.interval(for: frame, requested: requestedPause,
+                                                        current: pauseRequest(), noteDelay: wait)
+                }
             }
             nextPoll = Task { [weak self, wait] in
                 do { try await Task.sleep(for: wait) } catch { return }
@@ -459,8 +472,9 @@ enum MeasurementLink: Equatable {
         sentAcceptance = accepted
         let enabled = live && mayReceive()
         requestedScope = enabled ? noteScope() : nil
+        requestedPause = live ? pauseRequest() : nil
         let request = NearbyFrame(accepted: accepted, acceptsNotes: enabled, receipt: receipt,
-                                  noteScope: requestedScope)
+                                  noteScope: requestedScope, pauseScope: requestedPause)
         let bytes = try link.seal(request)
         session = link
         receipt = nil
