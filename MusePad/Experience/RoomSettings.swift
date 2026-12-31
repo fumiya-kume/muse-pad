@@ -598,6 +598,27 @@ enum PairingStep: Equatable {
     }
 }
 
+/// Local reminders can be enabled even when the room has no memo or media.
+/// Show this before pairing even if no erasure alert is needed.
+struct PairingReminderNotice: View {
+    var language: CabinLanguage = .current
+
+    var message: String {
+        language.select(
+            "When this iPad saves your Muse registration, any running timer continues. MusePad turns off local reminders and cancels pending alerts, including “Timer finished”. Choose reminders again in MusePad under Settings → Local reminders.",
+            "このiPadにMuseの登録を保存しても、実行中のタイマーは続きます。「タイマー終了」などの通知はすべてオフになり、通知の予約も解除されます。登録後にMusePadの「設定」→「このiPadの通知」で選び直してください。",
+            "这台 iPad 保存 Muse 注册信息时，运行中的计时器会继续倒计时。MusePad 会关闭已选的本机提醒，并取消已安排的提醒，包括计时结束提醒。注册后，请在 MusePad 的“设置”→“本机提醒”中重新选择。",
+            "這部 iPad 儲存 Muse 註冊資訊時，執行中的計時器會繼續倒數。MusePad 會關閉已選的本機提醒，並取消已排定的提醒，包括計時結束提醒。註冊後，請在 MusePad 的「設定」→「本機提醒」中重新選擇。")
+    }
+
+    var body: some View {
+        Text(message)
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("setup.reminderNotice")
+    }
+}
+
 /// A tap belongs to the sheet and attempt that were visible together.
 /// The same Settings sheet can present several different pairing pages.
 @MainActor struct PairingPageAction {
@@ -1460,6 +1481,7 @@ struct PairingSteps: View {
                         .accessibilityIdentifier("setup.beforePairing")
                 }
                 .accessibilityElement(children: .contain)
+                PairingReminderNotice()
                 Button(cabinText("Start pairing", "ペアリングを開始", "开始配对", "開始配對")) {
                     guard pageVisible, shown.current(step, in: room, review: review),
                           starting == nil, review.id == nil, !bus.pairingAccess.waitingPermission else { return }

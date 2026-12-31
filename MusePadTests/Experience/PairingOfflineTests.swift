@@ -210,6 +210,33 @@ final class PairingOfflineTests: XCTestCase {
         XCTAssertEqual(example.bus.memo, "散歩の予定")
     }
 
+    @MainActor func testRegistrationNoticeExplainsTimerAndReminderChoicesAtLargeTypeInFourLanguages() {
+        let current = PairingReminderNotice().message
+        XCTAssertTrue(current.contains(RoomSettings.pageTitle))
+        XCTAssertTrue(current.contains(ReminderSettings.title))
+        XCTAssertTrue(current.contains(RoomReminderKind.timer.label))
+        for language in CabinLanguage.allCases {
+            let notice = PairingReminderNotice(language: language)
+            let message = notice.message
+            XCTAssertTrue(message.contains(language.select("saves your Muse registration", "Museの登録を保存",
+                                                          "保存 Muse 注册信息", "儲存 Muse 註冊資訊")))
+            XCTAssertTrue(message.contains(language.select("running timer continues", "タイマーは続きます",
+                                                          "计时器会继续倒计时", "計時器會繼續倒數")))
+            XCTAssertTrue(message.contains(language.select("turns off local reminders", "通知はすべてオフ",
+                                                          "关闭已选的本机提醒", "關閉已選的本機提醒")))
+            XCTAssertTrue(message.contains(language.select("cancels pending alerts", "通知の予約も解除",
+                                                          "取消已安排的提醒", "取消已排定的提醒")))
+            XCTAssertTrue(message.contains(language.select("Settings → Local reminders", "「設定」→「このiPadの通知」",
+                                                          "“设置”→“本机提醒”", "「設定」→「本機提醒」")))
+            let host = UIHostingController(rootView: notice.environment(\.dynamicTypeSize, .accessibility5))
+            host.safeAreaRegions = []
+            let narrow = host.sizeThatFits(in: CGSize(width: 220, height: 6000))
+            let wide = host.sizeThatFits(in: CGSize(width: 600, height: 6000))
+            XCTAssertLessThanOrEqual(narrow.width, 220.5)
+            XCTAssertGreaterThan(narrow.height, wide.height)
+        }
+    }
+
     @MainActor func testRefusalAndRestrictionHaveSeparateGuidanceAndLargeOfflineActionsInFourLanguages() throws {
         for language in CabinLanguage.allCases {
             let denied = try XCTUnwrap(LinkBluetoothHelp.refusal(.denied, in: language))
