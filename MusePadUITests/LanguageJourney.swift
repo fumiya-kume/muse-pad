@@ -31,15 +31,31 @@ import UIKit
         return false
     }
 
-    private func formViewport(below header: XCUIElement) -> CGRect? {
-        let form = [app.collectionViews.firstMatch, app.tables.firstMatch, app.scrollViews.firstMatch]
-            .first(where: { $0.exists && !$0.frame.isEmpty })
-        guard let form, let bar = (try? header.snapshot())?.frame, !bar.isEmpty else { return nil }
-        var visible = app.frame.intersection(form.frame)
+    private struct Sheet {
+        let form: XCUIElement
+        let visible: CGRect
+        let window: CGRect
+    }
+
+    private func sheet(below header: XCUIElement, expecting title: String) -> Sheet? {
+        guard app.state == .runningForeground, header.exists, let control = try? header.snapshot(),
+              control.label == title, control.isEnabled, header.isHittable else { return nil }
+        let bar = control.frame
+        let window = app.frame
+        var active: (XCUIElement, CGRect)?
+        for form in [app.collectionViews.firstMatch, app.tables.firstMatch, app.scrollViews.firstMatch] where form.exists {
+            let bounds = form.frame.intersection(window)
+            guard !bounds.isEmpty, bounds.minX <= bar.midX, bounds.maxX >= bar.midX, bounds.maxY > bar.maxY else { continue }
+            active = (form, bounds)
+            break
+        }
+        guard let (form, bounds) = active, !bar.isEmpty else { return nil }
+        var visible = bounds
         let navigation = app.navigationBars.firstMatch
         var top = bar.maxY
-        if navigation.exists, navigation.frame.intersects(bar) {
-            top = max(top, navigation.frame.maxY)
+        if navigation.exists {
+            let frame = navigation.frame
+            if frame.intersects(bar) { top = max(top, frame.maxY) }
         }
         if top > visible.minY {
             guard top < visible.maxY else { return nil }
@@ -49,15 +65,42 @@ import UIKit
         if keyboard.exists, keyboard.frame.intersects(visible) {
             visible.size.height = max(0, keyboard.frame.minY - visible.minY)
         }
-        return visible.isEmpty ? nil : visible
+        guard visible.width > 80, visible.height > 100 else { return nil }
+        return Sheet(form: form, visible: visible, window: window)
+    }
+
+    /// Track actual movement on the long Settings form. Only keep geometry
+    /// and known identifiers. Never traverse the enrollment form.
+    private struct Landmarks: Equatable {
+        var rows = [String: CGRect]()
+        var cells = [CGRect]()
+
+        @MainActor init(_ sheet: Sheet) {
+            let names: Set<String> = ["settings.pair", "settings.mute", "settings.light",
+                                      "settings.guidedAccess", "settings.rest", "settings.passcode",
+                                      "settings.releases", "settings.reminders"]
+            guard let root = try? sheet.form.snapshot() else { return }
+            var elements = root.children
+            while let node = elements.popLast() {
+                elements.append(contentsOf: node.children)
+                let frame = node.frame
+                guard !frame.isEmpty, sheet.visible.intersects(frame) else { continue }
+                if node.elementType == .cell { cells.append(frame) }
+                if names.contains(node.identifier) { rows[node.identifier] = frame }
+            }
+            cells.sort { $0.minY < $1.minY }
+        }
+
+        var measured: Bool { !rows.isEmpty || !cells.isEmpty }
     }
 
     /// A lazy row can disappear above the toolbar as well as below the fold.
     /// Use its successor only to choose a scroll direction. Success always
     /// requires the target itself, fully inside the settled sheet twice.
-    private func reveal(_ item: XCUIElement, _ name: String, enabled: Bool = true,
+    private func reveal(_ item: XCUIElement, _ name: String, headerTitle: String, enabled: Bool = true,
                         before successor: XCUIElement? = nil, navigation: String = "sheet.close") -> Bool {
         let header = app.buttons[navigation]
+        let settings = name == "settings.releases"
         var trace = [String]()
         var found = false
         defer {
@@ -67,12 +110,16 @@ import UIKit
                 print("MusePad reveal failed", name, "requires hit", enabled, "navigation", navigation)
                 for step in trace { print(step) }
                 if app.state == .runningForeground {
-                    print("MusePad window", app.frame, "keyboard", app.keyboards.firstMatch.exists)
+                    print("MusePad window", app.frame, "keyboard", app.keyboards.firstMatch.exists,
+                          "alert", app.alerts.firstMatch.exists, "menu", app.menus.firstMatch.exists)
                     for area in [app.collectionViews.firstMatch, app.tables.firstMatch, app.scrollViews.firstMatch,
                                  app.navigationBars.firstMatch] where area.exists {
                         print("MusePad area", area.elementType.rawValue, area.frame)
                     }
-                    if header.exists { print("MusePad header", header.frame) }
+                    if header.exists {
+                        print("MusePad header", header.frame, "expected", header.label == headerTitle,
+                              "enabled", header.isEnabled, "hit", header.isHittable)
+                    }
                     if item.exists { print("MusePad target", item.frame, "enabled", item.isEnabled, "hit", item.isHittable) }
                     if name.hasPrefix("setup.") {
                         for id in ["setup.save", "setup.continue", "setup.defer"] {
@@ -80,13 +127,39 @@ import UIKit
                             if row.exists { print("MusePad adjacent row", id, row.frame, "enabled", row.isEnabled) }
                         }
                     }
+                    if settings {
+                        for id in ["settings.pair", "settings.mute", "settings.light", "settings.guidedAccess",
+                                   "settings.rest", "settings.passcode", "settings.releases", "settings.reminders",
+                                   "releases.return", "setup.continue"] {
+                            let row = app.descendants(matching: .any).matching(identifier: id).firstMatch
+                            if row.exists { print("MusePad nearby", id, row.elementType.rawValue, row.frame) }
+                        }
+                    }
                 }
             }
         }
         guard header.waitForExistence(timeout: 6) else { return false }
-        let paths: [(x: CGFloat, y: CGFloat)] = [(0.08, 0.50), (0.50, 0.62), (0.86, 0.38)]
+        var previous: Landmarks?
+        var stalls = 0
         for attempt in 0...12 {
-            guard let visible = formViewport(below: header) else { return false }
+            var page = sheet(below: header, expecting: headerTitle)
+            if page == nil {
+                // A navigation or accessibility update can invalidate a
+                // snapshot. Sample once more before any further gesture.
+                RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+                page = sheet(below: header, expecting: headerTitle)
+            }
+            guard let current = page else {
+                trace.append("Expected active sheet not available at step \(attempt)")
+                return false
+            }
+            let visible = current.visible
+            let locations: Landmarks? = settings ? Landmarks(current) : nil
+            if let locations {
+                if locations.measured && previous == locations { stalls += 1 } else { stalls = 0 }
+                previous = locations
+                trace.append("Settings rows \(locations.rows) cells \(locations.cells) unchanged \(stalls)")
+            }
             let exists = item.exists
             let frame = exists ? item.frame : .zero
             let inside = !frame.isEmpty && visible.contains(frame)
@@ -94,35 +167,41 @@ import UIKit
             trace.append("Step \(attempt) viewport \(visible) exists \(exists) target \(frame) inside \(inside) ready \(ready)")
             if ready {
                 RunLoop.current.run(until: Date().addingTimeInterval(0.15))
-                if let settled = formViewport(below: header), settled.contains(frame),
+                if let settled = sheet(below: header, expecting: headerTitle), settled.visible.contains(frame),
                    item.exists, item.frame == frame, !enabled || item.isHittable {
+                    if settings { print("MusePad reached updates row after", attempt, "steps", frame) }
                     found = true
                     return true
                 }
+                previous = nil
                 trace.append("Geometry or reachability changed during confirmation")
                 continue
             }
-            guard attempt < 12 else { break }
-            var following = CGRect.zero
-            if let successor, successor.exists { following = successor.frame }
+            guard attempt < 12, stalls < 2 else { break }
+            var following = locations?.rows["settings.reminders"] ?? .zero
+            if following.isEmpty, let successor, successor.exists { following = successor.frame }
             let passed = !following.isEmpty && visible.intersects(following) &&
                 (frame.isEmpty || frame.minY >= following.minY)
             let above = passed || (!frame.isEmpty && frame.minY < visible.minY)
             let gap = above ? visible.minY - frame.minY : frame.maxY - visible.maxY
-            // Vary both axes so the same field or row cannot intercept
-            // every drag. Limit travel for partial rows and stop before lifting.
-            let step = visible.height * 0.42
-            let distance = passed ? step / 2 : (frame.isEmpty ? step : min(step, max(72, gap + 36)))
-            let path = paths[attempt % paths.count]
-            let window = app.frame
+            // Travel most of the viewport on the long form, with overlap
+            // between successive views. Slow down near the System section.
+            let approaching = locations?.rows["settings.passcode"] != nil
+            let step = visible.height * (settings && !approaching ? 0.67 : 0.45)
+            let distance = passed ? step / 2 : (frame.isEmpty ? step : min(step, max(64, gap + 36)))
+            // Stay in the grouped form's side margin, away from menus,
+            // switches, navigation buttons and the secure text field.
+            // Switch sides if a gesture failed to move the measured rows.
+            let edge = min(12, visible.width * 0.022)
+            let right = locations?.measured == true ? stalls == 0 : attempt.isMultiple(of: 2)
+            let x = (right ? visible.maxX - edge : visible.minX + edge) - current.window.minX
+            let y = visible.midY - current.window.minY
             let origin = app.coordinate(withNormalizedOffset: .zero)
-            let x = visible.minX + visible.width * path.x - window.minX
-            let y = visible.minY + visible.height * path.y - window.minY
             let upper = origin.withOffset(CGVector(dx: x, dy: y - distance / 2))
             let lower = origin.withOffset(CGVector(dx: x, dy: y + distance / 2))
             let (start, end) = above ? (upper, lower) : (lower, upper)
             trace.append("Successor \(following) drag center (\(x), \(y)) dy \(above ? distance : -distance)")
-            start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.15)
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.2)
         }
         return false
     }
@@ -144,13 +223,15 @@ import UIKit
                    versions: "版本與更新", back: "返回設定", check: "檢查更新", open: "在瀏覽器中查看 MusePad 公開版本")
         ]
         for labels in languages {
-            XCUIDevice.shared.orientation = .portrait
+            if XCUIDevice.shared.orientation != .portrait { XCUIDevice.shared.orientation = .portrait }
             app.launchArguments = [
                 "-AppleLanguages", "(\(labels.tag))", "-AppleLocale", labels.region,
                 "-UIPreferredContentSizeCategoryName", UIContentSizeCategory.accessibilityLarge.rawValue
             ]
             app.launch()
             defer { app.terminate() }
+            XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15), labels.tag)
+            XCTAssertEqual(XCUIDevice.shared.orientation, .portrait, labels.tag)
             checkRoute(labels)
         }
     }
@@ -173,31 +254,54 @@ import UIKit
         let token = app.secureTextFields["setup.token"]
         let save = app.buttons["setup.save"]
         let next = app.buttons["setup.continue"]
-        XCTAssertTrue(reveal(prompt, "setup.tokenPrompt", before: token), labels.tag)
+        XCTAssertTrue(reveal(prompt, "setup.tokenPrompt", headerTitle: labels.cancel, before: token), labels.tag)
         XCTAssertEqual(prompt.label, labels.prompt, labels.tag)
-        XCTAssertTrue(reveal(token, "setup.token", before: save), labels.tag)
+        XCTAssertTrue(reveal(token, "setup.token", headerTitle: labels.cancel, before: save), labels.tag)
         XCTAssertEqual(token.label, labels.prompt, labels.tag)
-        XCTAssertTrue(reveal(save, "setup.save", enabled: false, before: next), labels.tag)
+        XCTAssertTrue(reveal(save, "setup.save", headerTitle: labels.cancel, enabled: false, before: next), labels.tag)
         XCTAssertEqual(save.label, labels.save, labels.tag)
         XCTAssertFalse(save.isEnabled, labels.tag)
-        XCTAssertTrue(reveal(next, "setup.continue", enabled: false, before: app.buttons["setup.defer"]), labels.tag)
+        XCTAssertTrue(reveal(next, "setup.continue", headerTitle: labels.cancel, enabled: false,
+                             before: app.buttons["setup.defer"]), labels.tag)
         XCTAssertFalse(next.isEnabled, labels.tag)
         XCTAssertFalse(close.frame.intersects(next.frame), labels.tag)
         close.tap()
 
+        // Both sheets reuse sheet.close. Require dismissal of the old sheet
+        // and a stable, enabled room control before opening the next one.
+        guard stableTapTarget("room.settings", within: 8, observe: {
+            guard !close.exists, settings.exists, let row = try? settings.snapshot(),
+                  row.isEnabled, row.label == labels.settings, settings.isHittable else { return nil }
+            return row.frame
+        }) else {
+            XCTFail("Did not return from pairing to the room in " + labels.tag)
+            return
+        }
         XCTAssertTrue(reachable(settings), labels.tag)
         settings.tap()
         XCTAssertTrue(reachable(close), labels.tag)
         XCTAssertEqual(close.label, labels.done, labels.tag)
+        // Confirm the unpaired Settings form at its beginning, not just
+        // a button in the shared navigation bar left over from pairing.
+        let first = app.descendants(matching: .any).matching(identifier: "settings.pair").firstMatch
+        guard stableTapTarget("settings.pair", within: 8, observe: {
+            guard let top = self.sheet(below: close, expecting: labels.done),
+                  first.exists, let row = try? first.snapshot(), top.visible.intersects(row.frame) else { return nil }
+            return row.frame
+        }) else {
+            XCTFail("Did not reach the start of Settings in " + labels.tag)
+            return
+        }
         let releases = app.buttons["settings.releases"]
-        XCTAssertTrue(reveal(releases, "settings.releases"), labels.tag)
+        XCTAssertTrue(reveal(releases, "settings.releases", headerTitle: labels.done,
+                             before: app.buttons["settings.reminders"]), labels.tag)
         XCTAssertTrue(reachable(releases), labels.tag)
         XCTAssertEqual(releases.label, labels.versions, labels.tag)
         // A visible cell can still be moving after a drag. Check the entire
         // row twice below the toolbar before one physical tap in its center.
         guard stableTapTarget("settings.releases", observe: {
             guard self.app.buttons.matching(identifier: "settings.releases").count == 1,
-                  let visible = self.formViewport(below: close),
+                  let visible = self.sheet(below: close, expecting: labels.done)?.visible,
                   let row = try? releases.snapshot(), row.isEnabled, !row.frame.isEmpty,
                   visible.contains(row.frame), releases.isHittable else { return nil }
             return row.frame
@@ -217,12 +321,13 @@ import UIKit
         }
         XCTAssertEqual(back.label, labels.back, labels.tag)
         let check = app.buttons["releases.check"]
-        XCTAssertTrue(reveal(check, "releases.check", before: app.buttons["releases.open"], navigation: "releases.return"), labels.tag)
+        XCTAssertTrue(reveal(check, "releases.check", headerTitle: labels.back,
+                             before: app.buttons["releases.open"], navigation: "releases.return"), labels.tag)
         XCTAssertTrue(reachable(check), labels.tag)
         XCTAssertEqual(check.label, labels.check, labels.tag)
         XCTAssertFalse(check.frame.intersects(back.frame), labels.tag)
         let open = app.buttons["releases.open"]
-        XCTAssertTrue(reveal(open, "releases.open", navigation: "releases.return"), labels.tag)
+        XCTAssertTrue(reveal(open, "releases.open", headerTitle: labels.back, navigation: "releases.return"), labels.tag)
         XCTAssertTrue(reachable(open), labels.tag)
         XCTAssertEqual(open.label, labels.open, labels.tag)
         XCTAssertNotEqual(open.label, labels.check, labels.tag)
