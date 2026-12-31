@@ -65,6 +65,7 @@ enum LinkRecordingConversion {
         try LinkRecordingSource.inspect(extension: url.pathExtension, prefix: prefix, bytes: size)
 
         let asset = AVURLAsset(url: url, options: [
+            AVURLAssetPreferPreciseDurationAndTimingKey: true,
             AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue,
             AVURLAssetAllowsCellularAccessKey: false,
             AVURLAssetAllowsExpensiveNetworkAccessKey: false,
@@ -78,17 +79,19 @@ enum LinkRecordingConversion {
         guard tracks.count == 1, let track = tracks.first,
               try await asset.loadTracks(withMediaType: .video).isEmpty else { throw LinkFailure.invalid }
         let formats = try await track.load(.formatDescriptions)
-        guard !formats.isEmpty, formats.allSatisfy({ format in
+        guard let first = formats.first,
+              let rate = CMAudioFormatDescriptionGetStreamBasicDescription(first)?.pointee.mSampleRate,
+              formats.allSatisfy({ format in
             guard let description = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee else {
                 return false
             }
             return (1...2).contains(description.mChannelsPerFrame) &&
-                (8_000...96_000).contains(description.mSampleRate)
+                (8_000...96_000).contains(rate) && description.mSampleRate == rate
         }) else { throw LinkFailure.invalid }
         try Task.checkCancellation()
         guard await authorized(0) else { throw LinkFailure.refused }
 
-        let audio = try PCM(asset: asset, track: track)
+        let audio = try PCM(asset: asset, track: track, rate: rate)
         defer { audio.stop() }
         var limits = LinkRecordingLimits()
         var parts = [LinkRecordingPart]()
@@ -115,18 +118,21 @@ enum LinkRecordingConversion {
             parts.append(part)
         }
         try Task.checkCancellation()
-        // A short codec/container rounding difference is legitimate. Never
-        // advertise a truncated decode as the whole selected recording.
-        guard !parts.isEmpty, abs(limits.samples - expected) <= LinkOggOpus.rate / 10,
+        // Compressed containers can have codec edits. A PCM WAV must also
+        // match its precise duration. In either case every native frame read
+        // must be represented on the 48 kHz clock, across all attachments.
+        let tolerance = url.pathExtension.lowercased() == "wav" ? 1 : LinkOggOpus.rate / 10
+        guard !parts.isEmpty, limits.samples == audio.targetFrames,
+              abs(limits.samples - expected) <= tolerance,
               try file.seekToEnd() == UInt64(size) else { throw LinkFailure.invalid }
         guard await authorized(1) else { throw LinkFailure.refused }
         try Task.checkCancellation()
         return parts
     }
 
-    /// AVFoundation performs the channel mix and sample-rate conversion.
-    /// Retain at most one decoded block and consume it across part boundaries.
-    private final class PCM {
+    /// Decode and mix at the original rate. Asking the asset reader to
+    /// resample as well can omit the last filter window at end of stream.
+    private final class NativeAudio {
         private let reader: AVAssetReader
         private let output: AVAssetReaderAudioMixOutput
         private var block: CMBlockBuffer?
@@ -134,11 +140,14 @@ enum LinkRecordingConversion {
         private var remaining = 0
         private var finished = false
 
-        init(asset: AVAsset, track: AVAssetTrack) throws {
+        private let rate: Double
+
+        init(asset: AVAsset, track: AVAssetTrack, rate: Double) throws {
+            self.rate = rate
             reader = try AVAssetReader(asset: asset)
             output = AVAssetReaderAudioMixOutput(audioTracks: [track], audioSettings: [
                 AVFormatIDKey: kAudioFormatLinearPCM,
-                AVSampleRateKey: Double(LinkOggOpus.rate),
+                AVSampleRateKey: rate,
                 AVNumberOfChannelsKey: 1,
                 AVLinearPCMBitDepthKey: 32,
                 AVLinearPCMIsFloatKey: true,
@@ -164,10 +173,10 @@ enum LinkRecordingConversion {
                 return false
             }
             let count = CMSampleBufferGetNumSamples(sample)
-            guard (1...LinkOggOpus.rate * 2).contains(count), CMSampleBufferDataIsReady(sample),
+            guard (1...Int(rate) * 2).contains(count), CMSampleBufferDataIsReady(sample),
                   let format = CMSampleBufferGetFormatDescription(sample),
                   let pcm = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
-                  pcm.mSampleRate == Double(LinkOggOpus.rate), pcm.mFormatID == kAudioFormatLinearPCM,
+                  pcm.mSampleRate == rate, pcm.mFormatID == kAudioFormatLinearPCM,
                   pcm.mChannelsPerFrame == 1, pcm.mBytesPerFrame == 4, pcm.mBitsPerChannel == 32,
                   pcm.mFormatFlags & kAudioFormatFlagIsFloat != 0,
                   pcm.mFormatFlags & kAudioFormatFlagIsBigEndian == 0,
@@ -193,6 +202,114 @@ enum LinkRecordingConversion {
                 offset += take
                 remaining -= take
                 if remaining == 0 { self.block = nil }
+            }
+            buffer.frameLength = AVAudioFrameCount(written)
+            return written
+        }
+    }
+
+    /// Keep one sample-rate converter alive across all attachments. Count
+    /// native input only once, then round the whole duration to the Opus
+    /// clock. Rounding individual blocks or restarting at a split loses time.
+    final class PCM {
+        private let native: NativeAudio
+        private let rate: Double
+        private let converter: AVAudioConverter?
+        private let input: AVAudioPCMBuffer
+        private let output: AVAudioPCMBuffer
+        private var offset = 0
+        private var sourceFrames = 0
+        private var convertedFrames = 0
+        private var atEnd = false
+        private var flushBudget = 8_192
+
+        var targetFrames: Int {
+            Int((Double(sourceFrames) * Double(LinkOggOpus.rate) / rate).rounded())
+        }
+
+        init(asset: AVAsset, track: AVAssetTrack, rate: Double) throws {
+            guard (8_000...96_000).contains(rate),
+                  let source = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
+                  let target = AVAudioFormat(standardFormatWithSampleRate: Double(LinkOggOpus.rate), channels: 1),
+                  let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: 4_096),
+                  let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 2_048)
+            else { throw LinkFailure.unavailable }
+            if rate == target.sampleRate {
+                converter = nil
+            } else {
+                guard let resampler = AVAudioConverter(from: source, to: target) else {
+                    throw LinkFailure.unavailable
+                }
+                resampler.primeMethod = .normal
+                converter = resampler
+            }
+            native = try NativeAudio(asset: asset, track: track, rate: rate)
+            self.rate = rate
+            self.input = input
+            self.output = output
+        }
+
+        func stop() { native.stop() }
+
+        func ready() throws -> Bool {
+            if offset < Int(output.frameLength) { return true }
+            if atEnd && convertedFrames == targetFrames { return false }
+            try Task.checkCancellation()
+            offset = 0
+            output.frameLength = 0
+            guard let converter else {
+                let read = try native.read(Int(output.frameCapacity), into: output)
+                sourceFrames += read
+                return read > 0
+            }
+            var failure: Error?
+            var error: NSError?
+            let status = converter.convert(to: output, error: &error) { [self] requested, disposition in
+                disposition.pointee = .endOfStream
+                let count = min(Int(requested), Int(input.frameCapacity))
+                guard count > 0, failure == nil else { return nil }
+                do {
+                    let read = try native.read(count, into: input)
+                    sourceFrames += read
+                    if read == 0 {
+                        atEnd = true
+                        // Supply lookahead outside the source interval so
+                        // the filter emits the last real samples. Never count
+                        // these zeros as source or append them to the result.
+                        guard convertedFrames < targetFrames, flushBudget > 0,
+                              let samples = input.floatChannelData?[0] else { return nil }
+                        let extra = min(flushBudget, count)
+                        samples.update(repeating: 0, count: extra)
+                        input.frameLength = AVAudioFrameCount(extra)
+                        flushBudget -= extra
+                    }
+                    disposition.pointee = .haveData
+                    return input
+                } catch let problem {
+                    failure = problem
+                    return nil
+                }
+            }
+            if let failure { throw failure }
+            guard error == nil, status != .error else { throw LinkFailure.unavailable }
+            let remaining = targetFrames - convertedFrames
+            let valid = atEnd ? min(Int(output.frameLength), remaining) : Int(output.frameLength)
+            guard valid >= 0, valid <= remaining,
+                  valid > 0 || (atEnd && remaining == 0) else { throw LinkFailure.invalid }
+            output.frameLength = AVAudioFrameCount(valid)
+            convertedFrames += valid
+            return valid > 0
+        }
+
+        func read(_ count: Int, into buffer: AVAudioPCMBuffer) throws -> Int {
+            guard count > 0, count <= Int(buffer.frameCapacity), let samples = buffer.floatChannelData?[0],
+                  let converted = output.floatChannelData?[0] else { throw LinkFailure.invalid }
+            var written = 0
+            while written < count, try ready() {
+                let take = min(count - written, Int(output.frameLength) - offset)
+                samples.advanced(by: written).update(from: converted.advanced(by: offset), count: take)
+                written += take
+                offset += take
             }
             buffer.frameLength = AVAudioFrameCount(written)
             return written

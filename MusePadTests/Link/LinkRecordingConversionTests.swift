@@ -187,6 +187,10 @@ extension LinkRecordingConversionTests {
             XCTAssertEqual(parts.prefix(2).map(\.samples), [24_000, 24_000])
             let frames = parts.reduce(0) { $0 + $1.samples }
             XCTAssertEqual(Double(frames) / 48_000, 1.30, accuracy: suffix == "wav" ? 0.001 : 0.08)
+            if suffix == "wav" {
+                XCTAssertEqual(frames, 20_803 * 3)
+                XCTAssertEqual(parts.last?.samples, 14_409)
+            }
             for (index, part) in parts.enumerated() {
                 XCTAssertEqual(part.source.name, String(format: "call-%03d.ogg", index + 1))
                 XCTAssertEqual(part.source.mime, "audio/ogg")
@@ -226,6 +230,47 @@ extension LinkRecordingConversionTests {
             XCTAssertTrue(peer.seen.isEmpty)
             XCTAssertTrue(review.documents.isEmpty)
             XCTAssertFalse(access.permits())
+        }
+    }
+
+    @MainActor func testRateConversionPreservesPulsesAtBothEndsAndAcrossAReadBoundary() async throws {
+        for rate in [16_000, 44_100, 48_000, 96_000] {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+            defer { try? FileManager.default.removeItem(at: url) }
+            // Only the final millisecond contains the last marker. Extending
+            // an already truncated decode with silence cannot satisfy this.
+            let width = rate / 1_000
+            let count = rate + 3
+            var wave = [Int16](repeating: 0, count: count)
+            for index in 0..<width {
+                wave[index] = 12_000
+                wave[rate / 2 - width + index] = -12_000
+                wave[rate / 2 + index] = 12_000
+                wave[count - width + index] = -12_000
+            }
+            try VoicePCM.waveFile(wave, at: rate).write(to: url)
+            let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            let pcm = try LinkRecordingConversion.PCM(asset: asset, track: XCTUnwrap(tracks.first), rate: Double(rate))
+            defer { pcm.stop() }
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 960))
+            let samples = try XCTUnwrap(buffer.floatChannelData?[0])
+            var converted = [Float]()
+            while try pcm.ready() {
+                let request = converted.count < 24_000 ? 960 : 317
+                let read = try pcm.read(request, into: buffer)
+                guard read > 0 else { throw LinkFailure.invalid }
+                converted.append(contentsOf: UnsafeBufferPointer(start: samples, count: read))
+            }
+            let expected = Int((Double(count) * 48_000 / Double(rate)).rounded())
+            XCTAssertEqual(converted.count, expected, "Input rate \(rate)")
+            guard converted.count >= 24_048 else { throw LinkFailure.invalid }
+            XCTAssertGreaterThan(converted.prefix(48).filter { $0 > 0.15 }.count, 24)
+            XCTAssertGreaterThan(converted[23_952..<24_000].filter { $0 < -0.15 }.count, 24)
+            XCTAssertGreaterThan(converted[24_000..<24_048].filter { $0 > 0.15 }.count, 24)
+            XCTAssertGreaterThan(converted.suffix(48).filter { $0 < -0.15 }.count, 24)
+            XCTAssertFalse(try pcm.ready())
         }
     }
 
