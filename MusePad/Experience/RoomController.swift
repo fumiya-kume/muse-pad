@@ -93,6 +93,7 @@ enum NativeCard {
         didSet {
             guard timer != oldValue else { return }
             if let bytes = try? JSONEncoder().encode(timer) { defaults.set(bytes, forKey: "room.timer") }
+            if timer.end != oldValue.end { expired = false }
             scheduleExpiry()
             if timer.end != oldValue.end { reminders.timerChanged() }
         }
@@ -175,6 +176,7 @@ enum NativeCard {
     @Published var compactSecondary = false
     @Published var expired = false
     private var activity = RoomInactivity()
+    private var awakeAtDeparture = false
     private(set) var reviewTimer = RoomReviewTimer()
     private var reviewTask: Task<Void, Never>?
     private(set) var idleDeadline: Date?
@@ -687,6 +689,11 @@ enum NativeCard {
     }
 
     func phaseChanged(_ phase: ScenePhase, protectedData: Bool) {
+        // Capture the first departure, including active → inactive → background.
+        // A temporary interruption over a resting room does not count as awake.
+        if foreground, phase != .active || !protectedData {
+            awakeAtDeparture = underlyingRest == .awake
+        }
         if !protectedData { reminders.retireTap() }
         if !protectedData || phase == .background || (foreground && phase != .active) {
             shortcuts?.retire()
@@ -713,13 +720,15 @@ enum NativeCard {
             sync()
             return
         }
+        let returningAwake = awakeAtDeparture && underlyingRest == .awake
+        awakeAtDeparture = false
         protection.reload()
         bus.passcodeSet = protection.configured
         now = .now
         sync()
         scheduleExpiry()
         reminders.synchronize(force: true)
-        handleIdle()
+        handleIdle(returningAwake: returningAwake)
     }
 
     /// A complete one-breath request has no call phase to wake the room.
@@ -1043,12 +1052,14 @@ enum NativeCard {
         planIdle()
     }
 
-    func handleIdle() {
+    func handleIdle(returningAwake: Bool = false) {
         guard foreground, resting == .awake, temporaryWake == nil else { return }
         switch activity.event(at: Date(), sleepMinutes: sleepMinutes, protected: protecting) {
         case .stay: break
         case .recenter: resumeSchedule()
-        case .dim: sleep(manual: false)
+        case .dim:
+            if returningAwake { reminders.dimmingOnReturn() }
+            sleep(manual: false)
         }
         planIdle()
     }
@@ -1547,8 +1558,9 @@ enum NativeCard {
 
     private func scheduleExpiry() {
         expiryTask?.cancel()
-        expired = false
-        guard foreground, let end = timer.end else { return }
+        // Report each end once, even when the finished timer stays on its
+        // card through several departures. Resetting it arms the next run.
+        guard !expired, foreground, let end = timer.end else { return }
         let delay = end.timeIntervalSinceNow
         if delay <= 0 {
             expired = true

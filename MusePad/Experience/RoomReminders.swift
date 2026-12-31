@@ -94,6 +94,14 @@ enum RoomReminderAccess: Equatable {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
     }
 
+    // The notification response can arrive on either side of activation.
+    // Only the dim caused by that activation may be lifted by a daily tap.
+    private struct DailyReturn {
+        let receipt: UUID
+        let session: UUID
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+    }
+
     // A permission request that threw is neither a denial nor a scheduled
     // reminder. Only a fresh tap on this exact offer can try enabling it.
     struct PermissionRetry: Equatable, Identifiable {
@@ -124,6 +132,7 @@ enum RoomReminderAccess: Equatable {
     private var worker: Task<Void, Never>?
     private var tap: Tap?
     private var routing: Task<Void, Never>?
+    private var dailyReturn: DailyReturn?
 
     init(defaults: UserDefaults, center: RoomReminderCenter? = nil) {
         self.defaults = defaults
@@ -170,6 +179,10 @@ enum RoomReminderAccess: Equatable {
     /// lock is not an owner switch and must not erase the saved preferences.
     func synchronize(force: Bool = false) {
         guard center != nil, let room else { return }
+        if let dailyReturn, !active || room.resting != .automatic || room.protecting ||
+            dailyReturn.session != room.accessSession || dailyReturn.deadline < .now {
+            self.dailyReturn = nil
+        }
         // A tap may arrive before the window, or during the inactive step
         // of foreground restoration. Never rebind it to a later session.
         if let tap, tap.session != room.accessSession || (routing != nil && !canNavigate(tap, in: room)) {
@@ -219,7 +232,7 @@ enum RoomReminderAccess: Equatable {
                 guard !Task.isCancelled, let self else { return }
                 self.routing = nil
                 self.tap = nil
-                guard let room, current.permitted else { return }
+                guard let room, current.permitted else { self.dailyReturn = nil; return }
                 self.route(tap, in: room)
             }
         }
@@ -453,16 +466,28 @@ enum RoomReminderAccess: Equatable {
         }
     }
 
-    func retireTap() {
+    func dimmingOnReturn() {
+        guard active, let room, room.underlyingRest == .awake, !room.ownerRestPending, !room.protecting,
+              room.currentConditions().allowsReleaseTransition(on: room.bus),
+              let receipt = choices[.release] else { return }
+        dailyReturn = DailyReturn(receipt: receipt, session: room.accessSession)
+    }
+
+    private func cancelRouting() {
         tap = nil
         routing?.cancel()
         routing = nil
     }
 
+    func retireTap() {
+        dailyReturn = nil
+        cancelRouting()
+    }
+
     func receive(id: String, receipt: UUID, delivered: Date) {
         guard RoomReminder.identifiers.contains(id) else { return }
-        retireTap()
-        guard let room, !room.protecting, room.resting != .manual else { return }
+        guard let room, !room.protecting, room.resting != .manual else { retireTap(); return }
+        cancelRouting()
         tap = Tap(id: id, receipt: receipt, delivered: delivered, session: room.accessSession)
         synchronize()
     }
@@ -472,7 +497,12 @@ enum RoomReminderAccess: Equatable {
               room.currentConditions().allowsReleaseTransition(on: room.bus) else { return false }
         switch room.underlyingRest {
         case .awake: return true
-        case .automatic: return destination(tap, in: room) == .timer
+        case .automatic:
+            let kind = destination(tap, in: room)
+            if kind == .timer { return true }
+            guard kind == .release, room.resting == .automatic, let dailyReturn else { return false }
+            return dailyReturn.session == tap.session && dailyReturn.receipt == tap.receipt &&
+                dailyReturn.deadline >= .now
         case .manual: return false
         }
     }
@@ -485,17 +515,15 @@ enum RoomReminderAccess: Equatable {
 
     private func route(_ action: Tap, in room: RoomController) {
         guard canNavigate(action, in: room), let kind = destination(action, in: room) else { return }
+        // Permission, the owner, the receipt and the cause of rest have all
+        // been checked. Waking synchronizes the room, so recheck afterwards.
+        if room.resting == .automatic {
+            room.wake()
+            guard room.resting == .awake, canNavigate(action, in: room),
+                  destination(action, in: room) == kind else { return }
+        }
         switch kind {
-        case .timer:
-            // If inactivity elapsed in the background the room may have
-            // dimmed after processing expiry. Only a validated timer tap
-            // can lift that rest, and only after the permission check.
-            if room.resting == .automatic {
-                room.wake()
-                guard room.resting == .awake, canNavigate(action, in: room),
-                      destination(action, in: room) == .timer else { return }
-            }
-            room.open(NativeCard.timer)
+        case .timer: room.open(NativeCard.timer)
         case .release: room.present(.updates)
         case .preparation: break
         }

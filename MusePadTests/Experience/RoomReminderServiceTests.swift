@@ -720,6 +720,57 @@ final class RoomReminderServiceTests: XCTestCase {
         }
     }
 
+    @MainActor func testResetTimerReportsAnotherExpiryOnceEvenAtTheSameDeadline() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        let (room, oldTimer, _, end) = try await backgroundTimer(center, defaults: defaults)
+        defer { center.finishReads(); room.phaseChanged(.background, protectedData: true) }
+        room.phaseChanged(.active, protectedData: true)
+        XCTAssertTrue(room.expired)
+        XCTAssertEqual(room.resting, .awake)
+
+        // Reset in the foreground, then simulate the second run ending while away.
+        // Even a coincident wall-clock deadline is a new run with its own receipt.
+        room.timer.reset()
+        XCTAssertFalse(room.expired)
+        let receipt = try XCTUnwrap(room.reminders.choices[.timer])
+        XCTAssertNotEqual(receipt, oldTimer.receipt)
+        room.sleep(manual: false)
+        room.phaseChanged(.background, protectedData: true)
+        let start = end.addingTimeInterval(-Double(room.timer.minutes * 60))
+        room.timer.start(at: start)
+        XCTAssertEqual(room.timer.end, end)
+        XCTAssertFalse(room.expired)
+        room.phaseChanged(.active, protectedData: true)
+        XCTAssertTrue(room.expired)
+        XCTAssertEqual(room.resting, .awake)
+
+        room.sleep(manual: false)
+        let before = center.reads
+        center.holdAccess = true
+        room.clockChanged()
+        room.phaseChanged(.inactive, protectedData: true)
+        room.phaseChanged(.active, protectedData: true)
+        XCTAssertTrue(room.expired)
+        XCTAssertEqual(room.resting, .automatic)
+        room.reminders.receive(id: oldTimer.id, receipt: oldTimer.receipt, delivered: end)
+        await waitFor { !center.pendingReads.isEmpty }
+        let reads = Set(center.pendingReads.keys)
+        center.finishReads()
+        await waitFor { reads.isSubset(of: center.completedReads) }
+        XCTAssertEqual(center.reads, before + 1, "A retired timer cannot request navigation")
+        XCTAssertEqual(room.resting, .automatic)
+        XCTAssertNil(room.bus.selectedWidget)
+
+        room.reminders.receive(id: oldTimer.id, receipt: receipt, delivered: end)
+        await waitFor { room.bus.selectedWidget == NativeCard.timer }
+        XCTAssertEqual(room.resting, .awake)
+        XCTAssertEqual(room.timer.end, end)
+        XCTAssertEqual(center.requests, 0)
+    }
+
     /// Start on an actual card and register the request before leaving the room.
     /// Move the dates together only after both departure callbacks have finished.
     /// No clock elapses in the foreground and the original receipt stays in use.
@@ -886,6 +937,64 @@ final class RoomReminderServiceTests: XCTestCase {
                     XCTAssertEqual(room.bus.selectedWidget, NativeCard.today)
                 }
             }
+        }
+    }
+
+    @MainActor func testDailyReturnCannotOutlastAnInterruptionBeforeTheResponseArrives() async throws {
+        enum Interruption: CaseIterable { case inactive, lock, call }
+        for interruption in Interruption.allCases {
+            try await withBackgroundReminder(.release, minutes: 11) { room, center, tap in
+                let before = center.reads
+                center.holdAccess = true
+                room.phaseChanged(.active, protectedData: true)
+                XCTAssertEqual(room.resting, .automatic)
+                XCTAssertNil(room.overlay)
+                let session = room.accessSession
+                switch interruption {
+                case .inactive:
+                    room.phaseChanged(.inactive, protectedData: true)
+                    room.phaseChanged(.active, protectedData: true)
+                    XCTAssertEqual(room.accessSession, session)
+                case .lock:
+                    room.protectionLost()
+                    room.phaseChanged(.active, protectedData: true)
+                    XCTAssertNotEqual(room.accessSession, session)
+                case .call:
+                    room.bus.phoneBusy = true
+                    room.bus.phoneBusy = false
+                }
+                tap()
+                await self.waitFor { !center.pendingReads.isEmpty }
+                let reads = Set(center.pendingReads.keys)
+                center.finishReads()
+                await self.waitFor { reads.isSubset(of: center.completedReads) }
+                XCTAssertEqual(center.reads, before + 1, "Only the schedule may check permission")
+                XCTAssertEqual(room.resting, .automatic)
+                XCTAssertNil(room.overlay)
+            }
+        }
+    }
+
+    @MainActor func testLockDuringDailyReturnRequiresFreshOwnerVerification() async throws {
+        try await withBackgroundReminder(.release, minutes: 11) { room, _, tap in
+            TapPhase.beforeInactive.restore(room, tap: tap)
+            room.bus.passcodeSet = true
+            await self.waitFor { room.overlay == .unlock }
+            let first = try XCTUnwrap(room.unlockTarget)
+            XCTAssertEqual(first.destination, .updates)
+            room.protectionLost()
+            room.phaseChanged(.active, protectedData: true)
+            room.bus.passcodeSet = true
+            XCTAssertNil(room.overlay)
+            XCTAssertFalse(room.acceptUnlock(first))
+            tap()
+            await self.waitFor { room.overlay == .unlock }
+            let second = try XCTUnwrap(room.unlockTarget)
+            XCTAssertNotEqual(first.session, second.session)
+            XCTAssertFalse(room.acceptUnlock(first))
+            XCTAssertFalse(room.settingsAllowed)
+            XCTAssertTrue(room.acceptUnlock(second))
+            XCTAssertEqual(room.destination(for: .unlock), .updates)
         }
     }
 
