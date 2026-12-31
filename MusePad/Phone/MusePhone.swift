@@ -406,6 +406,13 @@ private final class PhoneRoomLifetime {
         radio.admit = { [weak self] proof in self?.admit(proof) == true }
         radio.stopped = { [weak self] in self?.lostPhone() }
         radio.searchExpired = { [weak self] target in self?.searchExpired(target) }
+        radio.callQuestion = { [weak self] in
+            guard let self, var pending = self.companionPause.question else { return nil }
+            if let deadline = self.settingsRoom?.reviewTimer.deadline {
+                pending.limit(to: deadline)
+            }
+            return pending
+        }
         radio.pauseRequest = { [weak self] in
             self?.checkCompanionQuestion()
             return self?.verifiedPauseRequest

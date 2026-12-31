@@ -74,7 +74,11 @@ struct CompanionCallQuestion: Equatable {
 
     let id: UUID
     let settings: UUID?
-    let deadline: ContinuousClock.Instant
+    private(set) var deadline: ContinuousClock.Instant
+
+    // The previous receipt can precede a new question, but only while the
+    // connection still has a live lease. No absolute device times are sent.
+    static let maximumMilliseconds = Int((maximum + NearbyWire.lease).components.seconds) * 1_000
 
     init(_ id: UUID, settings: UUID? = nil, at now: ContinuousClock.Instant, limit: Duration = CompanionCallQuestion.maximum) {
         self.id = id
@@ -84,6 +88,32 @@ struct CompanionCallQuestion: Equatable {
 
     func current(in session: UUID?, at now: ContinuousClock.Instant) -> Bool {
         session == settings && now < deadline
+    }
+
+    mutating func limit(to time: ContinuousClock.Instant) {
+        deadline = min(deadline, time)
+    }
+
+    /// The phone created its previous reply before the iPad received it.
+    /// Measuring from that receipt includes the normal polling interval
+    /// exactly once. Rounding down never adds time to the question.
+    func apply(to frame: inout NearbyFrame, previousReceipt: ContinuousClock.Instant?,
+               at now: ContinuousClock.Instant) {
+        guard id == (frame.countScope ?? frame.pauseScope) else { return }
+        if let previousReceipt, previousReceipt <= now, now < deadline,
+           now < previousReceipt.advanced(by: NearbyWire.lease),
+           deadline <= previousReceipt.advanced(by: Self.maximum + NearbyWire.lease) {
+            let span = previousReceipt.duration(to: deadline).components
+            let ms = span.seconds * 1_000 + span.attoseconds / 1_000_000_000_000_000
+            if ms > 0, ms <= Int64(Self.maximumMilliseconds) {
+                frame.callQuestionMilliseconds = Int(ms)
+                return
+            }
+        }
+        // Never send a new unbounded request because the deadline expired
+        // during poll construction. A count expiry leaves activity alone.
+        if id == frame.countScope { frame.countScope = nil }
+        else { frame.pauseScope = nil }
     }
 }
 
@@ -167,20 +197,43 @@ struct CompanionCallConsent: Equatable {
     /// A packet already in flight before the iPhone tap cannot confirm it.
     /// Wait for the iPad to read a reply sent after the tap and ask again.
     /// These two instants are both measured by the iPhone's own clock.
-    mutating func poll(activity: UUID?, counts: UUID?, previousReply: ContinuousClock.Instant,
-                       at now: ContinuousClock.Instant) {
+    @discardableResult
+    mutating func poll(activity: UUID?, counts: UUID?, questionMilliseconds: Int? = nil,
+                       previousReply: ContinuousClock.Instant, at now: ContinuousClock.Instant) -> CompanionCallQuestion? {
         update(activity, at: now)
         updateCounts(counts, at: now)
+        if let questionMilliseconds, question != nil {
+            guard question?.id == (counts ?? activity), previousReply <= now,
+                  (1...CompanionCallQuestion.maximumMilliseconds).contains(questionMilliseconds) else {
+                discardQuestion()
+                return nil
+            }
+            // Both instants are on the phone's continuous clock. Using
+            // receipt time here instead would add the whole transit delay.
+            question?.limit(to: previousReply.advanced(by: .milliseconds(questionMilliseconds)))
+        }
         expire(at: now)
-        guard let question, let tapped else { return }
+        guard let question, let tapped else { return nil }
         guard previousReply < tapped.advanced(by: NearbyWire.responseLimit), now >= previousReply,
               now < previousReply.advanced(by: NearbyWire.responseLimit) else {
             discardQuestion()
-            return
+            return nil
         }
-        guard previousReply > tapped else { return }
+        guard previousReply > tapped else { return nil }
         if question.id == scope { allow(question.id, at: now) }
         else { allowCounts(question.id, at: now) }
+        return question
+    }
+
+    /// The first sample must follow the final check before the deadline.
+    /// An interruption while creating the observer cannot turn a late poll
+    /// into a grant. Only the new grant is subject to this check.
+    mutating func checkFirstObservation(_ grant: CompanionCallQuestion?, at now: ContinuousClock.Instant) {
+        guard let grant, now >= grant.deadline else { return }
+        if grant.id == scope {
+            approved = false
+            updateCounts(nil)
+        } else if grant.id == countScope { countsApproved = false }
     }
 
     func counts(_ sample: () -> CompanionCallCounts?) -> CompanionCallCounts? {
@@ -191,8 +244,10 @@ struct CompanionCallConsent: Equatable {
         return counts
     }
 
+    var allowsActivity: Bool { approved && scope != nil }
+
     func activity(_ sample: () -> Bool?) -> Bool? {
-        guard approved, scope != nil else { return nil }
+        guard allowsActivity else { return nil }
         return sample()
     }
 }

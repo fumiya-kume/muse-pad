@@ -337,6 +337,162 @@ final class PhoneBeaconTests: XCTestCase {
         var isOnHold: Bool { flags.held }
     }
 
+    @MainActor func testDialAndPickerUseOnlyTheActivityStillAuthorizedByTheSamePoll() {
+        let start = ContinuousClock.now
+        let audio = UUID()
+        let scopes: [UUID?] = [nil, UUID(), audio]
+        for step in [CompanionDialRequest.Step.offer, .pick] {
+            for scope in scopes {
+                var consent = CompanionCallConsent()
+                consent.update(audio, at: start)
+                consent.allow(audio, at: start)
+                let offer = CompanionDialRequest(id: UUID(), step: step, milliseconds: 10_000)
+                let frame = NearbyFrame(accepted: true, pauseScope: scope, dialRequest: offer)
+                let now = start.advanced(by: .seconds(1))
+                let first = consent.poll(activity: frame.pauseScope, counts: nil, previousReply: start, at: now)
+                var reads = 0
+                func currentCalls() -> [ObservedCall] {
+                    reads += 1
+                    return [ObservedCall()]
+                }
+                func unexpected() -> Bool? {
+                    XCTFail("The offer may not query a withdrawn or unrelated observer.")
+                    return nil
+                }
+                let sample = consent.observe(frame, verified: true, firstGrant: first, calls: currentCalls())
+                var dial = CompanionDialInbox()
+                XCTAssertEqual(dial.receive(frame.dialRequest, anchor: start, at: now), .waiting)
+                XCTAssertEqual(dial.callsPermitDial(shared: sample.activity, local: unexpected()), scope != audio)
+                XCTAssertEqual(reads, scope == audio ? 1 : 0)
+                XCTAssertEqual(consent.approved, scope == audio)
+                if scope == audio { consent.stop(audio) }
+                XCTAssertTrue(dial.callsPermitDial(shared: consent.activity(unexpected), local: unexpected()))
+            }
+        }
+    }
+
+    @MainActor func testShortRestDeadlineStopsConfirmationInTransitWithoutInspectingActivity() {
+        let start = ContinuousClock.now
+        let request = UUID()
+        let frame = NearbyFrame(accepted: true, pauseScope: request)
+        func unexpected() -> [ObservedCall]? {
+            XCTFail("An expired confirmation cannot start activity observation.")
+            return nil
+        }
+        for delay in [0, 100] {
+            var consent = CompanionCallConsent()
+            consent.update(request, at: start)
+            consent.confirm(request, at: start.advanced(by: .seconds(297)))
+            // A fresh relay after the tap, still inside the normal response
+            // window, reaches the phone at or beyond the iPad's deadline.
+            let sent = start.advanced(by: .milliseconds(297_800))
+            let arrived = start.advanced(by: .milliseconds(300_000 + delay))
+            XCTAssertNil(consent.poll(activity: request, counts: nil, questionMilliseconds: 2_200,
+                                      previousReply: sent, at: arrived))
+            XCTAssertNil(consent.question)
+            XCTAssertFalse(consent.checking)
+            XCTAssertFalse(consent.approved)
+            XCTAssertFalse(consent.withdrawn)
+            XCTAssertNil(consent.respondingScope)
+            consent.poll(activity: request, counts: nil, previousReply: arrived, at: arrived.advanced(by: .seconds(2)))
+            XCTAssertNil(consent.question)
+            XCTAssertNil(consent.observe(frame, verified: true, calls: unexpected()).activity)
+        }
+    }
+
+    func testRepeatedPollsCanTightenButNeverRenewAPendingQuestionOrReplaceARefusal() {
+        let start = ContinuousClock.now
+        let request = UUID()
+        var consent = CompanionCallConsent()
+        consent.poll(activity: request, counts: nil, questionMilliseconds: 300_000,
+                     previousReply: start, at: start.advanced(by: .seconds(1)))
+        let second = start.advanced(by: .seconds(2))
+        consent.poll(activity: request, counts: nil, questionMilliseconds: 900_000,
+                     previousReply: second, at: second.advanced(by: .seconds(1)))
+        XCTAssertEqual(consent.question?.deadline, start.advanced(by: .seconds(300)))
+        let fourth = start.advanced(by: .seconds(4))
+        consent.poll(activity: request, counts: nil, questionMilliseconds: 295_000,
+                     previousReply: fourth, at: fourth.advanced(by: .seconds(1)))
+        XCTAssertEqual(consent.question?.deadline, start.advanced(by: .seconds(299)))
+        consent.confirm(request, at: start.advanced(by: .seconds(297)))
+        XCTAssertTrue(consent.checking)
+        consent.stop(request)
+        consent.poll(activity: request, counts: nil, questionMilliseconds: 1_000,
+                     previousReply: start.advanced(by: .seconds(298)), at: start.advanced(by: .seconds(299)))
+        XCTAssertTrue(consent.withdrawn)
+        XCTAssertFalse(consent.approved)
+        XCTAssertNil(consent.question)
+        let fresh = UUID()
+        consent.poll(activity: fresh, counts: nil, questionMilliseconds: 300_000,
+                     previousReply: start.advanced(by: .seconds(300)), at: start.advanced(by: .seconds(301)))
+        XCTAssertEqual(consent.question?.id, fresh)
+        XCTAssertFalse(consent.withdrawn)
+        XCTAssertFalse(consent.checking)
+    }
+
+    @MainActor func testObserverSetupMustFinishInTimeButAnEstablishedGrantDoesNotExpire() throws {
+        let start = ContinuousClock.now
+        let expiry = start.advanced(by: .seconds(300))
+        let request = UUID()
+        var consent = CompanionCallConsent()
+        consent.update(request, at: start)
+        consent.confirm(request, at: start.advanced(by: .seconds(297)))
+        let before = expiry.advanced(by: .milliseconds(-1))
+        let grant = try XCTUnwrap(consent.poll(activity: request, counts: nil, questionMilliseconds: 2_200,
+                                               previousReply: start.advanced(by: .milliseconds(297_800)), at: before))
+        XCTAssertEqual(grant.deadline, expiry)
+        let frame = NearbyFrame(accepted: true, pauseScope: request)
+        var interrupted = consent
+        func unexpected() -> [ObservedCall]? {
+            XCTFail("Observer setup finished too late to read even an idle list.")
+            return nil
+        }
+        XCTAssertNil(interrupted.observe(frame, verified: true, firstGrant: grant,
+                                         clock: { expiry }, calls: unexpected()).activity)
+        XCTAssertFalse(interrupted.approved)
+        XCTAssertFalse(interrupted.withdrawn)
+        XCTAssertNil(interrupted.respondingScope)
+        XCTAssertEqual(consent.observe(frame, verified: true, firstGrant: grant,
+                                       clock: { before }, calls: [ObservedCall()]).activity, true)
+        consent.expire(at: start.advanced(by: .seconds(901)))
+        XCTAssertTrue(consent.approved)
+        XCTAssertEqual(consent.observe(frame, verified: true, calls: [ObservedCall(hasEnded: true)]).activity, false)
+    }
+
+    @MainActor func testCountDeadlineDuringSnapshotKeepsActivityWithoutReadingExtraProperties() throws {
+        let start = ContinuousClock.now
+        let expiry = start.advanced(by: .seconds(300))
+        let audio = UUID(), counts = UUID()
+        var consent = CompanionCallConsent()
+        consent.update(audio, at: start)
+        consent.allow(audio, at: start)
+        consent.updateCounts(counts, at: start)
+        consent.confirm(counts, at: start.advanced(by: .seconds(297)))
+        var refused = consent
+        refused.stopCounts(counts)
+        let frame = NearbyFrame(accepted: true, pauseScope: audio, countScope: counts)
+        var time = start.advanced(by: .milliseconds(299_900))
+        let sent = start.advanced(by: .milliseconds(297_800))
+        let grant = try XCTUnwrap(consent.poll(activity: audio, counts: counts, questionMilliseconds: 2_200,
+                                               previousReply: sent, at: time))
+        func snapshot() -> [ObservedCall] {
+            time = expiry
+            return [ObservedCall()]
+        }
+        let sample = consent.observe(frame, verified: true, firstGrant: grant, clock: { time }, calls: snapshot())
+        XCTAssertEqual(sample.activity, true)
+        XCTAssertNil(sample.counts)
+        XCTAssertTrue(consent.approved)
+        XCTAssertFalse(consent.countsApproved)
+        XCTAssertFalse(consent.countsWithdrawn)
+        consent.poll(activity: audio, counts: counts, previousReply: expiry, at: expiry.advanced(by: .seconds(1)))
+        XCTAssertNil(consent.question)
+        refused.poll(activity: audio, counts: counts, questionMilliseconds: 2_200, previousReply: sent, at: expiry)
+        XCTAssertTrue(refused.approved)
+        XCTAssertTrue(refused.countsWithdrawn)
+        XCTAssertEqual(refused.observe(frame, verified: true, calls: [ObservedCall()]).counts, .declined)
+    }
+
     @MainActor func testCallSharingWaitsForANewPollAfterTheTapAndDoesNotInspectCallsEarly() {
         let start = ContinuousClock.now
         let request = UUID()

@@ -380,7 +380,7 @@ final class CompanionCallCountsTests: XCTestCase {
         let snapshot = sample(incoming: 25, outgoing: 25, connected: 25, held: 24)
         let poll = NearbyFrame(accepted: true, acceptsNotes: true, receipt: UUID(), noteScope: note.recovery,
                                pauseScope: audio, dialRequest: .init(id: UUID(), step: .check, milliseconds: 40_000),
-                               countScope: counts)
+                               countScope: counts, callQuestionMilliseconds: CompanionCallQuestion.maximumMilliseconds)
         let reply = NearbyFrame(accepted: true, note: note, pauseScope: audio, callActivity: true,
                                 dialReply: .selected, pickerAvailable: true, selectedNumber: "+120255501500001",
                                 callCounts: snapshot)
