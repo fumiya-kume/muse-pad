@@ -6,6 +6,8 @@ struct MusicSettings: View {
     @ObservedObject var media: MuseMedia
     @ObservedObject var deck: MusicDeck
     @EnvironmentObject private var room: RoomController
+    @EnvironmentObject private var bus: RoomBus
+    @State private var review: LocalMusicReview?
     @State private var picker = false
     @State private var selection: MPMediaItemCollection?
     @State private var replacing = false
@@ -76,29 +78,45 @@ struct MusicSettings: View {
         .navigationTitle(cabinText("Music", "ミュージック",
                  "音乐", "音樂"))
         .sheet(isPresented: $picker, onDismiss: {
-            replacing = selection != nil && validSession
-            if !replacing { selection = nil }
+            guard !picker else { return }
+            guard selection != nil, validSession else {
+                cancelSelection(interrupted: !validSession)
+                return
+            }
+            replacing = true
         }) {
-            LibraryPicker { picked in
-                if validSession { selection = picked }
+            LibraryPicker { [ticket = review] picked in
+                guard picker, ticket == review else { return }
+                guard validSession else { cancelSelection(interrupted: true); return }
+                selection = picked
                 picker = false
             }
         }
         .alert(confirmationTitle, isPresented: $replacing) {
             Button(inApp ? cabinText("Play in MusePad", "MusePad内で再生", "在 MusePad 中播放", "在 MusePad 中播放")
-                         : cabinText("Replace and play", "置き換えて再生", "替换并播放", "取代並播放")) {
+                         : cabinText("Replace and play", "置き換えて再生", "替换并播放", "取代並播放")) { [ticket = review] in
+                guard ticket == review else { return }
                 confirmSelection()
             }
-            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) { selection = nil }
+            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) { [ticket = review] in
+                guard ticket == review else { return }
+                cancelSelection(interrupted: false)
+            }
         } message: {
             Text(confirmationMessage)
         }
-        .onChange(of: media.owner) { _, _ in cancelSelection() }
-        .onChange(of: room.accessSession) { _, _ in cancelSelection() }
+        .onChange(of: media.owner) { _, _ in cancelSelection(interrupted: false) }
+        .onChange(of: room.accessSession) { _, _ in cancelSelection(interrupted: true) }
         .onChange(of: media.choices.musicConnected) { _, connected in
-            if !connected { cancelSelection() }
+            if !connected { cancelSelection(interrupted: false) }
         }
-        .onDisappear { deck.cancelConnection(); deck.cancelPreparation() }
+        .onChange(of: validSession) { _, valid in
+            if review != nil && !valid { cancelSelection(interrupted: true) }
+        }
+        .onDisappear {
+            deck.cancelConnection()
+            if !picker { cancelSelection(interrupted: true) }
+        }
     }
 
     // The last connection error can outlive a permission change in Settings.
@@ -132,12 +150,20 @@ struct MusicSettings: View {
     }
 
     private var validSession: Bool {
-        room.accessSession == session && media.generation == scope && room.foreground &&
-            room.settingsAllowed && deck.authorized
+        guard room.accessSession == session, media.generation == scope, room.foreground,
+              room.settingsAllowed, deck.authorized else { return false }
+        guard inApp else { return true }
+        guard let review, bus.chatPermissionRevision == review.presence else { return false }
+        return deck.reviewing(review)
     }
 
     private func choose(inApp: Bool) {
-        guard deck.authorized, room.settingsAllowed, !deck.preparingLocal else { return }
+        guard deck.authorized, room.settingsAllowed, !deck.preparingLocal,
+              !picker, !replacing, selection == nil else { return }
+        if inApp {
+            guard let ticket = deck.beginLocalReview() else { return }
+            review = ticket
+        }
         self.inApp = inApp
         selection = nil
         scope = media.generation
@@ -145,19 +171,24 @@ struct MusicSettings: View {
         picker = true
     }
 
-    private func cancelSelection() {
+    private func cancelSelection(interrupted: Bool) {
+        if let review { deck.finishReview(review, interrupted: interrupted) }
+        review = nil
         selection = nil
         replacing = false
         picker = false
-        deck.cancelPreparation()
+        if deck.preparingLocal && media.generation == scope {
+            deck.cancelPreparation(interrupted: interrupted)
+        }
     }
 
     private func confirmSelection() {
-        defer { selection = nil }
-        guard let selection, validSession else { return }
+        guard let selection, validSession else { cancelSelection(interrupted: true); return }
+        defer { self.selection = nil; self.review = nil }
         if inApp {
+            guard let review else { return }
             let id = session
-            deck.chooseLocal(selection, owner: scope) { [weak room] in
+            deck.chooseLocal(selection, review: review) { [weak room] in
                 guard let room, room.accessSession == id, room.foreground, room.settingsAllowed,
                       let route = room.overlay else { return false }
                 return room.destination(for: route) == .settings
@@ -189,26 +220,37 @@ struct MusicSettings: View {
 
     private var localSection: some View {
         Section {
+            let restriction = deck.localChoiceRestriction
+            if let restriction, deck.libraryPermitted {
+                Text(restriction.message()).fixedSize(horizontal: false, vertical: true)
+            }
+            if deck.selectionInterrupted {
+                Text(LocalMusicRestriction.interruptedSelection()).fixedSize(horizontal: false, vertical: true)
+            }
             if deck.preparingLocal {
                 ProgressView(cabinText("Checking selected songs…", "選んだ曲を確認中…", "正在检查所选歌曲…", "正在檢查所選歌曲…"))
                 Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {
-                    deck.cancelPreparation()
+                    deck.cancelPreparation(interrupted: false)
                 }
             } else {
                 Button(cabinText("Choose songs to play in MusePad", "MusePad内で再生する曲を選択",
                                  "选择在 MusePad 中播放的歌曲", "選擇在 MusePad 中播放的歌曲")) {
                     choose(inApp: true)
                 }
-                .disabled(!deck.libraryPermitted)
+                .disabled(restriction != nil)
                 .accessibilityIdentifier("music.chooseLocal")
             }
             if deck.usesLocal {
                 Text(cabinText("Current player · MusePad", "現在の再生元・MusePad",
                                "当前播放器 · MusePad", "目前的播放器 · MusePad"))
+                if deck.needsLocalTouch, restriction == nil {
+                    Text(LocalMusicRestriction.manualResume()).fixedSize(horizontal: false, vertical: true)
+                }
                 Button(cabinText("Stop in MusePad and show Music", "MusePad内の再生を終了し、ミュージックを表示",
                                  "停止 MusePad 播放并显示“音乐”", "停止 MusePad 播放並顯示「音樂」")) {
                     deck.showMusicApp(owner: media.generation)
                 }
+                .disabled(deck.localReturnRestriction != nil)
                 .accessibilityIdentifier("music.returnToSystem")
                 Text(cabinText("When you return to Music, MusePad can see only the current song. Choose a list again to use numbered tracks.",
                                "ミュージックに戻ると、MusePadで確認できるのは現在の曲のみです。曲番号を使うにはリストを選び直してください。",
@@ -315,6 +357,8 @@ struct MusicCardLayout {
 
 struct MusicCard: View {
     @ObservedObject var deck: MusicDeck
+    @ObservedObject var media: MuseMedia
+    @EnvironmentObject private var bus: RoomBus
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         GeometryReader { box in
@@ -325,6 +369,11 @@ struct MusicCard: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .accessibilityLabel(cabinText("No song selected", "曲が選択されていません", "尚未选曲", "尚未選曲"))
+            } else if let restriction = deck.localCardRestriction {
+                ScrollView {
+                    Text(restriction.message()).font(.callout).fixedSize(horizontal: false, vertical: true)
+                }
+                .scrollBounceBehavior(.basedOnSize)
             } else if layout.queue == .inline {
                 HStack(spacing: 4) {
                     queue(compact: true)

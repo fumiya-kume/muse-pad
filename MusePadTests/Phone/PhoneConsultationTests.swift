@@ -225,6 +225,35 @@ final class PhoneConsultationTests: XCTestCase {
 
 #if os(iOS)
 extension PhoneConsultationTests {
+    @MainActor func testCallNotesRequireMuseEvenWithATrustedIPhoneAndKeepTheOwnerCheck() throws {
+        for registered in [false, true] {
+            let source = RegistrationFixture()
+            if !registered { source.record?.owner = nil }
+            let (bus, phone) = source.make(owner: source.record?.owner)
+            phone.enterSettings()
+            defer { phone.leaveSettings(); withExtendedLifetime(bus) {} }
+            var state = bus.conditions
+            state.modal = true
+            bus.update(state)
+            XCTAssertNotNil(phone.archive.trust)
+            XCTAssertEqual(phone.consultationOwner != nil, registered)
+            XCTAssertEqual(phone.canReadConsultation, registered)
+            for language in CabinLanguage.allCases {
+                let text = try XCTUnwrap(phone.consultationGuide(in: language))
+                let pair = language.select("Settings → Pair Muse", "「設定」→「Museと接続」", "“设置”→“配对 Muse”", "「設定」→「配對 Muse」")
+                let verify = language.select("verify your identity", "本人確認", "验证身份", "驗證身分")
+                let reset = language.select("won’t carry over", "引き継がれません", "不会保留", "不會保留")
+                XCTAssertEqual(text.contains(pair), !registered)
+                XCTAssertEqual(text.contains("iPhone") && text.contains(reset), !registered)
+                XCTAssertEqual(text.contains(verify), registered)
+            }
+            XCTAssertFalse(phone.consultation.open || bus.link.sending || phone.radio.running)
+            source.protectedData = false
+            XCTAssertNil(phone.consultationGuide())
+            XCTAssertFalse(phone.canReadConsultation)
+        }
+    }
+
     @MainActor func testHiddenCallAndLockCannotExposeNotesOrLeaveTextInTheHistory() throws {
         let source = RegistrationFixture()
         let (bus, phone) = source.make()

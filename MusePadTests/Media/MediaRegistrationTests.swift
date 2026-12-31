@@ -57,6 +57,112 @@ final class MediaRegistrationTests: XCTestCase {
         return media
     }
 
+    private func completedPractice() throws -> LocalPractice {
+        var practice = LocalPractice(label: try XCTUnwrap(WakeLabel("星空", reading: "ほしぞら")))
+        let positive = SoundShape(frames: Array(repeating: [1] + Array(repeating: 0, count: 11), count: 14))
+        let negative = SoundShape(frames: Array(repeating: [-1] + Array(repeating: 0, count: 11), count: 14))
+        for _ in 0..<10 { practice.submit(positive) }
+        for _ in 0..<5 { practice.submit(negative) }
+        for _ in 0..<3 { practice.submit(positive) }
+        for _ in 0..<4 { practice.submit(negative) }
+        XCTAssertNotNil(practice.usable)
+        return practice
+    }
+
+    @MainActor func testSpeechRetryDeadlineStaysWithSpeechAcrossNewAndSavedPractice() throws {
+        let path = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let bus = RoomBus()
+        let media = lifetimeRoom(bus, at: path)
+        defer { bus.update(RoomConditions()) }
+        let deadline = media.now + 60
+        media.speechRetryAfter = deadline
+        media.choices.enabled = true
+        @MainActor func eligible() -> Bool { media.eligibleForStandby(microphoneGranted: true) }
+        XCTAssertFalse(eligible())
+        bus.conditions.modal = true
+        media.recognitionFailures = 5
+        media.practice = try completedPractice()
+        media.usePractice()
+        XCTAssertEqual(media.choices.method, .practice)
+        XCTAssertEqual(media.recognitionFailures, 0)
+        bus.conditions.modal = false
+        XCTAssertTrue(eligible())
+
+        for issue in SpeechWarning.allCases {
+            media.edit { $0.method = .standard }
+            XCTAssertFalse(eligible(), "Switching back still respects the speech retry deadline")
+            bus.conditions.modal = true
+            media.recognitionFailures = 5
+            media.warning = issue.message
+            media.edit { $0.method = .practice }
+            XCTAssertNil(media.warning)
+            XCTAssertEqual(media.recognitionFailures, 0)
+            XCTAssertFalse(eligible())
+            bus.conditions.modal = false
+            XCTAssertTrue(eligible())
+            media.closingCueUntil = deadline
+            XCTAssertFalse(eligible())
+            media.closingCueUntil = 0
+            media.interrupted = true
+            XCTAssertFalse(eligible())
+            media.interrupted = false
+        }
+        media.edit { $0.method = .text; $0.personalText = "Snowy garden" }
+        XCTAssertFalse(eligible())
+        media.speechRetryAfter = 0
+        XCTAssertTrue(eligible())
+        XCTAssertFalse(media.permissionWaiting || media.device.installed || bus.media.wakeListening)
+    }
+
+    @MainActor func testPrivateTestExplainsCurrentRestrictionWithoutOpeningTheMicrophone() throws {
+        let path = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let bus = RoomBus()
+        let media = lifetimeRoom(bus, at: path)
+        defer { bus.update(RoomConditions()) }
+        bus.conditions.modal = true
+        media.choices.profile = try completedPractice().usable
+        bus.link.status = .offline
+        @MainActor func restriction() -> PrivateTestRestriction? {
+            media.privateTestRestriction(microphoneDenied: false)
+        }
+        XCTAssertNil(restriction())
+        XCTAssertEqual(media.privateTestRestriction(microphoneDenied: true), .permission)
+        bus.conditions.muted = true
+        XCTAssertEqual(restriction(), .microphoneLocked)
+        media.testing = true
+        XCTAssertNil(restriction(), "The owner can still stop a test")
+        media.endTest(matched: true)
+        XCTAssertEqual(restriction(), .microphoneLocked)
+        bus.conditions.muted = false
+        bus.presenceAllowed = false
+        XCTAssertEqual(restriction(), .phone)
+        bus.presenceAllowed = true
+        bus.conditions.presenceAllowed = false
+        XCTAssertEqual(restriction(), .phone)
+        bus.conditions.presenceAllowed = true
+        bus.conditions.phoneBusy = true
+        XCTAssertEqual(restriction(), .call)
+        bus.conditions.phoneBusy = false
+        media.interrupted = true
+        XCTAssertEqual(restriction(), .inputUnavailable)
+        media.interrupted = false
+        media.permissionWaiting = true
+        XCTAssertEqual(restriction(), .waiting)
+        media.permissionWaiting = false
+        bus.conditions.pendingDecision = true
+        XCTAssertEqual(restriction(), .unavailable)
+        bus.conditions.pendingDecision = false
+        XCTAssertNil(restriction())
+        XCTAssertFalse(media.device.installed || media.testing || media.permissionWaiting)
+        for issue in PrivateTestRestriction.allCases {
+            let messages = CabinLanguage.allCases.map { issue.message(in: $0) }
+            XCTAssertTrue(messages.allSatisfy { !$0.isEmpty })
+            XCTAssertEqual(Set(messages).count, CabinLanguage.allCases.count)
+        }
+    }
+
     @MainActor func testRetainedViewsAndCommandsCannotKeepOrReopenADestroyedRoom() async throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }

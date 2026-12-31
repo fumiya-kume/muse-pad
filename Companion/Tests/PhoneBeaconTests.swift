@@ -337,6 +337,132 @@ final class PhoneBeaconTests: XCTestCase {
         var isOnHold: Bool { flags.held }
     }
 
+    @MainActor func testCallSharingWaitsForANewPollAfterTheTapAndDoesNotInspectCallsEarly() {
+        let start = ContinuousClock.now
+        let request = UUID()
+        var consent = CompanionCallConsent()
+        let frame = NearbyFrame(accepted: true, pauseScope: request)
+        func unexpected() -> [ObservedCall]? {
+            XCTFail("A pending confirmation must not read call activity.")
+            return nil
+        }
+        consent.update(request, at: start)
+        let tap = start.advanced(by: .seconds(1))
+        consent.confirm(request, at: tap)
+        XCTAssertTrue(consent.checking)
+        XCTAssertFalse(consent.approved)
+        XCTAssertNil(consent.observe(frame, verified: true, calls: unexpected()).activity)
+
+        let afterTap = start.advanced(by: .seconds(2))
+        consent.poll(activity: request, counts: nil, previousReply: start, at: afterTap)
+        XCTAssertFalse(consent.approved)
+        XCTAssertNil(consent.observe(frame, verified: true, calls: unexpected()).activity)
+        consent.poll(activity: request, counts: nil, previousReply: afterTap, at: start.advanced(by: .seconds(4)))
+        XCTAssertTrue(consent.approved)
+        XCTAssertNil(consent.question)
+        XCTAssertFalse(consent.checking)
+        XCTAssertEqual(consent.observe(frame, verified: true, calls: [ObservedCall()]).activity, true)
+        consent.expire(at: start.advanced(by: .seconds(901)))
+        XCTAssertTrue(consent.approved)
+    }
+
+    func testMissingRelayRevocationAndAReplacedActivityQuestionCannotGrantPermission() {
+        let start = ContinuousClock.now
+        let old = UUID(), fresh = UUID()
+        var pending = CompanionCallConsent()
+        pending.update(old, at: start)
+        pending.confirm(old, at: start.advanced(by: .seconds(1)))
+        let sent = start.advanced(by: .seconds(2))
+        var lost = pending
+        lost.poll(activity: old, counts: nil, previousReply: sent, at: sent.advanced(by: NearbyWire.responseLimit))
+        XCTAssertNil(lost.respondingScope)
+        XCTAssertFalse(lost.approved)
+        XCTAssertFalse(lost.checking)
+        var closed = pending
+        closed.poll(activity: nil, counts: nil, previousReply: sent, at: sent.advanced(by: .seconds(1)))
+        closed.confirm(old, at: sent.advanced(by: .seconds(2)))
+        XCTAssertNil(closed.question)
+        XCTAssertFalse(closed.approved)
+        var replaced = pending
+        replaced.poll(activity: fresh, counts: nil, previousReply: sent, at: sent.advanced(by: .seconds(1)))
+        replaced.confirm(old, at: sent.advanced(by: .seconds(2)))
+        XCTAssertEqual(replaced.question?.id, fresh)
+        XCTAssertFalse(replaced.checking)
+        XCTAssertFalse(replaced.approved)
+        pending.stop(old)
+        pending.poll(activity: old, counts: nil, previousReply: sent, at: sent.advanced(by: .seconds(1)))
+        XCTAssertTrue(pending.withdrawn)
+        XCTAssertNil(pending.respondingScope)
+        XCTAssertFalse(pending.approved)
+    }
+
+    func testUnansweredAndUnconfirmedQuestionsExpireWithoutInventingARefusal() {
+        let start = ContinuousClock.now
+        let audio = UUID(), counts = UUID()
+        for request in [audio, counts] {
+            var consent = CompanionCallConsent()
+            consent.update(audio, at: start)
+            if request == counts {
+                consent.allow(audio, at: start)
+                consent.updateCounts(counts, at: start)
+            }
+            let extra: UUID? = request == counts ? counts : nil
+            let last = start.advanced(by: .seconds(899))
+            let expiry = start.advanced(by: .seconds(900))
+            consent.poll(activity: audio, counts: extra, previousReply: last.advanced(by: .seconds(-1)), at: last)
+            XCTAssertEqual(consent.question?.deadline, expiry)
+            var waiting = consent
+            waiting.confirm(request, at: expiry)
+            XCTAssertNil(waiting.question)
+            XCTAssertFalse(waiting.checking)
+            consent.confirm(request, at: last)
+            XCTAssertTrue(consent.checking)
+            consent.poll(activity: audio, counts: extra, previousReply: last.advanced(by: .milliseconds(500)), at: expiry)
+            consent.poll(activity: audio, counts: extra, previousReply: expiry, at: expiry.advanced(by: .seconds(1)))
+            XCTAssertNil(consent.question)
+            XCTAssertFalse(consent.checking)
+            XCTAssertFalse(consent.withdrawn)
+            XCTAssertFalse(consent.countsWithdrawn)
+            XCTAssertEqual(consent.approved, request == counts)
+            XCTAssertFalse(consent.countsApproved)
+            XCTAssertNil(consent.counts { XCTFail("Expired count request sampled"); return nil })
+        }
+    }
+
+    func testCountRelayNeedsItsOwnFreshAnswerAndLosingItKeepsActivity() {
+        let start = ContinuousClock.now
+        let audio = UUID(), old = UUID(), next = UUID()
+        var consent = CompanionCallConsent()
+        consent.update(audio, at: start)
+        consent.allow(audio, at: start)
+        consent.updateCounts(old, at: start)
+        consent.confirm(old, at: start.advanced(by: .seconds(1)))
+        let first = start.advanced(by: .seconds(2))
+        consent.poll(activity: audio, counts: old, previousReply: start, at: first)
+        XCTAssertEqual(consent.counts { XCTFail("Stale poll sampled counts"); return nil }, .waiting)
+        var withdrawn = consent
+        withdrawn.poll(activity: audio, counts: nil, previousReply: first, at: first.advanced(by: .seconds(1)))
+        XCTAssertNil(withdrawn.question)
+        XCTAssertNil(withdrawn.countScope)
+        XCTAssertTrue(withdrawn.approved)
+        XCTAssertFalse(withdrawn.countsApproved)
+
+        let second = first.advanced(by: .seconds(1))
+        consent.poll(activity: audio, counts: next, previousReply: first, at: second)
+        consent.confirm(old, at: second)
+        XCTAssertFalse(consent.checking)
+        XCTAssertFalse(consent.countsApproved)
+        consent.confirm(next, at: second.advanced(by: .milliseconds(100)))
+        let third = second.advanced(by: .seconds(1))
+        consent.poll(activity: audio, counts: next, previousReply: second, at: third)
+        XCTAssertFalse(consent.countsApproved)
+        consent.poll(activity: audio, counts: next, previousReply: third, at: third.advanced(by: .seconds(1)))
+        XCTAssertTrue(consent.countsApproved)
+        consent.expire(at: start.advanced(by: .seconds(901)))
+        XCTAssertTrue(consent.countsApproved)
+        XCTAssertTrue(consent.approved)
+    }
+
     @MainActor func testOnlyTheCurrentAdditionalGrantCanInspectCallStates() {
         func unexpected() -> [ObservedCall]? {
             XCTFail("The call observer must not be queried.")

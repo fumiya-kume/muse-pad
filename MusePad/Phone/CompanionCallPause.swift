@@ -59,6 +59,34 @@ struct CompanionCallCounts: Equatable, Codable {
     }
 }
 
+/// Only unanswered requests have a deadline. Neither a poll nor a delayed
+/// confirmation can start a new interval for the same question.
+struct CompanionCallQuestion: Equatable {
+    static let maximum = Duration.seconds(15 * 60)
+
+    static func guidance(in language: CabinLanguage = .current) -> String {
+        language.select(
+            "Keep Phone settings on iPad and MusePad on iPhone open until sharing starts. Pending requests expire after 15 minutes, or sooner if you chose a shorter time under “Rest after” on iPad.",
+            "共有が始まるまで、iPadの「スマートフォン」設定とiPhoneのMusePadを開いたままにしてください。確認待ちの依頼は15分後、iPadの自動休止がそれより短い場合はその時間で終了します。",
+            "共享开始前，请保持 iPad 的“手机”设置和 iPhone 上的 MusePad 打开。待确认的请求会在 15 分钟后到期。如果 iPad 自动休息的间隔较短，就按较短的时间到期。",
+            "分享開始前，請保持 iPad 的「手機」設定與 iPhone 上的 MusePad 開啟。待確認的要求會在 15 分鐘後到期。如果 iPad 自動休息的間隔較短，就以較短的時間為準。")
+    }
+
+    let id: UUID
+    let settings: UUID?
+    let deadline: ContinuousClock.Instant
+
+    init(_ id: UUID, settings: UUID? = nil, at now: ContinuousClock.Instant, limit: Duration = CompanionCallQuestion.maximum) {
+        self.id = id
+        self.settings = settings
+        deadline = now.advanced(by: min(limit, Self.maximum))
+    }
+
+    func current(in session: UUID?, at now: ContinuousClock.Instant) -> Bool {
+        session == settings && now < deadline
+    }
+}
+
 /// iPhone consent is tied to one request on the authenticated connection.
 /// An old prompt, or a new request from the same iPad, cannot inherit it.
 struct CompanionCallConsent: Equatable {
@@ -69,47 +97,96 @@ struct CompanionCallConsent: Equatable {
     private(set) var countsApproved = false
     private(set) var countsWithdrawn = false
 
-    mutating func update(_ requested: UUID?) {
+    private(set) var question: CompanionCallQuestion?
+    private var tapped: ContinuousClock.Instant?
+    var checking: Bool { tapped != nil }
+    var respondingScope: UUID? { approved || question?.id == scope ? scope : nil }
+
+    mutating func update(_ requested: UUID?, at now: ContinuousClock.Instant = .now) {
         guard requested != scope else { return }
         self = Self()
         scope = requested
+        if let requested { question = CompanionCallQuestion(requested, at: now) }
     }
 
-    mutating func allow(_ request: UUID) {
-        guard request == scope, !withdrawn else { return }
+    mutating func allow(_ request: UUID, at now: ContinuousClock.Instant = .now) {
+        guard request == scope, !withdrawn, let question, question.id == request, now < question.deadline else { return }
+        discardQuestion()
         approved = true
     }
 
     mutating func stop(_ request: UUID) {
-        guard request == scope, approved else { return }
+        guard request == scope, approved || question?.id == request else { return }
+        discardQuestion()
         approved = false
         withdrawn = true
         updateCounts(nil)
     }
 
-    mutating func updateCounts(_ request: UUID?) {
+    mutating func updateCounts(_ request: UUID?, at now: ContinuousClock.Instant = .now) {
         let next = approved && request != scope ? request : nil
         guard countScope != next else { return }
+        discardQuestion()
         countScope = next
         countsApproved = false
         countsWithdrawn = false
+        if let next { question = CompanionCallQuestion(next, at: now) }
     }
 
-    mutating func allowCounts(_ request: UUID) {
-        guard approved, countScope == request, !countsWithdrawn else { return }
+    mutating func allowCounts(_ request: UUID, at now: ContinuousClock.Instant = .now) {
+        guard approved, countScope == request, !countsWithdrawn,
+              let question, question.id == request, now < question.deadline else { return }
+        discardQuestion()
         countsApproved = true
     }
 
     mutating func stopCounts(_ request: UUID) {
-        guard countScope == request else { return }
+        guard countScope == request, countsApproved || question?.id == request else { return }
+        discardQuestion()
         countsApproved = false
         countsWithdrawn = true
+    }
+
+    private mutating func discardQuestion() {
+        question = nil
+        tapped = nil
+    }
+
+    mutating func expire(at now: ContinuousClock.Instant) {
+        // Retain the old ID until the iPad withdraws it. A repeated packet
+        // cannot reopen a timed-out prompt or turn silence into a refusal.
+        if let question, now >= question.deadline { discardQuestion() }
+    }
+
+    mutating func confirm(_ request: UUID, at now: ContinuousClock.Instant) {
+        expire(at: now)
+        guard question?.id == request, tapped == nil else { return }
+        tapped = now
+    }
+
+    /// A packet already in flight before the iPhone tap cannot confirm it.
+    /// Wait for the iPad to read a reply sent after the tap and ask again.
+    /// These two instants are both measured by the iPhone's own clock.
+    mutating func poll(activity: UUID?, counts: UUID?, previousReply: ContinuousClock.Instant,
+                       at now: ContinuousClock.Instant) {
+        update(activity, at: now)
+        updateCounts(counts, at: now)
+        expire(at: now)
+        guard let question, let tapped else { return }
+        guard previousReply < tapped.advanced(by: NearbyWire.responseLimit), now >= previousReply,
+              now < previousReply.advanced(by: NearbyWire.responseLimit) else {
+            discardQuestion()
+            return
+        }
+        guard previousReply > tapped else { return }
+        if question.id == scope { allow(question.id, at: now) }
+        else { allowCounts(question.id, at: now) }
     }
 
     func counts(_ sample: () -> CompanionCallCounts?) -> CompanionCallCounts? {
         guard approved, countScope != nil else { return nil }
         if countsWithdrawn { return .declined }
-        guard countsApproved else { return .waiting }
+        guard countsApproved else { return question?.id == countScope ? .waiting : nil }
         guard let counts = sample(), counts.sampled else { return nil }
         return counts
     }
@@ -131,6 +208,7 @@ struct CompanionCallPause: Equatable {
         case off, requesting, waiting, sharing, unsupported, stopped
     }
 
+    private(set) var question: CompanionCallQuestion?
     private(set) var status = Status.off
     private(set) var scope: UUID?
     private(set) var pause: UUID?
@@ -152,9 +230,12 @@ struct CompanionCallPause: Equatable {
 
     var manual: UUID? { status == .manual ? pause : nil }
 
-    mutating func request() {
+    mutating func request(settings: UUID? = nil, at now: ContinuousClock.Instant = .now,
+                          limit: Duration = CompanionCallQuestion.maximum) {
         guard !blocking, scope == nil else { return }
-        scope = UUID()
+        let request = UUID()
+        scope = request
+        question = CompanionCallQuestion(request, settings: settings, at: now, limit: limit)
         status = .requesting
     }
 
@@ -167,10 +248,21 @@ struct CompanionCallPause: Equatable {
         return sample
     }
 
-    mutating func requestCounts() {
+    mutating func requestCounts(settings: UUID? = nil, at now: ContinuousClock.Instant = .now,
+                                limit: Duration = CompanionCallQuestion.maximum) {
         guard canRequestCounts else { return }
-        countScope = UUID()
+        let request = UUID()
+        countScope = request
+        question = CompanionCallQuestion(request, settings: settings, at: now, limit: limit)
         countStatus = .requesting
+    }
+
+    /// A count question may end during a live call. Never discard the
+    /// separate activity permission, the card or the audio interlock.
+    mutating func cancelQuestion(_ request: UUID) {
+        guard question?.id == request else { return }
+        if request == countScope { endCounts(.off) }
+        else if request == scope { withdraw() }
     }
 
     mutating func stopCounts(_ request: UUID) {
@@ -185,6 +277,7 @@ struct CompanionCallPause: Equatable {
     }
 
     private mutating func endCounts(_ reason: CountStatus) {
+        if question?.id == countScope { question = nil }
         clearSample()
         countScope = nil
         countStatus = reason
@@ -211,6 +304,7 @@ struct CompanionCallPause: Equatable {
         guard reply.sampled else { endCounts(.stopped); return }
         let old = currentCounts(at: now)
         if received != nil && old == nil { endCounts(.stopped); return }
+        question = nil
         countStatus = .sharing
         guard reply.total > 0 else { clearSample(); return }
 
@@ -233,6 +327,7 @@ struct CompanionCallPause: Equatable {
     /// the same omission is a loss of permission, never an idle sample.
     mutating func receive(_ frame: NearbyFrame, requested: UUID, requestedCounts: UUID? = nil,
                           at now: ContinuousClock.Instant) {
+        if let question, now >= question.deadline { cancelQuestion(question.id) }
         guard scope == requested else { return }
         guard frame.accepted, frame.valid(fromTablet: false), frame.pauseScope == requested else {
             let probing = status == .requesting
@@ -245,6 +340,7 @@ struct CompanionCallPause: Equatable {
             else { withdraw() }
             return
         }
+        if question?.id == requested { question = nil }
         receiveCounts(frame.callCounts, requested: requestedCounts, at: now)
         if activity {
             if !blocking { pause = UUID(); hidden = false }

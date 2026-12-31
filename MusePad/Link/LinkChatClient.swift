@@ -545,12 +545,30 @@ extension LinkChatStorage {
 
 #if os(iOS)
 extension RoomBus {
-    func chatPermission() throws -> () -> Bool {
-        guard chatAllowed else {
-            throw RoomFailure(cabinText("Reconnect the required phone to send messages.",
-                                        "メッセージを送るには、指定したスマートフォンを再接続してください。",
-                      "请重新连接所需的手机再发送消息。", "請重新連線至所需的手機再傳送訊息。"))
+    /// A closed conversation gate doesn't reveal whether an iPhone is paired.
+    /// Keep both choices conditional and defer setup while a call has priority.
+    func chatPhoneHelp(firstMessage: Bool = false, in language: CabinLanguage = .current) -> String {
+        let reason = firstMessage
+            ? language.select("You can’t send the first message yet.", "最初のメッセージを送信できません。",
+                              "暂时无法发送首条消息。", "暫時無法傳送首則訊息。")
+            : language.select("Sending is unavailable.", "メッセージを送信できません。",
+                              "暂时无法发送消息。", "暫時無法傳送訊息。")
+        if phoneBusy || conditions.phoneBusy {
+            return reason + "\n" + language.select(
+                "Wait for all calls to end. If audio stays paused, check your iPhone first, then manually release the pause in Settings → Phone.",
+                "すべての通話が終わるまでお待ちください。音声の一時停止が続く場合は、iPhoneで終話を確認してから「設定」→「スマートフォン」で手動で解除してください。",
+                "请等待所有通话结束。如果音频仍处于暂停状态，请先在 iPhone 上确认通话已结束，再到“设置”→“手机”中手动解除暂停。",
+                "請等待所有通話結束。若音訊仍處於暫停狀態，請先在 iPhone 上確認通話已結束，再到「設定」→「手機」中手動解除暫停。")
         }
+        return reason + "\n" + language.select(
+            "Check “Require iPhone to talk” in Settings → Phone. If on and no iPhone is paired, start pairing in MusePad on iPhone, then tap “Find an iPhone” on iPad. If already paired, allow presence on iPhone. For a manual connection, tap “Reconnect” on iPad.",
+            "「設定」→「スマートフォン」で「会話にはiPhoneが必要」を確認してください。オンで未登録の場合は、iPhone版MusePadで登録を始め、iPadで「iPhoneを探す」を選びます。登録済みの場合は、iPhoneで在席確認を許可してください。手動でつなぐにはiPadで「再接続」を選びます。",
+            "请在“设置”→“手机”中检查“对话时必须有 iPhone 在附近”。如果已开启且尚未配对，请在 iPhone 版 MusePad 上开始配对，再在 iPad 上轻点“查找 iPhone”。如果已配对，请在 iPhone 上允许确认在附近。要手动连接，请在 iPad 上轻点“重新连接”。",
+            "請在「設定」→「手機」中檢查「對話時必須有 iPhone 在附近」。若已開啟且尚未配對，請在 iPhone 版 MusePad 上開始配對，再於 iPad 上點一下「尋找 iPhone」。若已配對，請在 iPhone 上允許確認在附近。若要手動連線，請於 iPad 上點一下「重新連線」。")
+    }
+
+    func chatPermission() throws -> () -> Bool {
+        guard chatAllowed else { throw RoomFailure(chatPhoneHelp()) }
         let revision = chatPermissionRevision
         return { [weak self] in self?.chatAllowed == true && self?.chatPermissionRevision == revision }
     }

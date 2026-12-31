@@ -50,6 +50,10 @@ private extension MeterOption {
         }
     }
 
+    func canOpenSettings(for authorization: CBManagerAuthorization, in phone: MusePhone) -> Bool {
+        phone.canConfigure && authorization == .denied && visibleFailure(for: authorization)?.offersSettings == true
+    }
+
     func dismiss() {
         visit = UUID()
         task?.cancel()

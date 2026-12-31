@@ -67,9 +67,13 @@ struct TalkPane: View {
                 } else if let destination = room.draftDestination {
                     TextTurn(destination: destination).id(destination)
                 } else if !bus.chatAllowed {
-                    Text(cabinText("Reconnect the required phone to send messages.",
-                                   "メッセージを送るには、指定したスマートフォンを再接続してください。", "请重新连接所需的手机以发送消息。", "請重新連接所需的手機以傳送訊息。"))
-                        .font(.callout)
+                    ScrollView {
+                        Text(bus.chatPhoneHelp())
+                            .font(.callout)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityIdentifier("chat.phoneHelp")
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
                 }
             }
         }

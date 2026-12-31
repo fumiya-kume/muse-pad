@@ -158,12 +158,15 @@ extension MusicPresentation {
     private var echoes = MusicEchoes()
     private var conversation = UUID()
     private var queueUntil = 0.0
-    private var phoneActive = false
+    @Published private var phoneActive = false
     private var pause: MusicPauseReceipt?
     private var resume: Task<Void, Never>?
     private var resumeSafety = MusicResumeSafety()
     private var source: String { usesLocal ? "MusePad" : "iPad Music" }
     @Published private var local: LocalMusicPlayer?
+    @Published private var reviewState = LocalMusicReviewState()
+    var selectionInterrupted: Bool { reviewState.interrupted }
+    var needsLocalTouch: Bool { local?.intent.requiresTouch == true && local?.failed == false }
     @Published private(set) var preparingLocal = false
     private var preparation: Task<Void, Never>?
     var usesLocal: Bool { local != nil }
@@ -480,7 +483,8 @@ extension MusicPresentation {
 
     func clear() {
         cancelConnection()
-        cancelPreparation()
+        cancelPreparation(interrupted: false)
+        reviewState = LocalMusicReviewState()
         local?.close()
         local = nil
         player = nil
@@ -534,7 +538,8 @@ extension MusicPresentation {
                  "请选择此 iPad 上可用的音乐。", "請選擇此 iPad 上可用的音樂。")
             return
         }
-        cancelPreparation()
+        cancelPreparation(interrupted: false)
+        reviewState = LocalMusicReviewState()
         if let local {
             local.close()
             self.local = nil
@@ -578,8 +583,8 @@ extension MusicPresentation {
         if state != newState { state = newState }
         if bus.player == nil {
             bus.player = { [weak self] in
-                guard let self, self.media?.bus != nil else { return AnyView(EmptyView()) }
-                return AnyView(MusicCard(deck: self))
+                guard let self, let media = self.media, media.bus != nil else { return AnyView(EmptyView()) }
+                return AnyView(MusicCard(deck: self, media: media))
             }
         }
         let nowPlaying = song
@@ -710,6 +715,10 @@ extension MusicPresentation {
         Task { @MainActor [weak self] in
             guard let self, let media = self.media, self.hasCurrentOwner, media.generation == generation,
                   self.revision == queue, self.local?.intent.actionSession == session else { return }
+            if self.usesLocal, command != "media.pause", let reason = self.localPlaybackRestriction {
+                media.bus?.notify(reason.message())
+                return
+            }
             if let choice {
                 let visible = self.showingQueue && self.canList && media.now < self.queueUntil &&
                     media.bus?.selectedWidget == NativeCard.player
@@ -718,6 +727,11 @@ extension MusicPresentation {
             }
             do { _ = try await self.perform(command, input: choice.map { ["index": $0.number] } ?? [:], origin: .touch) }
             catch {
+                guard self.hasCurrentOwner, media.generation == generation, self.revision == queue else { return }
+                if self.usesLocal, let reason = self.localPlaybackRestriction {
+                    media.bus?.notify(reason.message())
+                    return
+                }
                 self.media?.bus?.notify(cabinText("Music control unavailable. Check the queue.",
                                                 "ミュージックを操作できません。再生リストを確認してください。",
                  "无法控制音乐。请检查播放队列。", "無法控制音樂。請檢查播放佇列。"))
@@ -880,20 +894,54 @@ extension MusicPresentation {
 // MARK: - Owner-selected in-app playback
 
 extension MusicDeck {
-    private var localAllowed: Bool {
-        guard authorized, let media, let bus = media.bus else { return false }
-        let state = media.conditions
-        return !state.manualRest && !state.phoneBusy && !bus.phoneBusy && !phoneActive &&
-            !media.interrupted && !bus.trainingVisible && state.presenceAllowed && bus.presenceAllowed
+    private func restriction(settings: Bool) -> LocalMusicRestriction? {
+        guard authorized, let media, let bus = media.bus else { return .access }
+        return LocalMusicRestriction.current(on: bus, phoneActive: phoneActive,
+                                             interrupted: media.interrupted, settings: settings)
     }
 
-    private func canSelect(owner: UUID) -> Bool {
-        guard localAllowed, let media, media.generation == owner else { return false }
-        let state = media.conditions
-        return state.modal && state.authorized && !state.pendingDecision && !state.autoRest
+    private var localAllowed: Bool { restriction(settings: false) == nil }
+
+    var localPlaybackRestriction: LocalMusicRestriction? {
+        restriction(settings: false) ?? (musicAppActive ? .systemMusic : nil)
     }
 
-    func cancelPreparation() {
+    var localCardRestriction: LocalMusicRestriction? {
+        // Keep an explicit pause available. During a phone call a deliberate
+        // touch on the card can still cancel our pending automatic resume.
+        guard usesLocal, !offersPause, pause == nil else { return nil }
+        return localPlaybackRestriction
+    }
+
+    var localReturnRestriction: LocalMusicRestriction? {
+        restriction(settings: true) ?? (player == nil ? .access : nil)
+    }
+
+    var localChoiceRestriction: LocalMusicRestriction? {
+        localReturnRestriction ?? (musicAppActive ? .systemMusic : nil)
+    }
+
+    func beginLocalReview() -> LocalMusicReview? {
+        guard !preparingLocal, localChoiceRestriction == nil, let media, let bus = media.bus else { return nil }
+        return reviewState.begin(generation: media.generation, presence: bus.chatPermissionRevision)
+    }
+
+    func reviewing(_ review: LocalMusicReview) -> Bool {
+        guard reviewState.current == review, let media, review.matches(media) else { return false }
+        return localChoiceRestriction == nil
+    }
+
+    func validateLocalReview() {
+        if let review = reviewState.current, !reviewing(review) { cancelPreparation() }
+    }
+
+    func finishReview(_ review: LocalMusicReview, interrupted: Bool = false) {
+        guard reviewState.current == review else { return }
+        reviewState.finish(review, interrupted: interrupted)
+    }
+
+    func cancelPreparation(interrupted: Bool = true) {
+        if let review = reviewState.current { finishReview(review, interrupted: interrupted) }
         guard preparingLocal else { return }
         preparation?.cancel()
         preparation = nil
@@ -929,13 +977,11 @@ extension MusicDeck {
     /// The picker is the sole source of items. Validate the whole selection
     /// before stopping the existing player. A failed or cancelled preparation
     /// cannot partially replace a queue or later take over the audio session.
-    func chooseLocal(_ selection: MPMediaItemCollection, owner: UUID,
+    func chooseLocal(_ selection: MPMediaItemCollection, review: LocalMusicReview,
                      stillOpen: @escaping @MainActor () -> Bool) {
-        guard !preparingLocal, canSelect(owner: owner), stillOpen(), !selection.items.isEmpty else { return }
-        guard !musicAppActive else {
-            accessProblem = cabinText("Pause Music before starting playback in MusePad.",
-                "MusePad内で再生するには、先にミュージックを一時停止してください。",
-                "请先暂停“音乐”，再在 MusePad 中播放。", "請先暫停「音樂」，再於 MusePad 中播放。")
+        guard !preparingLocal else { return }
+        guard reviewing(review), stillOpen(), !selection.items.isEmpty else {
+            finishReview(review, interrupted: true)
             return
         }
         let queue = revision
@@ -946,14 +992,17 @@ extension MusicDeck {
         preparation = Task { @MainActor [weak self] in
             defer {
                 if !Task.isCancelled {
+                    // A lost output, owner decision or expired presence can
+                    // invalidate a check even without a cancellation event.
+                    self?.finishReview(review, interrupted: true)
                     self?.preparation = nil
                     self?.preparingLocal = false
                 }
             }
             @MainActor func current() -> Bool {
                 guard !Task.isCancelled, let self else { return false }
-                return self.revision == queue && self.canSelect(owner: owner) && stillOpen() &&
-                    !self.musicAppActive && self.media?.device.outputPorts == output
+                return self.revision == queue && self.reviewing(review) && stillOpen() &&
+                    self.media?.device.outputPorts == output
             }
             do {
                 var assets: [LocalMusicAsset] = []
@@ -968,12 +1017,16 @@ extension MusicDeck {
                     self.finished(source)
                 }
                 try source.play(index: 0, item: first, device: media.device, touch: true)
+                self.finishReview(review)
                 self.local?.close()
                 self.resetSelection(with: items)
                 self.local = source
                 self.refresh()
             } catch {
-                if current() { self?.reportUnavailable() }
+                if current() {
+                    self?.finishReview(review)
+                    self?.reportUnavailable()
+                }
             }
         }
     }
@@ -981,8 +1034,9 @@ extension MusicDeck {
     /// Returning to Music is a separate owner action. Never start it or
     /// replace its queue, even when our local selection became unplayable.
     func showMusicApp(owner: UUID) {
-        guard canSelect(owner: owner), let local, player != nil else { return }
-        cancelPreparation()
+        guard media?.generation == owner, localReturnRestriction == nil, let local else { return }
+        cancelPreparation(interrupted: false)
+        reviewState = LocalMusicReviewState()
         local.close()
         self.local = nil
         // Music exposes its current item, not a verifiable system queue.

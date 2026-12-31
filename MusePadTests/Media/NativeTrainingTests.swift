@@ -116,6 +116,34 @@ import XCTest
 }
 
 extension TrainerTests {
+    @MainActor func testSelectingApprovedDetectorIgnoresOnlyTheSpeechRetryDeadline() throws {
+        let room = TrainingRoom()
+        defer { room.clear() }
+        let bus = room.bus
+        let media = room.media
+        let sample = try enrollmentFixture()
+        let checked = try TrainedWakeProfile.validated(sample.file, label: sample.label, recordings: sample.recordings)
+        media.choices.trained = ApprovedWake(label: sample.label, bytes: sample.file, digest: checked.digest)
+        media.choices.enabled = true
+        media.recognitionFailures = 5
+        media.speechRetryAfter = media.now + 60
+        bus.conditions.modal = true
+        bus.trainingSettingsAccess = { [weak bus] in
+            guard let bus else { return nil }
+            return TrainingReviewAccess(bus, locallyUnlocked: true)
+        }
+        media.selectTrained()
+        XCTAssertEqual(media.choices.method, .trained)
+        XCTAssertEqual(media.recognitionFailures, 0)
+        XCTAssertFalse(media.eligibleForStandby(microphoneGranted: true))
+        bus.conditions.modal = false
+        XCTAssertTrue(media.eligibleForStandby(microphoneGranted: true))
+        XCTAssertFalse(media.eligibleForStandby(microphoneGranted: false))
+        media.blockedUntil = media.now + 60
+        XCTAssertFalse(media.eligibleForStandby(microphoneGranted: true))
+        XCTAssertFalse(media.device.installed || bus.media.wakeListening)
+    }
+
     @MainActor func testRegistrationUsesTheCurrentOwnerChatAndRetainedSet() async throws {
         let room = TrainingRoom()
         defer { room.clear() }

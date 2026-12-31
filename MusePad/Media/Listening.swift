@@ -14,6 +14,67 @@ enum WakeCapture {
 }
 
 #if os(iOS)
+enum SpeechWarning: CaseIterable {
+    case permission, unavailable, paused
+
+    var message: String {
+        switch self {
+        case .permission:
+            return cabinText("Allow Speech Recognition in Settings or try local practice.",
+                             "設定で音声認識を許可するか、このiPadだけで練習できます。",
+                             "请在设置中允许语音识别，或在设备上练习。", "請在設定中允許語音辨識，或在裝置上練習。")
+        case .unavailable:
+            return cabinText("On-device speech unavailable. Tap to talk or practice a phrase.",
+                             "音声認識が利用できません。タップか端末内の練習をご利用ください。",
+                             "设备端语音识别不可用。请轻点发起对话，或练习唤醒短语。",
+                             "裝置端語音辨識無法使用。請點一下開始對話，或練習喚醒詞。")
+        case .paused:
+            return cabinText("Listening paused. Check permissions and microphone, then retry.",
+                             "待ち受けを停止しました。マイクと権限を確認して再試行してください。",
+                             "聆听已暂停。请检查权限和麦克风后重试。", "聆聽已暫停。請檢查權限和麥克風後重試。")
+        }
+    }
+}
+
+enum PrivateTestRestriction: CaseIterable {
+    case microphoneLocked, permission, inputUnavailable, phone, call, waiting, unavailable
+
+    func message(in language: CabinLanguage = .current) -> String {
+        switch self {
+        case .microphoneLocked:
+            return language.select("The microphone is locked. To test, turn off Lock microphone in Settings.",
+                                   "マイクがロックされています。テストするには設定の「マイクをロック」をオフにしてください。",
+                                   "麦克风已锁定。要测试，请在设置中关闭“锁定麦克风”。",
+                                   "麥克風已鎖定。若要測試，請在設定中關閉「鎖定麥克風」。")
+        case .permission:
+            return language.select("To test, allow Microphone for MusePad in iPad Settings.",
+                                   "テストするには、iPadの設定でMusePadにマイクの使用を許可してください。",
+                                   "要测试，请在 iPad 设置中允许 MusePad 使用麦克风。",
+                                   "若要測試，請在 iPad 設定中允許 MusePad 使用麥克風。")
+        case .inputUnavailable:
+            return language.select("Check the iPad microphone and try again when audio is available.",
+                                   "テストできません。iPadのマイクを確認し、音声が使えるようになったら再度お試しください。",
+                                   "无法测试。请检查 iPad 麦克风，待音频可用后重试。",
+                                   "無法測試。請檢查 iPad 麥克風，待音訊可用後再試。")
+        case .phone:
+            return language.select("Testing is unavailable. Check Settings → Phone. If an iPhone is required, pair or reconnect it.",
+                                   "テストできません。設定の「スマートフォン」を確認し、iPhoneが必須の場合は登録または再接続してください。",
+                                   "无法测试。请查看“设置”中的“手机”。如需 iPhone，请配对或重新连接。",
+                                   "無法測試。請查看「設定」中的「手機」。若需要 iPhone，請配對或重新連線。")
+        case .call:
+            return language.select("Try the test after the call ends.", "通話が終わってからテストしてください。",
+                                   "请在通话结束后测试。", "請在通話結束後測試。")
+        case .waiting:
+            return language.select("Checking permissions. Wait before testing.", "許可の確認が終わってからテストしてください。",
+                                   "正在检查权限。请稍后测试。", "正在檢查權限。請稍後測試。")
+        case .unavailable:
+            return language.select("Testing is unavailable. Return to the room and reopen these settings.",
+                                   "テストできません。部屋に戻り、もう一度この設定を開いてください。",
+                                   "无法测试。请返回房间并重新打开此设置。", "無法測試。請返回房間並重新開啟此設定。")
+        }
+    }
+}
+
 /// The Apple recognizer can finish a request after a conversation change.
 /// Keep only the identity of its permissions, never a copy of its audio.
 @MainActor struct TextWakeAdmission {
@@ -114,9 +175,7 @@ extension MuseMedia {
                 let granted = await AppleListener.permission()
                 guard let self, !Task.isCancelled, permissionID == ticket, self.owner == scope, self.hasCurrentOwner else { return }
                 guard granted else {
-                    self.permissionError(cabinText("Allow Speech Recognition in Settings or try local practice.",
-                                                   "設定で音声認識を許可するか、このiPadだけで練習できます。",
-                 "请在设置中允许语音识别，或在设备上练习。", "請在設定中允許語音辨識，或在裝置上練習。"))
+                    self.permissionError(SpeechWarning.permission.message)
                     return
                 }
             }
@@ -168,14 +227,14 @@ extension MuseMedia {
             } else {
                 let custom = self.choices.method == .text ? self.choices.personalText : nil
                 guard AppleListener.supported(personal: custom) else {
-                    self.permissionError(cabinText("On-device recognition unavailable. Tap to talk or use local practice.",
-                                                   "端末内の音声認識を利用できません。タップか端末内の練習をご利用ください。",
-                 "设备端识别不可用。请轻点发起对话，或在设备上练习。", "裝置端辨識無法使用。請點一下開始對話，或在裝置上練習。"))
+                    self.permissionError(SpeechWarning.unavailable.message)
                     return
                 }
             }
+            var updated = self.choices
+            updated.enabled = true
+            guard self.save(updated, localDecision: true) else { return }
             self.recognitionFailures = 0
-            self.edit { $0.enabled = true }
             self.refreshStandby()
         }
     }
@@ -193,9 +252,7 @@ extension MuseMedia {
         requestAccess(microphone: false, transcription: true) { [weak self] in
             guard let self, self.conditions.authorized else { return }
             guard AppleListener.supported(personal: name) else {
-                self.warning = cabinText("On-device recognition unavailable. Tap to talk or try local practice.",
-                                         "端末内の音声認識が利用できません。タップか端末内の練習をご利用ください。",
-                 "设备端识别不可用。请轻点发起对话，或在设备上练习。", "裝置端辨識無法使用。請點一下開始對話，或在裝置上練習。")
+                self.warning = SpeechWarning.unavailable.message
                 return
             }
             var replacement = self.choices
@@ -243,9 +300,7 @@ extension MuseMedia {
                 let custom = choices.method == .text ? choices.personalText : nil
                 guard AppleListener.supported(personal: custom) else {
                     recognitionFailures = 5
-                    warning = cabinText("On-device speech unavailable. Tap to talk or practice a phrase.",
-                                        "音声認識が利用できません。タップか端末内の練習をご利用ください。",
-                 "设备端语音识别不可用。请轻点发起对话，或练习唤醒短语。", "裝置端語音辨識無法使用。請點一下開始對話，或練習喚醒詞。")
+                    warning = SpeechWarning.unavailable.message
                     return
                 }
                 let admission = TextWakeAdmission(self)
@@ -299,11 +354,9 @@ extension MuseMedia {
 
     private func recognitionFailed() {
         recognitionFailures += 1
-        blockedUntil = now + min(60, pow(2.0, Double(recognitionFailures)))
+        speechRetryAfter = now + min(60, pow(2.0, Double(recognitionFailures)))
         if recognitionFailures >= 5 {
-            permissionError(cabinText("Listening paused. Check permissions and microphone, then retry.",
-                                      "待ち受けを停止しました。マイクと権限を確認して再試行してください。",
-                 "聆听已暂停。请检查权限和麦克风后重试。", "聆聽已暫停。請檢查權限和麥克風後重試。"))
+            permissionError(SpeechWarning.paused.message)
         }
     }
 
@@ -509,10 +562,30 @@ extension MuseMedia {
             cancelPractice()
         }
     }
+    var privateTestRestriction: PrivateTestRestriction? {
+        privateTestRestriction(microphoneDenied: DeviceAudio.microphoneDenied)
+    }
+
+    func privateTestRestriction(microphoneDenied: Bool) -> PrivateTestRestriction? {
+        guard !testing else { return nil } // Stop must remain available.
+        guard hasCurrentOwner, let bus else { return .unavailable }
+        if conditions.muted { return .microphoneLocked }
+        if call != nil || conditions.phoneBusy || bus.phoneBusy || conditions.preserveCall { return .call }
+        if interrupted || systemMuted { return .inputUnavailable }
+        if !bus.chatAllowed { return .phone }
+        if permissionWaiting { return .waiting }
+        if microphoneDenied { return .permission }
+        guard canPractice, practice == nil, !practicing, !recordingNote, !bus.phoneCardVisible,
+              choices.profile?.valid == true else { return .unavailable }
+        return nil
+    }
+
     func tryOffline() {
-        guard canPractice, practice == nil, let profile = choices.profile, profile.valid else { return }
+        guard !testing, practice == nil else { return }
+        practiceHint = ""
+        guard privateTestRestriction == nil, let profile = choices.profile else { return }
         requestAccess(microphone: true, transcription: false) { [weak self] in
-            guard let self, self.canPractice else { return }
+            guard let self, !self.testing, self.privateTestRestriction == nil, self.choices.profile == profile else { return }
             do {
                 self.scanner = OfflineListener(profile: profile, sensitivity: self.sensitivity)
                 try self.capture(WakeCapture.privateTest.purpose)
@@ -533,10 +606,10 @@ extension MuseMedia {
             device.stop()
             scanner = nil
             testing = false
-            practiceHint = matched ? cabinText("Matched locally", "端末内で一致しました",
-                 "已在设备上匹配", "已在裝置上比對成功")
-                                   : cabinText("No match", "一致しませんでした",
-                 "未匹配", "未符合")
+            practiceHint = matched ? cabinText("The last private test matched.", "前回の端末内テストでは一致しました",
+                                               "上次设备端测试匹配成功", "上次裝置端測試比對成功")
+                                   : cabinText("The last private test did not match.", "前回の端末内テストでは一致しませんでした",
+                                               "上次设备端测试未匹配", "上次裝置端測試未符合")
         }
     }
 

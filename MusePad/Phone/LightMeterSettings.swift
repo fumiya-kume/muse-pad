@@ -4,6 +4,15 @@ import SwiftUI
 import UIKit
 
 extension MeterIssue {
+    func settingsDelay(duringCall: Bool, in language: CabinLanguage = .current) -> String? {
+        guard offersSettings, duringCall else { return nil }
+        return language.select(
+            "Bluetooth access was denied. You can open iPad Settings here after all calls end. If audio stays paused, check your iPhone before manually releasing the pause in Phone settings.",
+            "Bluetoothの使用が許可されていません。すべての通話が終わると、ここからiPadの設定を開けます。音声の一時停止が続く場合は、iPhoneで終話を確認してから「スマートフォン」で手動で解除してください。",
+            "未获准使用蓝牙。所有通话结束后，才能从这里打开 iPad 设置。如果音频仍处于暂停状态，请先在 iPhone 上确认通话已结束，再到“手机”设置中手动解除暂停。",
+            "未獲准使用藍牙。所有通話結束後，才能從這裡開啟 iPad 設定。若音訊仍處於暫停狀態，請先在 iPhone 上確認通話已結束，再到「手機」設定中手動解除暫停。")
+    }
+
     var explanation: String {
         switch self {
         case .bluetooth(let issue):
@@ -147,15 +156,17 @@ struct LightMeterSettings: View {
                                    "找不到相符的裝置。請輸入部分裝置名稱或清除篩選條件，再重新搜尋。"))
                         .font(.footnote)
                 } else {
-                    Text(failure.explanation).font(.footnote)
+                    Text(failure.settingsDelay(duringCall: phone.callInProgress) ?? failure.explanation)
+                        .font(.footnote)
                 }
                 if failure.offersSettings {
                     Button(cabinText("Open iPad Settings", "iPadの設定を開く", "打开 iPad 设置", "開啟 iPad 設定")) {
-                        guard phone.canConfigure, CBManager.authorization == .denied,
-                              meter.visibleFailure(for: .denied) == failure,
+                        guard meter.canOpenSettings(for: CBManager.authorization, in: phone),
                               let url = URL(string: UIApplication.openSettingsURLString) else { return }
                         openURL(url)
                     }
+                    .disabled(!meter.canOpenSettings(for: CBManager.authorization, in: phone))
+                    .accessibilityIdentifier("meter.openSettings")
                 }
             }
         } header: {
