@@ -166,7 +166,7 @@ extension MusicPresentation {
     @Published private var local: LocalMusicPlayer?
     @Published private var reviewState = LocalMusicReviewState()
     var selectionInterrupted: Bool { reviewState.interrupted }
-    var needsLocalTouch: Bool { local?.intent.requiresTouch == true }
+    var needsLocalTouch: Bool { local?.intent.requiresTouch == true && local?.failed == false }
     @Published private(set) var preparingLocal = false
     private var preparation: Task<Void, Never>?
     var usesLocal: Bool { local != nil }
@@ -538,7 +538,8 @@ extension MusicPresentation {
                  "请选择此 iPad 上可用的音乐。", "請選擇此 iPad 上可用的音樂。")
             return
         }
-        cancelPreparation()
+        cancelPreparation(interrupted: false)
+        reviewState = LocalMusicReviewState()
         if let local {
             local.close()
             self.local = nil
@@ -903,6 +904,13 @@ extension MusicDeck {
 
     var localPlaybackRestriction: LocalMusicRestriction? {
         restriction(settings: false) ?? (musicAppActive ? .systemMusic : nil)
+    }
+
+    var localCardRestriction: LocalMusicRestriction? {
+        // Keep an explicit pause available. During a phone call a deliberate
+        // touch on the card can still cancel our pending automatic resume.
+        guard usesLocal, !offersPause, pause == nil else { return nil }
+        return localPlaybackRestriction
     }
 
     var localReturnRestriction: LocalMusicRestriction? {

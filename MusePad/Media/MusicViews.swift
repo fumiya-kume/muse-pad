@@ -243,7 +243,7 @@ struct MusicSettings: View {
             if deck.usesLocal {
                 Text(cabinText("Current player · MusePad", "現在の再生元・MusePad",
                                "当前播放器 · MusePad", "目前的播放器 · MusePad"))
-                if deck.needsLocalTouch {
+                if deck.needsLocalTouch, restriction == nil {
                     Text(LocalMusicRestriction.manualResume()).fixedSize(horizontal: false, vertical: true)
                 }
                 Button(cabinText("Stop in MusePad and show Music", "MusePad内の再生を終了し、ミュージックを表示",
@@ -369,10 +369,7 @@ struct MusicCard: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .accessibilityLabel(cabinText("No song selected", "曲が選択されていません", "尚未选曲", "尚未選曲"))
-            } else if deck.usesLocal, !deck.offersPause, let restriction = deck.localPlaybackRestriction,
-                      restriction != .call, restriction != .audio {
-                // During a call or audio interruption a deliberate card touch
-                // can still cancel a pending resume, so keep those controls.
+            } else if let restriction = deck.localCardRestriction {
                 ScrollView {
                     Text(restriction.message()).font(.callout).fixedSize(horizontal: false, vertical: true)
                 }

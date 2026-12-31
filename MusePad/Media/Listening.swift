@@ -57,10 +57,10 @@ enum PrivateTestRestriction: CaseIterable {
                                    "无法测试。请检查 iPad 麦克风，待音频可用后重试。",
                                    "無法測試。請檢查 iPad 麥克風，待音訊可用後再試。")
         case .phone:
-            return language.select("Testing is unavailable. Check Settings → Phone and reconnect your iPhone if required.",
-                                   "テストできません。設定の「スマートフォン」を確認し、iPhoneが必須の場合は再接続してください。",
-                                   "无法测试。请查看“设置”中的“手机”，如需 iPhone，请重新连接。",
-                                   "無法測試。請查看「設定」中的「手機」，若需要 iPhone，請重新連接。")
+            return language.select("Testing is unavailable. Check Settings → Phone. If an iPhone is required, pair or reconnect it.",
+                                   "テストできません。設定の「スマートフォン」を確認し、iPhoneが必須の場合は登録または再接続してください。",
+                                   "无法测试。请查看“设置”中的“手机”。如需 iPhone，请配对或重新连接。",
+                                   "無法測試。請查看「設定」中的「手機」。若需要 iPhone，請配對或重新連線。")
         case .call:
             return language.select("Try the test after the call ends.", "通話が終わってからテストしてください。",
                                    "请在通话结束后测试。", "請在通話結束後測試。")

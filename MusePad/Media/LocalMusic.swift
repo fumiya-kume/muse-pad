@@ -108,10 +108,10 @@ enum LocalMusicRestriction: CaseIterable {
             return language.select("Check Music access in Settings.", "設定でミュージックへのアクセスを確認してください。",
                                    "请在设置中检查音乐访问权限。", "請在設定中檢查音樂取用權限。")
         case .phone:
-            return language.select("MusePad playback is unavailable. Check Settings → Phone and reconnect your iPhone if required.",
-                                   "MusePad内で再生できません。設定の「スマートフォン」を確認し、iPhoneが必須の場合は再接続してください。",
-                                   "无法在 MusePad 中播放。请查看“设置”中的“手机”，如需 iPhone，请重新连接。",
-                                   "無法在 MusePad 中播放。請查看「設定」中的「手機」，若需要 iPhone，請重新連接。")
+            return language.select("MusePad playback is unavailable. Check Settings → Phone. If an iPhone is required, pair or reconnect it.",
+                                   "MusePad内で再生できません。設定の「スマートフォン」を確認し、iPhoneが必須の場合は登録または再接続してください。",
+                                   "无法在 MusePad 中播放。请查看“设置”中的“手机”。如需 iPhone，请配对或重新连接。",
+                                   "無法在 MusePad 中播放。請查看「設定」中的「手機」。若需要 iPhone，請配對或重新連線。")
         case .call:
             return language.select("Try again after the call ends.", "通話が終わってから再度お試しください。",
                                    "请在通话结束后重试。", "請在通話結束後再試。")
