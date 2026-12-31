@@ -24,7 +24,6 @@ import XCTest
             if original.isLandscape { XCUIDevice.shared.orientation = original }
         }
         try openReminders(checkGuide: true)
-        try checkOff("timer")
         try checkOff("preparation")
         try checkOff("release")
         try expectHour(3)
@@ -38,7 +37,10 @@ import XCTest
                     app.terminate()
                     try openReminders(checkGuide: false)
                     try reveal(picker, "Recover saved hour")
-                    if selected(4) { try choose(3, from: 4) }
+                    guard stableTapTarget("Recover saved hour", within: 8, observe: {
+                        self.selectedFrame(3) ?? self.selectedFrame(4)
+                    }) else { throw failure("No saved hour to restore") }
+                    if selectedFrame(4) != nil { try choose(3, from: 4) }
                     try expectHour(3)
                     try checkOff("release")
                     try noPrompt()
@@ -105,12 +107,16 @@ import XCTest
                 }
             }
         }
-        let link = control("settings.reminders")
-        try reveal(link, "Local reminders")
-        try tap(link, "Local reminders")
-        guard app.switches.matching(identifier: "reminders.timer").firstMatch.waitForExistence(timeout: 8)
-        else { throw failure("Local reminders page") }
+        let link = app.buttons["settings.reminders"]
+        let viewport = try reveal(link, "Local reminders")
+        try tap(link, "Local reminders", inside: viewport)
+        // Prove that navigation succeeded independently of how this OS
+        // exposes a Form's Toggle. One tap must open the destination.
+        let page = app.descendants(matching: .any).matching(identifier: "reminders.explanation").firstMatch
+        guard page.waitForExistence(timeout: 8) else { throw failure("Local reminders page") }
+        try reveal(page, "Reminder privacy explanation")
         try noPrompt()
+        try checkOff("timer")
     }
 
     private func noPrompt() throws {
@@ -120,41 +126,52 @@ import XCTest
     }
 
     private func checkOff(_ name: String) throws {
-        let item = app.switches.matching(identifier: "reminders." + name).firstMatch
-        try reveal(item, name)
-        guard let state = try? item.snapshot() else { throw failure("Missing switch " + name) }
+        let id = "reminders." + name
+        let row = app.descendants(matching: .any).matching(identifier: id).firstMatch
+        let viewport = try reveal(row, name)
+        // SwiftUI can put the identifier on the form row or on the switch.
+        // Read the real switch, including when it has a valueless wrapper.
+        let named = app.switches.matching(identifier: id).firstMatch
+        let item = named.exists ? named : row.switches.firstMatch
+        guard item.exists, let outer = try? item.snapshot() else { throw failure("Missing switch " + name) }
+        let outerValue = outer.value as? String ?? (outer.value as? NSNumber)?.stringValue ?? ""
+        let control = outerValue.isEmpty ? item.switches.firstMatch : item
+        guard control.exists, let state = try? control.snapshot(),
+              !state.frame.isEmpty, viewport.contains(state.frame) else {
+            throw failure("Missing visible switch " + name)
+        }
         let value = state.value as? String ?? (state.value as? NSNumber)?.stringValue
+        print("MusePad reminder switch", name, state.frame, "enabled", state.isEnabled, "off", value == "0")
         guard value == "0" else { throw failure("Reminder must remain off: " + name) }
         if name == "preparation" && state.isEnabled { throw failure("Widget preparation requires pairing") }
     }
 
-    private func control(_ name: String) -> XCUIElement {
-        let button = app.buttons.matching(identifier: name).firstMatch
-        if button.exists { return button }
-        return app.descendants(matching: .any).matching(identifier: name).firstMatch
-    }
-
-    private var picker: XCUIElement { control("reminders.hour") }
+    private var picker: XCUIElement { app.buttons["reminders.hour"] }
 
     private func displays(_ hour: Int, in text: String) -> Bool {
         guard !text.contains("午後"), !text.uppercased().contains("PM") else { return false }
         return text.range(of: "(?<![0-9])0?\(hour):00(?![0-9])", options: .regularExpression) != nil
     }
 
-    private func selected(_ hour: Int) -> Bool {
+    private func selectedFrame(_ hour: Int) -> CGRect? {
         let item = picker
-        guard item.exists, let row = try? item.snapshot(), item.isHittable else { return false }
-        if displays(hour, in: row.label + " " + (row.value as? String ?? "")) { return true }
-        // Some OS versions expose the visible time as a child of the link.
-        return item.staticTexts.allElementsBoundByIndex.contains { label in
+        guard item.exists, let row = try? item.snapshot(), item.isHittable else { return nil }
+        if displays(hour, in: row.label + " " + (row.value as? String ?? "")) { return row.frame }
+        // Some OS versions expose the visible time as a child of the button.
+        let visible = item.staticTexts.allElementsBoundByIndex.contains { label in
             guard let text = try? label.snapshot() else { return false }
             return !text.frame.isEmpty && row.frame.contains(text.frame) && displays(hour, in: text.label)
         }
+        return visible ? row.frame : nil
     }
 
     private func expectHour(_ hour: Int) throws {
         try reveal(picker, "Local hour \(hour)")
-        guard selected(hour) else { throw failure("Expected \(hour):00 in the reminder row") }
+        // During a pop the list may already be gone before the underlying
+        // form has settled and exposes the newly saved value.
+        guard stableTapTarget("Saved hour \(hour)", within: 8, observe: {
+            self.selectedFrame(hour)
+        }) else { throw failure("Expected \(hour):00 in the reminder row") }
     }
 
     private func choose(_ hour: Int, from previous: Int) throws {
@@ -167,9 +184,9 @@ import XCTest
         guard current.isSelected, displays(previous, in: current.label) else {
             throw failure("Expected checkmark at \(previous):00")
         }
-        try reveal(option, "Hour \(hour)")
+        let viewport = try reveal(option, "Hour \(hour)")
         guard !option.isSelected, displays(hour, in: option.label) else { throw failure("Wrong hour choice") }
-        try tap(option, "Hour \(hour)")
+        try tap(option, "Hour \(hour)", inside: viewport)
         let deadline = ContinuousClock.now.advanced(by: .seconds(8))
         while option.exists && ContinuousClock.now < deadline {
             RunLoop.current.run(until: Date().addingTimeInterval(0.15))
@@ -179,9 +196,10 @@ import XCTest
         try noPrompt()
     }
 
-    private func tap(_ item: XCUIElement, _ name: String) throws {
+    private func tap(_ item: XCUIElement, _ name: String, inside viewport: CGRect? = nil) throws {
         guard stableTapTarget(name, within: 8, observe: {
             guard item.exists, let state = try? item.snapshot(), state.isEnabled, item.isHittable else { return nil }
+            if let viewport, !viewport.contains(state.frame) { return nil }
             return state.frame
         }) else { throw failure(name) }
         print("MusePad reminder tap", name, item.frame)
@@ -190,7 +208,8 @@ import XCTest
 
     /// Scroll inside the sheet. Wait for each drag to stop so a short form
     /// row cannot pass above the toolbar while the next query is in flight.
-    private func reveal(_ item: XCUIElement, _ name: String) throws {
+    @discardableResult
+    private func reveal(_ item: XCUIElement, _ name: String) throws -> CGRect {
         let forms = [app.collectionViews.firstMatch, app.tables.firstMatch, app.scrollViews.firstMatch]
         guard let form = forms.first(where: { $0.exists && !$0.frame.isEmpty }) else { throw failure(name) }
         let window = app.frame
@@ -206,7 +225,7 @@ import XCTest
         let lower = origin.withOffset(CGVector(dx: x, dy: y + visible.height * 0.73))
         for attempt in 0...10 {
             let frame = item.exists ? item.frame : .zero
-            if !frame.isEmpty && visible.contains(frame) { return }
+            if !frame.isEmpty && visible.contains(frame) { return visible }
             guard attempt < 10 else { break }
             let above = !frame.isEmpty && frame.minY < visible.minY
             print("MusePad reminder scroll", name, attempt, above ? "up" : "down", "row", frame, "viewport", visible)
@@ -222,7 +241,7 @@ import XCTest
         print("MusePad reminder failure", name, "app state", app.state.rawValue)
         if app.state == .runningForeground {
             let ids = ["room.settings", "sheet.close", guideID, guideID + ".setup", guideID + ".start", exitID,
-                       "settings.rest", "settings.reminders", "reminders.timer", "reminders.preparation",
+                       "settings.rest", "settings.reminders", "reminders.explanation", "reminders.timer", "reminders.preparation",
                        "reminders.release", "reminders.hour", "reminders.hour.3", "reminders.hour.4"]
             for id in ids {
                 let item = app.descendants(matching: .any).matching(identifier: id).firstMatch

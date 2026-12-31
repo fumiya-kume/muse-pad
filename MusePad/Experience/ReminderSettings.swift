@@ -2,23 +2,68 @@
 import SwiftUI
 import UIKit
 
+private struct ReminderButton<Content: View>: View {
+    let action: () -> Void
+    @ViewBuilder let label: () -> Content
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                label()
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.forward")
+                    .font(.footnote.bold()).foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 struct RoomReminderLink: View {
     @EnvironmentObject private var room: RoomController
+    private let present: (() -> Void)?
+
+    init(present: (() -> Void)? = nil) {
+        self.present = present
+    }
+
+    private var label: some View {
+        Label(ReminderSettings.title, systemImage: "bell")
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+    }
+
     var body: some View {
-        NavigationLink {
-            ReminderSettings(reminders: room.reminders)
-        } label: {
-            Label(ReminderSettings.title, systemImage: "bell")
-                .frame(minHeight: 44)
+        Group {
+            if let present {
+                ReminderButton(action: present) { label }
+            } else {
+                // The update and widget pages own their navigation history.
+                NavigationLink { ReminderSettings(reminders: room.reminders) } label: { label }
+            }
         }
+        .accessibilityLabel(ReminderSettings.title)
         .accessibilityIdentifier("settings.reminders")
     }
 }
 
-private struct ReminderSettings: View {
+struct ReminderSettings: View {
     @ObservedObject var reminders: RoomReminders
     @EnvironmentObject private var room: RoomController
     @Environment(\.openURL) private var openURL
+    @State private var showingHours = false
+
+    init(reminders: RoomReminders) {
+        self.reminders = reminders
+    }
+
     static var title: String { cabinText("Local reminders", "このiPadの通知", "本机提醒", "本機提醒") }
 
     private func toggle(_ kind: RoomReminderKind) -> some View {
@@ -42,6 +87,8 @@ private struct ReminderSettings: View {
                                "アプリを閉じているときに受け取る通知を選べます。ロック画面にも表示される場合があります。ウィジェット名、依頼文、メッセージは含みません。",
                                "选择关闭 MusePad 时接收的提醒。提醒可能显示在锁定屏幕上，不含小组件名称、请求或消息。",
                                "選擇關閉 MusePad 時接收的提醒。提醒可能顯示在鎖定畫面，不含小工具名稱、要求或訊息。"))
+                    .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("reminders.explanation")
                 if reminders.access == .denied {
                     Label(cabinText("Allow notifications in iPad Settings, then return here to choose reminders.",
                                     "iPadの設定で通知を許可し、ここに戻って通知の種類を選んでください。",
@@ -93,17 +140,11 @@ private struct ReminderSettings: View {
             Section {
                 toggle(.release)
                 let hour = ReminderHours.time(reminders.choices.hour)
-                NavigationLink {
-                    ReminderHours(reminders: reminders)
-                } label: {
+                ReminderButton(action: { showingHours = true }) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(ReminderHours.title)
                         Text(verbatim: hour).monospacedDigit().foregroundStyle(.secondary)
                     }
-                    .lineLimit(nil)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                    .contentShape(Rectangle())
                 }
                 .accessibilityLabel(ReminderHours.title)
                 .accessibilityValue(hour)
@@ -115,6 +156,9 @@ private struct ReminderSettings: View {
                                "點一下提醒前往「版本與更新」。提醒不會自動檢查或安裝更新。關閉提醒後仍保留所選時間。"))
             }
         }
+        .navigationDestination(isPresented: $showingHours) {
+            ReminderHours(reminders: reminders, done: { showingHours = false })
+        }
         .navigationTitle(Self.title)
         .onAppear { reminders.synchronize(force: true) }
         .onDisappear { reminders.cancelPrompt() }
@@ -125,7 +169,7 @@ private struct ReminderSettings: View {
 /// the selection unchanged. Only tapping an hour writes the preference.
 private struct ReminderHours: View {
     @ObservedObject var reminders: RoomReminders
-    @Environment(\.dismiss) private var dismiss
+    let done: () -> Void
 
     static var title: String { cabinText("Local time", "通知時刻（現地時間）", "当地时间", "當地時間") }
 
@@ -140,7 +184,7 @@ private struct ReminderHours: View {
                 let time = Self.time(hour)
                 Button {
                     reminders.chooseHour(hour)
-                    dismiss()
+                    done()
                 } label: {
                     HStack {
                         Text(verbatim: time).monospacedDigit()
