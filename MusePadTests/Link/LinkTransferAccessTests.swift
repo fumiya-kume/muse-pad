@@ -266,6 +266,36 @@ extension LinkTransferAccessTests {
         }
     }
 
+    @MainActor func testHiddenPhoneCallExplainsTransferHoldEvenWhenPresenceIsAllowed() throws {
+        for direct in [true, false] {
+            let screen = Screen()
+            let bus = screen.bus
+            let old = try screen.approval(chat: true)
+            XCTAssertNil(LinkTransferPhoneHelp.current(in: bus))
+            if direct { bus.phoneBusy = true }
+            else { bus.conditions.phoneBusy = true }
+            XCTAssertFalse(bus.phoneCardVisible)
+            XCTAssertTrue(bus.chatAllowed)
+            XCTAssertFalse(old.permits())
+            XCTAssertThrowsError(try screen.approval(chat: true))
+            XCTAssertThrowsError(try screen.approval(chat: false))
+            for language in CabinLanguage.allCases {
+                let hold = try XCTUnwrap(LinkTransferPhoneHelp.current(in: bus, language: language))
+                let ended = language.select("all calls have ended", "すべての通話が終わった", "所有通话均已结束", "所有通話均已結束")
+                let manual = language.select("manually resuming audio", "手動で解除", "手动恢复音频", "手動恢復音訊")
+                XCTAssertTrue(hold.contains(ended) && hold.contains(manual))
+                XCTAssertFalse(hold.contains(language.select("Reconnect", "再接続", "重新连接", "重新連線")))
+            }
+            bus.phoneBusy = false
+            bus.conditions.phoneBusy = false
+            XCTAssertNil(LinkTransferPhoneHelp.current(in: bus))
+            XCTAssertFalse(old.permits())
+            XCTAssertTrue(try screen.approval(chat: true).permits())
+            XCTAssertTrue(try screen.approval(chat: false).permits())
+            XCTAssertFalse(bus.link.sending)
+        }
+    }
+
     @MainActor func testUnlockSheetCanDeliverOnlyWhileShowingTheSameSettings() async throws {
         for chat in [true, false] {
             let screen = Screen()

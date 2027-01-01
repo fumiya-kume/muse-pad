@@ -780,6 +780,48 @@ final class RoomReminderServiceTests: XCTestCase {
         }
     }
 
+    @MainActor func testFinishedTimerCannotRearmAfterClockRollbackOrRelaunch() async throws {
+        let name = "MusePadTests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let center = Center()
+        let room = fixture(center, defaults: defaults)
+        defer { room.phaseChanged(.background, protectedData: true) }
+        room.reminders.set(.timer, enabled: true)
+        await waitFor { room.reminders.choices[.timer] != nil && room.reminders.asking == nil }
+        room.closeOverlay()
+        room.timer.start(at: .now)
+        await waitFor { center.scheduled.values.contains { $0.kind == .timer } }
+        let original = try XCTUnwrap(center.scheduled.values.first { $0.kind == .timer })
+        let end = try XCTUnwrap(room.timer.end)
+
+        // Recreate the instant after a backward clock correction. The room
+        // already announced this end and the one-shot request has fired, but
+        // the original deadline now lies ahead of the device's wall clock.
+        room.expired = true
+        center.scheduled[original.id] = nil
+        XCTAssertGreaterThan(end, Date.now)
+        let before = center.reads
+        room.clockChanged()
+        await waitFor { center.reads > before }
+        XCTAssertTrue(room.expired)
+        XCTAssertNil(center.scheduled[original.id])
+        XCTAssertEqual(room.reminders.choices[.timer], original.receipt)
+        room.phaseChanged(.background, protectedData: true)
+
+        let restoredCenter = Center()
+        let reopened = fixture(restoredCenter, defaults: defaults)
+        defer { reopened.phaseChanged(.background, protectedData: true) }
+        reopened.phaseChanged(.active, protectedData: true)
+        await waitFor { restoredCenter.reads > 0 }
+        XCTAssertTrue(reopened.expired)
+        XCTAssertEqual(reopened.timer.end, end)
+        XCTAssertEqual(reopened.timer.seconds(at: .now), 0)
+        XCTAssertNil(restoredCenter.scheduled[original.id])
+        XCTAssertEqual(reopened.reminders.choices[.timer], original.receipt)
+        XCTAssertEqual(restoredCenter.requests, 0)
+    }
+
     @MainActor func testResetTimerReportsAnotherExpiryOnceEvenAtTheSameDeadline() async throws {
         let name = "MusePadTests." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
