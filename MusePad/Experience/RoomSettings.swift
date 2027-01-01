@@ -1,4 +1,5 @@
 #if os(iOS)
+import Combine
 import CoreBluetooth
 import SwiftUI
 import UIKit
@@ -128,7 +129,10 @@ struct RoomSettings: View {
     }
 
     private func pairingLink(_ title: String) -> some View {
-        Button { pairingPage = UUID() } label: {
+        Button {
+            guard !bus.registrationHeldForCall else { return }
+            pairingPage = UUID()
+        } label: {
             HStack {
                 Label(title, systemImage: "link")
                 Spacer()
@@ -136,8 +140,8 @@ struct RoomSettings: View {
                     .accessibilityHidden(true)
             }.contentShape(Rectangle())
         }.buttonStyle(.plain)
+        .disabled(bus.registrationHeldForCall)
     }
-
 
     var body: some View {
         Form {
@@ -164,6 +168,7 @@ struct RoomSettings: View {
                             Text(bus.link.status.caption).foregroundStyle(.secondary).font(.subheadline)
                         }
                     }
+                    if bus.registrationHeldForCall { RegistrationCallHelp() }
                     if room.local {
                         pairingLink(cabinText("Pair Muse", "Museと接続", "配对 Muse", "配對 Muse"))
                             .accessibilityIdentifier("settings.pair")
@@ -405,6 +410,50 @@ private var registrationBusy: String {
               "通話の終了処理や録音が終わってから、もう一度変更を確認してください。", "请等待对话或录音结束，再次确认更改。", "請等候對話或錄音結束後，再次確認更改。")
 }
 
+extension RoomBus {
+    var registrationHeldForCall: Bool { phoneBusy || conditions.phoneBusy || phoneCardVisible }
+}
+
+/// A call can start and end between two screen updates. The old decision
+/// must stay invalid even when the owner returns to the same settings page.
+@MainActor final class RegistrationCallCheck {
+    private var observation: AnyCancellable?
+    private(set) var interrupted = false
+
+    init(_ bus: RoomBus) {
+        observation = bus.$phoneBusy.merge(with: bus.$phoneCardVisible, bus.$conditions.map(\.phoneBusy))
+            .sink { [weak self] active in
+                if active { self?.interrupted = true }
+            }
+    }
+
+    func permits(_ bus: RoomBus) -> Bool { !interrupted && !bus.registrationHeldForCall }
+}
+
+struct RegistrationCallHelp: View {
+    var language: CabinLanguage = .current
+
+    var message: String {
+        let reason = language.select(
+            "During a phone call, you can’t save a token, pair with Muse or change the registration.",
+            "電話の通話中は、トークンの保存、Museとのペアリング、登録の変更ができません。",
+            "电话通话期间，无法保存令牌、与 Muse 配对或更改注册信息。",
+            "電話通話期間，無法儲存權杖、與 Muse 配對或變更註冊資訊。")
+        let retry = language.select(
+            "Then try again. Pairing won’t restart automatically.",
+            "その後、もう一度操作してください。ペアリングは自動で再開しません。",
+            "之后，请再试一次。配对不会自动重新开始。",
+            "之後請再試一次。配對不會自動重新開始。")
+        return [reason, RoomBus.callRecoveryHelp(in: language), retry].joined(separator: "\n")
+    }
+
+    var body: some View {
+        Text(verbatim: message)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("setup.phoneCall")
+    }
+}
+
 private struct RegistrationHelp: View {
     @EnvironmentObject var bus: RoomBus
 
@@ -462,36 +511,50 @@ private struct RegistrationRemoval: View {
     }
     @State private var checking: UUID?
     @State private var review: LinkRegistrationReview?
+    @State private var callCheck: RegistrationCallCheck?
     @State private var confirming = false
     @State private var error: String?
 
     var body: some View {
         Button(role: .destructive) {
-            guard let prepare = bus.reviewRegistration else { return }
+            guard !bus.registrationHeldForCall, let prepare = bus.reviewRegistration else { return }
+            let check = RegistrationCallCheck(bus)
             let attempt = UUID()
             checking = attempt
             error = nil
             Task {
                 defer { if checking == attempt { checking = nil } }
+                guard checking == attempt, check.permits(bus), !Task.isCancelled else { return }
                 do {
                     let choice = try await prepare(request)
-                    guard checking == attempt, !Task.isCancelled else { bus.cancelRegistration(choice); return }
+                    guard checking == attempt, check.permits(bus), !Task.isCancelled else {
+                        bus.cancelRegistration(choice)
+                        return
+                    }
+                    callCheck = check
                     review = choice
                     confirming = true
-                } catch LinkFailure.busy { if checking == attempt { self.error = registrationBusy } }
-                catch { if checking == attempt { self.error = verificationHelp } }
+                } catch LinkFailure.busy {
+                    if checking == attempt, check.permits(bus) { self.error = registrationBusy }
+                } catch {
+                    if checking == attempt, check.permits(bus) { self.error = verificationHelp }
+                }
             }
         } label: {
             Text(buttonName)
         }
-        .disabled(checking != nil || bus.reviewRegistration == nil)
+        .disabled(checking != nil || bus.reviewRegistration == nil || bus.registrationHeldForCall)
         .accessibilityIdentifier(repeatPairing ? "settings.pairAgain" : recovery ? "setup.reviewRecovery" : "settings.reviewRemoval")
-        .alert(question, isPresented: $confirming) {
-            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) { dismiss() }
+        .alert(question, isPresented: $confirming, presenting: review) { choice in
+            Button(cabinText("Cancel", "キャンセル", "取消", "取消"), role: .cancel) {
+                if review == choice { dismiss() }
+            }
             Button(repeatPairing ? cabinText("Reset pairing", "再登録の準備をする", "重置配对", "重設配對") :
                    recovery ? cabinText("Erase registration and data", "登録とデータを消去", "抹掉注册信息和数据", "清除註冊資訊和資料") :
                               cabinText("Remove", "解除", "移除", "移除"), role: .destructive) {
-                guard let choice = review, let erase = bus.unpair else { dismiss(); return }
+                guard choice == review else { return }
+                guard callCheck?.permits(bus) == true, let erase = bus.unpair else { dismiss(); return }
+                callCheck = nil
                 review = nil
                 do { try erase(choice, true) }
                 catch LinkFailure.busy { self.error = registrationBusy }
@@ -500,18 +563,22 @@ private struct RegistrationRemoval: View {
                                            "消去を完了できませんでした。登録情報を再読み込みしてください。", "无法完成移除。请重新检查注册信息。", "無法完成移除。請重新檢查註冊資訊。")
                 }
             }.accessibilityIdentifier(repeatPairing ? "setup.confirmPairAgain" : "setup.confirmRemoval")
-        } message: {
+        } message: { _ in
             Text(warning)
         }
         .onChange(of: bus.conditions.foreground) { _, active in
             if !active { dismiss() }
         }
+        .onChange(of: bus.registrationHeldForCall) { _, held in
+            if held { checking = nil; dismiss(); error = nil }
+        }
         .onDisappear { checking = nil; dismiss() }
-        if let error { Text(error).foregroundStyle(.red) }
+        if let error, !bus.registrationHeldForCall { Text(error).foregroundStyle(.red) }
     }
 
     private func dismiss() {
         if let review { bus.cancelRegistration(review) }
+        callCheck = nil
         review = nil
         confirming = false
     }
@@ -530,6 +597,7 @@ private var registrationTiming: String {
     private(set) var id: UUID?
     private(set) var contents = OfflineRoomContents.unknown
     private var revision: UUID?
+    private var callCheck: RegistrationCallCheck?
     var needsConfirmation: Bool { contents != .empty }
 
     var warning: String {
@@ -563,24 +631,26 @@ private var registrationTiming: String {
     }
 
     private func available(_ bus: RoomBus) -> Bool {
-        bus.conditions.foreground && bus.conditions.modal && bus.conditions.authorized &&
+        !bus.registrationHeldForCall && bus.conditions.foreground && bus.conditions.modal && bus.conditions.authorized &&
             bus.link.vaultAccess == .ready && bus.link.owner == nil && bus.link.status == .unpaired &&
             bus.link.tokenSuffix != nil && bus.startPairing != nil && !bus.pairingAccess.waitingPermission
     }
 
     func request(in bus: RoomBus) -> Bool {
         id = available(bus) ? UUID() : nil
+        callCheck = id == nil ? nil : RegistrationCallCheck(bus)
         revision = bus.pairingAccess.revision
         contents = id == nil ? .unknown : bus.offlineContents()
         return id != nil
     }
 
-    func cancel() { id = nil }
+    func cancel() { id = nil; callCheck = nil }
 
     func confirm(_ decision: UUID, in bus: RoomBus, eraseApproved: Bool) async throws {
         guard id == decision else { throw CancellationError() }
-        id = nil
-        guard !Task.isCancelled, let revision, revision == bus.pairingAccess.revision,
+        let allowed = callCheck?.permits(bus) == true
+        cancel()
+        guard allowed, !Task.isCancelled, let revision, revision == bus.pairingAccess.revision,
               available(bus), let start = bus.startPairing,
               bus.offlineContents() == contents, !needsConfirmation || eraseApproved else {
             throw CancellationError()
@@ -1221,6 +1291,7 @@ struct PairingSteps: View {
     @State private var waiting = false
     @State private var replacing = false
     @State private var tokenReview: LinkRegistrationReview?
+    @State private var tokenCallCheck: RegistrationCallCheck?
     @State private var review = PairingReview()
     @State private var pageVisible = false
     @State private var starting: UUID?
@@ -1257,7 +1328,9 @@ struct PairingSteps: View {
                 starting == nil && error == nil ? bus.link.pairingDetail : nil
             setupForm(inline: inline, scroll: scroll)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if !inline, step == .token, let error { correction(error, scroll: scroll) }
+                    if !bus.registrationHeldForCall, !inline, step == .token, let error {
+                        correction(error, scroll: scroll)
+                    }
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
@@ -1301,6 +1374,18 @@ struct PairingSteps: View {
             }
             if bus.link.vaultAccess != .ready {
                 Section { RegistrationHelp() }
+            } else if bus.registrationHeldForCall, step == .token || step == .bluetooth {
+                let shown = PairingPageAction(step, in: room, review: review)
+                Section {
+                    RegistrationCallHelp()
+                    if step == .bluetooth {
+                        PairingOfflineOption(stopping: bus.pairingAccess.waitingPermission || bus.link.status == .enrolling) {
+                            returnToRoom(shown)
+                        }.disabled(!pageVisible)
+                    } else {
+                        roomButton(shown)
+                    }
+                }
             } else {
                 switch step {
                 case .token:
@@ -1313,7 +1398,7 @@ struct PairingSteps: View {
                 case .complete(let owner): finish(for: owner)
                 }
             }
-            if step != .token, let error {
+            if !bus.registrationHeldForCall, step != .token, let error {
                 Section {
                     Text(verbatim: error)
                         .font(.body.weight(.medium))
@@ -1367,6 +1452,14 @@ struct PairingSteps: View {
         }
         .onChange(of: bus.conditions.foreground) { _, active in
             if !active { cancelPairingReview(); cancelTokenReview() }
+        }
+        .onChange(of: bus.registrationHeldForCall) { _, held in
+            guard held else { return }
+            cancelPairingReview()
+            cancelTokenReview()
+            draft = PairingTokenDraft()
+            waiting = false
+            error = nil
         }
         .onChange(of: phase) { _, next in
             guard next == .background else { return }
@@ -1474,18 +1567,22 @@ struct PairingSteps: View {
         }
         Section {
             Button(cabinText("Continue", "続ける", "继续", "繼續")) {
-                guard pageVisible, shown.current(step, in: room, review: review),
+                guard pageVisible, !bus.registrationHeldForCall, shown.current(step, in: room, review: review),
                       !waiting, draft.canContinue(in: bus.link) else { return }
                 error = nil
                 selection = PairingStep.token.continued(in: bus.link)
             }
             .disabled(waiting || !draft.canContinue(in: bus.link))
             .accessibilityIdentifier("setup.continue")
-            Button(room.local ? cabinText("Use the room without pairing", "接続せずに部屋を使う", "暂不配对，直接使用房间", "暫不配對，直接使用房間") :
-                   cabinText("Return to the room", "部屋に戻る", "返回房间", "返回房間")) { returnToRoom(shown) }
-                .disabled(!pageVisible)
-                .accessibilityIdentifier("setup.defer")
+            roomButton(shown)
         }
+    }
+
+    private func roomButton(_ shown: PairingPageAction) -> some View {
+        Button(room.local ? cabinText("Use the room without pairing", "接続せずに部屋を使う", "暂不配对，直接使用房间", "暫不配對，直接使用房間") :
+               cabinText("Return to the room", "部屋に戻る", "返回房间", "返回房間")) { returnToRoom(shown) }
+            .disabled(!pageVisible)
+            .accessibilityIdentifier("setup.defer")
     }
 
     private func cancelEditing(_ session: UUID) {
@@ -1496,7 +1593,7 @@ struct PairingSteps: View {
     }
 
     private func submitToken(_ session: UUID) {
-        guard draft.id == session else { return }
+        guard draft.id == session, pageVisible, !bus.registrationHeldForCall else { return }
         draft.editing = false
         guard draft.canSave, !waiting, step == .token else { return }
         guard let token = EnrollmentInput.token(value) else {
@@ -1510,6 +1607,7 @@ struct PairingSteps: View {
     private func reviewToken(_ token: String) {
         guard let prepare = bus.reviewRegistration else { error = verificationHelp; return }
         cancelTokenReview()
+        let check = RegistrationCallCheck(bus)
         let attempt = UUID()
         draft.checking = attempt
         waiting = true
@@ -1518,30 +1616,38 @@ struct PairingSteps: View {
             defer {
                 if draft.checking == attempt { draft.checking = nil; waiting = false }
             }
-            guard !Task.isCancelled, draft.accepts(attempt, token: token) else { return }
+            guard !Task.isCancelled, pageVisible, check.permits(bus), draft.accepts(attempt, token: token) else { return }
             do {
                 let choice = try await prepare(.token(token))
-                guard !Task.isCancelled, draft.accepts(attempt, token: token) else {
+                guard !Task.isCancelled, pageVisible, check.permits(bus), draft.accepts(attempt, token: token) else {
                     bus.cancelRegistration(choice)
                     return
                 }
+                tokenCallCheck = check
                 if choice.effect.requiresConfirmation {
                     tokenReview = choice
                     replacing = true
                 } else { save(choice, approved: false) }
-            } catch LinkFailure.busy { if draft.checking == attempt { self.error = registrationBusy } }
-            catch { if draft.checking == attempt { self.error = verificationHelp } }
+            } catch LinkFailure.busy {
+                if draft.checking == attempt, check.permits(bus) { self.error = registrationBusy }
+            } catch {
+                if draft.checking == attempt, check.permits(bus) { self.error = verificationHelp }
+            }
         }
     }
 
     private func cancelTokenReview() {
         if let tokenReview { bus.cancelRegistration(tokenReview) }
+        tokenCallCheck = nil
         tokenReview = nil
         replacing = false
     }
 
     private func save(_ choice: LinkRegistrationReview, approved: Bool) {
         tokenReview = nil
+        let allowed = tokenCallCheck?.permits(bus) == true
+        tokenCallCheck = nil
+        guard allowed else { bus.cancelRegistration(choice); return }
         guard let token = EnrollmentInput.token(value), let save = bus.saveToken else {
             bus.cancelRegistration(choice)
             error = verificationHelp
@@ -1646,7 +1752,7 @@ struct PairingSteps: View {
                 .accessibilityElement(children: .contain)
                 PairingReminderNotice()
                 Button(cabinText("Start pairing", "ペアリングを開始", "开始配对", "開始配對")) {
-                    guard pageVisible, shown.current(step, in: room, review: review),
+                    guard pageVisible, !bus.registrationHeldForCall, shown.current(step, in: room, review: review),
                           starting == nil, review.id == nil, !bus.pairingAccess.waitingPermission else { return }
                     error = nil
                     guard review.request(in: bus), let decision = review.id else {

@@ -3,6 +3,7 @@ import SwiftUI
 
 struct TrainerSettings: View {
     @ObservedObject var media: MuseMedia
+    @EnvironmentObject private var bus: RoomBus
     @State private var destination = TrainerDestination.pairedVM
     @State private var manual = false
     @State private var receipt = ""
@@ -24,30 +25,40 @@ struct TrainerSettings: View {
     }
 
     private var ready: Bool {
-        media.owner != nil && media.conditions.ready && media.bus?.link.verifiedChatSelection != nil && !media.damaged &&
-        media.physicalAccess && media.training == nil && !media.permissionWaiting &&
-        media.bus?.link.sending == false && media.bus?.link.activeChat == nil
+        media.trainingSettingsAccess != nil && media.conditions.ready && bus.link.verifiedChatSelection != nil &&
+        !media.damaged && media.physicalAccess && !bus.link.sending && bus.link.activeChat == nil
     }
 
     var body: some View {
+        let status = TrainingSettingsStatus(media)
+        let access = status.access
         Form {
             Section {
                 Text(cabinText("Train a wake detector on equipment you trust. Only these training recordings can leave this iPad. Private practice stays separate.",
                                "信頼できる機器で呼びかけを学習します。この機能で録音した学習用の音声だけが転送対象です。端末内の練習データは共有しません。",
                  "在你信任的设备上训练唤醒检测器。只有本次训练录音可以离开此 iPad。个人练习数据单独保留。", "在你信任的裝置上訓練喚醒偵測器。只有本次訓練錄音可以離開此 iPad。個人練習資料另行保留。"))
-                if !ready {
-                    Label(cabinText("Connect to Muse, unlock the microphone and finish other calls or prompts. You can also use private practice in Conversation settings.",
-                                    "Museに接続し、マイクのロックを解除してください。ほかの通話や確認を終えてから開始できます。会話の設定で端末内の練習も選べます。",
-                 "请连接 Muse、解锁麦克风，并结束其他通话或确认。也可以在“对话”设置中使用个人练习。", "請連接 Muse、解鎖麥克風，並結束其他通話或確認。也可以在「對話」設定中使用個人練習。"),
+                if let reason = status.message() {
+                    Label(reason, systemImage: "info.circle")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("training.settings.restriction")
+                } else if !ready {
+                    Label(cabinText("For new training, connect to Muse, unlock the microphone and finish any transfers. You can also use private practice in Conversation settings.",
+                                    "新たに学習するには、Museに接続し、マイクのロックを解除して、進行中の転送を終えてください。「会話」設定で端末内の練習も選べます。",
+                                    "如要开始新训练，请连接 Muse，解锁麦克风并完成正在进行的传输。也可以在“对话”设置中使用个人练习。",
+                                    "如要開始新訓練，請連接 Muse，解鎖麥克風並完成進行中的傳輸。也可以在「對話」設定中使用個人練習。"),
                           systemImage: "info.circle").font(.callout)
                 }
                 if let notice = media.trainingNotice { Text(notice).font(.callout) }
                 if let warning = media.warning { Text(warning).font(.callout) }
             }
-            if let installed = media.choices.trained { detector(installed) }
-            if let set = media.choices.enrollment { recordings(set) }
+            if let installed = media.choices.trained {
+                detector(installed, access: access).disabled(access == nil)
+            }
+            if let set = media.choices.enrollment {
+                recordings(set, access: access).disabled(access == nil)
+            }
             destinationCheck
-            if let bus = media.bus { TrainerRegistration(media: media, bus: bus) }
+            TrainerRegistration(media: media, bus: bus)
             recording
         }
         .navigationTitle(cabinText("Wake training", "呼びかけの学習",
@@ -56,6 +67,16 @@ struct TrainerSettings: View {
             destination = media.approvedTrainer?.receipt.destination ??
                 media.choices.enrollment?.route.destination ?? .pairedVM
             manual = media.approvedTrainer?.manual == true
+        }
+        .onChange(of: access) { _, current in
+            if let pendingDetector, pendingDetector.access != current {
+                deletingDetector = false
+                self.pendingDetector = nil
+            }
+            if let pendingSet, pendingSet.access != current {
+                deletingSet = false
+                self.pendingSet = nil
+            }
         }
         .onChange(of: destination) { _, selected in
             guard selected != media.approvedTrainer?.receipt.destination else { return }
@@ -190,19 +211,27 @@ struct TrainerSettings: View {
         }
     }
 
-    private func detector(_ value: ApprovedWake) -> some View {
+    private func detector(_ value: ApprovedWake, access: TrainingReviewAccess?) -> some View {
         Section {
             LabeledContent(cabinText("Phrase", "言葉",
                  "短语", "詞語"), value: value.label.phrase).privacySensitive()
             if media.choices.method != .trained {
                 Button(cabinText("Use this detector", "この検出方法を使う",
-                 "使用此检测器", "使用此偵測器")) { media.selectTrained() }
+                 "使用此检测器", "使用此偵測器")) {
+                    guard let access else { return }
+                    media.selectTrained(approvedBy: access, digest: value.digest)
+                }
+                .accessibilityIdentifier("training.detector.use")
             } else {
                 Label(cabinText("Selected", "選択中",
                  "已选择", "已選取"), systemImage: "checkmark")
             }
             Picker(cabinText("Detection sensitivity", "検出感度",
-                 "检测灵敏度", "偵測靈敏度"), selection: $media.sensitivity) {
+                 "检测灵敏度", "偵測靈敏度"), selection: Binding(get: { media.sensitivity }, set: { setting in
+                    guard let access, media.trainingSettingsAccess == access,
+                          media.choices.trained?.digest == value.digest else { return }
+                    media.sensitivity = setting
+                })) {
                 Text(cabinText("Low", "低",
                  "低", "低")).tag(WakeSensitivity.low)
                 Text(cabinText("Normal", "標準",
@@ -212,10 +241,12 @@ struct TrainerSettings: View {
             }
             Button(cabinText("Remove trained detector", "学習した検出方法を削除",
                  "移除已训练的检测器", "移除已訓練的偵測器"), role: .destructive) {
-                guard let access = media.trainingSettingsAccess else { return }
+                guard let access, media.trainingSettingsAccess == access,
+                      media.choices.trained?.digest == value.digest else { return }
                 pendingDetector = Removal(access: access, item: value.digest)
                 deletingDetector = true
             }
+            .accessibilityIdentifier("training.detector.remove")
         } header: {
             Text(cabinText("Saved detector", "保存済みの検出方法",
                  "已保存的检测器", "已儲存的偵測器"))
@@ -226,7 +257,7 @@ struct TrainerSettings: View {
         }
     }
 
-    private func recordings(_ set: WakeEnrollment) -> some View {
+    private func recordings(_ set: WakeEnrollment, access: TrainingReviewAccess?) -> some View {
         Section {
             LabeledContent(cabinText("Phrase", "言葉",
                  "短语", "詞語"), value: set.route.label.phrase).privacySensitive()
@@ -266,10 +297,12 @@ struct TrainerSettings: View {
             }
             Button(cabinText("Erase training recordings", "学習用の録音を消去",
                  "清除训练录音", "清除訓練錄音"), role: .destructive) {
-                guard let access = media.trainingSettingsAccess else { return }
+                guard let access, media.trainingSettingsAccess == access,
+                      media.choices.enrollment?.id == set.id else { return }
                 pendingSet = Removal(access: access, item: set.id)
                 deletingSet = true
             }
+            .accessibilityIdentifier("training.recordings.erase")
         } header: {
             Text(cabinText("25 protected recordings", "保護された録音25件",
                  "25 条受保护的录音", "25 則受保護的錄音"))

@@ -315,12 +315,11 @@ struct PhoneBeaconPrompt {
 
     func allowCallActivity(_ scope: UUID) {
         guard verifiedInForeground, callConsent.scope == scope, !callConsent.approved, !callConsent.withdrawn else { return }
-        callConsent.allow(scope)
-        observer = CXCallObserver()
+        callConsent.confirm(scope, at: .now)
     }
 
     func stopCallActivity(_ scope: UUID) {
-        guard callConsent.scope == scope, callConsent.approved else { return }
+        guard callConsent.scope == scope else { return }
         callConsent.stop(scope)
         observer = nil
         // A dynamic read (including a later offset of a long read) must
@@ -331,7 +330,7 @@ struct PhoneBeaconPrompt {
     func allowCallCounts(_ request: UUID) {
         guard verifiedInForeground, observer != nil, callConsent.approved,
               callConsent.countScope == request, !callConsent.countsWithdrawn else { return }
-        callConsent.allowCounts(request)
+        callConsent.confirm(request, at: .now)
     }
 
     func stopCallCounts(_ request: UUID) {
@@ -473,6 +472,9 @@ struct PhoneBeaconPrompt {
 
     private func checkExpiry() {
         guard !expireSearchIfNeeded() else { return }
+        if let question = callConsent.question, ContinuousClock.now >= question.deadline {
+            callConsent.expire(at: .now)
+        }
         if !withinWindow || !UIApplication.shared.isProtectedDataAvailable {
             interrupted()
         } else if !outbox.notes.isEmpty && !outbox.waiting(at: .now) && !outbox.delivering(at: .now) {
@@ -594,8 +596,26 @@ struct PhoneBeaconPrompt {
         if live && !frame.accepted { throw NearbyWire.Problem.wrongPeer }
         var dialReply: CompanionDialReply?
         var selectedNumber: String?
+        let wasLive = live
+        // Retire a withdrawn permission before considering a dial offer.
+        // A new grant must still be timely when opening the observer and
+        // when sampling it. This same sample can gate the current offer.
+        let allowRequests = wasLive && frame.accepted && verifiedInForeground
+        var consent = callConsent
+        let first = consent.poll(activity: allowRequests ? frame.pauseScope : nil,
+                                 counts: allowRequests ? frame.countScope : nil,
+                                 questionMilliseconds: allowRequests ? frame.callQuestionMilliseconds : nil,
+                                 previousReply: sent, at: .now)
+        consent.checkFirstObservation(first, at: .now)
+        if consent.approved && observer == nil { observer = CXCallObserver() }
+        let verified = verifiedInForeground
+        if !verified { consent.update(nil) }
+        // Sample only the current aggregate. No identifiers, timestamps,
+        // addresses or history cross the wire, even during note recovery.
+        let sample = consent.observe(frame, verified: verified, firstGrant: first, calls: observer?.calls)
+        if !consent.approved { observer = nil }
+        if consent != callConsent { callConsent = consent }
         if frame.accepted && accepted {
-            let wasLive = live
             if identity == nil {
                 try storage.save(link.identity)
                 identity = link.identity
@@ -605,15 +625,9 @@ struct PhoneBeaconPrompt {
             lastSeen = .now
             window = nil
             status = cabinText("Verified iPad nearby", "登録したiPadを確認済み", "已确认 iPad 在附近", "已確認 iPad 在附近")
-            let requestedCalls = wasLive && verifiedInForeground ? frame.pauseScope : nil
-            if requestedCalls != callConsent.scope {
-                observer = nil
-                callConsent.update(requestedCalls)
-            }
-            let requestedCounts = wasLive && verifiedInForeground ? frame.countScope : nil
-            if requestedCounts != callConsent.countScope { callConsent.updateCounts(requestedCounts) }
             if verifiedInForeground {
-                dialReply = receiveDial(wasLive ? frame.dialRequest : nil, anchor: sent, at: now)
+                dialReply = receiveDial(wasLive ? frame.dialRequest : nil, shared: sample.activity,
+                                        anchor: sent, at: now)
                 if wasLive, dial.picking == .permitted, let request = frame.dialRequest, request.step == .check {
                     selectedNumber = dial.takeSelection(request.id, at: .now)
                     if selectedNumber == nil {
@@ -646,11 +660,8 @@ struct PhoneBeaconPrompt {
                 if pending == nil { noteFeedback = .outcome(inTime ? permissionStopped : recoveryStopped) }
             }
         }
-        // Sample only the current aggregate. No identifiers, timestamps,
-        // addresses or history cross the wire, even during note recovery.
-        let sample = callConsent.observe(frame, verified: verifiedInForeground, calls: observer?.calls)
         let reply = NearbyFrame(accepted: accepted, note: mayDeliver && withdrawal == nil ? pending : nil,
-                                withdrawn: withdrawal, pauseScope: callConsent.withdrawn ? nil : callConsent.scope,
+                                withdrawn: withdrawal, pauseScope: callConsent.respondingScope,
                                 callActivity: sample.activity, dialReply: dialReply,
                                 pickerAvailable: dialReply == nil ? nil : true, selectedNumber: selectedNumber,
                                 callCounts: sample.counts)
@@ -661,7 +672,7 @@ struct PhoneBeaconPrompt {
         lastSent = .now
     }
 
-    private func receiveDial(_ request: CompanionDialRequest?, anchor: ContinuousClock.Instant,
+    private func receiveDial(_ request: CompanionDialRequest?, shared: Bool?, anchor: ContinuousClock.Instant,
                              at now: ContinuousClock.Instant) -> CompanionDialReply {
         let prior = dial.id
         let response = dial.receive(request, anchor: anchor, at: now)
@@ -675,7 +686,7 @@ struct PhoneBeaconPrompt {
                     }
                 }
             }
-            _ = validateDial(id)
+            _ = validateDial(id, shared: shared)
             return dial.state
         }
         if prior != nil { finishDial() }
@@ -756,11 +767,14 @@ struct PhoneBeaconPrompt {
     }
 
     private func validateDial(_ id: UUID) -> Bool {
+        validateDial(id, shared: callConsent.activity { observer?.calls.contains(where: { !$0.hasEnded }) })
+    }
+
+    private func validateDial(_ id: UUID, shared: @autoclosure () -> Bool?) -> Bool {
         guard dial.id == id else { return false }
-        let idle = dial.callsPermitDial(shared: observer?.calls.contains(where: { !$0.hasEnded }),
-                                        local: dialObserver?.calls.contains(where: { !$0.hasEnded }))
         guard verifiedInForeground, manager?.state == .poweredOn, centralID != nil,
-              idle, dial.current(id, at: .now) else {
+              dial.callsPermitDial(shared: shared(), local: dialObserver?.calls.contains(where: { !$0.hasEnded })),
+              dial.current(id, at: .now) else {
             dial.cancel(id)
             finishDial()
             return false
@@ -874,33 +888,35 @@ protocol PhoneCallStatus {
 extension CXCall: PhoneCallStatus {}
 
 extension CompanionCallConsent {
-    @MainActor func observe<Call: PhoneCallStatus>(_ frame: NearbyFrame, verified: Bool,
-                                                   calls: @autoclosure () -> [Call]?)
-        -> (activity: Bool?, counts: CompanionCallCounts?) {
-        var detail: CompanionCallCounts?
-        let present = activity {
-            guard verified, frame.accepted, frame.pauseScope == scope, let list = calls() else { return nil }
-            if let request = frame.countScope, request == countScope {
-                var busy: Bool?
-                detail = counts {
-                    // Take one snapshot. Do not inspect extra properties of
-                    // an ended call or of any call without the second grant.
-                    var result = CompanionCallCounts()
-                    var found = false
-                    for call in list where !call.hasEnded {
-                        found = true
-                        result.observe(outgoing: call.isOutgoing, connected: call.hasConnected,
-                                       held: call.isOnHold, ended: false)
-                        if !result.sampled { break }
-                    }
-                    busy = found
-                    return result
-                }
-                if let busy { return busy }
-            }
-            return list.contains { !$0.hasEnded }
+    @MainActor mutating func observe<Call: PhoneCallStatus>(
+        _ frame: NearbyFrame, verified: Bool, firstGrant: CompanionCallQuestion? = nil,
+        clock: () -> ContinuousClock.Instant = { .now }, calls: @autoclosure () -> [Call]?
+    ) -> (activity: Bool?, counts: CompanionCallCounts?) {
+        if let firstGrant { checkFirstObservation(firstGrant, at: clock()) }
+        guard verified, frame.accepted, allowsActivity, frame.pauseScope == scope, let list = calls() else {
+            return (nil, nil)
         }
-        return (present, present == nil ? nil : detail)
+        // Reading the current list may itself take time. A count approval
+        // expiring in the meantime must not expose the extra properties.
+        if let firstGrant { checkFirstObservation(firstGrant, at: clock()) }
+        guard allowsActivity else { return (nil, nil) }
+        if let request = frame.countScope, request == countScope {
+            var busy: Bool?
+            let detail = counts {
+                var result = CompanionCallCounts()
+                var found = false
+                for call in list where !call.hasEnded {
+                    found = true
+                    result.observe(outgoing: call.isOutgoing, connected: call.hasConnected,
+                                   held: call.isOnHold, ended: false)
+                    if !result.sampled { break }
+                }
+                busy = found
+                return result
+            }
+            return (busy ?? list.contains { !$0.hasEnded }, detail)
+        }
+        return (list.contains { !$0.hasEnded }, nil)
     }
 }
 

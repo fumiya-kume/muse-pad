@@ -97,6 +97,46 @@ final class PairingReviewTests: XCTestCase {
         XCTAssertEqual(endings.queue.pending, [notice, waiting])
     }
 
+    @MainActor func testTelephoneHoldBlocksPairingAndRequiresReviewEvenAfterBriefInterruption() async throws {
+        let bus = RoomBus()
+        bus.link.vaultAccess = .ready
+        bus.link.tokenSuffix = "••••"
+        bus.memo = "Local"
+        bus.offlineContents = { .memo }
+        bus.update(RoomConditions(foreground: true, modal: true, authorized: true))
+        var starts = 0
+        bus.startPairing = { _ in starts += 1 }
+        let signals: [(Bool) -> Void] = [
+            { bus.phoneBusy = $0 }, { bus.conditions.phoneBusy = $0 }, { bus.phoneCardVisible = $0 }
+        ]
+        for signal in signals {
+            let before = starts
+            let review = PairingReview()
+            signal(true)
+            XCTAssertFalse(review.request(in: bus))
+            XCTAssertNil(review.id)
+            signal(false)
+            XCTAssertTrue(review.request(in: bus))
+            let old = try XCTUnwrap(review.id)
+            signal(true)
+            signal(false)
+            do {
+                try await review.confirm(old, in: bus, eraseApproved: true)
+                XCTFail("An old approval must not start pairing after a telephone interruption")
+            } catch is CancellationError {}
+            XCTAssertNil(review.id)
+            XCTAssertEqual(starts, before)
+            XCTAssertTrue(review.request(in: bus))
+            XCTAssertTrue(review.needsConfirmation)
+            let fresh = try XCTUnwrap(review.id)
+            XCTAssertNotEqual(fresh, old)
+            try await review.confirm(fresh, in: bus, eraseApproved: true)
+            XCTAssertEqual(starts, before + 1)
+            XCTAssertEqual(bus.link.tokenSuffix, "••••")
+            XCTAssertEqual(bus.memo, "Local")
+        }
+    }
+
     @MainActor func testInterruptedOrStaleConfirmationCannotStartPairing() async throws {
         let bus = RoomBus()
         bus.link.vaultAccess = .ready

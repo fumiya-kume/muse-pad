@@ -35,6 +35,100 @@ final class MediaRevocationTests: XCTestCase {
         return (bus, media)
     }
 
+    private func savedPractice() throws -> MediaChoices {
+        var saved = try sample()
+        let positive = SoundShape(frames: Array(repeating: [1] + Array(repeating: 0, count: 11), count: 14))
+        let negative = SoundShape(frames: Array(repeating: [-1] + Array(repeating: 0, count: 11), count: 14))
+        saved.profile = LocalWakeProfile(label: try XCTUnwrap(WakeLabel("星空", reading: "ほしぞら")),
+                                         examples: Array(repeating: positive, count: 10),
+                                         contrasts: Array(repeating: negative, count: 5))
+        return saved
+    }
+
+    @MainActor func testReselectingSavedPracticeRetiresOnlySpeechFailuresAfterSaving() throws {
+        for method in [WakeMethod.standard, .text] {
+            let path = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: path) }
+            let store = MediaStorage(container: path)
+            var saved = try savedPractice()
+            saved.method = method
+            try store.save(saved, owner: owner)
+            let (bus, media) = mount(store)
+            defer { bus.update(RoomConditions()) }
+            media.recognitionFailures = 5
+            media.warning = media.inputUnavailableMessage
+            let hold = media.now + 60
+            media.blockedUntil = hold
+            media.edit { $0.method = .practice }
+            saved.method = .practice
+            XCTAssertEqual(try store.read(owner: owner), saved)
+            XCTAssertEqual(media.choices, saved)
+            XCTAssertEqual(media.recognitionFailures, 0)
+            XCTAssertEqual(media.warning, media.inputUnavailableMessage)
+            XCTAssertEqual(media.blockedUntil, hold)
+            XCTAssertFalse(media.permissionWaiting || media.device.installed || bus.media.wakeListening)
+
+            // Query eligibility only. No event is sent to the audio device.
+            bus.conditions.modal = false
+            media.blockedUntil = 0
+            XCTAssertFalse(media.eligibleForStandby(microphoneGranted: true))
+            bus.conditions.muted = false
+            XCTAssertFalse(media.eligibleForStandby(microphoneGranted: false))
+            bus.conditions.phoneBusy = true
+            XCTAssertFalse(media.eligibleForStandby(microphoneGranted: true))
+            bus.conditions.phoneBusy = false
+            XCTAssertTrue(media.eligibleForStandby(microphoneGranted: true))
+            XCTAssertFalse(media.device.installed)
+        }
+    }
+
+    @MainActor func testSavedPracticeSwitchKeepsFailedWriteAndExplicitWakeStopClosed() throws {
+        let path = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let store = MediaStorage(container: path)
+        let saved = try savedPractice()
+        try store.save(saved, owner: owner)
+        let failing = MediaStorage(container: path, commit: { _, _ in throw LinkFailure.storage })
+        let (first, rejected) = mount(failing)
+        defer { first.update(RoomConditions()) }
+        rejected.recognitionFailures = 5
+        rejected.edit { $0.method = .practice }
+        XCTAssertEqual(rejected.choices, saved)
+        XCTAssertEqual(rejected.recognitionFailures, 5)
+        XCTAssertEqual(rejected.saveIssue, .notSaved)
+        XCTAssertEqual(try store.read(owner: owner), saved)
+
+        let (bus, media) = mount(store)
+        defer { bus.update(RoomConditions()) }
+        media.recognitionFailures = 5
+        media.edit { $0.allowVolume = false }
+        XCTAssertEqual(media.recognitionFailures, 5)
+        media.setWake(false)
+        media.edit { $0.method = .practice }
+        XCTAssertEqual(media.choices.method, .practice)
+        XCTAssertFalse(media.choices.enabled || bus.media.wakeEnabled)
+        XCTAssertFalse(try store.read(owner: owner).enabled)
+        XCTAssertFalse(media.permissionWaiting || media.device.installed)
+    }
+
+    @MainActor func testBlockedPrivateTestCannotRepeatAnEarlierSuccess() throws {
+        let path = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let store = MediaStorage(container: path)
+        try store.save(savedPractice(), owner: owner)
+        let (bus, media) = mount(store)
+        defer { bus.update(RoomConditions()) }
+        media.testing = true
+        media.endTest(matched: true)
+        let previous = media.practiceHint
+        XCTAssertFalse(previous.isEmpty)
+        XCTAssertTrue(bus.conditions.muted)
+        media.tryOffline()
+        XCTAssertNotEqual(media.practiceHint, previous)
+        XCTAssertFalse(media.testing || media.permissionWaiting || media.device.installed)
+        XCTAssertNil(media.scanner)
+    }
+
     @MainActor func testExplicitStopWhileUnreadableSurvivesRecoveryAndRestart() throws {
         for revoke in [false, true] {
             let path = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)

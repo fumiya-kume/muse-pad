@@ -178,11 +178,15 @@ struct NearbyFrame: Codable, Equatable {
     // separate count request ID. A legacy peer can ignore it safely.
     var countScope: UUID?
     var callCounts: CompanionCallCounts?
+    // iPad → iPhone only. There can be just one unresolved question.
+    // Omitted on established grants and by peers without deadline support.
+    var callQuestionMilliseconds: Int?
 
     enum CodingKeys: String, CodingKey {
         case accepted = "a", acceptsNotes = "b", note = "n", receipt = "r", withdrawn = "w", noteScope = "s"
         case pauseScope = "p", callActivity = "c", dialRequest = "d", dialReply = "h"
         case pickerAvailable = "k", selectedNumber = "u", countScope = "q", callCounts = "g"
+        case callQuestionMilliseconds = "t"
     }
 
     func valid(fromTablet: Bool) -> Bool {
@@ -196,6 +200,10 @@ struct NearbyFrame: Codable, Equatable {
         if pauseScope != nil && !accepted { return false }
         if callActivity != nil && (fromTablet || pauseScope == nil) { return false }
         if let countScope, !fromTablet || pauseScope == nil || countScope == pauseScope { return false }
+        if let callQuestionMilliseconds {
+            guard fromTablet, pauseScope != nil,
+                  (1...CompanionCallQuestion.maximumMilliseconds).contains(callQuestionMilliseconds) else { return false }
+        }
         if let callCounts {
             guard let callActivity, callCounts.matches(activity: callActivity) else { return false }
         }

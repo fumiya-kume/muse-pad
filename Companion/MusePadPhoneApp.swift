@@ -91,9 +91,11 @@ private struct HelperPanel: View {
                         "配对可确认设备是否在附近，无法确认谁拿着手机。仅配对不会共享联系人、通知、通话、音频或播放信息。要在这台 iPhone 上选择一个号码，请在 iPad 的“手机”设置中发起并在两端确认。",
                         "配對可確認裝置是否在附近，無法確認誰拿著手機。只配對不會分享聯絡人、通知、通話、音訊或播放資訊。若要在這部 iPhone 上選擇一個號碼，請在 iPad 的「手機」設定中發起並在兩端確認。"))
                 }
-                if beacon.live, let request = beacon.callConsent.scope {
-                    CallActivityChoice(beacon: beacon, request: request)
-                    if beacon.callConsent.approved, let counts = beacon.callConsent.countScope {
+                if beacon.live, let request = beacon.callConsent.respondingScope {
+                    CallActivityChoice(beacon: beacon, request: request).id(request)
+                    if beacon.callConsent.approved, let counts = beacon.callConsent.countScope,
+                       beacon.callConsent.countsApproved || beacon.callConsent.countsWithdrawn ||
+                       beacon.callConsent.question?.id == counts {
                         CallCountChoice(beacon: beacon, request: counts).id(counts)
                     }
                 }
@@ -180,6 +182,14 @@ private struct HelperPanel: View {
     }
 }
 
+private struct CallPermissionProgress: View {
+    var body: some View {
+        ProgressView(cabinText("Checking that the iPad is still waiting…", "iPadで依頼が有効か確認中…",
+                               "正在确认 iPad 上的请求是否仍有效…", "正在確認 iPad 上的要求是否仍有效…"))
+            .accessibilityIdentifier("phone.permission.checking")
+    }
+}
+
 private struct CallCountChoice: View {
     @ObservedObject var beacon: PhoneBeacon
     let request: UUID
@@ -209,12 +219,17 @@ private struct CallCountChoice: View {
                     "登録したiPadが、このiPhoneで検知した着信中・通話中・保留中・発信中の件数を求めています。0件も伝えます。iPadの周囲の人にも表示が見えます。",
                     "配对的 iPad 请求获取此 iPhone 检测到的来电、通话中、保留中和拨号中的数量，包括零。iPad 旁的人也可能看到。",
                     "配對的 iPad 要求取得此 iPhone 偵測到的來電、通話中、保留中和撥號中的數量，包括零。iPad 旁的人也可能看見。"))
-                Button(cabinText("Share counts for this connection only", "この接続中だけ件数を共有",
-                                 "仅此次连接共享数量", "只在本次連線分享數量")) {
-                    beacon.allowCallCounts(request)
+                Text(CompanionCallQuestion.guidance()).font(.callout)
+                if beacon.callConsent.checking {
+                    CallPermissionProgress()
+                } else {
+                    Button(cabinText("Share counts for this connection only", "この接続中だけ件数を共有",
+                                     "仅此次连接共享数量", "只在本次連線分享數量")) {
+                        beacon.allowCallCounts(request)
+                    }
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("phone.counts.allow")
                 }
-                .frame(minHeight: 44)
-                .accessibilityIdentifier("phone.counts.allow")
                 Button(cabinText("Don’t share counts", "件数を共有しない",
                                  "不共享数量", "不分享數量")) {
                     beacon.stopCallCounts(request)
@@ -254,13 +269,24 @@ private struct CallActivityChoice: View {
                 }
                 .frame(minHeight: 44)
                 .accessibilityIdentifier("phone.activity.stop")
-            } else if !beacon.callConsent.withdrawn {
-                Button(cabinText("Allow for this connection only", "この接続中だけ許可",
-                                 "仅允许本次连接", "只允許本次連線")) {
-                    beacon.allowCallActivity(request)
+            } else if beacon.callConsent.question?.id == request {
+                Text(CompanionCallQuestion.guidance()).font(.callout)
+                if beacon.callConsent.checking {
+                    CallPermissionProgress()
+                } else {
+                    Button(cabinText("Allow for this connection only", "この接続中だけ許可",
+                                     "仅允许本次连接", "只允許本次連線")) {
+                        beacon.allowCallActivity(request)
+                    }
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("phone.activity.allow")
+                }
+                Button(cabinText("Don’t share call activity", "通話状況を共有しない",
+                                 "不共享通话状态", "不分享通話狀態")) {
+                    beacon.stopCallActivity(request)
                 }
                 .frame(minHeight: 44)
-                .accessibilityIdentifier("phone.activity.allow")
+                .accessibilityIdentifier("phone.activity.decline")
             }
         } header: {
             Text(cabinText("Pause iPad audio for calls", "通話中にiPadの音声を停止",

@@ -13,9 +13,7 @@ final class LinkChatPermissionTests: XCTestCase {
         let wake = try XCTUnwrap(bus.sendWakeText)
         let create = try XCTUnwrap(bus.createChat)
         let note = try XCTUnwrap(bus.linkAudio.sendNote)
-        let expected = cabinText("Reconnect the required phone to send messages.",
-                                 "メッセージを送るには、指定したスマートフォンを再接続してください。",
-                  "请重新连接所需的手机再发送消息。", "請重新連線至所需的手機再傳送訊息。")
+        let expected = bus.chatPhoneHelp()
         do { try await send("Hello"); XCTFail() }
         catch let reason as RoomFailure { XCTAssertEqual(reason.reason, expected) }
         do { try await wake("Question", { false }); XCTFail() }
@@ -28,6 +26,129 @@ final class LinkChatPermissionTests: XCTestCase {
         catch let reason as RoomFailure { XCTAssertEqual(reason.reason, expected) }
         XCTAssertFalse(bus.link.sending)
         XCTAssertNil(bus.link.owner)
+    }
+
+    @MainActor func testMessageAndGreetingExplainPresenceAndDeferSetupForEitherCallSignal() throws {
+        let bus = RoomBus()
+        bus.presenceAllowed = false
+        for language in CabinLanguage.allCases {
+            let path = language.select("Settings → Phone", "「設定」→「スマートフォン」", "“设置”→“手机”", "「設定」→「手機」")
+            let first = language.select("first message", "最初のメッセージ", "首条消息", "首則訊息")
+            let pair = language.select("no iPhone is paired", "未登録の場合", "尚未配对", "尚未配對")
+            let find = language.select("Find an iPhone", "iPhoneを探す", "查找 iPhone", "尋找 iPhone")
+            let saved = language.select("If already paired", "登録済みの場合", "如果已配对", "若已配對")
+            let proof = language.select("allow presence", "在席確認を許可", "允许确认在附近", "允許確認在附近")
+            let retry = language.select("Reconnect", "再接続", "重新连接", "重新連線")
+            let end = language.select("all calls to end", "すべての通話が終わる", "所有通话结束", "所有通話結束")
+            let manual = language.select("manually release", "手動で解除", "手动解除", "手動解除")
+            for greeting in [false, true] {
+                let guide = bus.chatPhoneHelp(firstMessage: greeting, in: language)
+                XCTAssertEqual(guide.contains(first), greeting)
+                var remaining = guide[...]
+                for step in [path, pair, find, saved, proof, retry] {
+                    let range = try XCTUnwrap(remaining.range(of: step))
+                    remaining = remaining[range.upperBound...]
+                }
+                for live in [false, true] {
+                    bus.phoneBusy = live
+                    bus.conditions.phoneBusy = !live
+                    let paused = bus.chatPhoneHelp(firstMessage: greeting, in: language)
+                    XCTAssertEqual(paused.contains(first), greeting)
+                    XCTAssertTrue(paused.contains(path) && paused.contains(end) && paused.contains(manual))
+                    XCTAssertFalse(paused.contains(find) || paused.contains(retry))
+                    let expected = bus.chatPhoneHelp()
+                    XCTAssertThrowsError(try bus.chatPermission()) { error in
+                        XCTAssertEqual((error as? RoomFailure)?.reason, expected)
+                    }
+                    bus.phoneBusy = false
+                    bus.conditions.phoneBusy = false
+                }
+                XCTAssertEqual(bus.chatPhoneHelp(firstMessage: greeting, in: language), guide)
+            }
+        }
+        XCTAssertFalse(bus.chatAllowed || bus.link.sending)
+    }
+
+    @MainActor private func telephoneSignals(_ bus: RoomBus) -> [(Bool) -> Void] {
+        [{ bus.phoneBusy = $0 }, { bus.conditions.phoneBusy = $0 }, { bus.phoneCardVisible = $0 }]
+    }
+
+    @MainActor func testDestinationScreenExplainsTelephoneHoldAndKeepsMuseVoiceSelection() throws {
+        let bus = RoomBus()
+        bus.switchDestination = { _ in XCTFail("Rendering must not select a destination") }
+        bus.reviewChat = { _, _ in XCTFail("Rendering must not review a greeting"); throw LinkFailure.refused }
+        bus.approveChat = { _ in XCTFail("Rendering must not approve a greeting") }
+        bus.link.greeting = "Opening"
+        bus.link.status = .ready
+        bus.link.activeChat = LinkDestination.main.name
+        bus.update(RoomConditions(foreground: true, modal: true, preserveCall: true, holdInput: true,
+                                  pendingDecision: true, authorized: true, linked: true, ready: true, inCall: true))
+        for language in CabinLanguage.allCases {
+            let destination = language.select("chat destination", "会話の保存先", "对话目标", "對話目標")
+            let creation = language.select("create a chat", "新しいチャットの作成", "新建对话", "新增對話")
+            let end = language.select("all calls to end", "すべての通話が終わる", "所有通话结束", "所有通話結束")
+            let path = language.select("Settings → Phone", "「設定」→「スマートフォン」", "“设置”→“手机”", "「設定」→「手機」")
+            let release = language.select("manually release", "手動で解除", "手动解除", "手動解除")
+            for signal in telephoneSignals(bus) {
+                signal(true)
+                for allowed in [true, false] {
+                    bus.presenceAllowed = allowed
+                    let paused = ChatSelectionAvailability(bus, working: false, in: language)
+                    XCTAssertFalse(paused.canSelect || paused.canReview)
+                    let help = try XCTUnwrap(paused.callHelp)
+                    for part in [destination, creation, end, path, release] { XCTAssertTrue(help.contains(part)) }
+                    XCTAssertFalse(help.contains(language.select("Reconnect", "再接続", "重新连接", "重新連線")))
+                }
+                signal(false)
+                let local = ChatSelectionAvailability(bus, working: false, in: language)
+                XCTAssertNil(local.callHelp)
+                XCTAssertTrue(local.canSelect)
+                XCTAssertFalse(local.canReview)
+                bus.presenceAllowed = true
+                let available = ChatSelectionAvailability(bus, working: false, in: language)
+                XCTAssertNil(available.callHelp)
+                XCTAssertTrue(available.canSelect && available.canReview)
+            }
+        }
+        bus.link.status = .offline
+        let offline = ChatSelectionAvailability(bus, working: false)
+        XCTAssertTrue(offline.canSelect)
+        XCTAssertFalse(offline.canReview)
+        bus.link.status = .ready
+        let working = ChatSelectionAvailability(bus, working: true)
+        XCTAssertFalse(working.canSelect || working.canReview)
+        bus.link.sending = true
+        let sending = ChatSelectionAvailability(bus, working: false)
+        XCTAssertFalse(sending.canSelect || sending.canReview)
+        bus.link.sending = false
+        bus.link.chatCreating = true
+        let pending = ChatSelectionAvailability(bus, working: false)
+        XCTAssertFalse(pending.canSelect || pending.canReview)
+    }
+
+    @MainActor func testSettingsTapCannotResumeAfterCallOrDepartureBetweenFrames() {
+        let bus = RoomBus()
+        bus.update(RoomConditions(foreground: true, modal: true, authorized: true))
+        for signal in telephoneSignals(bus) {
+            let visit = ChatSettingsAccess(bus)
+            XCTAssertTrue(visit.current)
+            signal(true)
+            XCTAssertFalse(ChatSettingsAccess(bus).current)
+            signal(false)
+            XCTAssertFalse(visit.current)
+            XCTAssertTrue(ChatSettingsAccess(bus).current)
+        }
+        let conditions: [(Bool) -> Void] = [
+            { bus.conditions.foreground = $0 }, { bus.conditions.modal = $0 }, { bus.conditions.authorized = $0 }
+        ]
+        for required in conditions {
+            let visit = ChatSettingsAccess(bus)
+            XCTAssertTrue(visit.current)
+            required(false)
+            required(true)
+            XCTAssertFalse(visit.current)
+            XCTAssertTrue(ChatSettingsAccess(bus).current)
+        }
     }
 
     @MainActor func testBothPresenceUpdatesRevokePendingSendWithoutGrantingOtherAccess() async throws {

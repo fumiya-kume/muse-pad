@@ -60,6 +60,42 @@ final class LightMeterTests: XCTestCase {
         XCTAssertFalse(MeterIssue.expired.offersSettings)
     }
 
+    @MainActor func testDeniedMeterSettingsWaitForHiddenCallWithoutBlockingRevocation() throws {
+        let source = RegistrationFixture()
+        let (bus, phone) = source.make()
+        var call = PhoneObservation(id: UUID(), outgoing: true, connected: true, held: false, ended: false)
+        source.current = [call]
+        source.changed?(call)
+        phone.dismissCall(call.id)
+        phone.enterSettings()
+        defer { withExtendedLifetime(bus) {} }
+        let meter = phone.environment.meter
+        let denied = try XCTUnwrap(meter.visibleFailure(for: .denied))
+        XCTAssertTrue(phone.canReduceAccess)
+        XCTAssertFalse(bus.phoneCardVisible)
+        XCTAssertTrue(phone.callInProgress)
+        XCTAssertFalse(meter.canOpenSettings(for: .denied, in: phone))
+        for language in CabinLanguage.allCases {
+            let help = try XCTUnwrap(denied.settingsDelay(duringCall: phone.callInProgress, in: language))
+            XCTAssertTrue(help.contains(language.select("iPad Settings", "iPadの設定", "iPad 设置", "iPad 設定")))
+            XCTAssertTrue(help.contains(language.select("all calls end", "すべての通話が終わる", "所有通话结束", "所有通話結束")))
+            XCTAssertTrue(help.contains(language.select("manually releasing", "手動で解除", "手动解除", "手動解除")))
+            XCTAssertNil(MeterIssue.bluetooth(.restricted).settingsDelay(duringCall: true, in: language))
+        }
+        call.ended = true
+        source.current = []
+        source.changed?(call)
+        XCTAssertTrue(meter.canOpenSettings(for: .denied, in: phone))
+        XCTAssertNil(denied.settingsDelay(duringCall: phone.callInProgress))
+        for permission in [CBManagerAuthorization.restricted, .notDetermined, .allowedAlways] {
+            XCTAssertFalse(meter.canOpenSettings(for: permission, in: phone))
+        }
+        phone.leaveSettings()
+        XCTAssertFalse(meter.canOpenSettings(for: .denied, in: phone))
+        XCTAssertTrue(source.handoffs.isEmpty)
+        XCTAssertFalse(meter.scanning || meter.testing)
+    }
+
     @MainActor func testSensorRetryReplacesBluetoothGuidanceWithoutSavingOrReadingADevice() async throws {
         let source = RegistrationFixture()
         let (bus, phone) = source.make()

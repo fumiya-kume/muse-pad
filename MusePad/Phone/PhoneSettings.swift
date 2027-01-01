@@ -85,6 +85,28 @@ private enum PhoneAction: Identifiable {
     }
 }
 
+extension MusePhone {
+    func consultationGuide(in language: CabinLanguage = .current) -> String? {
+        guard usable else { return nil }
+        if consultationOwner == nil {
+            let setup = language.select(
+                "Call notes require pairing this iPad with Muse. Open Settings → Pair Muse. Any iPhone pairing and phone data saved in MusePad before that step won’t carry over.",
+                "通話メモには、このiPadとMuseのペアリングが必要です。「設定」→「Museと接続」を開いてください。接続前のiPhoneの登録とMusePad内の電話データは引き継がれません。",
+                "使用通话备忘需要将这台 iPad 与 Muse 配对。请打开“设置”→“配对 Muse”。此前的 iPhone 配对和 MusePad 内的手机数据不会保留。",
+                "使用通話備忘需要將這部 iPad 與 Muse 配對。請開啟「設定」→「配對 Muse」。先前的 iPhone 配對和 MusePad 內的手機資料不會保留。")
+            if callInProgress || bus?.registrationHeldForCall == true {
+                return RoomBus.callRecoveryHelp(in: language) + "\n" + setup
+            }
+            return setup
+        }
+        return language.select(
+            "After all calls end, verify your identity to review a note or ask Muse by text.",
+            "すべての通話を終えた後、本人確認してメモを見直したり、文字でMuseに相談したりできます。",
+            "所有通话结束后，验证身份即可查看备忘或通过文字咨询 Muse。",
+            "所有通話結束後，驗證身分即可查看備忘或以文字諮詢 Muse。")
+    }
+}
+
 struct PhoneSettings: View {
     @EnvironmentObject private var room: RoomController
     @ObservedObject var phone: MusePhone
@@ -131,10 +153,10 @@ struct PhoneSettings: View {
                             .disabled(!phone.canReadConsultation)
                             .accessibilityIdentifier("phone.consultation.open")
                         } footer: {
-                            Text(cabinText("After all calls end, verify your identity to review a note or ask Muse by text.",
-                                "すべての通話を終えた後、本人確認してメモを見直したり、文字でMuseに相談したりできます。",
-                                "所有通话结束后，验证身份即可查看备忘或通过文字咨询 Muse。",
-                                "所有通話結束後，驗證身分即可查看備忘或以文字諮詢 Muse。"))
+                            if let guide = phone.consultationGuide() {
+                                Text(guide)
+                                    .accessibilityIdentifier("phone.consultation.guide")
+                            }
                         }
                         if trust != nil || phone.companionPause.blocking {
                             CompanionCallSettings(phone: phone, radio: radio)

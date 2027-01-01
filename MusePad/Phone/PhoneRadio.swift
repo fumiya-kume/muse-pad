@@ -162,6 +162,7 @@ enum MeasurementLink: Equatable {
     var admit: (PhoneTrust) -> Bool = { _ in false }
     var mayReceive: () -> Bool = { false }
     var noteScope: () -> UUID? = { nil }
+    var callQuestion: () -> CompanionCallQuestion? = { nil }
     var pauseRequest: () -> UUID? = { nil }
     var countRequest: (UUID) -> UUID? = { _ in nil }
     var pauseReply: (NearbyFrame, UUID) -> Void = { _, _ in }
@@ -722,15 +723,22 @@ enum MeasurementLink: Equatable {
         sentAcceptance = accepted
         let enabled = live && mayReceive()
         requestedScope = enabled ? noteScope() : nil
-        requestedPause = live ? pauseRequest() : nil
-        requestedCounts = requestedPause.flatMap(countRequest)
         // nextDial advances a one-shot offer. Do not even ask for it until
         // the previous request has been cleared on the other device.
         let dial = live && supportsDial && !dialPolls.withdrawing ? nextDial() : nil
         guard dialPolls.begin(dial) else { throw NearbyWire.Problem.unexpected }
-        let request = NearbyFrame(accepted: accepted, acceptsNotes: enabled, receipt: receipt,
-                                  noteScope: requestedScope, pauseScope: requestedPause, dialRequest: dial,
-                                  countScope: requestedCounts)
+        var request = NearbyFrame(accepted: accepted, acceptsNotes: enabled, receipt: receipt,
+                                  noteScope: requestedScope, dialRequest: dial)
+        if live {
+            // Capture the deadline before the two ID checks, which can
+            // themselves retire the pending question during this poll.
+            let pending = callQuestion()
+            request.pauseScope = pauseRequest()
+            request.countScope = request.pauseScope.flatMap(countRequest)
+            pending?.apply(to: &request, previousReceipt: lease.confirmed, at: .now)
+        }
+        requestedPause = request.pauseScope
+        requestedCounts = request.countScope
         let bytes = try link.seal(request)
         session = link
         receipt = nil
